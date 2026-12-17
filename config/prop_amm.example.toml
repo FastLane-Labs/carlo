@@ -1,0 +1,168 @@
+# =============================================================================
+# Monte PropAMM Publisher — Blank-Slate Configuration Template
+# =============================================================================
+# This file wires your deployed PropAMM BeaconProxy to your Monte valuations,
+# risk parameters, cadence triggers, FastLane / PGA execution, and EOA pool.
+# All valuations, spreads, and risk parameters are blank-slate placeholders —
+# configure them to match your Monte models and onchain token registry.
+
+[chain]
+chain_id = 143 # Monad mainnet
+rpc_urls = [
+  "https://rpc.monad.xyz",
+  # Add backup RPC endpoints for automatic failover:
+  # "https://your-backup-rpc.example.com",
+]
+block_time_ms = 300
+head_poll_ms = 100
+
+[contract]
+# Your PropAMM BeaconProxy address emitted by PropAMMFactory.PropAMMDeployed:
+prop_amm_address = "0x0000000000000000000000000000000000000000"
+# Singleton PropAMMFactory address (for reference/tooling):
+factory_address = "0x0000000000000000000000000000000000000000"
+wmon_address = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A"
+fastlane_auction_address = "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58"
+
+[monte]
+# Monte Core NATS endpoint (supports "host:port", "token@host:port", "user:pass@host:port"):
+nats_addr = "127.0.0.1:4222"
+
+# Subscribe to running Monte strategy status subjects to ingest actor fair values
+# and offchain short/hedge positions automatically:
+strategy_status_subjects = ["strategy.*.status"]
+
+# Optional direct JSON valuation and offchain-short subjects:
+valuation_subjects = ["prop_amm.valuation.*"]
+offchain_short_subjects = ["prop_amm.shorts.*"]
+
+# Optional path to a Monte strategy/valuation JSON (used by `monte-prop-amm-inprocess`):
+# monte_strategy_json = "/path/to/your/monte/strategy.json"
+
+# Optional symmetric pair spread overrides in bps ("SYMA/SYMB" = bps):
+[monte.pair_spreads_bps]
+"USDC/WMON" = 5.0
+
+# Example token entries (list tokens onchain via PropAMM.addNewToken / addNewTokenWithRebasing).
+# Remember: tokens and pairs start OFF onchain until enabled by your admin key!
+[[monte.tokens]]
+symbol = "USDC"
+address = "0x754704Bc059F8C67012fEd69BC8A327a5aafb603"
+decimals = 6
+category = 0
+is_rebasing = false
+fixed_price_usd = 1.0 # USD numeraire anchor (or use monte_valuation_key)
+bid_spread_bps = 1.0
+ask_spread_bps = 1.0
+volume_rate_bps_per_1000_usd = 0.0
+wrapper_kind = 0
+wrapper_coeff = 0.0
+wrapper_refund_permille = 0
+
+[[monte.tokens]]
+symbol = "WMON"
+address = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A"
+decimals = 18
+category = 1
+is_rebasing = false
+monte_valuation_key = "mon_fair_usd"         # Matches your Monte signal/actor/valuation key
+monte_position_instrument = "HYPERLIQUID.MONUSDCP" # Optional offchain short instrument in Monte
+bid_spread_bps = 2.0
+ask_spread_bps = 2.0
+volume_rate_bps_per_1000_usd = 0.0
+wrapper_kind = 0
+wrapper_coeff = 0.0
+wrapper_refund_permille = 0
+
+# Example xStock token (set is_rebasing = true when listing onchain via addNewTokenWithRebasing):
+# [[monte.tokens]]
+# symbol = "SPYx"
+# address = "0x90A2a4c76b5D8c0bc892A69EA28Aa775a8f2dD48"
+# decimals = 18
+# category = 2
+# is_rebasing = true
+# monte_valuation_key = "spyx_fair_usd"
+# bid_spread_bps = 5.0
+# ask_spread_bps = 5.0
+
+[[monte.categories]]
+category = 0
+anchor_symbol = "USDC"
+category_spread_bps = 0.0
+target_anchor_units = 0.0
+wrapper_target_usd = 0.0
+covariance_row = [0.0]
+
+[[monte.categories]]
+category = 1
+anchor_symbol = "WMON"
+category_spread_bps = 0.0
+target_anchor_units = 0.0
+wrapper_target_usd = 0.0
+covariance_row = [0.0, 0.0] # Set variance/covariance & risk.lambda > 0 if enabling Kelly penalty
+
+[risk]
+# "offchain" (Monte shorts), "onchain" (Neverland/Euler), or "both":
+borrows_mode = "offchain"
+neverland_enabled = false
+euler_enabled = false
+lambda = 0.0              # Set > 0 to enable Kelly portfolio covariance risk penalty
+max_age_blocks = 20       # Quotes expire if no price update lands within 20 blocks
+widen_per_block_bps = 0.50 # Automatic onchain spread widening per elapsed block (bps)
+risk_push_interval_secs = 15
+stale_valuation_ms = 5000
+xstock_sync_interval_secs = 5
+
+[cadence]
+eval_interval_ms = 50
+
+# Regular maker update triggers (fires when ANY condition hits):
+# Defaults: 3 blocks (300ms each), 6 bps valuation move, or 30% of effective spread.
+[cadence.regular]
+max_blocks = 3
+price_move_bps = 6.0
+spread_move_pct = 30.0
+
+# FastLane urgent update triggers (separate configurable thresholds of the same types).
+# Connects to the FastLane leader API to check whether the upcoming validator runs FastLane.
+# If the upcoming validator does NOT run FastLane, automatically falls back to a PGA tx!
+[cadence.fastlane]
+enabled = true
+leader_api_url = "https://monad-leader.fastlane.xyz/v1/leaderinfo"
+leader_poll_ms = 200
+bid_mon = 0.01
+gas_overhead = 285000
+lookahead_blocks = 1
+
+[cadence.fastlane.triggers]
+# max_blocks = 10 # Optional; omit to avoid spending FastLane bids on quiet heartbeats
+price_move_bps = 10.0
+spread_move_pct = 50.0
+
+[gas]
+priority_fee_pct_of_base_fee = 10.0
+min_priority_fee_gwei = 0.0
+# Priority fee used for Priority Gas Auction (PGA) fallback when FastLane trigger fires
+# on a non-FastLane validator:
+pga_priority_fee_pct_of_base_fee = 55.0
+min_pga_priority_fee_gwei = 0.0
+base_fee_headroom_blocks = 3
+# Gas limits scale automatically as tokens are added/retired; this adds safety headroom:
+auto_gas_headroom_pct = 25.0
+use_access_list = true
+
+[senders]
+# Comma-separated hex private keys of approved updater EOAs for rotation:
+updater_keys_env = "PROP_AMM_UPDATER_KEYS"
+# Admin EOA key (used only by the automated EOA refill coordinator if enabled):
+admin_key_env = "PROP_AMM_ADMIN_KEY"
+reuse_after_blocks = 5
+rpc_poll_interval_ms = 300
+
+[senders.refill]
+enabled = true
+trigger_mon = 24.0
+target_mon = 44.0
+owner_gas_reserve_mon = 25.0
+state_file = ".runtime/refill_state.json"
+check_interval_secs = 15

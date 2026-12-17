@@ -1,0 +1,30 @@
+[package]
+name = "monte-prop-amm-inprocess"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+# Standalone workspace crate modeled after `monte/examples/extension-repo/`.
+# Build with Rust 1.95+ alongside a sibling `../monte` checkout:
+#   cargo build --manifest-path crates/monte-inprocess/Cargo.toml --release
+[workspace]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+prop-amm-core = { path = "../prop-amm-core" }
+prop-amm-bot = { path = "../prop-amm-bot" }
+
+# Sibling Monte checkout (adjust paths if your Monte repo is located elsewhere).
+monte-config = { path = "../../../monte/crates/config" }
+monte-core = { path = "../../../monte/crates/core" }
+monte-engine = { path = "../../../monte/crates/engine" }
+monte-market-data = { path = "../../../monte/crates/market_data" }
+monte-signals = { path = "../../../monte/crates/signals" }

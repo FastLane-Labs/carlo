@@ -1,0 +1,112 @@
+# Monte PropAMM
+
+A clean, configurable, open-source starter stack for launching and operating your own **Proprietary AMM (Prop AMM)** on **Monad**, powered by **[Monte](https://monte.trade)** valuations and risk inputs.
+
+Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory`) as a self-owned **OpenZeppelin `BeaconProxy`** with its own **`UpgradeableBeacon`** owned directly by the user's `admin` key — the factory retains **zero authority or privileges** after deployment.
+
+## Key Properties
+
+- **Single Factory, Self-Owned Beacon Proxies:** `PropAMMFactory.deployPropAMM(admin)` deploys a dedicated `UpgradeableBeacon(implementation, admin)` + `BeaconProxy`, emitting `PropAMMDeployed(...)` so aggregators and bots (such as Takerbot and Moose) can discover and integrate new Prop AMMs purely via events without restarting.
+- **MIP-8 Single-Page Storage (`slots 0..127`):** All hot quoting and swapping state — including up to **20 dynamically registered tokens**, token addresses, directed pair enablement flags, configurable execution defenses, inventory accounting, and xStock multipliers — resides strictly inside the first 128 storage slots (one Monad MIP-8 page). See [docs/STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md).
+- **ThogAMM Interface & Event Parity:** Implements `IPropAMM` (`makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`), ERC-7815 (`price`, `swap`, `getLimits`, `getCapabilities`, `getTokens`, `getPoolIds`), and `IPropAMMRegistry` (`getPoolData`, `addNewToken`, `retireToken`, `replaceToken`), emitting the same event signatures as ThogAMM plus explicit events for token/pair enablement and defense config updates.
+- **Pairs & Tokens Default to OFF:** Newly listed tokens and pairs are disabled by default until explicitly enabled by your `admin` key (`setTokenEnabled`, `setPairEnabled`, `setDirectedPairEnabled`).
+- **Configurable Onchain Defenses (Storage Slot 3):** FastLane warm-account detection, 3-tier priority-fee friction, and same-block fresh-price discounts are all stored on `DEFENSE_CONFIG` (slot 3) and freely configurable or toggleable by `admin`.
+- **Standard Crypto Tokens + Rebasing xStocks:** Supports ordinary ERC-20 tokens and rebasing xStocks (`addNewTokenWithRebasing(token, true)`), including share accounting, `transferDust`, stale-multiplier checks, and automated permissionless `syncMultipliers`.
+- **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults, offchain short positions fed from Monte (`strategy.*.status` or direct NATS subjects), or both simultaneously.
+- **Configurable Taker Contract (Starts Blank):** Hold shared inventory that your own deployed taker contract can trade with, automatically reconciling onchain inventory and updating maker quotes atomically. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
+- **Blank-Slate Monte Integration:** Bring your own valuations, spreads, and risk configuration in Monte — run either:
+  1. `prop-amm-bot` consuming Monte over NATS (`strategy.*.status` and/or direct JSON subjects), or
+  2. `monte-prop-amm-inprocess` embedding Monte's `MarketDataEngine` + `SignalGraph` directly in-process.
+- **Simple, Configurable Cadence + FastLane / PGA Fallback:** Triggers on `max_blocks` (default **3** blocks, 300ms each), `price_move_bps` (default **6 bps**), or `spread_move_pct` (default **30%** of spread) — with **zero validator-specific timing or latency tracking**. Uses a separate set of thresholds for FastLane, polls the FastLane validator schedule API, and automatically falls back to a Priority Gas Auction (PGA) when the upcoming validator does not run FastLane.
+- **Auto-Scaling Gas Limits:** Automatically scales transaction gas limits (`pushPrices`, `pushRiskParams`, `pushWrapperParams`, `syncMultipliers`) as tokens are added/retired, verified via `eth_estimateGas`.
+- **RPC-Polling-First EOA Rotation, Nonce Desync Recovery & Refills:** Rotates across approved updater EOAs, recovers automatically from RPC nonce desyncs, manages WMON/MON reserves, and runs a durable crash-safe refill coordinator.
+
+## Repository Layout
+
+```text
+├── contracts/                   # Foundry Solidity workspace (Solc 0.8.28)
+│   ├── src/
+│   │   ├── PropAMMFactory.sol   # Singleton factory (zero post-deploy authority)
+│   │   ├── PropAMM.sol          # MIP-8 single-page PropAMM implementation
+│   │   ├── interfaces/          # IPropAMM, IERC7815, IPropAMMRegistry, IPropAMMTaker, Neverland, Euler
+│   │   └── libraries/           # Storage, PoolData, Inventory, RoutingMath, Caps, QuoteCache, RiskPublication, Lending
+│   ├── script/                  # DeployFactory.s.sol, DeployPropAMM.s.sol, check_monad_size.sh
+│   └── test/                    # Foundry tests including MIP-8 page access verification
+├── crates/
+│   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill planner
+│   ├── prop-amm-bot/            # Async Tokio daemon: RPC poller, FastLane leader API, Monte NATS, xStock sync, publisher CLI
+│   └── monte-inprocess/         # Optional in-process Monte MarketDataEngine + SignalGraph runner (Rust 1.95+)
+├── config/
+│   └── prop_amm.example.toml    # Blank-slate configuration template
+└── docs/
+    ├── STORAGE_LAYOUT.md        # Exact MIP-8 Page 0 slot & bit specification
+    └── TAKER_SECURITY.md        # Critical security guide for configurable takerContract
+```
+
+## Quick Start
+
+### 1. Build & Test Smart Contracts
+
+```sh
+cd contracts
+forge test -vv
+./script/check_monad_size.sh
+```
+
+### 2. Deploy Your Prop AMM from the Factory
+
+Deploy the singleton factory (factory operator only):
+
+```sh
+cd contracts
+forge script script/DeployFactory.s.sol --rpc-url "$MONAD_RPC_URL" --broadcast
+```
+
+Deploy your own self-owned Prop AMM (dedicated `UpgradeableBeacon` + `BeaconProxy` owned by `PROP_AMM_ADMIN`):
+
+```sh
+cd contracts
+FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN \
+  forge script script/DeployPropAMM.s.sol --rpc-url "$MONAD_RPC_URL" --broadcast
+```
+
+### 3. Onchain Setup Checklist
+
+Using your `admin` key on your new `PropAMM` proxy:
+
+1. Approve your updater EOAs: `setUpdaters([eoa1, eoa2, ...], [true, true, ...])`
+2. List tokens: `addNewToken(...)` (or `addNewTokenWithRebasing(..., true)` for xStocks)
+3. Set gross inventory caps: `setInventoryCaps(tokens, tokenLimits, categories, categoryLimits)`
+4. Fund inventory by transferring ERC-20s / WMON / native MON to the `PropAMM` proxy (and optionally configure Neverland or Euler borrows)
+5. Review / customize execution defenses if desired: `setDefenseConfig(...)` (defaults match ThogAMM model-3)
+6. Enable tokens and pairs explicitly (all default to **OFF**):
+   - `setTokenEnabled(token, true)`
+   - `setPairEnabled(tokenA, tokenB, true)` (or `setDirectedPairEnabled(tokenIn, tokenOut, true)`)
+7. Optional: only after reading [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md), configure your own strictly user-controlled taker contract via `setTakerContract(yourTaker)`.
+
+### 4. Configure & Run the Rust Publisher
+
+```sh
+cp config/prop_amm.example.toml config/prop_amm.toml
+cp .env.example .env
+# Edit config/prop_amm.toml and .env with your PropAMM address, Monte keys, and EOA keys
+
+cargo test --workspace
+cargo run --release -p prop-amm-bot -- check-config --config config/prop_amm.toml
+cargo run --release -p prop-amm-bot -- inspect --config config/prop_amm.toml
+cargo run --release -p prop-amm-bot -- run --config config/prop_amm.toml
+```
+
+### Optional: In-Process Monte `SignalGraph` Runner (Rust 1.95+)
+
+If you have a sibling `../monte` checkout and Rust `1.95+` (matching Monte's `rust-toolchain.toml`):
+
+```sh
+cargo run --release --manifest-path crates/monte-inprocess/Cargo.toml -- \
+  --config config/prop_amm.toml \
+  --monte-strategy /path/to/your/monte/strategy.json
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

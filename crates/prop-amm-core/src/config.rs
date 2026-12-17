@@ -1,0 +1,505 @@
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const MONAD_MAINNET_CHAIN_ID: u64 = 143;
+pub const MONAD_DEFAULT_WMON: &str = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A";
+pub const MONAD_DEFAULT_FASTLANE_AUCTION: &str = "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58";
+pub const MONAD_DEFAULT_LEADER_API: &str = "https://monad-leader.fastlane.xyz/v1/leaderinfo";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BotConfig {
+    pub chain: ChainConfig,
+    pub contract: ContractConfig,
+    pub monte: MonteConfig,
+    #[serde(default)]
+    pub risk: RiskConfig,
+    #[serde(default)]
+    pub cadence: CadenceConfig,
+    #[serde(default)]
+    pub gas: GasConfig,
+    #[serde(default)]
+    pub senders: SendersConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainConfig {
+    #[serde(default = "default_chain_id")]
+    pub chain_id: u64,
+    /// Ordered list of HTTP JSON-RPC endpoints (first is primary, rest are failover).
+    pub rpc_urls: Vec<String>,
+    /// Block time in milliseconds (Monad = 300ms).
+    #[serde(default = "default_block_time_ms")]
+    pub block_time_ms: u64,
+    /// Head polling cadence in milliseconds for RPC-polling users.
+    #[serde(default = "default_head_poll_ms")]
+    pub head_poll_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractConfig {
+    pub prop_amm_address: String,
+    #[serde(default)]
+    pub factory_address: Option<String>,
+    #[serde(default = "default_wmon")]
+    pub wmon_address: String,
+    #[serde(default = "default_fastlane_auction")]
+    pub fastlane_auction_address: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonteConfig {
+    /// Core NATS address (e.g. "127.0.0.1:4222" or "user:pass@host:4222").
+    #[serde(default = "default_nats_addr")]
+    pub nats_addr: String,
+    /// Monte strategy status subjects (e.g. ["strategy.*.status"]) used to read
+    /// actor fair values and offchain short positions directly from running Monte strategies.
+    #[serde(default)]
+    pub strategy_status_subjects: Vec<String>,
+    /// Optional direct JSON valuation subjects (e.g. ["prop_amm.valuation.*"]).
+    #[serde(default)]
+    pub valuation_subjects: Vec<String>,
+    /// Optional direct JSON offchain-short subjects (e.g. ["prop_amm.shorts.*"]).
+    #[serde(default)]
+    pub offchain_short_subjects: Vec<String>,
+    /// Optional path to a Monte strategy/valuation JSON config (used by `monte-inprocess` runner).
+    #[serde(default)]
+    pub monte_strategy_json: Option<String>,
+    /// Active tokens configured for this PropAMM (maximum 20).
+    #[serde(default)]
+    pub tokens: Vec<TokenConfig>,
+    /// Category risk/target settings indexed by `category_id`.
+    #[serde(default)]
+    pub categories: Vec<CategoryConfig>,
+    /// Optional symmetric pair spread overrides in bps, keyed as "SYMA/SYMB".
+    #[serde(default)]
+    pub pair_spreads_bps: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenConfig {
+    pub symbol: String,
+    pub address: String,
+    pub decimals: u8,
+    pub category: u8,
+    #[serde(default)]
+    pub is_rebasing: bool,
+    /// Optional fixed USD price (e.g. 1.0 for a USD anchor) if not fed dynamically by Monte.
+    #[serde(default)]
+    pub fixed_price_usd: Option<f64>,
+    /// Monte actor_id, signal_id, or valuation key that supplies this token's USD price.
+    #[serde(default)]
+    pub monte_valuation_key: Option<String>,
+    /// Optional Monte instrument name (e.g. "HYPERLIQUID.ETHUSDCP") whose strategy position
+    /// contributes to this token's category offchain short/exposure offset.
+    #[serde(default)]
+    pub monte_position_instrument: Option<String>,
+    #[serde(default)]
+    pub bid_spread_bps: f64,
+    #[serde(default)]
+    pub ask_spread_bps: f64,
+    #[serde(default)]
+    pub volume_rate_bps_per_1000_usd: f64,
+    /// 0 = none, 1 = fixed fee, 2 = sliding inventory curve
+    #[serde(default)]
+    pub wrapper_kind: u8,
+    /// WAD-scaled wrapper coefficient (e.g. 0.0005 for 5 bps fixed fee).
+    #[serde(default)]
+    pub wrapper_coeff: f64,
+    /// Exit refund in per-mille (0..1000) for sliding wrappers.
+    #[serde(default)]
+    pub wrapper_refund_permille: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CategoryConfig {
+    pub category: u8,
+    pub anchor_symbol: String,
+    #[serde(default)]
+    pub category_spread_bps: f64,
+    /// Target net holding in anchor token units (subtracted from external exposure).
+    #[serde(default)]
+    pub target_anchor_units: f64,
+    /// Category USD denominator for sliding wrapper curves (0 if no sliding wrappers).
+    #[serde(default)]
+    pub wrapper_target_usd: f64,
+    /// Lower-triangle covariance entries against categories 0..=category (variance units scaled by 1e9 onchain).
+    #[serde(default)]
+    pub covariance_row: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BorrowsMode {
+    #[default]
+    Offchain,
+    Onchain,
+    Both,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RiskConfig {
+    #[serde(default)]
+    pub borrows_mode: BorrowsMode,
+    #[serde(default)]
+    pub neverland_enabled: bool,
+    #[serde(default)]
+    pub euler_enabled: bool,
+    /// Kelly risk aversion lambda (0.0 disables quadratic covariance penalty).
+    #[serde(default)]
+    pub lambda: f64,
+    /// Maximum block age before quotes become unavailable onchain.
+    #[serde(default = "default_max_age_blocks")]
+    pub max_age_blocks: u8,
+    /// Automatic onchain spread widening in bps per elapsed block since last price update.
+    #[serde(default = "default_widen_per_block_bps")]
+    pub widen_per_block_bps: f64,
+    /// Periodic risk parameter refresh cadence in seconds.
+    #[serde(default = "default_risk_push_interval_secs")]
+    pub risk_push_interval_secs: u64,
+    /// Disable a token's bid/ask sides if its Monte valuation is older than this threshold.
+    #[serde(default = "default_stale_valuation_ms")]
+    pub stale_valuation_ms: u64,
+    /// Interval in seconds to check xStock issuer multipliers and call syncMultipliers if changed.
+    #[serde(default = "default_xstock_sync_interval_secs")]
+    pub xstock_sync_interval_secs: u64,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            borrows_mode: BorrowsMode::Offchain,
+            neverland_enabled: false,
+            euler_enabled: false,
+            lambda: 0.0,
+            max_age_blocks: default_max_age_blocks(),
+            widen_per_block_bps: default_widen_per_block_bps(),
+            risk_push_interval_secs: default_risk_push_interval_secs(),
+            stale_valuation_ms: default_stale_valuation_ms(),
+            xstock_sync_interval_secs: default_xstock_sync_interval_secs(),
+        }
+    }
+}
+
+/// Maker price-update trigger thresholds.
+/// Deliberately contains ZERO validator-specific timing or latency tracking.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TriggerThresholds {
+    /// Fire if at least this many blocks (300ms each on Monad) elapsed since last update.
+    pub max_blocks: Option<u64>,
+    /// Fire if any active token's valuation moved by at least this many bps.
+    pub price_move_bps: Option<f64>,
+    /// Fire if any active token's valuation moved by at least this % of its effective spread.
+    pub spread_move_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FastLaneCadenceConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_leader_api_url")]
+    pub leader_api_url: String,
+    #[serde(default = "default_leader_poll_ms")]
+    pub leader_poll_ms: u64,
+    /// FastLane bid amount in MON (sent via AuctionHandler when upcoming validator supports FastLane).
+    #[serde(default = "default_fastlane_bid_mon")]
+    pub bid_mon: f64,
+    /// Extra gas overhead for AuctionHandler.flashExecutionBid wrapper.
+    #[serde(default = "default_fastlane_gas_overhead")]
+    pub gas_overhead: u64,
+    /// Number of blocks ahead to inspect in the FastLane leader schedule (typically 1 or 2).
+    #[serde(default = "default_fastlane_lookahead_blocks")]
+    pub lookahead_blocks: u64,
+    /// Separate configurable trigger thresholds for FastLane (and PGA fallback on non-FastLane leaders).
+    #[serde(default = "default_fastlane_triggers")]
+    pub triggers: TriggerThresholds,
+}
+
+impl Default for FastLaneCadenceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            leader_api_url: default_leader_api_url(),
+            leader_poll_ms: default_leader_poll_ms(),
+            bid_mon: default_fastlane_bid_mon(),
+            gas_overhead: default_fastlane_gas_overhead(),
+            lookahead_blocks: default_fastlane_lookahead_blocks(),
+            triggers: default_fastlane_triggers(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CadenceConfig {
+    /// Regular update trigger thresholds: default 3 blocks, 6 bps, 30% of spread.
+    #[serde(default = "default_regular_triggers")]
+    pub regular: TriggerThresholds,
+    /// FastLane urgent update configuration & triggers.
+    #[serde(default)]
+    pub fastlane: FastLaneCadenceConfig,
+    /// Minimum interval in ms between consecutive price update evaluations.
+    #[serde(default = "default_eval_interval_ms")]
+    pub eval_interval_ms: u64,
+}
+
+impl Default for CadenceConfig {
+    fn default() -> Self {
+        Self {
+            regular: default_regular_triggers(),
+            fastlane: FastLaneCadenceConfig::default(),
+            eval_interval_ms: default_eval_interval_ms(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GasConfig {
+    /// Regular priority fee as % of current baseFee (e.g. 10.0 = 10% of baseFee).
+    #[serde(default = "default_priority_fee_pct")]
+    pub priority_fee_pct_of_base_fee: f64,
+    /// Optional fixed floor for regular priority fee in gwei.
+    #[serde(default)]
+    pub min_priority_fee_gwei: f64,
+    /// Priority Gas Auction (PGA) tip as % of baseFee used when a FastLane trigger fires
+    /// but the upcoming target validator does NOT run FastLane.
+    #[serde(default = "default_pga_priority_fee_pct")]
+    pub pga_priority_fee_pct_of_base_fee: f64,
+    /// Optional fixed floor for PGA fallback priority fee in gwei.
+    #[serde(default)]
+    pub min_pga_priority_fee_gwei: f64,
+    /// Number of worst-case 12.5% baseFee increases to include in maxFeePerGas.
+    #[serde(default = "default_base_fee_headroom_blocks")]
+    pub base_fee_headroom_blocks: u64,
+    /// Percentage headroom added on top of auto-scaled / RPC-estimated gas limits.
+    #[serde(default = "default_auto_gas_headroom_pct")]
+    pub auto_gas_headroom_pct: f64,
+    /// Include EIP-2930 MIP-8 Page 0 storage keys on pushPrices transactions.
+    #[serde(default = "default_true")]
+    pub use_access_list: bool,
+}
+
+impl Default for GasConfig {
+    fn default() -> Self {
+        Self {
+            priority_fee_pct_of_base_fee: default_priority_fee_pct(),
+            min_priority_fee_gwei: 0.0,
+            pga_priority_fee_pct_of_base_fee: default_pga_priority_fee_pct(),
+            min_pga_priority_fee_gwei: 0.0,
+            base_fee_headroom_blocks: default_base_fee_headroom_blocks(),
+            auto_gas_headroom_pct: default_auto_gas_headroom_pct(),
+            use_access_list: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RefillConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Refill an updater EOA when its MON balance falls below this threshold.
+    #[serde(default = "default_refill_trigger_mon")]
+    pub trigger_mon: f64,
+    /// Target MON balance after refilling an updater EOA.
+    #[serde(default = "default_refill_target_mon")]
+    pub target_mon: f64,
+    /// Native MON runway kept on the admin EOA for maintenance & refill gas.
+    #[serde(default = "default_owner_gas_reserve_mon")]
+    pub owner_gas_reserve_mon: f64,
+    /// Durable JSON state file preventing duplicate refills across restarts.
+    #[serde(default = "default_refill_state_file")]
+    pub state_file: String,
+    /// Refill monitor interval in seconds.
+    #[serde(default = "default_refill_check_interval_secs")]
+    pub check_interval_secs: u64,
+}
+
+impl Default for RefillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger_mon: default_refill_trigger_mon(),
+            target_mon: default_refill_target_mon(),
+            owner_gas_reserve_mon: default_owner_gas_reserve_mon(),
+            state_file: default_refill_state_file(),
+            check_interval_secs: default_refill_check_interval_secs(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendersConfig {
+    /// Environment variable containing comma-separated updater EOA private keys (hex).
+    #[serde(default = "default_updater_keys_env")]
+    pub updater_keys_env: String,
+    /// Environment variable containing the admin EOA private key (used for refills / admin ops).
+    #[serde(default = "default_admin_key_env")]
+    pub admin_key_env: String,
+    /// Blocks after target block before an unmined EOA nonce is polled & reused/replaced.
+    #[serde(default = "default_reuse_after_blocks")]
+    pub reuse_after_blocks: u64,
+    /// Background RPC nonce & balance polling interval in milliseconds.
+    #[serde(default = "default_sender_poll_ms")]
+    pub rpc_poll_interval_ms: u64,
+    #[serde(default)]
+    pub refill: RefillConfig,
+}
+
+impl Default for SendersConfig {
+    fn default() -> Self {
+        Self {
+            updater_keys_env: default_updater_keys_env(),
+            admin_key_env: default_admin_key_env(),
+            reuse_after_blocks: default_reuse_after_blocks(),
+            rpc_poll_interval_ms: default_sender_poll_ms(),
+            refill: RefillConfig::default(),
+        }
+    }
+}
+
+impl BotConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let cfg: Self = if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            serde_json::from_str(&raw)?
+        } else {
+            toml::from_str(&raw)?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.chain.rpc_urls.is_empty() {
+            bail!("chain.rpc_urls must contain at least one RPC endpoint");
+        }
+        if self.monte.tokens.len() > crate::wire::MAX_TOKENS {
+            bail!(
+                "monte.tokens has {} entries; MIP-8 Page 0 supports at most {} tokens",
+                self.monte.tokens.len(),
+                crate::wire::MAX_TOKENS
+            );
+        }
+        if self.risk.max_age_blocks == 0 {
+            bail!("risk.max_age_blocks must be >= 1");
+        }
+        if self.risk.widen_per_block_bps < 0.0 || !self.risk.widen_per_block_bps.is_finite() {
+            bail!("risk.widen_per_block_bps must be finite and nonnegative");
+        }
+        if self.cadence.fastlane.enabled && self.cadence.fastlane.bid_mon <= 0.0 {
+            bail!("cadence.fastlane.bid_mon must be > 0 when FastLane is enabled");
+        }
+        if self.senders.refill.enabled && self.senders.refill.trigger_mon > self.senders.refill.target_mon {
+            bail!("senders.refill.trigger_mon cannot exceed target_mon");
+        }
+        Ok(())
+    }
+}
+
+fn default_chain_id() -> u64 {
+    MONAD_MAINNET_CHAIN_ID
+}
+fn default_block_time_ms() -> u64 {
+    300
+}
+fn default_head_poll_ms() -> u64 {
+    100
+}
+fn default_wmon() -> String {
+    MONAD_DEFAULT_WMON.to_owned()
+}
+fn default_fastlane_auction() -> String {
+    MONAD_DEFAULT_FASTLANE_AUCTION.to_owned()
+}
+fn default_nats_addr() -> String {
+    "127.0.0.1:4222".to_owned()
+}
+fn default_max_age_blocks() -> u8 {
+    20
+}
+fn default_widen_per_block_bps() -> f64 {
+    0.50
+}
+fn default_risk_push_interval_secs() -> u64 {
+    15
+}
+fn default_stale_valuation_ms() -> u64 {
+    5_000
+}
+fn default_xstock_sync_interval_secs() -> u64 {
+    5
+}
+fn default_true() -> bool {
+    true
+}
+fn default_leader_api_url() -> String {
+    MONAD_DEFAULT_LEADER_API.to_owned()
+}
+fn default_leader_poll_ms() -> u64 {
+    200
+}
+fn default_fastlane_bid_mon() -> f64 {
+    0.01
+}
+fn default_fastlane_gas_overhead() -> u64 {
+    285_000
+}
+fn default_fastlane_lookahead_blocks() -> u64 {
+    1
+}
+fn default_regular_triggers() -> TriggerThresholds {
+    TriggerThresholds {
+        max_blocks: Some(3),
+        price_move_bps: Some(6.0),
+        spread_move_pct: Some(30.0),
+    }
+}
+fn default_fastlane_triggers() -> TriggerThresholds {
+    TriggerThresholds {
+        max_blocks: None,
+        price_move_bps: Some(10.0),
+        spread_move_pct: Some(50.0),
+    }
+}
+fn default_eval_interval_ms() -> u64 {
+    50
+}
+fn default_priority_fee_pct() -> f64 {
+    10.0
+}
+fn default_pga_priority_fee_pct() -> f64 {
+    55.0
+}
+fn default_base_fee_headroom_blocks() -> u64 {
+    3
+}
+fn default_auto_gas_headroom_pct() -> f64 {
+    25.0
+}
+fn default_refill_trigger_mon() -> f64 {
+    24.0
+}
+fn default_refill_target_mon() -> f64 {
+    44.0
+}
+fn default_owner_gas_reserve_mon() -> f64 {
+    25.0
+}
+fn default_refill_state_file() -> String {
+    ".runtime/refill_state.json".to_owned()
+}
+fn default_refill_check_interval_secs() -> u64 {
+    15
+}
+fn default_updater_keys_env() -> String {
+    "PROP_AMM_UPDATER_KEYS".to_owned()
+}
+fn default_admin_key_env() -> String {
+    "PROP_AMM_ADMIN_KEY".to_owned()
+}
+fn default_reuse_after_blocks() -> u64 {
+    5
+}
+fn default_sender_poll_ms() -> u64 {
+    300
+}

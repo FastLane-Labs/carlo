@@ -1,0 +1,23 @@
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lcov.info
+
+# Rust
+target/
+**/*.rs.bk
+
+# Runtime / secrets
+.env
+*.env
+!*.env.example
+.runtime/
+*.jsonl
+refill_state.json
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

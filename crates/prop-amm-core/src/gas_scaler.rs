@@ -1,0 +1,164 @@
+//! Automatic gas limit scaling for PropAMM update transactions.
+//!
+//! Unlike ThogAMM (where operators manually edit gas limits whenever tokens are added),
+//! `GasScaler` computes conservative gas limits automatically from the active
+//! `(token_count, category_count)` and optionally tightens/raises them against
+//! live `eth_estimateGas` observations whenever `registry_generation` changes.
+
+use crate::wire::MAX_TOKENS;
+
+#[derive(Clone, Debug)]
+pub struct ScaledGasLimits {
+    pub registry_generation: u32,
+    pub token_count: usize,
+    pub category_count: usize,
+    pub price_push_direct: u64,
+    pub price_push_access_list: u64,
+    pub price_push_fastlane: u64,
+    pub risk_push: u64,
+    pub wrapper_push: u64,
+    pub xstock_sync_per_token: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct GasScaler {
+    headroom_pct: f64,
+    fastlane_overhead: u64,
+    observed_price_direct: Option<(u32, u64)>,
+    observed_risk: Option<(u32, u64)>,
+    observed_wrapper: Option<(u32, u64)>,
+}
+
+impl GasScaler {
+    pub fn new(headroom_pct: f64, fastlane_overhead: u64) -> Self {
+        Self {
+            headroom_pct: headroom_pct.clamp(5.0, 200.0),
+            fastlane_overhead,
+            observed_price_direct: None,
+            observed_risk: None,
+            observed_wrapper: None,
+        }
+    }
+
+    /// Record a live `eth_estimateGas` (or mined `gasUsed`) observation for the current registry generation.
+    pub fn observe_price_gas(&mut self, generation: u32, gas: u64) {
+        self.observed_price_direct = Some(match self.observed_price_direct {
+            Some((g, prev)) if g == generation => (g, prev.max(gas)),
+            _ => (generation, gas),
+        });
+    }
+
+    pub fn observe_risk_gas(&mut self, generation: u32, gas: u64) {
+        self.observed_risk = Some(match self.observed_risk {
+            Some((g, prev)) if g == generation => (g, prev.max(gas)),
+            _ => (generation, gas),
+        });
+    }
+
+    pub fn observe_wrapper_gas(&mut self, generation: u32, gas: u64) {
+        self.observed_wrapper = Some(match self.observed_wrapper {
+            Some((g, prev)) if g == generation => (g, prev.max(gas)),
+            _ => (generation, gas),
+        });
+    }
+
+    fn with_headroom(&self, base: u64) -> u64 {
+        let factor = 1.0 + self.headroom_pct / 100.0;
+        ((base as f64) * factor).ceil() as u64
+    }
+
+    /// Deterministic formula-based gas limits that scale automatically with `token_count`
+    /// and `category_count`, merged with any RPC estimate observed for `registry_generation`.
+    pub fn compute(&self, registry_generation: u32, token_count: usize, category_count: usize) -> ScaledGasLimits {
+        let n = token_count.clamp(1, MAX_TOKENS) as u64;
+        let c = category_count.clamp(1, MAX_TOKENS) as u64;
+
+        // 1. pushPrices(bytes):
+        //    Base tx (21k) + proxy/beacon dispatch + updater auth + CONTROL + METADATA + event (~32k)
+        //    + ceil(n / 4) price word SSTOREs (~6.5k warm / ~2.5k extra loop + validation per token).
+        let price_words = n.div_ceil(4);
+        let formula_price_direct = 58_000 + price_words * 7_500 + n * 1_600;
+        let price_direct_base = match self.observed_price_direct {
+            Some((g, obs)) if g == registry_generation => formula_price_direct.max(obs),
+            _ => formula_price_direct,
+        };
+        let price_push_direct = self.with_headroom(price_direct_base);
+
+        // EIP-2930 access list adds 2,400 per account + 1,900 per storage key (CONTROL + METADATA + price_words).
+        let al_keys = 2 + price_words;
+        let al_cost = 2_400 + al_keys * 1_900;
+        let price_push_access_list = price_push_direct + al_cost;
+        let price_push_fastlane = price_push_direct + self.fastlane_overhead;
+
+        // 2. pushRiskParams(bytes):
+        //    Writes ceil(c/3) category words, ceil(c*(c+1)/32) covariance words,
+        //    n token policy words, ceil(n*(n-1)/32) pair spread words, plus O(c^2) PSD check loop!
+        let cat_words = c.div_ceil(3);
+        let cov_fields = c * (c + 1) / 2;
+        let cov_words = cov_fields.div_ceil(16);
+        let pair_fields = n * (n.saturating_sub(1)) / 2;
+        let pair_words = pair_fields.div_ceil(16);
+        let formula_risk = 95_000
+            + (cat_words + cov_words + n + pair_words) * 8_500
+            + cov_fields * 900
+            + n * 3_200;
+        let risk_base = match self.observed_risk {
+            Some((g, obs)) if g == registry_generation => formula_risk.max(obs),
+            _ => formula_risk,
+        };
+        let risk_push = self.with_headroom(risk_base);
+
+        // 3. pushWrapperParams(bytes):
+        //    Writes up to n token words + ceil(n/4) wrapper coeff words + ceil(c/4) target words.
+        let wrapper_words = n.div_ceil(4);
+        let target_words = c.div_ceil(4);
+        let formula_wrapper = 70_000 + (n + wrapper_words + target_words) * 8_000 + n * 2_500;
+        let wrapper_base = match self.observed_wrapper {
+            Some((g, obs)) if g == registry_generation => formula_wrapper.max(obs),
+            _ => formula_wrapper,
+        };
+        let wrapper_push = self.with_headroom(wrapper_base);
+
+        // 4. syncMultipliers(address[]): per-token issuer read + SSTORE + event
+        let xstock_sync_per_token = self.with_headroom(55_000);
+
+        ScaledGasLimits {
+            registry_generation,
+            token_count: n as usize,
+            category_count: c as usize,
+            price_push_direct,
+            price_push_access_list,
+            price_push_fastlane,
+            risk_push,
+            wrapper_push,
+            xstock_sync_per_token,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gas_limits_scale_monotonically_with_tokens() {
+        let mut scaler = GasScaler::new(25.0, 285_000);
+        let g2 = scaler.compute(1, 2, 2);
+        let g8 = scaler.compute(2, 8, 5);
+        let g20 = scaler.compute(3, 20, 20);
+
+        assert!(g8.price_push_direct > g2.price_push_direct);
+        assert!(g20.price_push_direct > g8.price_push_direct);
+        assert!(g8.risk_push > g2.risk_push);
+        assert!(g20.risk_push > g8.risk_push);
+        assert!(g20.wrapper_push > g8.wrapper_push);
+        assert_eq!(g20.price_push_fastlane, g20.price_push_direct + 285_000);
+
+        // RPC estimate raises the floor for the same generation, and resets on generation bump
+        scaler.observe_risk_gas(3, 900_000);
+        let g20_obs = scaler.compute(3, 20, 20);
+        assert!(g20_obs.risk_push >= 1_125_000);
+        let g20_next_gen = scaler.compute(4, 20, 20);
+        assert_eq!(g20_next_gen.risk_push, g20.risk_push);
+    }
+}
