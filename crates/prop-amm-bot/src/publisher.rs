@@ -1,36 +1,185 @@
 //! Main PropAMM publisher service:
-//! - Consumes valuations & offchain shorts from Monte (`ValuationStore` / `OffchainShortStore`)
-//! - Evaluates configurable cadence triggers (default: 3 blocks / 6 bps / 30% of spread)
-//! - Routes urgent updates via FastLane AuctionHandler or automatic PGA fallback
-//! - Auto-scales gas limits as tokens are added/retired
-//! - Manages EOA rotation, RPC nonce/balance polling, desync recovery, and durable WMON/MON refills
-//! - Syncs xStock issuer multipliers and reads Neverland/Euler onchain debt when configured
+//! - Reads PropAMM Page 0 state atomically in ONE pinned `getPoolData(0, 20)` RPC call
+//! - Consumes scoped, sequence-ordered valuations & offchain shorts from Monte
+//! - Propagates missing-mark dependencies across shared categories & nonzero covariance (never fabricates $1!)
+//! - Separates confirmed canonical onchain state from pending txs (verified via `MakerPageUpdated` logs)
+//! - Bounds price payloads with `validUntilBlock` and monotonic `riskSequence` / `wrapperSequence`
+//! - Remaps risk/wrapper/covariance policies cleanly across token/category retirement compaction
+//! - Converts multi-token onchain borrows & Monte shorts into category anchor units (failing closed on RPC/stale errors)
+//! - Runs write-ahead durable EOA refills and xStock multiplier syncs in non-blocking background workers
 
 use crate::leader::FastLaneLeaderClient;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
-use crate::rpc::{BlockHead, OnchainPropAmmState, RpcClient};
+use crate::rpc::{BlockHead, OnchainPropAmmState, RpcClient, TxReceipt};
 use crate::state::{OffchainShortStore, ValuationStore};
 use anyhow::{Context, Result, anyhow, bail};
 use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute, evaluate_cadence};
-use prop_amm_core::config::{BorrowsMode, BotConfig, TokenConfig};
+use prop_amm_core::config::{BorrowsMode, BotConfig, CategoryConfig, TokenConfig};
 use prop_amm_core::gas_scaler::GasScaler;
-use prop_amm_core::refill::{RefillInputs, RefillPlan, build_refill_plan, mon_to_wei};
+use prop_amm_core::refill::{PendingAdminTx, RefillInputs, RefillPlan, build_refill_plan, mon_to_wei};
 use prop_amm_core::sender_pool::{RpcErrorAction, SenderPool};
 use prop_amm_core::signer::{AccessListEntry, Eip1559Tx, LocalSigner, base_fee_cap};
+use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::wire::{
     EXPOSURE_SCALE, RiskParamsInput, Word, WrapperParamsInput, encode_fastlane_flash_bid,
     encode_price_usd, encode_single_bytes_call, encode_sync_multipliers_call, format_address,
     function_selector, next_price_sequence, pack_prices_payload, pack_risk_params_payload,
-    pack_wrapper_params_payload, parse_address, price_push_access_list_keys,
+    pack_wrapper_params_payload, parse_address, price_push_access_list_keys, sequence_advances,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-pub struct PublisherService {
+const LANE_PRICES: u8 = 1;
+const LANE_RISK: u8 = 2;
+const LANE_WRAPPERS: u8 = 4;
+
+#[derive(Clone, Debug)]
+struct PendingPriceTx {
+    tx_hash: [u8; 32],
+    sequence: u16,
+    registry_generation: u32,
+    valid_until_block: u64,
+    submitted_block: u64,
+    sides_mask: u64,
+    prices_usd: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingLaneTx {
+    tx_hash: [u8; 32],
+    sequence: u32,
+    registry_generation: u32,
+    submitted_at: Instant,
+}
+
+#[derive(Default)]
+struct PublicationTracker {
+    pending_prices: Vec<PendingPriceTx>,
+    pending_risk: Option<PendingLaneTx>,
+    pending_wrapper: Option<PendingLaneTx>,
+}
+
+impl PublicationTracker {
+    fn reconcile_canonical(&mut self, snap: &DecodedPoolSnapshot, head_block: u64) {
+        let reg_gen = snap.registry_generation;
+        let canon_price_seq = snap.price_sequence;
+        self.pending_prices.retain(|p| {
+            p.registry_generation == reg_gen
+                && p.valid_until_block >= head_block
+                && sequence_advances(canon_price_seq, p.sequence)
+        });
+
+        if let Some(pr) = &self.pending_risk {
+            if pr.registry_generation != reg_gen
+                || snap.risk_sequence >= pr.sequence
+                || pr.submitted_at.elapsed() > Duration::from_secs(12)
+            {
+                self.pending_risk = None;
+            }
+        }
+        if let Some(pw) = &self.pending_wrapper {
+            if pw.registry_generation != reg_gen
+                || snap.wrapper_sequence >= pw.sequence
+                || pw.submitted_at.elapsed() > Duration::from_secs(12)
+            {
+                self.pending_wrapper = None;
+            }
+        }
+    }
+
+    fn on_tx_receipt(&mut self, lane: u8, tx_hash: [u8; 32], prop_amm: &[u8; 20], rcpt: &TxReceipt) -> bool {
+        let applied = rcpt.status
+            && !rcpt.has_fastlane_call_failed(prop_amm)
+            && rcpt.has_maker_page_updated(prop_amm, lane);
+        if !applied {
+            match lane {
+                LANE_PRICES => self.pending_prices.retain(|p| p.tx_hash != tx_hash),
+                LANE_RISK => {
+                    if self.pending_risk.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+                        self.pending_risk = None;
+                    }
+                }
+                LANE_WRAPPERS => {
+                    if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+                        self.pending_wrapper = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        applied
+    }
+
+    fn on_tx_timeout(&mut self, lane: u8, tx_hash: [u8; 32]) {
+        match lane {
+            LANE_PRICES => self.pending_prices.retain(|p| p.tx_hash != tx_hash),
+            LANE_RISK => {
+                if self.pending_risk.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+                    self.pending_risk = None;
+                }
+            }
+            LANE_WRAPPERS => {
+                if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+                    self.pending_wrapper = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Computes the next admissible price sequence strictly inside the contract's `[1..=15]` forward
+    /// acceptance window relative to the confirmed canonical onchain `price_sequence`.
+    fn next_admissible_price_sequence(&self, canonical_seq: u16) -> Option<u16> {
+        let highest = self
+            .pending_prices
+            .last()
+            .map(|p| p.sequence)
+            .unwrap_or(canonical_seq);
+        let candidate = next_price_sequence(highest);
+        // Never allow candidate to exceed the contract's forward acceptance window relative to canonical state!
+        if sequence_advances(canonical_seq, candidate) {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(baseline_block, baseline_prices, baseline_sides_mask)` using the latest viable
+    /// pending tx if one is still in-flight, or falling back immediately to confirmed canonical state.
+    fn cadence_baseline(&self, snap: &DecodedPoolSnapshot) -> (Option<u64>, Option<Vec<f64>>, Option<u64>) {
+        if let Some(last) = self.pending_prices.last() {
+            if last.registry_generation == snap.registry_generation && last.prices_usd.len() == snap.token_count {
+                return (
+                    Some(last.submitted_block),
+                    Some(last.prices_usd.clone()),
+                    Some(last.sides_mask),
+                );
+            }
+        }
+        if snap.posted_block > 0 {
+            let canon_prices: Option<Vec<f64>> = snap.tokens.iter().map(|t| t.price_usd).collect();
+            return (Some(u64::from(snap.posted_block)), canon_prices, Some(snap.sides_mask));
+        }
+        (None, None, Some(snap.sides_mask))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PricePlan {
+    pub packed_prices: Vec<u64>,
+    pub prices_usd: Vec<f64>,
+    pub token_active: Vec<bool>,
+    pub effective_spreads_bps: Vec<f64>,
+    pub sides_mask: u64,
+}
+
+#[derive(Clone)]
+struct SharedRuntime {
     cfg: BotConfig,
     rpc: RpcClient,
     leader: FastLaneLeaderClient,
@@ -39,9 +188,17 @@ pub struct PublisherService {
     sender_pool: Arc<Mutex<SenderPool>>,
     admin_signer: Option<LocalSigner>,
     gas_scaler: Arc<Mutex<GasScaler>>,
+    tracker: Arc<Mutex<PublicationTracker>>,
     prop_amm: [u8; 20],
     wmon: [u8; 20],
     fastlane_auction: [u8; 20],
+    accept_nats_valuations: bool,
+    refill_busy: Arc<AtomicBool>,
+    xstock_busy: Arc<AtomicBool>,
+}
+
+pub struct PublisherService {
+    rt: SharedRuntime,
 }
 
 impl PublisherService {
@@ -49,6 +206,15 @@ impl PublisherService {
         cfg: BotConfig,
         valuations: ValuationStore,
         shorts: OffchainShortStore,
+    ) -> Result<Self> {
+        Self::new_with_nats_options(cfg, valuations, shorts, true)
+    }
+
+    pub fn new_with_nats_options(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+        accept_nats_valuations: bool,
     ) -> Result<Self> {
         cfg.validate()?;
         let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
@@ -68,11 +234,27 @@ impl PublisherService {
                 signers.push(LocalSigner::from_hex(trimmed)?);
             }
         }
-        let sender_pool = SenderPool::new(signers, cfg.senders.reuse_after_blocks)?;
+        let sender_pool = SenderPool::new_with_idle_poll(
+            signers,
+            cfg.senders.reuse_after_blocks,
+            cfg.senders.idle_poll_interval_blocks,
+        )?;
 
-        let admin_signer = match std::env::var(&cfg.senders.admin_key_env) {
-            Ok(raw) if !raw.trim().is_empty() => Some(LocalSigner::from_hex(raw.trim())?),
-            _ => None,
+        // Only require/parse admin key when auto-refill is enabled so unused placeholders never break startup!
+        let admin_signer = if cfg.senders.refill.enabled {
+            let raw = std::env::var(&cfg.senders.admin_key_env).with_context(|| {
+                format!(
+                    "senders.refill.enabled=true requires env var {} to be set",
+                    cfg.senders.admin_key_env
+                )
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("senders.refill.enabled=true but {} is empty", cfg.senders.admin_key_env);
+            }
+            Some(LocalSigner::from_hex(trimmed)?)
+        } else {
+            None
         };
 
         let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
@@ -80,60 +262,70 @@ impl PublisherService {
         let gas_scaler = GasScaler::new(cfg.gas.auto_gas_headroom_pct, cfg.cadence.fastlane.gas_overhead);
 
         Ok(Self {
-            cfg,
-            rpc,
-            leader,
-            valuations,
-            shorts,
-            sender_pool: Arc::new(Mutex::new(sender_pool)),
-            admin_signer,
-            gas_scaler: Arc::new(Mutex::new(gas_scaler)),
-            prop_amm,
-            wmon,
-            fastlane_auction,
+            rt: SharedRuntime {
+                cfg,
+                rpc,
+                leader,
+                valuations,
+                shorts,
+                sender_pool: Arc::new(Mutex::new(sender_pool)),
+                admin_signer,
+                gas_scaler: Arc::new(Mutex::new(gas_scaler)),
+                tracker: Arc::new(Mutex::new(PublicationTracker::default())),
+                prop_amm,
+                wmon,
+                fastlane_auction,
+                accept_nats_valuations,
+                refill_busy: Arc::new(AtomicBool::new(false)),
+                xstock_busy: Arc::new(AtomicBool::new(false)),
+            },
         })
     }
 
     pub fn valuations(&self) -> ValuationStore {
-        self.valuations.clone()
+        self.rt.valuations.clone()
     }
 
     pub fn shorts(&self) -> OffchainShortStore {
-        self.shorts.clone()
+        self.rt.shorts.clone()
     }
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-        // 1. Spawn Monte NATS subscriber (consumes strategy.*.status & direct valuation/short subjects).
+        let rt = self.rt;
+
+        // 1. Spawn Monte NATS subscriber (consumes strategy.*.status & direct subjects).
         let _nats_handle = spawn_monte_nats_listener(
             MonteNatsConfig {
-                nats_addr: self.cfg.monte.nats_addr.clone(),
-                strategy_status_subjects: self.cfg.monte.strategy_status_subjects.clone(),
-                valuation_subjects: self.cfg.monte.valuation_subjects.clone(),
-                offchain_short_subjects: self.cfg.monte.offchain_short_subjects.clone(),
+                nats_addr: rt.cfg.monte.nats_addr.clone(),
+                strategy_status_subjects: rt.cfg.monte.strategy_status_subjects.clone(),
+                valuation_subjects: rt.cfg.monte.valuation_subjects.clone(),
+                offchain_short_subjects: rt.cfg.monte.offchain_short_subjects.clone(),
+                allowed_strategy_ids: rt.cfg.monte.allowed_strategy_ids.clone(),
+                accept_valuations: rt.accept_nats_valuations,
             },
-            self.valuations.clone(),
-            self.shorts.clone(),
+            rt.valuations.clone(),
+            rt.shorts.clone(),
         );
 
-        // 2. Initial RPC bootstrap: head + PropAMM Page 0 state + EOA nonces/balances.
-        let mut head = self.rpc.latest_block_head().await?;
-        let mut onchain = self.rpc.read_prop_amm_state(self.prop_amm).await?;
+        // 2. Initial atomic RPC bootstrap: head + single-call pinned Page 0 snapshot + EOA nonces/balances.
+        let mut head = rt.rpc.latest_block_head().await?;
+        let mut onchain = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?;
         info!(
-            prop_amm = %format_address(&self.prop_amm),
+            prop_amm = %format_address(&rt.prop_amm),
             block = head.block_number,
             base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
-            tokens = onchain.token_count,
-            categories = onchain.category_count,
-            generation = onchain.registry_generation,
-            paused = onchain.paused,
-            "PropAMM publisher initialized"
+            tokens = onchain.snapshot.token_count,
+            categories = onchain.snapshot.category_count,
+            generation = onchain.snapshot.registry_generation,
+            paused = onchain.snapshot.paused,
+            "PropAMM publisher initialized (atomic Page 0 snapshot)"
         );
-        self.poll_senders_rpc(head.block_number, true).await;
+        let _ = rt.poll_senders_rpc(head.block_number, true).await;
 
-        // 3. Background FastLane leader schedule poller (no validator latency/timing logic!).
-        if self.cfg.cadence.fastlane.enabled {
-            let leader_client = self.leader.clone();
-            let poll_ms = self.cfg.cadence.fastlane.leader_poll_ms.max(50);
+        // 3. Background FastLane leader schedule poller (NO validator timing/latency tracking!).
+        if rt.cfg.cadence.fastlane.enabled {
+            let leader_client = rt.leader.clone();
+            let poll_ms = rt.cfg.cadence.fastlane.leader_poll_ms.max(50);
             let mut leader_shutdown = shutdown.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
@@ -150,19 +342,16 @@ impl PublisherService {
             });
         }
 
-        // 4. Main event loop (sub-block RPC head polling + cadence evaluation + risk/xStock/refill).
-        let mut head_tick = tokio::time::interval(Duration::from_millis(self.cfg.chain.head_poll_ms.max(25)));
-        let mut eval_tick = tokio::time::interval(Duration::from_millis(self.cfg.cadence.eval_interval_ms.max(20)));
-        let mut sender_tick = tokio::time::interval(Duration::from_millis(self.cfg.senders.rpc_poll_interval_ms.max(100)));
-        let mut risk_tick = tokio::time::interval(Duration::from_secs(self.cfg.risk.risk_push_interval_secs.max(2)));
-        let mut xstock_tick = tokio::time::interval(Duration::from_secs(self.cfg.risk.xstock_sync_interval_secs.max(2)));
-        let mut refill_tick = tokio::time::interval(Duration::from_secs(self.cfg.senders.refill.check_interval_secs.max(5)));
+        // 4. Main event loop (fast non-blocking head/cadence loop; slow maintenance runs in background tasks!).
+        let mut head_tick = tokio::time::interval(Duration::from_millis(rt.cfg.chain.head_poll_ms.max(25)));
+        let mut eval_tick = tokio::time::interval(Duration::from_millis(rt.cfg.cadence.eval_interval_ms.max(20)));
+        let mut sender_tick = tokio::time::interval(Duration::from_millis(rt.cfg.senders.rpc_poll_interval_ms.max(100)));
+        let mut risk_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.risk_push_interval_secs.max(2)));
+        let mut xstock_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.xstock_sync_interval_secs.max(2)));
+        let mut refill_tick = tokio::time::interval(Duration::from_secs(rt.cfg.senders.refill.check_interval_secs.max(5)));
 
-        let mut last_sent_block: Option<u64> = None;
-        let mut last_sent_prices: Option<Vec<f64>> = None;
-        let mut local_price_seq: u16 = onchain.price_sequence;
         let mut last_calibrated_gen: u32 = 0;
-        let mut wrappers_published_gen: u32 = 0;
+        let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
 
         loop {
             tokio::select! {
@@ -171,25 +360,30 @@ impl PublisherService {
                     break;
                 }
                 _ = head_tick.tick() => {
-                    match self.rpc.latest_block_head().await {
+                    match rt.rpc.latest_block_head().await {
                         Ok(next_head) => {
                             if next_head.block_number > head.block_number {
-                                head = next_head;
-                                // Refresh lightweight Page 0 metadata every few blocks so token listings / lending seq stay current.
-                                if let Ok(state) = self.rpc.read_prop_amm_state(self.prop_amm).await {
-                                    if state.registry_generation != onchain.registry_generation {
-                                        info!(
-                                            old_gen = onchain.registry_generation,
-                                            new_gen = state.registry_generation,
-                                            tokens = state.token_count,
-                                            "PropAMM registry generation changed; auto-scaling gas limits"
-                                        );
-                                        last_sent_prices = None;
+                                // Only advance `head` together with a consistent atomic Page 0 snapshot at `next_head`!
+                                match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
+                                    Ok(state) => {
+                                        if state.snapshot.registry_generation != onchain.snapshot.registry_generation {
+                                            info!(
+                                                old_gen = onchain.snapshot.registry_generation,
+                                                new_gen = state.snapshot.registry_generation,
+                                                tokens = state.snapshot.token_count,
+                                                "PropAMM registry generation changed; recalibrating gas & republishing policies"
+                                            );
+                                        }
+                                        {
+                                            let mut trk = rt.tracker.lock().expect("tracker lock");
+                                            trk.reconcile_canonical(&state.snapshot, next_head.block_number);
+                                        }
+                                        head = next_head;
+                                        onchain = state;
                                     }
-                                    if state.price_sequence != 0 && prop_amm_core::wire::sequence_advances(local_price_seq, state.price_sequence) {
-                                        local_price_seq = state.price_sequence;
+                                    Err(err) => {
+                                        warn!(block = next_head.block_number, error = %err, "atomic getPoolData refresh failed");
                                     }
-                                    onchain = state;
                                 }
                             }
                         }
@@ -197,51 +391,85 @@ impl PublisherService {
                     }
                 }
                 _ = sender_tick.tick() => {
-                    self.poll_senders_rpc(head.block_number, false).await;
+                    let _ = rt.poll_senders_rpc(head.block_number, false).await;
                 }
                 _ = eval_tick.tick() => {
-                    if onchain.paused || onchain.token_count == 0 {
+                    if onchain.snapshot.paused || onchain.snapshot.token_count == 0 {
                         continue;
                     }
-                    // Auto-calibrate gas limits once per registry generation via eth_estimateGas.
-                    if last_calibrated_gen != onchain.registry_generation {
-                        self.calibrate_gas_limits(&onchain).await;
-                        last_calibrated_gen = onchain.registry_generation;
+                    {
+                        let mut trk = rt.tracker.lock().expect("tracker lock");
+                        trk.reconcile_canonical(&onchain.snapshot, head.block_number);
                     }
 
-                    // Ensure wrapper params are published at least once per registry generation.
-                    if (!onchain.wrapper_ready || wrappers_published_gen != onchain.registry_generation)
-                        && self.publish_wrappers(&head, &onchain).await.is_ok()
+                    // Retry gas calibration until it actually succeeds for this generation!
+                    if last_calibrated_gen != onchain.snapshot.registry_generation
+                        && last_calibration_attempt.elapsed() >= Duration::from_secs(2)
                     {
-                        wrappers_published_gen = onchain.registry_generation;
+                        last_calibration_attempt = Instant::now();
+                        if rt.calibrate_gas_limits(&head, &onchain.snapshot).await {
+                            last_calibrated_gen = onchain.snapshot.registry_generation;
+                        }
                     }
 
-                    if let Some((sent_prices, new_seq)) = self
-                        .maybe_publish_prices(&head, &onchain, last_sent_block, last_sent_prices.as_ref(), local_price_seq)
-                        .await
-                    {
-                        last_sent_block = Some(head.block_number);
-                        last_sent_prices = Some(sent_prices);
-                        local_price_seq = new_seq;
+                    // Immediately publish wrappers & risk whenever any token lacks readiness for current generation!
+                    if !onchain.snapshot.all_tokens_wrapper_ready() {
+                        let pending = rt.tracker.lock().expect("tracker lock").pending_wrapper.is_some();
+                        if !pending {
+                            if let Err(err) = rt.publish_wrappers(&head, &onchain.snapshot).await {
+                                warn!(error = %err, "wrapper parameter publication failed");
+                            }
+                        }
                     }
+                    if !onchain.snapshot.all_tokens_risk_ready() {
+                        let pending = rt.tracker.lock().expect("tracker lock").pending_risk.is_some();
+                        if !pending {
+                            if let Err(err) = rt.publish_risk(&head, &onchain.snapshot).await {
+                                warn!(error = %err, "initial/generation risk parameter publication failed");
+                            }
+                        }
+                    }
+
+                    rt.maybe_publish_prices(&head, &onchain.snapshot).await;
                 }
                 _ = risk_tick.tick() => {
-                    if onchain.token_count > 0 {
-                        if let Err(err) = self.publish_risk(&head, &onchain).await {
-                            warn!(error = %err, "risk parameter publication failed");
+                    if onchain.snapshot.token_count > 0 && !onchain.snapshot.paused {
+                        let pending = rt.tracker.lock().expect("tracker lock").pending_risk.is_some();
+                        if !pending {
+                            if let Err(err) = rt.publish_risk(&head, &onchain.snapshot).await {
+                                warn!(error = %err, "periodic risk parameter publication failed");
+                            }
                         }
                     }
                 }
                 _ = xstock_tick.tick() => {
-                    if let Err(err) = self.maybe_sync_xstock_multipliers(&head, &onchain).await {
-                        warn!(error = %err, "xStock multiplier sync check failed");
+                    // Run xStock multiplier check & sync on a non-blocking background worker!
+                    if rt.xstock_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        let rt_bg = rt.clone();
+                        let head_bg = head.clone();
+                        let snap_bg = onchain.snapshot.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = rt_bg.maybe_sync_xstock_multipliers(&head_bg, &snap_bg).await {
+                                warn!(error = %err, "xStock multiplier sync check failed");
+                            }
+                            rt_bg.xstock_busy.store(false, Ordering::Release);
+                        });
                     }
                 }
                 _ = refill_tick.tick() => {
-                    if self.cfg.senders.refill.enabled {
-                        if let Err(err) = self.maybe_run_refill(&head, &onchain).await {
-                            warn!(error = %err, "EOA refill check failed");
-                        }
+                    // Run write-ahead durable refill on a non-blocking background worker so 15s receipts never stall quotes!
+                    if rt.cfg.senders.refill.enabled
+                        && rt.refill_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                    {
+                        let rt_bg = rt.clone();
+                        let head_bg = head.clone();
+                        let onchain_bg = onchain.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = rt_bg.maybe_run_refill(&head_bg, &onchain_bg).await {
+                                warn!(error = %err, "EOA refill check failed");
+                            }
+                            rt_bg.refill_busy.store(false, Ordering::Release);
+                        });
                     }
                 }
             }
@@ -249,12 +477,16 @@ impl PublisherService {
 
         Ok(())
     }
+}
 
-    async fn poll_senders_rpc(&self, head_block: u64, force_all: bool) {
+impl SharedRuntime {
+    /// Polls senders needing RPC sync. Returns `true` only if EVERY requested sender snapshot succeeded.
+    async fn poll_senders_rpc(&self, head_block: u64, force_all: bool) -> bool {
         let addrs = {
             let pool = self.sender_pool.lock().expect("sender pool lock");
             pool.addresses_needing_poll(head_block, force_all)
         };
+        let mut all_ok = true;
         for addr in addrs {
             match self.rpc.get_account_snapshot(addr, head_block).await {
                 Ok(snap) => {
@@ -262,148 +494,148 @@ impl PublisherService {
                     pool.reconcile_rpc_snapshot(snap);
                 }
                 Err(err) => {
+                    all_ok = false;
                     warn!(sender = %format_address(&addr), error = %err, "RPC account poll failed");
                 }
             }
         }
+        all_ok
     }
 
-    async fn calibrate_gas_limits(&self, onchain: &OnchainPropAmmState) {
+    async fn calibrate_gas_limits(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> bool {
         let sender = {
             let pool = self.sender_pool.lock().expect("sender pool lock");
             pool.addresses().into_iter().next()
         };
-        let Some(from) = sender else { return };
-        let dummy_prices = vec![encode_price_usd(1.0).unwrap_or(2_000_000); onchain.token_count];
-        let next_seq = next_price_sequence(onchain.price_sequence);
-        if let Ok(payload) = pack_prices_payload(next_seq, true, 0, onchain.registry_generation, &dummy_prices) {
-            let calldata = encode_single_bytes_call("pushPrices(bytes)", &payload);
-            if let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0).await {
+        let Some(from) = sender else { return false };
+        let packed_prices: Vec<u64> = snap
+            .tokens
+            .iter()
+            .map(|t| {
+                if t.packed_price != 0 {
+                    t.packed_price
+                } else {
+                    encode_price_usd(1.0).unwrap_or(2_000_000)
+                }
+            })
+            .collect();
+        let next_seq = next_price_sequence(snap.price_sequence);
+        let valid_until = (head.block_number + u64::from(self.cfg.cadence.max_price_tx_age_blocks.max(2))) as u32;
+        let Ok(payload) = pack_prices_payload(
+            next_seq,
+            true,
+            snap.sides_mask,
+            snap.registry_generation,
+            valid_until,
+            &packed_prices,
+        ) else {
+            return false;
+        };
+        let calldata = encode_single_bytes_call("pushPrices(bytes)", &payload);
+        let al = if self.cfg.gas.use_access_list {
+            vec![AccessListEntry {
+                address: self.prop_amm,
+                storage_keys: price_push_access_list_keys(snap.token_count),
+            }]
+        } else {
+            Vec::new()
+        };
+        match self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &al).await {
+            Ok(est) => {
                 let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
-                scaler.observe_price_gas(onchain.registry_generation, est);
+                scaler.observe_price_gas(snap.registry_generation, est);
                 info!(
-                    generation = onchain.registry_generation,
-                    tokens = onchain.token_count,
+                    generation = snap.registry_generation,
+                    tokens = snap.token_count,
                     estimated_price_gas = est,
                     "calibrated auto-scaled price push gas limit via eth_estimateGas"
                 );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    generation = snap.registry_generation,
+                    error = %err,
+                    "price push eth_estimateGas calibration failed; will retry"
+                );
+                false
             }
         }
     }
 
-    fn resolve_token_config<'a>(&'a self, addr: &[u8; 20]) -> Option<&'a TokenConfig> {
-        let hex_lower = format_address(addr);
-        self.cfg
-            .monte
-            .tokens
-            .iter()
-            .find(|t| t.address.eq_ignore_ascii_case(&hex_lower))
-    }
-
-    fn collect_valuations(&self, onchain: &OnchainPropAmmState) -> (Vec<f64>, Vec<bool>, Vec<f64>, u64) {
-        let max_age = Duration::from_millis(self.cfg.risk.stale_valuation_ms);
-        let mut prices = Vec::with_capacity(onchain.token_count);
-        let mut active = Vec::with_capacity(onchain.token_count);
-        let mut eff_spreads = Vec::with_capacity(onchain.token_count);
-        let mut sides_mask: u64 = 0;
-
-        for (i, tok) in onchain.tokens.iter().enumerate() {
-            let cfg_tok = self.resolve_token_config(&tok.address);
-            let px_opt = cfg_tok.and_then(|ct| {
-                if let Some(fixed) = ct.fixed_price_usd {
-                    return Some(fixed);
-                }
-                if let Some(key) = ct.monte_valuation_key.as_deref() {
-                    if let Some(v) = self.valuations.get_fresh(key, max_age) {
-                        return Some(v);
-                    }
-                }
-                self.valuations.get_fresh(&ct.symbol, max_age)
-            });
-
-            let (px, is_valid) = match px_opt {
-                Some(v) if v.is_finite() && v > 0.0 => (v, true),
-                _ => (1.0, false),
-            };
-            prices.push(px);
-            let token_live = is_valid && tok.enabled;
-            active.push(token_live);
-            if is_valid {
-                sides_mask |= 0b11u64 << (i * 2);
+    async fn maybe_publish_prices(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
+        let plan = match build_price_plan(&self.cfg, snap, &self.valuations) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(error = %err, "cannot build valid price plan; skipping price update");
+                return;
             }
+        };
 
-            let bid_bps = cfg_tok
-                .map(|c| c.bid_spread_bps)
-                .unwrap_or_else(|| f64::from(tok.bid_spread_units) / 100.0);
-            let ask_bps = cfg_tok
-                .map(|c| c.ask_spread_bps)
-                .unwrap_or_else(|| f64::from(tok.ask_spread_units) / 100.0);
-            eff_spreads.push((bid_bps + ask_bps).max(1.0));
-        }
-
-        (prices, active, eff_spreads, sides_mask)
-    }
-
-    async fn maybe_publish_prices(
-        &self,
-        head: &BlockHead,
-        onchain: &OnchainPropAmmState,
-        last_sent_block: Option<u64>,
-        last_sent_prices: Option<&Vec<f64>>,
-        local_seq: u16,
-    ) -> Option<(Vec<f64>, u16)> {
-        let (prices, active, eff_spreads, sides_mask) = self.collect_valuations(onchain);
-        if sides_mask == 0 {
-            return None;
-        }
+        let (last_sent_block, last_sent_prices, last_sides_mask, next_seq) = {
+            let trk = self.tracker.lock().expect("tracker lock");
+            let (blk, px, sides) = trk.cadence_baseline(snap);
+            let seq = trk.next_admissible_price_sequence(snap.price_sequence);
+            (blk, px, sides, seq)
+        };
 
         let target_block = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
         let leader_stale = Duration::from_millis(self.cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
         let target_fastlane = self.leader.is_fastlane_enabled(target_block, leader_stale);
 
-        let snap = CadenceSnapshot {
+        let cadence_snap = CadenceSnapshot {
             current_block: head.block_number,
             last_sent_block,
-            current_prices_usd: prices.clone(),
-            last_sent_prices_usd: last_sent_prices.cloned(),
-            effective_spreads_bps: eff_spreads,
-            token_active: active,
+            current_prices_usd: plan.prices_usd.clone(),
+            last_sent_prices_usd: last_sent_prices,
+            effective_spreads_bps: plan.effective_spreads_bps,
+            token_active: plan.token_active,
+            current_sides_mask: plan.sides_mask,
+            last_sides_mask,
             target_validator_fastlane: target_fastlane,
         };
 
-        let route = evaluate_cadence(&self.cfg.cadence, &snap);
+        let route = evaluate_cadence(&self.cfg.cadence, &cadence_snap);
         if route == UpdateRoute::Skip {
-            return None;
+            return;
         }
 
-        let mut packed_prices = Vec::with_capacity(prices.len());
-        for &p in &prices {
-            match encode_price_usd(p) {
-                Ok(v) => packed_prices.push(v),
-                Err(err) => {
-                    warn!(price = p, error = %err, "failed to encode price");
-                    return None;
-                }
-            }
-        }
+        let Some(seq) = next_seq else {
+            warn!(
+                canonical_seq = snap.price_sequence,
+                "pending price updates filled contract sequence window; awaiting inclusion/expiry"
+            );
+            return;
+        };
 
-        let next_seq = next_price_sequence(local_seq);
-        let payload = match pack_prices_payload(next_seq, true, sides_mask, onchain.registry_generation, &packed_prices)
-        {
+        let valid_until_block = head
+            .block_number
+            .saturating_add(u64::from(self.cfg.cadence.max_price_tx_age_blocks.max(1)));
+        let Ok(valid_until_u32) = u32::try_from(valid_until_block) else {
+            return;
+        };
+        let payload = match pack_prices_payload(
+            seq,
+            true,
+            plan.sides_mask,
+            snap.registry_generation,
+            valid_until_u32,
+            &plan.packed_prices,
+        ) {
             Ok(p) => p,
             Err(err) => {
                 warn!(error = %err, "failed to pack pushPrices payload");
-                return None;
+                return;
             }
         };
         let push_calldata = encode_single_bytes_call("pushPrices(bytes)", &payload);
 
         let scaled = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
-            scaler.compute(onchain.registry_generation, onchain.token_count, onchain.category_count)
+            scaler.compute(snap.registry_generation, snap.token_count, snap.category_count)
         };
 
-        let (to, data, value_wei, gas_limit, tip_wei, access_list, lane_name) = match &route {
+        let (to, data, value_wei, gas_limit, tip_wei, access_list, lane_name, is_fastlane) = match &route {
             UpdateRoute::UrgentFastLane { .. } => {
                 let bid_wei = mon_to_wei(self.cfg.cadence.fastlane.bid_mon);
                 let fl_data = encode_fastlane_flash_bid(bid_wei, target_block, self.prop_amm, &push_calldata);
@@ -420,6 +652,7 @@ impl PublisherService {
                     tip,
                     Vec::new(),
                     "fastlane",
+                    true,
                 )
             }
             UpdateRoute::UrgentPgaFallback { .. } => {
@@ -432,14 +665,14 @@ impl PublisherService {
                     (
                         vec![AccessListEntry {
                             address: self.prop_amm,
-                            storage_keys: price_push_access_list_keys(onchain.token_count),
+                            storage_keys: price_push_access_list_keys(snap.token_count),
                         }],
                         scaled.price_push_access_list,
                     )
                 } else {
                     (Vec::new(), scaled.price_push_direct)
                 };
-                (self.prop_amm, push_calldata, 0, gl, tip, al, "pga_fallback")
+                (self.prop_amm, push_calldata, 0, gl, tip, al, "pga_fallback", false)
             }
             UpdateRoute::RegularDirect { .. } => {
                 let tip = compute_priority_fee(
@@ -451,200 +684,143 @@ impl PublisherService {
                     (
                         vec![AccessListEntry {
                             address: self.prop_amm,
-                            storage_keys: price_push_access_list_keys(onchain.token_count),
+                            storage_keys: price_push_access_list_keys(snap.token_count),
                         }],
                         scaled.price_push_access_list,
                     )
                 } else {
                     (Vec::new(), scaled.price_push_direct)
                 };
-                (self.prop_amm, push_calldata, 0, gl, tip, al, "regular")
+                (self.prop_amm, push_calldata, 0, gl, tip, al, "regular", false)
             }
-            UpdateRoute::Skip => return None,
+            UpdateRoute::Skip => return,
         };
 
         match self
-            .submit_updater_tx(head, target_block, to, data, value_wei, gas_limit, tip_wei, access_list)
+            .submit_updater_tx(
+                head,
+                target_block,
+                to,
+                data,
+                value_wei,
+                gas_limit,
+                tip_wei,
+                access_list,
+                Some(LANE_PRICES),
+                is_fastlane,
+            )
             .await
         {
             Ok(tx_hash) => {
+                {
+                    let mut trk = self.tracker.lock().expect("tracker lock");
+                    trk.pending_prices.push(PendingPriceTx {
+                        tx_hash,
+                        sequence: seq,
+                        registry_generation: snap.registry_generation,
+                        valid_until_block,
+                        submitted_block: head.block_number,
+                        sides_mask: plan.sides_mask,
+                        prices_usd: plan.prices_usd,
+                    });
+                }
                 info!(
                     lane = lane_name,
                     reason = ?route,
-                    seq = next_seq,
+                    seq,
+                    valid_until = valid_until_block,
+                    sides = format!("0x{:x}", plan.sides_mask),
                     block = head.block_number,
                     gas_limit,
                     tx = %format!("0x{}", hex::encode(tx_hash)),
-                    "published PropAMM price update"
+                    "submitted PropAMM price update"
                 );
-                Some((prices, next_seq))
             }
             Err(err) => {
                 warn!(lane = lane_name, error = %err, "price update submission failed");
-                None
             }
         }
     }
 
-    async fn publish_risk(&self, head: &BlockHead, onchain: &OnchainPropAmmState) -> Result<()> {
-        let cats = onchain.category_count;
-        let toks = onchain.token_count;
-        if cats == 0 || toks == 0 {
-            return Ok(());
-        }
+    async fn publish_risk(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
+        let block_tag = head.block_tag();
 
-        // Gather category anchors, spreads, covariance, and external exposure offsets
-        // combining onchain Neverland/Euler borrows and/or Monte offchain shorts!
-        let mut category_anchors = vec![0u8; cats];
-        let mut category_spreads = vec![0.0f64; cats];
-        let mut category_offsets_micro = vec![0i64; cats];
-        let mut cov_matrix = vec![vec![0.0f64; cats]; cats];
-
-        // Default anchor = first listed token in each category
-        let mut anchor_seen = vec![false; cats];
-        for tok in &onchain.tokens {
-            let c = usize::from(tok.category);
-            if c < cats && !anchor_seen[c] {
-                category_anchors[c] = tok.index;
-                anchor_seen[c] = true;
-            }
-        }
-
-        // Build map of onchain debt by token address (when borrows_mode includes Onchain)
+        // Read all configured onchain lending liabilities pinned to the EXACT same block_tag!
+        // Any RPC failure or truncated ABI response aborts publication (NEVER zeroes out live debt!).
         let mut onchain_debt_by_addr: HashMap<[u8; 20], f64> = HashMap::new();
         if matches!(self.cfg.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
-            if self.cfg.risk.neverland_enabled && onchain.neverland_provider != [0u8; 20] {
-                for tok in &onchain.tokens {
-                    if let Ok(raw_debt) = self
+            if self.cfg.risk.neverland_enabled && snap.neverland_provider != [0u8; 20] {
+                for tok in &snap.tokens {
+                    let raw_debt = self
                         .rpc
-                        .read_neverland_variable_debt(onchain.neverland_provider, tok.address, self.prop_amm)
+                        .read_neverland_variable_debt_at(snap.neverland_provider, tok.address, self.prop_amm, &block_tag)
                         .await
-                    {
-                        let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
-                        *onchain_debt_by_addr.entry(tok.address).or_default() += units;
-                    }
+                        .with_context(|| {
+                            format!(
+                                "Neverland debt RPC failed for token {} at block {}",
+                                format_address(&tok.address),
+                                head.block_number
+                            )
+                        })?;
+                    let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
+                    *onchain_debt_by_addr.entry(tok.address).or_default() += units;
                 }
             }
-            if self.cfg.risk.euler_enabled && onchain.euler_evc != [0u8; 20] {
-                if let Ok(vaults) = self.rpc.read_euler_vaults(self.prop_amm).await {
-                    for vault in vaults {
-                        if let Ok((asset, raw_debt)) = self.rpc.read_euler_vault_debt(vault, self.prop_amm).await {
-                            if let Some(tok) = onchain.tokens.iter().find(|t| t.address == asset) {
-                                let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
-                                *onchain_debt_by_addr.entry(asset).or_default() += units;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Compute per-category external exposure in anchor units:
-        //   external_offset = (offchain_positions - onchain_debt) - target_anchor_units
-        let mut external_units_by_cat = vec![0.0f64; cats];
-        for tok in &onchain.tokens {
-            let c = usize::from(tok.category);
-            if c >= cats {
-                continue;
-            }
-            if let Some(&debt_units) = onchain_debt_by_addr.get(&tok.address) {
-                external_units_by_cat[c] -= debt_units;
-            }
-            if matches!(self.cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both) {
-                if let Some(ct) = self.resolve_token_config(&tok.address) {
-                    if let Some(inst) = ct.monte_position_instrument.as_deref() {
-                        if let Some(pos) = self.shorts.get(inst) {
-                            external_units_by_cat[c] += pos;
-                        }
-                    }
+            if self.cfg.risk.euler_enabled && snap.euler_evc != [0u8; 20] {
+                let vaults = self
+                    .rpc
+                    .read_euler_vaults_at(self.prop_amm, &block_tag)
+                    .await
+                    .context("Euler getEulerVaults() RPC failed")?;
+                for vault in vaults {
+                    let (asset, raw_debt) = self
+                        .rpc
+                        .read_euler_vault_debt_at(vault, self.prop_amm, &block_tag)
+                        .await
+                        .with_context(|| {
+                            format!("Euler debt RPC failed for vault {}", format_address(&vault))
+                        })?;
+                    let tok = snap.tokens.iter().find(|t| t.address == asset).ok_or_else(|| {
+                        anyhow!(
+                            "Euler vault {} debt asset {} is not in active registry",
+                            format_address(&vault),
+                            format_address(&asset)
+                        )
+                    })?;
+                    let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
+                    *onchain_debt_by_addr.entry(asset).or_default() += units;
                 }
             }
         }
 
-        for cat_cfg in &self.cfg.monte.categories {
-            let c = usize::from(cat_cfg.category);
-            if c >= cats {
-                continue;
-            }
-            category_spreads[c] = cat_cfg.category_spread_bps;
-            if let Some(tok) = onchain.tokens.iter().find(|t| {
-                self.resolve_token_config(&t.address)
-                    .is_some_and(|ct| ct.symbol.eq_ignore_ascii_case(&cat_cfg.anchor_symbol))
-            }) {
-                category_anchors[c] = tok.index;
-            }
-            external_units_by_cat[c] -= cat_cfg.target_anchor_units;
-            for (left, &val) in cat_cfg.covariance_row.iter().enumerate() {
-                if left <= c {
-                    cov_matrix[c][left] = val;
-                    cov_matrix[left][c] = val;
-                }
-            }
-        }
-
-        for c in 0..cats {
-            let micro = (external_units_by_cat[c] * EXPOSURE_SCALE).round();
-            category_offsets_micro[c] = micro.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
-        }
-
-        let mut bid_spreads = vec![0.0f64; toks];
-        let mut ask_spreads = vec![0.0f64; toks];
-        let mut volume_rates = vec![0.0f64; toks];
-        for (i, tok) in onchain.tokens.iter().enumerate() {
-            if let Some(ct) = self.resolve_token_config(&tok.address) {
-                bid_spreads[i] = ct.bid_spread_bps;
-                ask_spreads[i] = ct.ask_spread_bps;
-                volume_rates[i] = ct.volume_rate_bps_per_1000_usd;
-            }
-        }
-
-        let mut pair_spreads = vec![0.0f64; toks * (toks.saturating_sub(1)) / 2];
-        for right in 1..toks {
-            for left in 0..right {
-                let sym_l = self
-                    .resolve_token_config(&onchain.tokens[left].address)
-                    .map(|c| c.symbol.as_str())
-                    .unwrap_or("");
-                let sym_r = self
-                    .resolve_token_config(&onchain.tokens[right].address)
-                    .map(|c| c.symbol.as_str())
-                    .unwrap_or("");
-                let k1 = format!("{sym_l}/{sym_r}");
-                let k2 = format!("{sym_r}/{sym_l}");
-                let bps = self
-                    .cfg
-                    .monte
-                    .pair_spreads_bps
-                    .get(&k1)
-                    .or_else(|| self.cfg.monte.pair_spreads_bps.get(&k2))
-                    .copied()
-                    .unwrap_or(0.0);
-                pair_spreads[right * (right - 1) / 2 + left] = bps;
-            }
-        }
-
-        let payload = pack_risk_params_payload(&RiskParamsInput {
-            token_count: toks,
-            category_count: cats,
-            lambda: self.cfg.risk.lambda,
-            max_age_blocks: self.cfg.risk.max_age_blocks,
-            widen_per_block_bps: self.cfg.risk.widen_per_block_bps,
-            lending_sequence: onchain.lending_sequence,
-            registry_generation: onchain.registry_generation,
-            category_offsets_micro,
-            category_spreads_bps: category_spreads,
-            category_anchors,
-            covariance_matrix: cov_matrix,
-            token_bid_spreads_bps: bid_spreads,
-            token_ask_spreads_bps: ask_spreads,
-            token_volume_rates_bps: volume_rates,
-            pair_spreads_bps: pair_spreads,
-        })?;
+        let risk_seq = snap.risk_sequence.saturating_add(1);
+        let risk_input = build_risk_input(
+            &self.cfg,
+            snap,
+            &self.valuations,
+            &self.shorts,
+            &onchain_debt_by_addr,
+            risk_seq,
+        )?;
+        let payload = pack_risk_params_payload(&risk_input)?;
         let calldata = encode_single_bytes_call("pushRiskParams(bytes)", &payload);
 
+        // Live gas calibration for actual risk payload!
+        let first_sender = {
+            let pool = self.sender_pool.lock().expect("sender pool lock");
+            pool.addresses().first().copied()
+        };
+        if let Some(from) = first_sender {
+            if let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
+                let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
+                scaler.observe_risk_gas(snap.registry_generation, est);
+            }
+        }
         let gas_limit = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
-            scaler.compute(onchain.registry_generation, toks, cats).risk_push
+            scaler
+                .compute(snap.registry_generation, snap.token_count, snap.category_count)
+                .risk_push
         };
         let tip = compute_priority_fee(
             head.base_fee_wei,
@@ -661,53 +837,52 @@ impl PublisherService {
                 gas_limit,
                 tip,
                 Vec::new(),
+                Some(LANE_RISK),
+                false,
             )
             .await?;
+        {
+            let mut trk = self.tracker.lock().expect("tracker lock");
+            trk.pending_risk = Some(PendingLaneTx {
+                tx_hash,
+                sequence: risk_seq,
+                registry_generation: snap.registry_generation,
+                submitted_at: Instant::now(),
+            });
+        }
         info!(
-            tokens = toks,
-            categories = cats,
+            tokens = snap.token_count,
+            categories = snap.category_count,
+            risk_seq,
+            lending_seq = snap.lending_sequence,
             gas_limit,
-            lending_seq = onchain.lending_sequence,
             tx = %format!("0x{}", hex::encode(tx_hash)),
-            "published PropAMM risk params"
+            "submitted PropAMM risk params"
         );
         Ok(())
     }
 
-    async fn publish_wrappers(&self, head: &BlockHead, onchain: &OnchainPropAmmState) -> Result<()> {
-        let toks = onchain.token_count;
-        let cats = onchain.category_count;
-        let mut coeffs = vec![0u64; toks];
-        let mut kinds = vec![0u8; toks];
-        let mut refunds = vec![0u16; toks];
-        for (i, tok) in onchain.tokens.iter().enumerate() {
-            if let Some(ct) = self.resolve_token_config(&tok.address) {
-                kinds[i] = ct.wrapper_kind;
-                coeffs[i] = (ct.wrapper_coeff * 1e18).round().clamp(0.0, u64::MAX as f64) as u64;
-                refunds[i] = ct.wrapper_refund_permille;
-            }
-        }
-        let mut targets = vec![0u64; cats];
-        for cat_cfg in &self.cfg.monte.categories {
-            let c = usize::from(cat_cfg.category);
-            if c < cats {
-                targets[c] = (cat_cfg.wrapper_target_usd * 1e6).round().clamp(0.0, u64::MAX as f64) as u64;
-            }
-        }
-
-        let payload = pack_wrapper_params_payload(&WrapperParamsInput {
-            token_count: toks,
-            category_count: cats,
-            registry_generation: onchain.registry_generation,
-            coefficients_wad: coeffs,
-            kinds,
-            refunds_permille: refunds,
-            category_targets_micro_usd: targets,
-        })?;
+    async fn publish_wrappers(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
+        let wrapper_seq = snap.wrapper_sequence.saturating_add(1);
+        let wrapper_input = build_wrapper_input(&self.cfg, snap, wrapper_seq)?;
+        let payload = pack_wrapper_params_payload(&wrapper_input)?;
         let calldata = encode_single_bytes_call("pushWrapperParams(bytes)", &payload);
+
+        let first_sender = {
+            let pool = self.sender_pool.lock().expect("sender pool lock");
+            pool.addresses().first().copied()
+        };
+        if let Some(from) = first_sender {
+            if let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
+                let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
+                scaler.observe_wrapper_gas(snap.registry_generation, est);
+            }
+        }
         let gas_limit = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
-            scaler.compute(onchain.registry_generation, toks, cats).wrapper_push
+            scaler
+                .compute(snap.registry_generation, snap.token_count, snap.category_count)
+                .wrapper_push
         };
         let tip = compute_priority_fee(
             head.base_fee_wei,
@@ -724,37 +899,78 @@ impl PublisherService {
                 gas_limit,
                 tip,
                 Vec::new(),
+                Some(LANE_WRAPPERS),
+                false,
             )
             .await?;
+        {
+            let mut trk = self.tracker.lock().expect("tracker lock");
+            trk.pending_wrapper = Some(PendingLaneTx {
+                tx_hash,
+                sequence: wrapper_seq,
+                registry_generation: snap.registry_generation,
+                submitted_at: Instant::now(),
+            });
+        }
         info!(
-            tokens = toks,
+            tokens = snap.token_count,
+            wrapper_seq,
             gas_limit,
             tx = %format!("0x{}", hex::encode(tx_hash)),
-            "published PropAMM wrapper params"
+            "submitted PropAMM wrapper params"
         );
         Ok(())
     }
 
-    async fn maybe_sync_xstock_multipliers(&self, head: &BlockHead, onchain: &OnchainPropAmmState) -> Result<()> {
+    async fn maybe_sync_xstock_multipliers(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
+        let block_tag = head.block_tag();
         let mut stale = Vec::new();
-        for tok in &onchain.tokens {
+        for tok in &snap.tokens {
             if !tok.is_rebasing {
                 continue;
             }
-            let issuer = self.rpc.read_xstock_issuer_multiplier(tok.address).await?;
-            let stored = self.rpc.read_stored_multiplier(self.prop_amm, tok.address).await?;
-            if issuer != stored && issuer != 0 {
-                stale.push(tok.address);
+            // Isolate per-issuer read failures so one failing issuer never blocks syncing other xStocks!
+            match self.rpc.read_xstock_issuer_multiplier_at(tok.address, &block_tag).await {
+                Ok(issuer) => {
+                    if issuer != 0 && issuer != tok.stored_multiplier {
+                        stale.push(tok.address);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        token = %format_address(&tok.address),
+                        error = %err,
+                        "failed reading xStock issuer multiplier; skipping this token"
+                    );
+                }
             }
         }
         if stale.is_empty() {
             return Ok(());
         }
         let calldata = encode_sync_multipliers_call(&stale);
+        let first_sender = {
+            let pool = self.sender_pool.lock().expect("sender pool lock");
+            pool.addresses().first().copied()
+        };
+        let live_est = if let Some(from) = first_sender {
+            match self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
+                Ok(est) => {
+                    let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
+                    scaler.observe_xstock_sync_gas(snap.registry_generation, stale.len(), est);
+                    Some(est)
+                }
+                Err(err) => {
+                    warn!(error = %err, "xStock syncMultipliers eth_estimateGas failed; using scaled formula");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let gas_limit = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
-            let s = scaler.compute(onchain.registry_generation, onchain.token_count, onchain.category_count);
-            30_000 + (stale.len() as u64) * s.xstock_sync_per_token
+            scaler.compute_xstock_sync_limit(snap.registry_generation, stale.len(), live_est)
         };
         let tip = compute_priority_fee(
             head.base_fee_wei,
@@ -771,17 +987,22 @@ impl PublisherService {
                 gas_limit,
                 tip,
                 Vec::new(),
+                None,
+                false,
             )
             .await?;
         info!(
             count = stale.len(),
+            gas_limit,
             tx = %format!("0x{}", hex::encode(tx_hash)),
-            "synced rebasing xStock multipliers"
+            "submitted xStock syncMultipliers"
         );
         Ok(())
     }
 
-    /// Durable admin-driven EOA refill cycle using admin MON -> excess PropAMM native -> PropAMM WMON unwrap.
+    /// Write-ahead durable admin-driven EOA refill cycle.
+    /// Persists the exact signed transaction + nonce to disk BEFORE broadcasting so a lost receipt
+    /// or restart reconciles the exact pending tx/nonce and NEVER double-transfers funds.
     async fn maybe_run_refill(&self, head: &BlockHead, onchain: &OnchainPropAmmState) -> Result<()> {
         let Some(admin) = self.admin_signer.as_ref() else {
             return Ok(());
@@ -789,19 +1010,33 @@ impl PublisherService {
         let state_path = PathBuf::from(&self.cfg.senders.refill.state_file);
 
         let mut plan = match RefillPlan::load(&state_path)? {
-            Some(existing) if !existing.completed => existing,
+            Some(existing) if !existing.completed => {
+                if !existing.matches_scope(self.cfg.chain.chain_id, &self.prop_amm, &admin.address()) {
+                    bail!(
+                        "refill state file {} belongs to another chain/pool/admin (chain={}, pool={}, admin={}); refusing to resume",
+                        state_path.display(),
+                        existing.chain_id,
+                        existing.prop_amm_hex,
+                        existing.admin_hex
+                    );
+                }
+                existing
+            }
             _ => {
-                // Poll fresh balances before creating a new refill attempt.
-                self.poll_senders_rpc(head.block_number, true).await;
+                // Require EVERY updater EOA snapshot to succeed before planning!
+                if !self.poll_senders_rpc(head.block_number, true).await {
+                    bail!("skipping refill planning: one or more updater EOA RPC snapshots failed");
+                }
                 let statuses = {
                     let pool = self.sender_pool.lock().expect("sender pool lock");
                     pool.statuses()
                 };
                 let updaters: Vec<([u8; 20], u128)> = statuses.iter().map(|s| (s.address, s.balance_wei)).collect();
-                let owner_native_wei = self.rpc.get_balance(admin.address()).await?;
-                let contract_native_wei = self.rpc.get_balance(self.prop_amm).await?;
+                let block_tag = head.block_tag();
+                let owner_native_wei = self.rpc.get_balance_at(admin.address(), &block_tag).await?;
+                let contract_native_wei = onchain.snapshot.native_balance_wei;
                 let contract_wmon_wei = if self.wmon != [0u8; 20] {
-                    self.rpc.read_erc20_balance(self.wmon, self.prop_amm).await.unwrap_or(0)
+                    self.rpc.read_erc20_balance_at(self.wmon, self.prop_amm, &block_tag).await?
                 } else {
                     0
                 };
@@ -810,6 +1045,9 @@ impl PublisherService {
                 let Some(new_plan) = build_refill_plan(
                     attempt_id,
                     &RefillInputs {
+                        chain_id: self.cfg.chain.chain_id,
+                        prop_amm: self.prop_amm,
+                        admin: admin.address(),
                         trigger_wei: mon_to_wei(self.cfg.senders.refill.trigger_mon),
                         target_wei: mon_to_wei(self.cfg.senders.refill.target_mon),
                         owner_gas_reserve_wei: mon_to_wei(self.cfg.senders.refill.owner_gas_reserve_mon),
@@ -827,16 +1065,28 @@ impl PublisherService {
             }
         };
 
-        // Stage 1: Withdraw excess native MON from PropAMM (respecting nativeBidReserveFloor).
+        // Stage 1: Withdraw excess native MON from PropAMM.
         if !plan.withdraw_native_done {
             let amt: u128 = plan.withdraw_native_wei.parse().unwrap_or(0);
             if amt > 0 {
                 let mut data = Vec::with_capacity(36);
                 data.extend_from_slice(&function_selector("withdrawEth(uint256)"));
                 data.extend_from_slice(&Word::from_u128(amt).0);
-                self.send_admin_tx_and_wait(admin, head, self.prop_amm, data, 0, 120_000)
+                let _ = self
+                    .execute_durable_admin_step(
+                        admin,
+                        head,
+                        &state_path,
+                        &mut plan,
+                        |p| &mut p.withdraw_native_tx,
+                        self.prop_amm,
+                        data,
+                        0,
+                        120_000,
+                    )
                     .await?;
             }
+            plan.withdraw_native_tx = None;
             plan.withdraw_native_done = true;
             plan.save(&state_path)?;
         }
@@ -851,9 +1101,21 @@ impl PublisherService {
                 w_tok[12..32].copy_from_slice(&self.wmon);
                 data.extend_from_slice(&w_tok);
                 data.extend_from_slice(&Word::from_u128(amt).0);
-                self.send_admin_tx_and_wait(admin, head, self.prop_amm, data, 0, 180_000)
+                let _ = self
+                    .execute_durable_admin_step(
+                        admin,
+                        head,
+                        &state_path,
+                        &mut plan,
+                        |p| &mut p.withdraw_wmon_tx,
+                        self.prop_amm,
+                        data,
+                        0,
+                        180_000,
+                    )
                     .await?;
             }
+            plan.withdraw_wmon_tx = None;
             plan.withdraw_wmon_done = true;
             plan.save(&state_path)?;
         }
@@ -865,9 +1127,21 @@ impl PublisherService {
                 let mut data = Vec::with_capacity(36);
                 data.extend_from_slice(&function_selector("withdraw(uint256)"));
                 data.extend_from_slice(&Word::from_u128(amt).0);
-                self.send_admin_tx_and_wait(admin, head, self.wmon, data, 0, 100_000)
+                let _ = self
+                    .execute_durable_admin_step(
+                        admin,
+                        head,
+                        &state_path,
+                        &mut plan,
+                        |p| &mut p.unwrap_wmon_tx,
+                        self.wmon,
+                        data,
+                        0,
+                        100_000,
+                    )
                     .await?;
             }
+            plan.unwrap_wmon_tx = None;
             plan.unwrap_wmon_done = true;
             plan.save(&state_path)?;
         }
@@ -881,44 +1155,131 @@ impl PublisherService {
             let amt: u128 = plan.transfers[idx].amount_wei.parse().unwrap_or(0);
             if amt > 0 {
                 let tx_hash = self
-                    .send_admin_tx_and_wait(admin, head, to, Vec::new(), amt, 25_000)
+                    .execute_durable_admin_step(
+                        admin,
+                        head,
+                        &state_path,
+                        &mut plan,
+                        |p| &mut p.transfers[idx].pending_tx,
+                        to,
+                        Vec::new(),
+                        amt,
+                        25_000,
+                    )
                     .await?;
                 plan.transfers[idx].tx_hash = Some(format!("0x{}", hex::encode(tx_hash)));
+                // Immediately refresh recipient EOA balance in SenderPool so it becomes usable right away!
+                if let Ok(snap) = self.rpc.get_account_snapshot(to, head.block_number).await {
+                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                    pool.reconcile_rpc_snapshot(snap);
+                } else {
+                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                    pool.mark_needs_balance_refresh(to);
+                }
             }
+            plan.transfers[idx].pending_tx = None;
             plan.transfers[idx].done = true;
             plan.save(&state_path)?;
         }
 
         plan.completed = true;
         plan.save(&state_path)?;
-        info!(attempt = %plan.attempt_id, transfers = plan.transfers.len(), "completed updater EOA refill");
+        info!(attempt = %plan.attempt_id, transfers = plan.transfers.len(), "completed durable updater EOA refill");
         Ok(())
     }
 
-    async fn send_admin_tx_and_wait(
+    /// Executes a single refill stage with write-ahead persistence BEFORE broadcast and
+    /// exact receipt/nonce reconciliation on resume (preventing duplicate payments on crashes/timeouts).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_durable_admin_step<F>(
         &self,
         admin: &LocalSigner,
         head: &BlockHead,
+        state_path: &std::path::Path,
+        plan: &mut RefillPlan,
+        mut pending_slot: F,
         to: [u8; 20],
         data: Vec<u8>,
         value_wei: u128,
         gas_limit: u64,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<[u8; 32]>
+    where
+        F: FnMut(&mut RefillPlan) -> &mut Option<PendingAdminTx>,
+    {
+        // Case A: Reconcile an already-persisted pending tx from an earlier run/timeout!
+        if let Some(existing) = pending_slot(plan).clone() {
+            let hash_bytes = hex::decode(existing.tx_hash.trim_start_matches("0x"))?;
+            if hash_bytes.len() == 32 {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&hash_bytes);
+                if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
+                    if rcpt.status {
+                        return Ok(hash);
+                    }
+                    // Mined and reverted -> clear pending record and abort so balances are re-evaluated.
+                    *pending_slot(plan) = None;
+                    plan.save(state_path)?;
+                    bail!("pending admin refill tx reverted: {}", existing.tx_hash);
+                }
+                let latest_nonce = self.rpc.get_nonce(admin.address(), "latest").await?;
+                if latest_nonce > existing.nonce {
+                    // Nonce was already consumed (either our tx mined on another node or was replaced).
+                    // Check receipt one more time before refusing blind resend!
+                    if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
+                        if rcpt.status {
+                            return Ok(hash);
+                        }
+                    }
+                    bail!(
+                        "admin nonce {} already consumed (latest={latest_nonce}) without confirmed receipt for {}; inspect balances before resuming",
+                        existing.nonce,
+                        existing.tx_hash
+                    );
+                }
+                // Nonce still unmined -> idempotently rebroadcast the exact saved signed transaction!
+                let raw_tx = hex::decode(existing.raw_tx_hex.trim_start_matches("0x"))?;
+                if let Err(err) = self.rpc.send_raw_transaction(&raw_tx).await {
+                    let msg = err.to_string().to_ascii_lowercase();
+                    if !msg.contains("already known") && !msg.contains("known transaction") {
+                        warn!(error = %err, tx = %existing.tx_hash, "rebroadcast of pending refill tx returned error; polling receipt");
+                    }
+                }
+                return self.wait_admin_receipt(hash).await;
+            }
+        }
+
+        // Case B: Fresh step -> sign, PERSIST TO DISK FIRST, then broadcast!
         let nonce = self.rpc.get_nonce(admin.address(), "latest").await?;
         let tip = compute_priority_fee(head.base_fee_wei, self.cfg.gas.priority_fee_pct_of_base_fee, 1.0);
-        let fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks).saturating_add(tip);
+        let fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks)
+            .saturating_add(tip)
+            .max(tip);
         let signed = admin.sign_eip1559(&Eip1559Tx {
             chain_id: self.cfg.chain.chain_id,
             nonce,
             max_priority_fee_per_gas: tip,
-            max_fee_per_gas: fee_cap.max(tip),
+            max_fee_per_gas: fee_cap,
             gas_limit,
             to,
             value: value_wei,
             data,
             access_list: Vec::new(),
         })?;
+        *pending_slot(plan) = Some(PendingAdminTx {
+            nonce,
+            tx_hash: format!("0x{}", hex::encode(signed.tx_hash)),
+            raw_tx_hex: format!("0x{}", hex::encode(&signed.raw_tx)),
+            max_fee_per_gas: fee_cap.to_string(),
+            max_priority_fee_per_gas: tip.to_string(),
+            submitted_at_unix: chrono::Utc::now().timestamp(),
+        });
+        plan.save(state_path)?;
+
         let hash = self.rpc.send_raw_transaction(&signed.raw_tx).await?;
+        self.wait_admin_receipt(hash).await
+    }
+
+    async fn wait_admin_receipt(&self, hash: [u8; 32]) -> Result<[u8; 32]> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
@@ -943,22 +1304,20 @@ impl PublisherService {
         gas_limit: u64,
         tip_wei: u128,
         access_list: Vec<AccessListEntry>,
+        publication_lane: Option<u8>,
+        is_fastlane: bool,
     ) -> Result<[u8; 32]> {
         let base_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks);
-        let fee_cap = base_cap.saturating_add(tip_wei).max(tip_wei);
-        let required_balance = u128::from(gas_limit)
-            .saturating_mul(fee_cap)
-            .saturating_add(value_wei);
+        let desired_fee_cap = base_cap.saturating_add(tip_wei).max(tip_wei);
 
+        // Affordability is checked AFTER per-sender >=15% replacement bumps inside acquire_for_tx!
         let assignment = {
             let mut pool = self.sender_pool.lock().expect("sender pool lock");
-            pool.acquire(required_balance)?
+            pool.acquire_for_tx(gas_limit, desired_fee_cap, tip_wei, value_wei)?
         };
 
-        let final_tip = tip_wei.max(assignment.min_replacement_tip_cap);
-        let final_fee_cap = fee_cap
-            .max(assignment.min_replacement_fee_cap)
-            .max(final_tip);
+        let final_tip = assignment.effective_tip_cap;
+        let final_fee_cap = assignment.effective_fee_cap;
 
         let signed = match assignment.signer.sign_eip1559(&Eip1559Tx {
             chain_id: self.cfg.chain.chain_id,
@@ -985,9 +1344,11 @@ impl PublisherService {
                     let mut pool = self.sender_pool.lock().expect("sender pool lock");
                     pool.mark_submitted(&assignment, tx_hash, target_block, final_fee_cap, final_tip);
                 }
-                // Spawn lightweight receipt waiter to release/advance EOA nonce immediately on inclusion.
+                // Lightweight receipt watcher releases EOA nonce AND verifies `MakerPageUpdated` logs!
                 let rpc = self.rpc.clone();
                 let pool_ref = self.sender_pool.clone();
+                let tracker_ref = self.tracker.clone();
+                let prop_amm = self.prop_amm;
                 let addr = assignment.address;
                 let nonce = assignment.nonce;
                 tokio::spawn(async move {
@@ -995,11 +1356,35 @@ impl PublisherService {
                     while Instant::now() < deadline {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         if let Ok(Some(rcpt)) = rpc.get_receipt(tx_hash).await {
-                            let spent = u128::from(rcpt.gas_used).saturating_mul(rcpt.effective_gas_price);
-                            let mut pool = pool_ref.lock().expect("sender pool lock");
-                            pool.mark_mined(addr, nonce, spent, rcpt.block_number);
+                            let gas_spent = u128::from(rcpt.gas_used).saturating_mul(rcpt.effective_gas_price);
+                            {
+                                let mut pool = pool_ref.lock().expect("sender pool lock");
+                                pool.mark_mined(addr, nonce, gas_spent, rcpt.block_number);
+                                if is_fastlane {
+                                    // Refresh canonical balance after FastLane bids (net bid paid vs refunded).
+                                    pool.mark_needs_balance_refresh(addr);
+                                }
+                            }
+                            if let Some(lane) = publication_lane {
+                                let applied = {
+                                    let mut trk = tracker_ref.lock().expect("tracker lock");
+                                    trk.on_tx_receipt(lane, tx_hash, &prop_amm, &rcpt)
+                                };
+                                if !applied {
+                                    warn!(
+                                        lane,
+                                        status = rcpt.status,
+                                        tx = %format!("0x{}", hex::encode(tx_hash)),
+                                        "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed); cleared from pending state"
+                                    );
+                                }
+                            }
                             return;
                         }
+                    }
+                    if let Some(lane) = publication_lane {
+                        let mut trk = tracker_ref.lock().expect("tracker lock");
+                        trk.on_tx_timeout(lane, tx_hash);
                     }
                 });
                 Ok(tx_hash)
@@ -1029,6 +1414,423 @@ impl PublisherService {
     }
 }
 
+fn resolve_token_config<'a>(cfg: &'a BotConfig, addr: &[u8; 20]) -> Option<&'a TokenConfig> {
+    let hex_lower = format_address(addr);
+    cfg.monte
+        .tokens
+        .iter()
+        .find(|t| t.address.eq_ignore_ascii_case(&hex_lower))
+}
+
+fn resolve_explicit_valuation(
+    ct: &TokenConfig,
+    valuations: &ValuationStore,
+    max_age: Duration,
+) -> Option<f64> {
+    if let Some(fixed) = ct.fixed_price_usd {
+        return (fixed.is_finite() && fixed > 0.0).then_some(fixed);
+    }
+    let key = ct.monte_valuation_key.as_deref()?;
+    let px = valuations.get_fresh_scoped(ct.monte_strategy_id.as_deref(), key, max_age)?;
+    (px.is_finite() && px > 0.0).then_some(px)
+}
+
+/// Builds a safe price update plan with explicit valuation dependency propagation:
+/// - NEVER fabricates `$1` for an unpriced token (preserves existing valid onchain mark if present).
+/// - If an unpriced token has nonzero inventory (or anchors a nonzero external offset), disables
+///   trading sides for every token in that category AND every covariance-linked category when `lambda > 0`.
+pub fn build_price_plan(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    valuations: &ValuationStore,
+) -> Result<PricePlan> {
+    let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let n = snap.token_count;
+    let cats = snap.category_count;
+    if n == 0 {
+        bail!("no active tokens in registry");
+    }
+
+    let mut packed_prices = Vec::with_capacity(n);
+    let mut prices_usd = Vec::with_capacity(n);
+    let mut is_fresh = vec![false; n];
+    let mut eff_spreads = Vec::with_capacity(n);
+    let mut compromised_cats = vec![false; cats];
+
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        let cfg_tok = resolve_token_config(cfg, &tok.address);
+        let fresh_px = cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, valuations, max_age));
+
+        match fresh_px {
+            Some(px) => {
+                packed_prices.push(encode_price_usd(px)?);
+                prices_usd.push(px);
+                is_fresh[i] = true;
+            }
+            None => {
+                // Never invent $1! Keep the existing valid onchain mark if available.
+                if tok.packed_price != 0 {
+                    if let Some(onchain_px) = tok.price_usd {
+                        packed_prices.push(tok.packed_price);
+                        prices_usd.push(onchain_px);
+                    } else {
+                        bail!("token index {i} ({}) has no fresh valuation and invalid onchain mark", format_address(&tok.address));
+                    }
+                } else {
+                    bail!("token index {i} ({}) has no fresh valuation and no onchain mark", format_address(&tok.address));
+                }
+
+                // If this unpriced token contributes to category caps/inventory or anchors an external offset,
+                // mark its category compromised so dependent pairs cannot trade on an unverified portfolio valuation!
+                let c = usize::from(tok.category);
+                if c < cats {
+                    let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
+                    let is_offset_anchor = snap
+                        .categories
+                        .get(c)
+                        .is_some_and(|cat| cat.anchor_token_index == tok.index && cat.external_offset_micro != 0);
+                    if has_inventory || is_offset_anchor {
+                        compromised_cats[c] = true;
+                    }
+                }
+            }
+        }
+
+        let bid_bps = cfg_tok
+            .map(|c| c.bid_spread_bps)
+            .unwrap_or_else(|| f64::from(tok.bid_spread_units) / 100.0);
+        let ask_bps = cfg_tok
+            .map(|c| c.ask_spread_bps)
+            .unwrap_or_else(|| f64::from(tok.ask_spread_units) / 100.0);
+        eff_spreads.push((bid_bps + ask_bps).max(1.0));
+    }
+
+    // When Kelly risk (lambda > 0) is active, propagate compromised categories across nonzero covariance entries!
+    if snap.lambda_q > 0 && snap.covariance_ticks.len() == cats {
+        let initial_compromised = compromised_cats.clone();
+        for (c, &comp) in initial_compromised.iter().enumerate() {
+            if !comp {
+                continue;
+            }
+            for (other, other_flag) in compromised_cats.iter_mut().enumerate() {
+                if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
+                    *other_flag = true;
+                }
+            }
+        }
+    }
+
+    let mut sides_mask = 0u64;
+    let mut token_active = Vec::with_capacity(n);
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        let c = usize::from(tok.category);
+        let cat_ok = c < cats && !compromised_cats[c];
+        let live = is_fresh[i] && cat_ok;
+        if live {
+            sides_mask |= 0b11u64 << (i * 2);
+        }
+        token_active.push(live && tok.enabled);
+    }
+
+    Ok(PricePlan {
+        packed_prices,
+        prices_usd,
+        token_active,
+        effective_spreads_bps: eff_spreads,
+        sides_mask,
+    })
+}
+
+/// Maps each live onchain category index `0..snap.category_count` to its stable configured
+/// `CategoryConfig.category` ID by inspecting live onchain token addresses.
+/// Prevents policy misassignment after token retirement compacts category indices!
+pub fn map_onchain_to_config_categories(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+) -> Result<Vec<Option<u8>>> {
+    let cats = snap.category_count;
+    let mut mapping: Vec<Option<u8>> = vec![None; cats];
+    for tok in &snap.tokens {
+        let onchain_cat = usize::from(tok.category);
+        if onchain_cat >= cats {
+            bail!("onchain token {} has out-of-range category {onchain_cat}", format_address(&tok.address));
+        }
+        if let Some(ct) = resolve_token_config(cfg, &tok.address) {
+            if let Some(prev) = mapping[onchain_cat] {
+                if prev != ct.category {
+                    bail!(
+                        "onchain category {onchain_cat} mixes config categories {prev} and {} (token {})",
+                        ct.category,
+                        ct.symbol
+                    );
+                }
+            } else {
+                mapping[onchain_cat] = Some(ct.category);
+            }
+        }
+    }
+    Ok(mapping)
+}
+
+fn find_category_config(cfg: &BotConfig, cfg_cat: u8) -> Option<&CategoryConfig> {
+    cfg.monte.categories.iter().find(|c| c.category == cfg_cat)
+}
+
+/// Builds a compaction-safe, anchor-unit-exact `RiskParamsInput` from live onchain state,
+/// fresh valuations, verified onchain debts, and fresh Monte offchain shorts.
+pub fn build_risk_input(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    valuations: &ValuationStore,
+    shorts: &OffchainShortStore,
+    onchain_debt_by_addr: &HashMap<[u8; 20], f64>,
+    risk_sequence: u32,
+) -> Result<RiskParamsInput> {
+    let toks = snap.token_count;
+    let cats = snap.category_count;
+    if toks == 0 || cats == 0 {
+        bail!("registry has zero tokens/categories");
+    }
+
+    let val_max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
+
+    // 1. Resolve stable onchain_cat -> config_cat mapping (survives retirement compaction!).
+    let onchain_to_cfg_cat = map_onchain_to_config_categories(cfg, snap)?;
+    let mut cfg_cat_to_onchain: HashMap<u8, usize> = HashMap::new();
+    for (onchain_c, maybe_cfg_c) in onchain_to_cfg_cat.iter().enumerate() {
+        if let Some(cfg_c) = maybe_cfg_c {
+            cfg_cat_to_onchain.insert(*cfg_c, onchain_c);
+        }
+    }
+
+    // 2. Resolve category anchors, spreads, targets, and remapped symmetric covariance matrix FIRST.
+    let mut category_anchors = vec![0u8; cats];
+    let mut anchor_seen = vec![false; cats];
+    for tok in &snap.tokens {
+        let c = usize::from(tok.category);
+        if c < cats && !anchor_seen[c] {
+            category_anchors[c] = tok.index;
+            anchor_seen[c] = true;
+        }
+    }
+
+    let mut category_spreads = vec![0.0f64; cats];
+    let mut external_units_by_cat = vec![0.0f64; cats];
+    let mut cov_matrix = vec![vec![0.0f64; cats]; cats];
+
+    for (onchain_c, maybe_cfg_c) in onchain_to_cfg_cat.iter().enumerate() {
+        let Some(cfg_c) = *maybe_cfg_c else {
+            continue;
+        };
+        let Some(cat_cfg) = find_category_config(cfg, cfg_c) else {
+            continue;
+        };
+        category_spreads[onchain_c] = cat_cfg.category_spread_bps;
+        external_units_by_cat[onchain_c] -= cat_cfg.target_anchor_units;
+
+        // Match anchor symbol strictly inside this onchain category!
+        if !cat_cfg.anchor_symbol.trim().is_empty() {
+            let anchor_tok = snap
+                .tokens
+                .iter()
+                .find(|t| {
+                    usize::from(t.category) == onchain_c
+                        && resolve_token_config(cfg, &t.address)
+                            .is_some_and(|ct| ct.symbol.eq_ignore_ascii_case(&cat_cfg.anchor_symbol))
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "configured anchor '{}' for config category {} not found in onchain category {}",
+                        cat_cfg.anchor_symbol,
+                        cfg_c,
+                        onchain_c
+                    )
+                })?;
+            category_anchors[onchain_c] = anchor_tok.index;
+        }
+
+        // Remap covariance row on BOTH axes from config category IDs -> live onchain category indices!
+        for (left_cfg_cat, &val) in cat_cfg.covariance_row.iter().enumerate() {
+            if let Some(&left_onchain) = cfg_cat_to_onchain.get(&(left_cfg_cat as u8)) {
+                cov_matrix[onchain_c][left_onchain] = val;
+                cov_matrix[left_onchain][onchain_c] = val;
+            }
+        }
+    }
+
+    // 3. Resolve mark USD prices for all tokens (fresh valuation preferred, else verified onchain mark).
+    let mut token_prices_usd: Vec<Option<f64>> = Vec::with_capacity(toks);
+    for tok in &snap.tokens {
+        let fresh = resolve_token_config(cfg, &tok.address)
+            .and_then(|ct| resolve_explicit_valuation(ct, valuations, val_max_age));
+        token_prices_usd.push(fresh.or(tok.price_usd));
+    }
+
+    // 4. Aggregate onchain borrows & Monte offchain shorts into CATEGORY ANCHOR UNITS:
+    //    delta_anchor = delta_token * (asset_price_usd / anchor_price_usd)
+    //    matching PropAMMLending.updateExposure!
+    let mut seen_offchain_instruments: HashSet<(usize, String)> = HashSet::new();
+    for tok in &snap.tokens {
+        let c = usize::from(tok.category);
+        if c >= cats {
+            continue;
+        }
+        let anchor_idx = usize::from(category_anchors[c]);
+        let token_idx = usize::from(tok.index);
+
+        let convert_to_anchor = |delta_token_units: f64| -> Result<f64> {
+            if delta_token_units == 0.0 {
+                return Ok(0.0);
+            }
+            if token_idx == anchor_idx {
+                return Ok(delta_token_units);
+            }
+            let asset_px = token_prices_usd[token_idx].ok_or_else(|| {
+                anyhow!(
+                    "missing USD valuation for token {} needed to convert exposure to anchor units",
+                    format_address(&tok.address)
+                )
+            })?;
+            let anchor_px = token_prices_usd[anchor_idx].ok_or_else(|| {
+                anyhow!("missing USD valuation for category {c} anchor token index {anchor_idx}")
+            })?;
+            if asset_px <= 0.0 || anchor_px <= 0.0 {
+                bail!("non-positive valuation converting debt/short to anchor units in category {c}");
+            }
+            Ok(delta_token_units * (asset_px / anchor_px))
+        };
+
+        if let Some(&debt_units) = onchain_debt_by_addr.get(&tok.address) {
+            external_units_by_cat[c] -= convert_to_anchor(debt_units)?;
+        }
+
+        if matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both) {
+            if let Some(ct) = resolve_token_config(cfg, &tok.address) {
+                if let Some(inst) = ct.monte_position_instrument.as_deref() {
+                    if seen_offchain_instruments.insert((c, inst.to_owned())) {
+                        let pos = shorts
+                            .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "missing or stale Monte offchain position for instrument '{inst}' (token {})",
+                                    ct.symbol
+                                )
+                            })?;
+                        let scaled_units = pos * ct.monte_position_unit_scale;
+                        external_units_by_cat[c] += convert_to_anchor(scaled_units)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut category_offsets_micro = vec![0i64; cats];
+    for c in 0..cats {
+        let micro = (external_units_by_cat[c] * EXPOSURE_SCALE).round();
+        if !micro.is_finite() {
+            bail!("non-finite external offset in category {c}");
+        }
+        category_offsets_micro[c] = micro.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+    }
+
+    let mut bid_spreads = vec![0.0f64; toks];
+    let mut ask_spreads = vec![0.0f64; toks];
+    let mut volume_rates = vec![0.0f64; toks];
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        if let Some(ct) = resolve_token_config(cfg, &tok.address) {
+            bid_spreads[i] = ct.bid_spread_bps;
+            ask_spreads[i] = ct.ask_spread_bps;
+            volume_rates[i] = ct.volume_rate_bps_per_1000_usd;
+        }
+    }
+
+    let mut pair_spreads = vec![0.0f64; toks * toks.saturating_sub(1) / 2];
+    for right in 1..toks {
+        for left in 0..right {
+            let sym_l = resolve_token_config(cfg, &snap.tokens[left].address)
+                .map(|c| c.symbol.as_str())
+                .unwrap_or("");
+            let sym_r = resolve_token_config(cfg, &snap.tokens[right].address)
+                .map(|c| c.symbol.as_str())
+                .unwrap_or("");
+            let k1 = format!("{sym_l}/{sym_r}");
+            let k2 = format!("{sym_r}/{sym_l}");
+            let bps = cfg
+                .monte
+                .pair_spreads_bps
+                .get(&k1)
+                .or_else(|| cfg.monte.pair_spreads_bps.get(&k2))
+                .copied()
+                .unwrap_or(0.0);
+            pair_spreads[right * (right - 1) / 2 + left] = bps;
+        }
+    }
+
+    Ok(RiskParamsInput {
+        token_count: toks,
+        category_count: cats,
+        lambda: cfg.risk.lambda,
+        max_age_blocks: cfg.risk.max_age_blocks,
+        widen_per_block_bps: cfg.risk.widen_per_block_bps,
+        lending_sequence: snap.lending_sequence,
+        registry_generation: snap.registry_generation,
+        risk_sequence,
+        category_offsets_micro,
+        category_spreads_bps: category_spreads,
+        category_anchors,
+        covariance_matrix: cov_matrix,
+        token_bid_spreads_bps: bid_spreads,
+        token_ask_spreads_bps: ask_spreads,
+        token_volume_rates_bps: volume_rates,
+        pair_spreads_bps: pair_spreads,
+    })
+}
+
+/// Builds a compaction-safe `WrapperParamsInput` remapping category targets via live token identity.
+pub fn build_wrapper_input(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    wrapper_sequence: u32,
+) -> Result<WrapperParamsInput> {
+    let toks = snap.token_count;
+    let cats = snap.category_count;
+    let onchain_to_cfg_cat = map_onchain_to_config_categories(cfg, snap)?;
+
+    let mut coeffs = vec![0u64; toks];
+    let mut kinds = vec![0u8; toks];
+    let mut refunds = vec![0u16; toks];
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        if let Some(ct) = resolve_token_config(cfg, &tok.address) {
+            kinds[i] = ct.wrapper_kind;
+            coeffs[i] = (ct.wrapper_coeff * 1e18).round().clamp(0.0, u64::MAX as f64) as u64;
+            refunds[i] = ct.wrapper_refund_permille;
+        }
+    }
+
+    let mut targets = vec![0u64; cats];
+    for (onchain_c, maybe_cfg_c) in onchain_to_cfg_cat.iter().enumerate() {
+        if let Some(cfg_c) = *maybe_cfg_c {
+            if let Some(cat_cfg) = find_category_config(cfg, cfg_c) {
+                targets[onchain_c] = (cat_cfg.wrapper_target_usd * 1e6)
+                    .round()
+                    .clamp(0.0, u64::MAX as f64) as u64;
+            }
+        }
+    }
+
+    Ok(WrapperParamsInput {
+        token_count: toks,
+        category_count: cats,
+        registry_generation: snap.registry_generation,
+        wrapper_sequence,
+        coefficients_wad: coeffs,
+        kinds,
+        refunds_permille: refunds,
+        category_targets_micro_usd: targets,
+    })
+}
+
 fn compute_priority_fee(base_fee_wei: u128, pct_of_base: f64, min_gwei: f64) -> u128 {
     let pct_wei = if pct_of_base.is_finite() && pct_of_base > 0.0 {
         ((base_fee_wei as f64) * (pct_of_base / 100.0)).round() as u128
@@ -1041,4 +1843,276 @@ fn compute_priority_fee(base_fee_wei: u128, pct_of_base: f64, min_gwei: f64) -> 
         0
     };
     pct_wei.max(floor_wei)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prop_amm_core::config::{
+        CadenceConfig, ChainConfig, ContractConfig, GasConfig, MonteConfig, RiskConfig, SendersConfig,
+    };
+    use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedTokenRecord};
+    use prop_amm_core::wire::DefenseConfig;
+
+    fn dummy_snapshot(tokens: Vec<DecodedTokenRecord>, categories: Vec<DecodedCategoryRecord>) -> DecodedPoolSnapshot {
+        let n = tokens.len();
+        let c = categories.len();
+        DecodedPoolSnapshot {
+            schema_version: 9,
+            block_number: 1000,
+            base_fee_per_gas: 50_000_000_000,
+            parent_block_hash: [0u8; 32],
+            layout_version: 9,
+            token_count: n,
+            category_count: c,
+            price_sequence: 1,
+            posted_block: 999,
+            sides_mask: (1u64 << (2 * n)) - 1,
+            paused: false,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            max_age: 20,
+            widen_per_block_units: 50,
+            lambda_q: 0,
+            registry_generation: 3,
+            risk_sequence: 1,
+            wrapper_sequence: 1,
+            lending_sequence: 0,
+            admin: [0x11; 20],
+            taker_contract: [0u8; 20],
+            token_enabled_mask: (1u64 << n) - 1,
+            token_risk_ready_mask: (1u64 << n) - 1,
+            token_wrapper_ready_mask: (1u64 << n) - 1,
+            defense: DefenseConfig {
+                enabled: true,
+                fastlane_enabled: true,
+                priority_fee_enabled: true,
+                same_block_discount_enabled: true,
+                fastlane_friction_units: 1200,
+                tier1_ratio_bps: 5000,
+                tier1_friction_units: 600,
+                tier2_ratio_bps: 10000,
+                tier2_friction_units: 800,
+                tier3_ratio_bps: 15000,
+                tier3_friction_units: 1200,
+                same_block_divisor: 4,
+                same_block_subtract_units: 100,
+                zero_base_fee_friction_units: 1200,
+            },
+            pair_mask_0: Word::zero(),
+            pair_mask_1: Word::zero(),
+            tokens,
+            categories,
+            covariance_ticks: vec![vec![0; c]; c],
+            native_balance_wei: 0,
+            neverland_pool: [0u8; 20],
+            neverland_borrow_mask: 0,
+            neverland_provider: [0u8; 20],
+            euler_evc: [0u8; 20],
+            wmon: [0u8; 20],
+            fastlane_auction: [0u8; 20],
+            page_words: [Word::zero(); 128],
+        }
+    }
+
+    fn make_tok(index: u8, addr_byte: u8, decimals: u8, category: u8, price_usd: f64, balance: u128) -> DecodedTokenRecord {
+        DecodedTokenRecord {
+            index,
+            address: [addr_byte; 20],
+            decimals,
+            category,
+            is_rebasing: false,
+            bid_spread_units: 100,
+            ask_spread_units: 100,
+            volume_rate_units: 0,
+            wrapper_kind: 0,
+            wrapper_refund_permille: 0,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            packed_price: encode_price_usd(price_usd).unwrap(),
+            price_usd: Some(price_usd),
+            accounted_units: balance,
+            physical_balance: balance,
+            stored_multiplier: 0,
+        }
+    }
+
+    fn base_cfg(tokens: Vec<TokenConfig>, categories: Vec<CategoryConfig>) -> BotConfig {
+        BotConfig {
+            chain: ChainConfig {
+                chain_id: 143,
+                rpc_urls: vec!["http://127.0.0.1:8545".to_owned()],
+                block_time_ms: 300,
+                head_poll_ms: 100,
+            },
+            contract: ContractConfig {
+                prop_amm_address: format_address(&[0xaa; 20]),
+                factory_address: None,
+                wmon_address: format_address(&[0xbb; 20]),
+                fastlane_auction_address: format_address(&[0xcc; 20]),
+            },
+            monte: MonteConfig {
+                nats_addr: "127.0.0.1:4222".to_owned(),
+                strategy_status_subjects: vec![],
+                valuation_subjects: vec![],
+                offchain_short_subjects: vec![],
+                allowed_strategy_ids: vec![],
+                monte_strategy_json: None,
+                tokens,
+                categories,
+                pair_spreads_bps: Default::default(),
+            },
+            risk: RiskConfig::default(),
+            cadence: CadenceConfig::default(),
+            gas: GasConfig::default(),
+            senders: SendersConfig::default(),
+        }
+    }
+
+    #[test]
+    fn missing_mark_never_fabricates_dollar_and_disables_shared_category() {
+        // Category 0 has USDC ($1, fresh) and STABLE2 ($2 onchain, 100k inventory, MISSING valuation!)
+        // Category 1 has WETH ($2000, fresh).
+        let snap = dummy_snapshot(
+            vec![
+                make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+                make_tok(1, 0x02, 18, 1, 2000.0, 100_000_000_000_000_000_000),
+                make_tok(2, 0x03, 6, 0, 2.0, 100_000_000_000),
+            ],
+            vec![
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1 },
+            ],
+        );
+        let cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "USDC".into(), address: format_address(&[0x01; 20]), decimals: 6, category: 0,
+                    is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "WETH".into(), address: format_address(&[0x02; 20]), decimals: 18, category: 1,
+                    is_rebasing: false, fixed_price_usd: None, monte_valuation_key: Some("weth_fv".into()),
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 2.0, ask_spread_bps: 2.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "STABLE2".into(), address: format_address(&[0x03; 20]), decimals: 6, category: 0,
+                    is_rebasing: false, fixed_price_usd: None, monte_valuation_key: Some("stable2_fv".into()),
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+            ],
+            vec![],
+        );
+        let vals = ValuationStore::new();
+        vals.update("weth_fv", 2000.0, true, "test");
+        // Intentionally DO NOT populate "stable2_fv"
+
+        let plan = build_price_plan(&cfg, &snap, &vals).unwrap();
+        // Token 2 retains its $2 onchain mark (NOT fabricated $1!)
+        assert!((plan.prices_usd[2] - 2.0).abs() < 1e-6);
+        // BOTH token 0 (USDC) and token 2 (STABLE2) in category 0 MUST have sides cleared!
+        // Only token 1 (WETH, bits 2..3 = 0x0c) remains live!
+        assert_eq!(plan.sides_mask, 0x0c);
+    }
+
+    #[test]
+    fn compaction_remaps_category_targets_and_converts_debt_to_anchor_units() {
+        // Config defines categories 0 (A, target=5), 1 (B, target=7, RETIRED), 2 (C, target=99, anchor=C_ANCHOR@$1, debt token C_ALT@$2).
+        // Onchain after retiring B: A is onchain cat 0, C compacted into onchain cat 1!
+        let snap = dummy_snapshot(
+            vec![
+                make_tok(0, 0x01, 6, 0, 1.0, 100_000_000),
+                make_tok(1, 0x02, 6, 1, 1.0, 100_000_000), // C_ANCHOR ($1)
+                make_tok(2, 0x03, 6, 1, 2.0, 100_000_000), // C_ALT ($2)
+            ],
+            vec![
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1 },
+            ],
+        );
+        let mut cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "A".into(), address: format_address(&[0x01; 20]), decimals: 6, category: 0,
+                    is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "C_ANCHOR".into(), address: format_address(&[0x02; 20]), decimals: 6, category: 2,
+                    is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "C_ALT".into(), address: format_address(&[0x03; 20]), decimals: 6, category: 2,
+                    is_rebasing: false, fixed_price_usd: Some(2.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+            ],
+            vec![
+                CategoryConfig { category: 0, anchor_symbol: "A".into(), category_spread_bps: 0.0, target_anchor_units: 5.0, wrapper_target_usd: 1000.0, covariance_row: vec![0.0] },
+                CategoryConfig { category: 1, anchor_symbol: "B_RETIRED".into(), category_spread_bps: 9.0, target_anchor_units: 7.0, wrapper_target_usd: 7777.0, covariance_row: vec![0.0, 5e-6] },
+                CategoryConfig { category: 2, anchor_symbol: "C_ANCHOR".into(), category_spread_bps: 2.0, target_anchor_units: 99.0, wrapper_target_usd: 9999.0, covariance_row: vec![0.0, 0.0, 2e-6] },
+            ],
+        );
+        cfg.risk.borrows_mode = BorrowsMode::Onchain;
+        cfg.risk.neverland_enabled = true;
+
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        // 10 units of C_ALT at $2 = $20 = 20 anchor units (NOT 10!)
+        let mut debts = HashMap::new();
+        debts.insert([0x03; 20], 10.0);
+
+        let risk = build_risk_input(&cfg, &snap, &vals, &shorts, &debts, 2).unwrap();
+        // Onchain category 1 MUST receive C's target (-99) minus 20 anchor units of debt = -119_000_000 micro units!
+        assert_eq!(risk.category_offsets_micro[0], -5_000_000);
+        assert_eq!(risk.category_offsets_micro[1], -119_000_000);
+        assert!((risk.category_spreads_bps[1] - 2.0).abs() < 1e-9);
+        assert!((risk.covariance_matrix[1][1] - 2e-6).abs() < 1e-12);
+
+        let wrap = build_wrapper_input(&cfg, &snap, 2).unwrap();
+        assert_eq!(wrap.category_targets_micro_usd[1], 9_999_000_000);
+    }
+
+    #[test]
+    fn sequence_tracker_never_strands_outside_window_after_reverts() {
+        let snap = dummy_snapshot(vec![make_tok(0, 0x01, 6, 0, 1.0, 100)], vec![
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0 },
+        ]);
+        let mut trk = PublicationTracker::default();
+        let prop_amm = [0xaa; 20];
+        // Simulate 20 consecutive reverted submissions -> tracker clears each revert and stays at seq 2!
+        for i in 0..20u8 {
+            let seq = trk.next_admissible_price_sequence(snap.price_sequence).unwrap();
+            assert_eq!(seq, 2);
+            let h = [i; 32];
+            trk.pending_prices.push(PendingPriceTx {
+                tx_hash: h,
+                sequence: seq,
+                registry_generation: snap.registry_generation,
+                valid_until_block: 1005,
+                submitted_block: 1000,
+                sides_mask: 0x03,
+                prices_usd: vec![1.0],
+            });
+            let reverted = TxReceipt { status: false, block_number: 1001, gas_used: 50_000, effective_gas_price: 50, logs: vec![] };
+            assert!(!trk.on_tx_receipt(LANE_PRICES, h, &prop_amm, &reverted));
+        }
+        assert_eq!(trk.next_admissible_price_sequence(snap.price_sequence), Some(2));
+    }
 }

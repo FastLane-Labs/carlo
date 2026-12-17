@@ -75,7 +75,37 @@ interface IPropAMMRegistry {
         uint256 balance
     );
 
+    /// @notice Companion lossless listing delta containing every initialized Page 0 value for strict event-only indexers.
+    event MakerTokenAddedDetails(
+        uint8 indexed tokenIndex,
+        address indexed token,
+        bool isRebasing,
+        uint64 initialPrice,
+        uint16[] pairSpreads,
+        int16[] covariance,
+        int64 categoryInventory,
+        uint16 categorySpread,
+        uint128 initialUnits,
+        uint128 initialMultiplier,
+        uint256 control,
+        uint256 metadata
+    );
+
     event MakerTokenRetired(uint8 indexed retiredIndex, address indexed token, uint8 movedFrom, uint32 generation);
+
+    /// @notice Companion post-compaction snapshot delta for strict event-only indexers.
+    event MakerTokenRetiredDetails(
+        uint8 indexed retiredIndex,
+        address indexed token,
+        uint8 newTokenCount,
+        uint8 newCategoryCount,
+        uint32 generation,
+        uint256 control,
+        uint256 metadata,
+        uint256 takerAndFlags,
+        uint256 pairMask0,
+        uint256 pairMask1
+    );
 
     /// @notice Return [startTokenIndex, stopTokenIndex), pinned to this block.
     /// @dev stopTokenIndex == 20 (or >= tokenCount when equal to MAX_TOKENS) returns all active tokens.

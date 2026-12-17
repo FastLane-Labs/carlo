@@ -63,6 +63,10 @@ pub struct MonteConfig {
     /// Optional direct JSON offchain-short subjects (e.g. ["prop_amm.shorts.*"]).
     #[serde(default)]
     pub offchain_short_subjects: Vec<String>,
+    /// Optional strategy ID allowlist for `strategy.*.status` NATS messages.
+    /// When non-empty, status snapshots from other strategies are ignored so aliases cannot collide.
+    #[serde(default)]
+    pub allowed_strategy_ids: Vec<String>,
     /// Optional path to a Monte strategy/valuation JSON config (used by `monte-inprocess` runner).
     #[serde(default)]
     pub monte_strategy_json: Option<String>,
@@ -95,6 +99,12 @@ pub struct TokenConfig {
     /// contributes to this token's category offchain short/exposure offset.
     #[serde(default)]
     pub monte_position_instrument: Option<String>,
+    /// Multiplier converting `monte_position_instrument` position units into token base units (default 1.0).
+    #[serde(default = "default_one")]
+    pub monte_position_unit_scale: f64,
+    /// Optional Monte strategy ID owning this token's valuation/position (overrides global allowlist).
+    #[serde(default)]
+    pub monte_strategy_id: Option<String>,
     #[serde(default)]
     pub bid_spread_bps: f64,
     #[serde(default)]
@@ -161,6 +171,9 @@ pub struct RiskConfig {
     /// Disable a token's bid/ask sides if its Monte valuation is older than this threshold.
     #[serde(default = "default_stale_valuation_ms")]
     pub stale_valuation_ms: u64,
+    /// Reject/hold risk publication if an offchain Monte position snapshot is older than this threshold.
+    #[serde(default = "default_stale_position_ms")]
+    pub stale_position_ms: u64,
     /// Interval in seconds to check xStock issuer multipliers and call syncMultipliers if changed.
     #[serde(default = "default_xstock_sync_interval_secs")]
     pub xstock_sync_interval_secs: u64,
@@ -177,6 +190,7 @@ impl Default for RiskConfig {
             widen_per_block_bps: default_widen_per_block_bps(),
             risk_push_interval_secs: default_risk_push_interval_secs(),
             stale_valuation_ms: default_stale_valuation_ms(),
+            stale_position_ms: default_stale_position_ms(),
             xstock_sync_interval_secs: default_xstock_sync_interval_secs(),
         }
     }
@@ -241,6 +255,10 @@ pub struct CadenceConfig {
     /// Minimum interval in ms between consecutive price update evaluations.
     #[serde(default = "default_eval_interval_ms")]
     pub eval_interval_ms: u64,
+    /// Maximum blocks after `head_block` that a signed `pushPrices` payload stays valid onchain
+    /// (`validUntilBlock = head_block + max_price_tx_age_blocks`). Prevents delayed mempool replay.
+    #[serde(default = "default_max_price_tx_age_blocks")]
+    pub max_price_tx_age_blocks: u32,
 }
 
 impl Default for CadenceConfig {
@@ -249,6 +267,7 @@ impl Default for CadenceConfig {
             regular: default_regular_triggers(),
             fastlane: FastLaneCadenceConfig::default(),
             eval_interval_ms: default_eval_interval_ms(),
+            max_price_tx_age_blocks: default_max_price_tx_age_blocks(),
         }
     }
 }
@@ -341,6 +360,9 @@ pub struct SendersConfig {
     /// Background RPC nonce & balance polling interval in milliseconds.
     #[serde(default = "default_sender_poll_ms")]
     pub rpc_poll_interval_ms: u64,
+    /// Blocks between periodic RPC balance sweeps for idle EOAs (discovers external funding).
+    #[serde(default = "default_idle_poll_interval_blocks")]
+    pub idle_poll_interval_blocks: u64,
     #[serde(default)]
     pub refill: RefillConfig,
 }
@@ -352,6 +374,7 @@ impl Default for SendersConfig {
             admin_key_env: default_admin_key_env(),
             reuse_after_blocks: default_reuse_after_blocks(),
             rpc_poll_interval_ms: default_sender_poll_ms(),
+            idle_poll_interval_blocks: default_idle_poll_interval_blocks(),
             refill: RefillConfig::default(),
         }
     }
@@ -359,32 +382,166 @@ impl Default for SendersConfig {
 
 impl BotConfig {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_options(path, false)
+    }
+
+    pub fn load_with_options(path: &Path, allow_zero_prop_amm: bool) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let cfg: Self = if path.extension().and_then(|s| s.to_str()) == Some("json") {
             serde_json::from_str(&raw)?
         } else {
             toml::from_str(&raw)?
         };
-        cfg.validate()?;
+        cfg.validate_with_options(allow_zero_prop_amm)?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_options(false)
+    }
+
+    pub fn validate_with_options(&self, allow_zero_prop_amm: bool) -> Result<()> {
+        use crate::wire::{MAX_CATEGORIES, MAX_TOKENS, parse_address};
+        use std::collections::{HashMap, HashSet};
+
         if self.chain.rpc_urls.is_empty() {
             bail!("chain.rpc_urls must contain at least one RPC endpoint");
         }
-        if self.monte.tokens.len() > crate::wire::MAX_TOKENS {
+        let prop_amm = parse_address(&self.contract.prop_amm_address)
+            .map_err(|e| anyhow::anyhow!("invalid contract.prop_amm_address: {e}"))?;
+        if !allow_zero_prop_amm && prop_amm == [0u8; 20] {
+            bail!("contract.prop_amm_address cannot be the zero address (pass --allow-template for example templates)");
+        }
+        parse_address(&self.contract.wmon_address)
+            .map_err(|e| anyhow::anyhow!("invalid contract.wmon_address: {e}"))?;
+        parse_address(&self.contract.fastlane_auction_address)
+            .map_err(|e| anyhow::anyhow!("invalid contract.fastlane_auction_address: {e}"))?;
+        if let Some(factory) = self.contract.factory_address.as_deref() {
+            parse_address(factory).map_err(|e| anyhow::anyhow!("invalid contract.factory_address: {e}"))?;
+        }
+
+        if self.monte.tokens.len() > MAX_TOKENS {
             bail!(
                 "monte.tokens has {} entries; MIP-8 Page 0 supports at most {} tokens",
                 self.monte.tokens.len(),
-                crate::wire::MAX_TOKENS
+                MAX_TOKENS
             );
         }
+
+        let mut seen_addrs = HashSet::new();
+        let mut seen_syms = HashSet::new();
+        let mut cat_configs: HashMap<u8, &CategoryConfig> = HashMap::new();
+        for cat in &self.monte.categories {
+            if usize::from(cat.category) >= MAX_CATEGORIES {
+                bail!("monte.categories category {} >= MAX_CATEGORIES ({MAX_CATEGORIES})", cat.category);
+            }
+            if cat_configs.insert(cat.category, cat).is_some() {
+                bail!("duplicate monte.categories entry for category {}", cat.category);
+            }
+            if !cat.category_spread_bps.is_finite() || cat.category_spread_bps < 0.0 || cat.category_spread_bps > 655.35 {
+                bail!("category {} category_spread_bps out of range [0, 655.35]", cat.category);
+            }
+            if !cat.target_anchor_units.is_finite() {
+                bail!("category {} target_anchor_units must be finite", cat.category);
+            }
+            if !cat.wrapper_target_usd.is_finite() || cat.wrapper_target_usd < 0.0 {
+                bail!("category {} wrapper_target_usd must be finite and nonnegative", cat.category);
+            }
+            for &cov in &cat.covariance_row {
+                if !cov.is_finite() {
+                    bail!("category {} covariance_row contains non-finite value", cat.category);
+                }
+            }
+        }
+
+        for tok in &self.monte.tokens {
+            let addr = parse_address(&tok.address)
+                .map_err(|e| anyhow::anyhow!("token {} invalid address {}: {e}", tok.symbol, tok.address))?;
+            if addr == [0u8; 20] {
+                bail!("token {} address cannot be zero", tok.symbol);
+            }
+            if !seen_addrs.insert(addr) {
+                bail!("duplicate token address {} ({})", tok.address, tok.symbol);
+            }
+            let sym_upper = tok.symbol.to_ascii_uppercase();
+            if tok.symbol.trim().is_empty() || !seen_syms.insert(sym_upper) {
+                bail!("empty or duplicate token symbol '{}'", tok.symbol);
+            }
+            if tok.decimals > 18 {
+                bail!("token {} decimals {} > 18", tok.symbol, tok.decimals);
+            }
+            if usize::from(tok.category) >= MAX_CATEGORIES {
+                bail!("token {} category {} >= MAX_CATEGORIES", tok.symbol, tok.category);
+            }
+            if let Some(fp) = tok.fixed_price_usd {
+                if !fp.is_finite() || fp <= 0.0 {
+                    bail!("token {} fixed_price_usd must be positive and finite", tok.symbol);
+                }
+            } else if tok.monte_valuation_key.as_deref().unwrap_or("").trim().is_empty() {
+                bail!(
+                    "token {} must configure either fixed_price_usd or an explicit monte_valuation_key",
+                    tok.symbol
+                );
+            }
+            if !tok.monte_position_unit_scale.is_finite() || tok.monte_position_unit_scale <= 0.0 {
+                bail!("token {} monte_position_unit_scale must be finite and > 0", tok.symbol);
+            }
+            for (name, v) in [
+                ("bid_spread_bps", tok.bid_spread_bps),
+                ("ask_spread_bps", tok.ask_spread_bps),
+                ("volume_rate_bps_per_1000_usd", tok.volume_rate_bps_per_1000_usd),
+            ] {
+                if !v.is_finite() || !(0.0..=655.35).contains(&v) {
+                    bail!("token {} {name}={v} out of range [0, 655.35]", tok.symbol);
+                }
+            }
+            if tok.wrapper_kind > 2 || tok.wrapper_refund_permille > 1000 {
+                bail!("token {} invalid wrapper_kind/wrapper_refund_permille", tok.symbol);
+            }
+            if !tok.wrapper_coeff.is_finite() || tok.wrapper_coeff < 0.0 {
+                bail!("token {} wrapper_coeff must be finite and nonnegative", tok.symbol);
+            }
+            if tok.wrapper_kind == 0 && (tok.wrapper_coeff != 0.0 || tok.wrapper_refund_permille != 0) {
+                bail!("token {} wrapper_kind=0 requires wrapper_coeff=0 and wrapper_refund_permille=0", tok.symbol);
+            }
+            if tok.wrapper_kind == 1 && (tok.wrapper_coeff >= 1.0 || tok.wrapper_refund_permille != 0) {
+                bail!("token {} fixed wrapper (kind=1) requires wrapper_coeff < 1.0 and refund=0", tok.symbol);
+            }
+            if tok.wrapper_kind == 2 {
+                let target_usd = cat_configs
+                    .get(&tok.category)
+                    .map(|c| c.wrapper_target_usd)
+                    .unwrap_or(0.0);
+                if target_usd <= 0.0 {
+                    bail!(
+                        "token {} uses sliding wrapper (kind=2) in category {}, which requires categories.wrapper_target_usd > 0",
+                        tok.symbol,
+                        tok.category
+                    );
+                }
+            }
+        }
+
         if self.risk.max_age_blocks == 0 {
             bail!("risk.max_age_blocks must be >= 1");
         }
-        if self.risk.widen_per_block_bps < 0.0 || !self.risk.widen_per_block_bps.is_finite() {
-            bail!("risk.widen_per_block_bps must be finite and nonnegative");
+        if !self.risk.lambda.is_finite() || self.risk.lambda < 0.0 {
+            bail!("risk.lambda must be finite and nonnegative");
+        }
+        if !self.risk.widen_per_block_bps.is_finite() || !(0.0..=655.35).contains(&self.risk.widen_per_block_bps) {
+            bail!("risk.widen_per_block_bps must be in [0, 655.35]");
+        }
+        if self.risk.stale_valuation_ms == 0 || self.risk.stale_position_ms == 0 {
+            bail!("risk.stale_valuation_ms and risk.stale_position_ms must be > 0");
+        }
+        if matches!(self.risk.borrows_mode, BorrowsMode::Onchain)
+            && !self.risk.neverland_enabled
+            && !self.risk.euler_enabled
+        {
+            bail!("risk.borrows_mode = onchain requires neverland_enabled = true and/or euler_enabled = true");
+        }
+        if self.cadence.max_price_tx_age_blocks == 0 {
+            bail!("cadence.max_price_tx_age_blocks must be >= 1");
         }
         if self.cadence.fastlane.enabled && self.cadence.fastlane.bid_mon <= 0.0 {
             bail!("cadence.fastlane.bid_mon must be > 0 when FastLane is enabled");
@@ -423,8 +580,20 @@ fn default_widen_per_block_bps() -> f64 {
 fn default_risk_push_interval_secs() -> u64 {
     15
 }
+fn default_one() -> f64 {
+    1.0
+}
 fn default_stale_valuation_ms() -> u64 {
     5_000
+}
+fn default_stale_position_ms() -> u64 {
+    30_000
+}
+fn default_max_price_tx_age_blocks() -> u32 {
+    6
+}
+fn default_idle_poll_interval_blocks() -> u64 {
+    15
 }
 fn default_xstock_sync_interval_secs() -> u64 {
     5
@@ -502,4 +671,36 @@ fn default_reuse_after_blocks() -> u64 {
 }
 fn default_sender_poll_ms() -> u64 {
     300
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn config_validation_rejects_unrunnable_configs_and_allows_template_explicitly() {
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        // Example has zero prop_amm_address -> strict load MUST fail, template load MUST succeed!
+        assert!(BotConfig::load(&example_path).is_err());
+        let mut cfg = BotConfig::load_with_options(&example_path, true).unwrap();
+        cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+        assert!(cfg.validate().is_ok());
+
+        // Malformed token address rejected
+        let mut bad_addr = cfg.clone();
+        bad_addr.monte.tokens[0].address = "not-an-address".to_owned();
+        assert!(bad_addr.validate().is_err());
+
+        // Sliding wrapper without positive category wrapper_target_usd rejected
+        let mut bad_wrapper = cfg.clone();
+        bad_wrapper.monte.tokens[1].wrapper_kind = 2;
+        bad_wrapper.monte.tokens[1].wrapper_coeff = 0.001;
+        bad_wrapper.monte.categories[1].wrapper_target_usd = 0.0;
+        assert!(bad_wrapper.validate().is_err());
+
+        // Setting wrapper_target_usd > 0 makes sliding wrapper valid
+        bad_wrapper.monte.categories[1].wrapper_target_usd = 100_000.0;
+        assert!(bad_wrapper.validate().is_ok());
+    }
 }

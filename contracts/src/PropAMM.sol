@@ -41,7 +41,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     uint256 internal constant NATIVE_CONFIG_INITIALIZED = uint256(1) << 248;
 
     bytes32 private constant FAST_LANE_HOT_CACHE_SLOT = keccak256("montePropAMM.fastLaneHotCache");
-    bytes32 public constant override PROP_AMM_POOL_ID = keccak256("MONTE_PROP_AMM_V1");
+    bytes32 private constant POOL_ID_DOMAIN = keccak256("MONTE_PROP_AMM_V1");
 
     // -------------------------------------------------------------------------
     // Persistent Storage — MIP-8 Page 0 (slots 0..127)
@@ -62,8 +62,9 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     mapping(address => address) public eulerCollateralVaultOfLiability;
     mapping(address => bool) private _eulerLiabilityVaultListed;
     address[] private _eulerLiabilityVaultList;
+    mapping(address => bool) public eulerVaultBorrowPaused;
 
-    uint256[40] private __adminGap;
+    uint256[39] private __adminGap;
 
     // -------------------------------------------------------------------------
     // Transient State (EIP-1153 — zero persistent slots)
@@ -102,6 +103,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     event Paused(bool paused);
     event NativeBidReserveFloorSet(uint256 amount);
     event NativeBidReserveTargetSet(uint256 amount);
+    event OwnerDepositedToken(address indexed token, uint256 amount);
     event OwnerWithdrewToken(address indexed token, uint256 amount);
     event OwnerWithdrewEth(uint256 amount);
 
@@ -120,6 +122,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     );
     event EulerConfigured(address indexed evc);
     event EulerVaultConfigured(address indexed liabilityVault, address indexed collateralVault, bool allowed);
+    event EulerVaultBorrowPausedSet(address indexed liabilityVault, bool paused);
     event EulerAccountAccessEnabled(address indexed liabilityVault, address indexed collateralVault);
     event EulerCollateralSupplied(address indexed liabilityVault, address indexed collateralVault, uint256 amount);
     event EulerBorrowed(address indexed liabilityVault, address indexed asset, uint256 amount);
@@ -393,6 +396,10 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         (P.TokenInfo memory outInfo, bool outOk) = P.resolve(tokenOut);
         if (!inOk || !outOk) return false;
         if (!S.isTokenEnabled(inInfo.index) || !S.isTokenEnabled(outInfo.index)) return false;
+        if (
+            !S.isTokenRiskReady(inInfo.index) || !S.isTokenRiskReady(outInfo.index)
+                || !S.isTokenWrapperReady(inInfo.index) || !S.isTokenWrapperReady(outInfo.index)
+        ) return false;
         if (!S.isDirectedPairEnabled(inInfo.index, outInfo.index)) return false;
         if ((control & (uint256(1) << (S.SIDES_SHIFT + 2 * inInfo.index))) == 0) return false;
         if ((control & (uint256(1) << (S.SIDES_SHIFT + 2 * outInfo.index + 1))) == 0) return false;
@@ -869,9 +876,14 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return Cache.quoteExactInputCached(tokenIn, tokenOut, amountIn);
     }
 
-    function getPoolIds() external pure override returns (bytes32[] memory poolIds) {
+    /// @notice Globally unique deterministic pool identifier per (chainId, proxy address).
+    function PROP_AMM_POOL_ID() public view override returns (bytes32) {
+        return keccak256(abi.encode(POOL_ID_DOMAIN, block.chainid, address(this)));
+    }
+
+    function getPoolIds() external view override returns (bytes32[] memory poolIds) {
         poolIds = new bytes32[](1);
-        poolIds[0] = PROP_AMM_POOL_ID;
+        poolIds[0] = PROP_AMM_POOL_ID();
     }
 
     function price(bytes32 poolId, address sellToken, address buyToken, uint256[] memory specifiedAmounts)
@@ -987,8 +999,8 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     // Internal Quote & Settlement Helpers
     // -------------------------------------------------------------------------
 
-    function _requirePropAMMPool(bytes32 poolId) private pure {
-        if (poolId != PROP_AMM_POOL_ID) revert IERC_LiquidityInterface.Unavailable("unknown pool");
+    function _requirePropAMMPool(bytes32 poolId) private view {
+        if (poolId != PROP_AMM_POOL_ID()) revert IERC_LiquidityInterface.Unavailable("unknown pool");
     }
 
     function _requireKnownPair(address tokenIn, address tokenOut) private view {
@@ -1234,6 +1246,22 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return S.registryGeneration();
     }
 
+    function riskSequence() external view returns (uint32) {
+        return S.riskSequence();
+    }
+
+    function wrapperSequence() external view returns (uint32) {
+        return S.wrapperSequence();
+    }
+
+    function tokenRiskReadyMask() external view returns (uint256) {
+        return S.tokenRiskReadyMask();
+    }
+
+    function tokenWrapperReadyMask() external view returns (uint256) {
+        return S.tokenWrapperReadyMask();
+    }
+
     function makerLendingSequence() external view returns (uint32) {
         return S.lendingSequence();
     }
@@ -1296,10 +1324,32 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return S.wmon();
     }
 
-    function withdrawToken(address token, uint256 amount) external onlyAdmin nonReentrant {
+    /// @notice Supported admin deposit path: pulls ERC-20 (or xStock) inventory and atomically updates
+    ///         the Page 0 inventory ledger and emits `MakerInventoryUpdated`.
+    function depositToken(address token, uint256 amount) external onlyAdmin nonReentrant {
+        S.requireInitialized();
+        SafeTransferLib.safeTransferFrom(ERC20(token), msg.sender, address(this), amount);
         I.reconcile(token);
+        if (token == S.wmon() && S.wmon() != address(0)) _emitMakerWmonBalanceCheckpoint();
+        emit OwnerDepositedToken(token, amount);
+    }
+
+    /// @notice Reconciles physical token balances (ERC-20 balanceOf / xStock sharesOf) into the Page 0
+    ///         inventory ledger and emits `MakerInventoryUpdated`. Call after any direct ERC-20 transfers.
+    function syncInventory(address[] calldata tokens) external onlyUpdater nonReentrant {
+        S.requireInitialized();
+        address wmonAddr = S.wmon();
+        bool wmonSeen;
+        for (uint256 j; j < tokens.length; ++j) {
+            I.reconcile(tokens[j]);
+            if (wmonAddr != address(0) && tokens[j] == wmonAddr) wmonSeen = true;
+        }
+        if (wmonSeen) _emitMakerWmonBalanceCheckpoint();
+    }
+
+    function withdrawToken(address token, uint256 amount) external onlyAdmin nonReentrant {
         SafeTransferLib.safeTransfer(ERC20(token), msg.sender, amount);
-        I.change(token, 0, amount);
+        I.reconcile(token);
         if (token == S.wmon() && S.wmon() != address(0)) _emitMakerWmonBalanceCheckpoint();
         emit OwnerWithdrewToken(token, amount);
     }
@@ -1466,9 +1516,14 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
             allowed,
             eulerLiabilityVaults,
             eulerCollateralVaultOfLiability,
+            eulerVaultBorrowPaused,
             _eulerLiabilityVaultListed,
             _eulerLiabilityVaultList
         );
+    }
+
+    function setEulerVaultBorrowPaused(address liabilityVault, bool isPaused) external onlyAdmin {
+        Lending.setEulerVaultBorrowPaused(liabilityVault, isPaused, eulerLiabilityVaults, eulerVaultBorrowPaused);
     }
 
     function getEulerVaults() external view returns (address[] memory active) {
@@ -1542,7 +1597,9 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint256 debtShares)
     {
-        return Lending.borrowEuler(liabilityVault, amount, eulerLiabilityVaults, eulerCollateralVaultOfLiability);
+        return Lending.borrowEuler(
+            liabilityVault, amount, eulerLiabilityVaults, eulerCollateralVaultOfLiability, eulerVaultBorrowPaused
+        );
     }
 
     function eulerRepay(address liabilityVault, uint256 amount)

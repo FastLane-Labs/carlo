@@ -15,6 +15,9 @@ use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct RefillInputs {
+    pub chain_id: u64,
+    pub prop_amm: [u8; 20],
+    pub admin: [u8; 20],
     pub trigger_wei: u128,
     pub target_wei: u128,
     pub owner_gas_reserve_wei: u128,
@@ -25,10 +28,24 @@ pub struct RefillInputs {
     pub updaters: Vec<([u8; 20], u128)>,
 }
 
+/// Write-ahead pending admin transaction persisted BEFORE broadcast so restarts after a lost
+/// receipt/network error reconcile the exact nonce & tx hash rather than sending a duplicate payment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAdminTx {
+    pub nonce: u64,
+    pub tx_hash: String,
+    pub raw_tx_hex: String,
+    pub max_fee_per_gas: String,
+    pub max_priority_fee_per_gas: String,
+    pub submitted_at_unix: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefillTransfer {
     pub to_hex: String,
     pub amount_wei: String,
+    #[serde(default)]
+    pub pending_tx: Option<PendingAdminTx>,
     pub tx_hash: Option<String>,
     pub done: bool,
 }
@@ -36,17 +53,35 @@ pub struct RefillTransfer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefillPlan {
     pub attempt_id: String,
+    #[serde(default)]
+    pub chain_id: u64,
+    #[serde(default)]
+    pub prop_amm_hex: String,
+    #[serde(default)]
+    pub admin_hex: String,
     pub withdraw_native_wei: String,
+    #[serde(default)]
+    pub withdraw_native_tx: Option<PendingAdminTx>,
     pub withdraw_native_done: bool,
     pub withdraw_wmon_wei: String,
+    #[serde(default)]
+    pub withdraw_wmon_tx: Option<PendingAdminTx>,
     pub withdraw_wmon_done: bool,
     pub unwrap_wmon_wei: String,
+    #[serde(default)]
+    pub unwrap_wmon_tx: Option<PendingAdminTx>,
     pub unwrap_wmon_done: bool,
     pub transfers: Vec<RefillTransfer>,
     pub completed: bool,
 }
 
 impl RefillPlan {
+    pub fn matches_scope(&self, chain_id: u64, prop_amm: &[u8; 20], admin: &[u8; 20]) -> bool {
+        self.chain_id == chain_id
+            && self.prop_amm_hex.eq_ignore_ascii_case(&format!("0x{}", hex::encode(prop_amm)))
+            && self.admin_hex.eq_ignore_ascii_case(&format!("0x{}", hex::encode(admin)))
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
@@ -62,7 +97,12 @@ impl RefillPlan {
             }
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        use std::io::Write;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -109,6 +149,7 @@ pub fn build_refill_plan(attempt_id: String, input: &RefillInputs) -> Option<Ref
         transfers.push(RefillTransfer {
             to_hex: format!("0x{}", hex::encode(addr)),
             amount_wei: grant.to_string(),
+            pending_tx: None,
             tx_hash: None,
             done: false,
         });
@@ -126,11 +167,17 @@ pub fn build_refill_plan(attempt_id: String, input: &RefillInputs) -> Option<Ref
 
     Some(RefillPlan {
         attempt_id,
+        chain_id: input.chain_id,
+        prop_amm_hex: format!("0x{}", hex::encode(input.prop_amm)),
+        admin_hex: format!("0x{}", hex::encode(input.admin)),
         withdraw_native_wei: withdraw_native.to_string(),
+        withdraw_native_tx: None,
         withdraw_native_done: withdraw_native == 0,
         withdraw_wmon_wei: withdraw_wmon.to_string(),
+        withdraw_wmon_tx: None,
         withdraw_wmon_done: withdraw_wmon == 0,
         unwrap_wmon_wei: withdraw_wmon.to_string(),
+        unwrap_wmon_tx: None,
         unwrap_wmon_done: withdraw_wmon == 0,
         transfers,
         completed: false,
@@ -154,6 +201,9 @@ mod tests {
         let plan = build_refill_plan(
             "attempt-1".to_owned(),
             &RefillInputs {
+                chain_id: 143,
+                prop_amm: [0xaa; 20],
+                admin: [0xbb; 20],
                 trigger_wei: 24 * mon,
                 target_wei: 44 * mon,
                 owner_gas_reserve_wei: 25 * mon,
@@ -165,6 +215,8 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(plan.matches_scope(143, &[0xaa; 20], &[0xbb; 20]));
+        assert!(!plan.matches_scope(1, &[0xaa; 20], &[0xbb; 20]));
 
         assert_eq!(plan.transfers.len(), 1);
         assert_eq!(plan.transfers[0].amount_wei, (30 * mon).to_string());

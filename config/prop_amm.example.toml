@@ -31,6 +31,8 @@ nats_addr = "127.0.0.1:4222"
 # Subscribe to running Monte strategy status subjects to ingest actor fair values
 # and offchain short/hedge positions automatically:
 strategy_status_subjects = ["strategy.*.status"]
+# Optional explicit strategy allowlist (recommended when sharing a NATS cluster across strategies):
+allowed_strategy_ids = []
 
 # Optional direct JSON valuation and offchain-short subjects:
 valuation_subjects = ["prop_amm.valuation.*"]
@@ -65,8 +67,9 @@ address = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A"
 decimals = 18
 category = 1
 is_rebasing = false
-monte_valuation_key = "mon_fair_usd"         # Matches your Monte signal/actor/valuation key
+monte_valuation_key = "mon_fair_usd"               # Matches your Monte signal/actor/valuation key
 monte_position_instrument = "HYPERLIQUID.MONUSDCP" # Optional offchain short instrument in Monte
+monte_position_unit_scale = 1.0                    # Contract multiplier into token units (default 1.0)
 bid_spread_bps = 2.0
 ask_spread_bps = 2.0
 volume_rate_bps_per_1000_usd = 0.0
@@ -111,10 +114,13 @@ max_age_blocks = 20       # Quotes expire if no price update lands within 20 blo
 widen_per_block_bps = 0.50 # Automatic onchain spread widening per elapsed block (bps)
 risk_push_interval_secs = 15
 stale_valuation_ms = 5000
+stale_position_ms = 30000
 xstock_sync_interval_secs = 5
 
 [cadence]
 eval_interval_ms = 50
+# Maximum blocks after head_block that a signed pushPrices payload remains valid onchain:
+max_price_tx_age_blocks = 6
 
 # Regular maker update triggers (fires when ANY condition hits):
 # Defaults: 3 blocks (300ms each), 6 bps valuation move, or 30% of effective spread.
@@ -158,6 +164,7 @@ updater_keys_env = "PROP_AMM_UPDATER_KEYS"
 admin_key_env = "PROP_AMM_ADMIN_KEY"
 reuse_after_blocks = 5
 rpc_poll_interval_ms = 300
+idle_poll_interval_blocks = 15
 
 [senders.refill]
 enabled = true

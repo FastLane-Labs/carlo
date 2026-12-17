@@ -12,7 +12,7 @@ interface IPropAMM is IERC_LiquidityInterface {
 
     function PROP_AMM_POOL_ID() external view returns (bytes32);
 
-    function getPoolIds() external pure returns (bytes32[] memory poolIds);
+    function getPoolIds() external view returns (bytes32[] memory poolIds);
 
     function makerQuoteExactInput(address tokenIn, address tokenOut, uint256 amountIn)
         external

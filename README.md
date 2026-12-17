@@ -45,21 +45,30 @@ Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory
 
 ## Quick Start
 
-### 1. Build & Test Smart Contracts
+### 1. Clone & Build Smart Contracts
 
 ```sh
-cd contracts
+git clone --recursive https://github.com/thogard785/monte-prop-amm.git
+cd monte-prop-amm/contracts
 forge test -vv
+forge test --network monad
 ./script/check_monad_size.sh
 ```
 
+(If you already cloned without `--recursive`, run `git submodule update --init --recursive`.)
+
 ### 2. Deploy Your Prop AMM from the Factory
+
+Pass your Foundry broadcast signer explicitly via `--private-key "$DEPLOYER_PRIVATE_KEY"` or `--account <keystore>` (`PROP_AMM_ADMIN` sets the *beneficiary* admin/beacon owner, not the Foundry broadcast key).
 
 Deploy the singleton factory (factory operator only):
 
 ```sh
 cd contracts
-forge script script/DeployFactory.s.sol --rpc-url "$MONAD_RPC_URL" --broadcast
+forge script script/DeployFactory.s.sol \
+  --rpc-url "$MONAD_RPC_URL" \
+  --private-key "$DEPLOYER_PRIVATE_KEY" \
+  --broadcast
 ```
 
 Deploy your own self-owned Prop AMM (dedicated `UpgradeableBeacon` + `BeaconProxy` owned by `PROP_AMM_ADMIN`):
@@ -67,7 +76,10 @@ Deploy your own self-owned Prop AMM (dedicated `UpgradeableBeacon` + `BeaconProx
 ```sh
 cd contracts
 FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN \
-  forge script script/DeployPropAMM.s.sol --rpc-url "$MONAD_RPC_URL" --broadcast
+  forge script script/DeployPropAMM.s.sol \
+  --rpc-url "$MONAD_RPC_URL" \
+  --private-key "$DEPLOYER_PRIVATE_KEY" \
+  --broadcast
 ```
 
 ### 3. Onchain Setup Checklist
@@ -77,25 +89,29 @@ Using your `admin` key on your new `PropAMM` proxy:
 1. Approve your updater EOAs: `setUpdaters([eoa1, eoa2, ...], [true, true, ...])`
 2. List tokens: `addNewToken(...)` (or `addNewTokenWithRebasing(..., true)` for xStocks)
 3. Set gross inventory caps: `setInventoryCaps(tokens, tokenLimits, categories, categoryLimits)`
-4. Fund inventory by transferring ERC-20s / WMON / native MON to the `PropAMM` proxy (and optionally configure Neverland or Euler borrows)
+4. **Fund inventory via `depositToken(token, amount)`** (which updates the Page 0 inventory ledger and emits `MakerInventoryUpdated` atomically so category caps immediately reflect every balance). If you transfer ERC-20 tokens directly instead of using `depositToken`, call `syncInventory([token, ...])` right after transferring (or deposit before calling `addNewToken`). For native MON, send directly to the proxy; for lending borrows, configure Neverland or Euler (`setEulerVault` + `setEulerVaultBorrowPaused` when unwinding).
 5. Review / customize execution defenses if desired: `setDefenseConfig(...)` (defaults match ThogAMM model-3)
-6. Enable tokens and pairs explicitly (all default to **OFF**):
+6. Enable tokens and pairs explicitly (all default to **OFF**; newly added tokens also stay gated by per-token risk/wrapper readiness until the bot publishes risk + wrappers for the new generation, without halting existing pairs):
    - `setTokenEnabled(token, true)`
    - `setPairEnabled(tokenA, tokenB, true)` (or `setDirectedPairEnabled(tokenIn, tokenOut, true)`)
 7. Optional: only after reading [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md), configure your own strictly user-controlled taker contract via `setTakerContract(yourTaker)`.
 
 ### 4. Configure & Run the Rust Publisher
 
+`prop-amm-bot` automatically loads `.env` from the current working directory at startup (without overwriting already-exported shell variables).
+
 ```sh
 cp config/prop_amm.example.toml config/prop_amm.toml
 cp .env.example .env
-# Edit config/prop_amm.toml and .env with your PropAMM address, Monte keys, and EOA keys
+# Edit config/prop_amm.toml and .env with your deployed PropAMM address, Monte keys, and EOA keys
 
 cargo test --workspace
 cargo run --release -p prop-amm-bot -- check-config --config config/prop_amm.toml
 cargo run --release -p prop-amm-bot -- inspect --config config/prop_amm.toml
 cargo run --release -p prop-amm-bot -- run --config config/prop_amm.toml
 ```
+
+*(To syntax-check the unedited placeholder template, pass `--allow-template` to `check-config`.)*
 
 ### Optional: In-Process Monte `SignalGraph` Runner (Rust 1.95+)
 

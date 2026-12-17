@@ -495,7 +495,11 @@ library PropAMMQuoteCache {
         );
 
         if (control & S.PAUSED != 0 || control & S.ENABLED == 0) _unavailable(routing, 0);
-        if (control & (S.RISK_READY | S.WRAPPER_READY) != S.RISK_READY | S.WRAPPER_READY) _unavailable(routing, 4);
+        if (
+            control & (S.RISK_READY | S.WRAPPER_READY) != S.RISK_READY | S.WRAPPER_READY
+                || !S.isTokenRiskReady(ctx.tokenIn.index) || !S.isTokenRiskReady(ctx.tokenOut.index)
+                || !S.isTokenWrapperReady(ctx.tokenIn.index) || !S.isTokenWrapperReady(ctx.tokenOut.index)
+        ) _unavailable(routing, 4);
         if (control & (uint256(1) << (S.SIDES_SHIFT + 2 * ctx.tokenIn.index)) == 0) _unavailable(routing, 1);
         if (control & (uint256(1) << (S.SIDES_SHIFT + 2 * ctx.tokenOut.index + 1)) == 0) _unavailable(routing, 2);
 

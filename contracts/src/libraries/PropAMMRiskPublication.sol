@@ -12,7 +12,9 @@ library PropAMMRiskPublication {
     uint256 internal constant PRICE_COUNT_SHIFT = 81;
     uint256 internal constant PRICE_VERSION_SHIFT = 89;
     uint256 internal constant PRICE_GENERATION_SHIFT = 97;
-    uint256 internal constant PRICE_HEADER_BITS = 129;
+    uint256 internal constant PRICE_VALID_UNTIL_SHIFT = 129;
+    uint256 internal constant PRICE_HEADER_BITS = 161;
+    uint256 private constant MAX_SAFE_U64 = (uint256(1) << 63) - 1;
 
     uint256 private constant PRICE_CONTROL_MASK = (uint256(type(uint16).max) << S.SEQUENCE_SHIFT)
         | (uint256(type(uint32).max) << S.BLOCK_SHIFT)
@@ -38,7 +40,7 @@ library PropAMMRiskPublication {
         return distance != 0 && distance < 16;
     }
 
-    /// @dev header: sequence:16, enabled:1, sides:64, count:8, version:8, registryGeneration:32.
+    /// @dev header: sequence:16, enabled:1, sides:64, count:8, version:8, registryGeneration:32, validUntilBlock:32.
     /// Prices follow in active token order, four uint64 values per word, low first.
     function pushPrices(bytes calldata payload) internal {
         uint256 control = S.read(S.CONTROL);
@@ -54,6 +56,8 @@ library PropAMMRiskPublication {
             "maker: price schema"
         );
         require(uint32(header >> PRICE_GENERATION_SHIFT) == S.registryGeneration(), "maker: stale registry");
+        uint32 validUntilBlock = uint32(header >> PRICE_VALID_UNTIL_SHIFT);
+        require(validUntilBlock != 0 && block.number <= validUntilBlock, "maker: expired price tx");
         uint16 sequence = uint16(header);
         require(sequenceAdvances(uint16(control >> S.SEQUENCE_SHIFT), sequence), "maker: stale prices");
         uint256 sides = uint64(header >> 17);
@@ -95,21 +99,23 @@ library PropAMMRiskPublication {
     }
 
     /// @dev header: version:8, tokenCount:8, categoryCount:8, lambda:32,
-    ///      maxAge:8, widening:16, reserved:32, lendingSequence:32, registryGeneration:32.
-    ///      Followed by category policies, covariance lower triangle, token bid/ask/volume policies,
-    ///      and unordered pair premiums.
+    ///      maxAge:8, widening:16, reserved:32, lendingSequence:32, registryGeneration:32, riskSequence:32.
+    ///      Followed by category policies, covariance lower triangle (15/word), token bid/ask/volume policies,
+    ///      and unordered pair premiums (15/word).
     function pushRiskParams(bytes calldata payload) internal {
         S.requireInitialized();
         (uint8 tokens, uint8 categories) = P.counts();
         require(tokens > 0 && categories > 0, "maker: no tokens");
         uint256 header = word(payload, 0);
         require(
-            header >> 176 == 0 && uint32(header >> 80) == 0 && uint8(header) == S.WIRE_VERSION
+            header >> 208 == 0 && uint32(header >> 80) == 0 && uint8(header) == S.WIRE_VERSION
                 && uint8(header >> 8) == tokens && uint8(header >> 16) == categories,
             "maker: risk schema"
         );
         require(uint32(header >> 144) == S.registryGeneration(), "maker: stale registry");
         require(uint32(header >> 112) == S.lendingSequence(), "maker: stale debt snapshot");
+        uint32 riskSeq = uint32(header >> 176);
+        require(riskSeq > S.riskSequence(), "maker: stale risk seq");
         require(uint8(header >> 56) != 0, "maker: max age");
 
         uint256 cursor = _writeCategories(payload, tokens, categories);
@@ -118,6 +124,8 @@ library PropAMMRiskPublication {
         cursor = _writePairPremiums(payload, tokens, cursor);
         require(payload.length == cursor * 32, "maker: bad risk");
 
+        S.setRiskSequence(riskSeq);
+        S.setTokenRiskReadyMask((uint256(1) << tokens) - 1);
         uint256 control = S.read(S.CONTROL);
         control = (control & ~RISK_CONTROL_MASK) | S.RISK_READY
             | (uint256(uint8(header >> 56)) << S.MAX_AGE_SHIFT)
@@ -153,10 +161,11 @@ library PropAMMRiskPublication {
     function _writeCovariance(bytes calldata payload, uint8 categories, uint256 cursor) private returns (uint256) {
         uint256 start = cursor;
         uint256 fields = uint256(categories) * (categories + 1) / 2;
-        uint256 length = (fields + 15) / 16;
+        uint256 length = (fields + S.COVARIANCE_PER_WORD - 1) / S.COVARIANCE_PER_WORD;
         for (uint256 i; i < length; ++i) {
             uint256 value = word(payload, cursor++);
-            if (i + 1 == length) _cleanTail(value, fields, 16, 16);
+            require(value >> 240 == 0, "maker: dirty covariance");
+            if (i + 1 == length) _cleanTail(value, fields, 16, S.COVARIANCE_PER_WORD);
             S.writeBatch(S.COVARIANCE + uint16(i), value);
         }
         for (uint8 a; a < categories; ++a) {
@@ -179,7 +188,9 @@ library PropAMMRiskPublication {
         returns (int256)
     {
         uint256 idx = uint256(high) * (high + 1) / 2 + low;
-        return int16(uint16(word(payload, start + idx / 16) >> ((idx % 16) * 16)));
+        return int16(
+            uint16(word(payload, start + idx / S.COVARIANCE_PER_WORD) >> ((idx % S.COVARIANCE_PER_WORD) * 16))
+        );
     }
 
     function _writeTokenPolicy(bytes calldata payload, uint8 tokens, uint256 cursor) private returns (uint256) {
@@ -206,6 +217,9 @@ library PropAMMRiskPublication {
         for (uint256 i; i < length; ++i) {
             uint256 value = word(payload, cursor++);
             if (i + 1 == length) _cleanTail(value, categories, 64, 4);
+            for (uint8 j; j < 4; ++j) {
+                require(uint64(value >> (j * 64)) <= MAX_SAFE_U64, "maker: target range");
+            }
             S.writeBatch(S.TARGET + uint16(i), value);
         }
         return cursor;
@@ -213,16 +227,17 @@ library PropAMMRiskPublication {
 
     function _writePairPremiums(bytes calldata payload, uint8 tokens, uint256 cursor) private returns (uint256) {
         uint256 fields = uint256(tokens) * (tokens - 1) / 2;
-        uint256 length = (fields + 15) / 16;
+        uint256 length = (fields + S.PAIR_SPREAD_PER_WORD - 1) / S.PAIR_SPREAD_PER_WORD;
         for (uint256 i; i < length; ++i) {
             uint256 value = word(payload, cursor++);
-            if (i + 1 == length) _cleanTail(value, fields, 16, 16);
+            require(value >> 240 == 0, "maker: dirty pair spreads");
+            if (i + 1 == length) _cleanTail(value, fields, 16, S.PAIR_SPREAD_PER_WORD);
             S.writeBatch(S.PAIR_SPREAD + uint16(i), value);
         }
         return cursor;
     }
 
-    /// @dev header: version:8, tokenCount:8, categoryCount:8, reserved:8, registryGeneration:32.
+    /// @dev header: version:8, tokenCount:8, categoryCount:8, reserved:8, registryGeneration:32, wrapperSequence:32.
     ///      Followed by 76-bit token wrapper policies (3 per word) and uint64 category targets (4 per word).
     function pushWrapperParams(bytes calldata payload) internal {
         S.requireInitialized();
@@ -232,11 +247,13 @@ library PropAMMRiskPublication {
         uint256 length = (uint256(tokens) + 2) / 3;
         require(payload.length == (length + 1 + (uint256(categories) + 3) / 4) * 32, "maker: bad wrappers");
         require(
-            header >> 64 == 0 && uint8(header >> 24) == 0 && uint8(header) == S.WIRE_VERSION
+            header >> 96 == 0 && uint8(header >> 24) == 0 && uint8(header) == S.WIRE_VERSION
                 && uint8(header >> 8) == tokens && uint8(header >> 16) == categories,
             "maker: wrapper schema"
         );
         require(uint32(header >> 32) == S.registryGeneration(), "maker: stale registry");
+        uint32 wrapperSeq = uint32(header >> 64);
+        require(wrapperSeq > S.wrapperSequence(), "maker: stale wrapper seq");
 
         uint256[5] memory coefficients;
         uint256 wrapperMask = ((uint256(1) << 12) - 1) << P.WRAPPER_KIND_SHIFT;
@@ -252,10 +269,11 @@ library PropAMMRiskPublication {
                 }
                 uint8 kind = uint8(f >> 64) & 3;
                 uint16 refund = uint16(f >> 66);
-                require(kind <= 2 && refund <= 1000, "maker: wrapper policy");
+                uint64 coeff = uint64(f);
+                require(kind <= 2 && refund <= 1000 && coeff <= MAX_SAFE_U64, "maker: wrapper policy");
                 if (kind == 0) require(f == 0, "maker: disabled wrapper");
-                if (kind == 1) require(uint64(f) < 1e18 && refund == 0, "maker: fixed wrapper");
-                coefficients[index / 4] |= uint256(uint64(f)) << ((index % 4) * 64);
+                if (kind == 1) require(coeff < 1e18 && refund == 0, "maker: fixed wrapper");
+                coefficients[index / 4] |= uint256(coeff) << ((index % 4) * 64);
 
                 uint256 previous = S.read(S.TOKEN + uint16(index));
                 uint256 next = (previous & ~wrapperMask) | ((uint256(kind) | (uint256(refund) << 2)) << P.WRAPPER_KIND_SHIFT);
@@ -268,6 +286,8 @@ library PropAMMRiskPublication {
         _writeTargets(payload, categories, length + 1);
         _validateWrapperTargets(tokens);
 
+        S.setWrapperSequence(wrapperSeq);
+        S.setTokenWrapperReadyMask((uint256(1) << tokens) - 1);
         uint256 control = S.read(S.CONTROL) | S.WRAPPER_READY;
         S.write(S.CONTROL, control);
         emit MakerPageUpdated(4, payload, control);

@@ -1,19 +1,19 @@
 //! Lightweight Core NATS subscriber that consumes Monte's live streams.
 //!
-//! Supports:
+//! Preserves Monte source identity, session/sequence monotonicity, source timestamps,
+//! and explicit invalidation on `null` or `fair_value_is_valid == false`:
 //! 1. Monte's standard `strategy.<id>.status` (`StrategyStatusSnapshot`):
-//!    - Reads `actors[].fair_value_number` + `actors[].fair_value_is_valid` (keyed by actor_id,
-//!      valuation signal name, and instrument) into `ValuationStore`.
-//!    - Reads `positions[].position` (keyed by instrument) into `OffchainShortStore`.
-//! 2. Direct JSON valuation messages (`{"symbol": "WETH", "price_usd": 2050.0, "valid": true}`
-//!    or batch `{"prices": {"WETH": 2050.0, ...}}`).
-//! 3. Direct JSON offchain-short messages (`{"instrument": "HYPERLIQUID.ETHUSDCP", "position": -12.5}`
-//!    or batch `{"positions": {"HYPERLIQUID.ETHUSDCP": -12.5}}`).
+//!    - Scopes every write by `strategy_id` (and optionally restricts to `allowed_strategy_ids`).
+//!    - Drops out-of-order snapshots whose `sequence <= last_sequence` within the same `session_id`.
+//!    - Invalidates actors with `fair_value_number == null`, `!fair_value_is_valid`, or `!feeds_valid`.
+//!    - Writes positions with source timestamps and invalidates missing positions on disconnect/staleness.
+//! 2. Direct JSON valuation & offchain-short subjects (`prop_amm.valuation.*`, `prop_amm.shorts.*`).
 
-use crate::state::{OffchainShortStore, ValuationStore};
+use crate::state::{OffchainShortStore, ValuationStore, scoped_key};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -23,6 +23,12 @@ use tracing::{info, warn};
 struct MonteStrategyStatus {
     #[serde(default)]
     strategy_id: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
+    #[serde(default)]
+    sequence: Option<u64>,
     #[serde(default)]
     feeds_valid: bool,
     #[serde(default)]
@@ -57,14 +63,18 @@ enum DirectValuationMsg {
     Single {
         #[serde(alias = "symbol", alias = "key", alias = "token")]
         symbol: String,
-        price_usd: f64,
+        price_usd: Option<f64>,
         #[serde(default = "default_true")]
         valid: bool,
+        #[serde(default)]
+        timestamp_ns: Option<u64>,
     },
     Batch {
-        prices: HashMap<String, f64>,
+        prices: HashMap<String, Option<f64>>,
         #[serde(default = "default_true")]
         valid: bool,
+        #[serde(default)]
+        timestamp_ns: Option<u64>,
     },
 }
 
@@ -76,14 +86,73 @@ enum DirectShortMsg {
         instrument: String,
         #[serde(alias = "position", alias = "position_units", alias = "net_external_units")]
         position: f64,
+        #[serde(default = "default_true")]
+        valid: bool,
+        #[serde(default)]
+        timestamp_ns: Option<u64>,
     },
     Batch {
         positions: HashMap<String, f64>,
+        #[serde(default = "default_true")]
+        valid: bool,
+        #[serde(default)]
+        timestamp_ns: Option<u64>,
     },
 }
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Clone, Default)]
+pub struct StrategyStreamTracker {
+    sessions: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    allowed_strategies: Arc<HashSet<String>>,
+    accept_valuations: bool,
+}
+
+impl StrategyStreamTracker {
+    pub fn new(allowed_strategy_ids: &[String], accept_valuations: bool) -> Self {
+        let allowed: HashSet<String> = allowed_strategy_ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            allowed_strategies: Arc::new(allowed),
+            accept_valuations,
+        }
+    }
+
+    fn accept_snapshot(&self, strategy_id: &str, session_id: &str, sequence: Option<u64>) -> bool {
+        if !self.allowed_strategies.is_empty() && !self.allowed_strategies.contains(strategy_id) {
+            return false;
+        }
+        let Some(seq) = sequence else {
+            return true;
+        };
+        let mut guard = self.sessions.lock().expect("strategy tracker lock");
+        match guard.get_mut(strategy_id) {
+            Some((prev_session, prev_seq)) => {
+                if !session_id.is_empty() && prev_session != session_id {
+                    // New strategy session restarted -> reset sequence cleanly.
+                    *prev_session = session_id.to_owned();
+                    *prev_seq = seq;
+                    true
+                } else if seq > *prev_seq {
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                guard.insert(strategy_id.to_owned(), (session_id.to_owned(), seq));
+                true
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -92,6 +161,9 @@ pub struct MonteNatsConfig {
     pub strategy_status_subjects: Vec<String>,
     pub valuation_subjects: Vec<String>,
     pub offchain_short_subjects: Vec<String>,
+    pub allowed_strategy_ids: Vec<String>,
+    /// Set `false` in `monte-inprocess` mode so NATS does not overwrite in-process SignalGraph marks.
+    pub accept_valuations: bool,
 }
 
 pub fn spawn_monte_nats_listener(
@@ -104,8 +176,10 @@ pub fn spawn_monte_nats_listener(
         for s in &cfg.strategy_status_subjects {
             subjects.push((s.clone(), SubjectKind::StrategyStatus));
         }
-        for s in &cfg.valuation_subjects {
-            subjects.push((s.clone(), SubjectKind::DirectValuation));
+        if cfg.accept_valuations {
+            for s in &cfg.valuation_subjects {
+                subjects.push((s.clone(), SubjectKind::DirectValuation));
+            }
         }
         for s in &cfg.offchain_short_subjects {
             subjects.push((s.clone(), SubjectKind::DirectShort));
@@ -114,9 +188,10 @@ pub fn spawn_monte_nats_listener(
             info!("no Monte NATS subjects configured; NATS listener idle");
             return;
         }
+        let tracker = StrategyStreamTracker::new(&cfg.allowed_strategy_ids, cfg.accept_valuations);
 
         loop {
-            match run_nats_session(&cfg.nats_addr, &subjects, &valuations, &shorts).await {
+            match run_nats_session(&cfg.nats_addr, &subjects, &tracker, &valuations, &shorts).await {
                 Ok(()) => warn!("Monte NATS session ended cleanly; reconnecting in 1s"),
                 Err(err) => warn!(error = %err, addr = %cfg.nats_addr, "Monte NATS error; reconnecting in 1s"),
             }
@@ -135,6 +210,7 @@ pub enum SubjectKind {
 async fn run_nats_session(
     addr: &str,
     subjects: &[(String, SubjectKind)],
+    tracker: &StrategyStreamTracker,
     valuations: &ValuationStore,
     shorts: &OffchainShortStore,
 ) -> Result<()> {
@@ -146,7 +222,6 @@ async fn run_nats_session(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    // Read initial INFO line from NATS server.
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
     if n == 0 || !line.starts_with("INFO ") {
@@ -200,7 +275,7 @@ async fn run_nats_session(
             payload.truncate(payload_len);
 
             if let Some(&kind) = sid_kinds.get(&sid) {
-                apply_nats_payload(kind, subject, &payload, valuations, shorts);
+                apply_nats_payload_tracked(kind, subject, &payload, tracker, valuations, shorts);
             }
         }
     }
@@ -213,42 +288,118 @@ pub fn apply_nats_payload(
     valuations: &ValuationStore,
     shorts: &OffchainShortStore,
 ) {
+    let tracker = StrategyStreamTracker::new(&[], true);
+    apply_nats_payload_tracked(kind, subject, payload, &tracker, valuations, shorts);
+}
+
+pub fn apply_nats_payload_tracked(
+    kind: SubjectKind,
+    subject: &str,
+    payload: &[u8],
+    tracker: &StrategyStreamTracker,
+    valuations: &ValuationStore,
+    shorts: &OffchainShortStore,
+) {
     match kind {
         SubjectKind::StrategyStatus => {
             if let Ok(status) = serde_json::from_slice::<MonteStrategyStatus>(payload) {
-                for actor in &status.actors {
-                    if let Some(fv) = actor.fair_value_number {
+                let sid = status.strategy_id.trim();
+                if !tracker.accept_snapshot(sid, status.session_id.trim(), status.sequence) {
+                    return;
+                }
+                let src = format!("monte:{sid}");
+                let write_unscoped = tracker.allowed_strategies.len() <= 1;
+
+                if tracker.accept_valuations {
+                    for actor in &status.actors {
                         let valid = status.feeds_valid && actor.fair_value_is_valid;
-                        let src = format!("monte:{}", status.strategy_id);
-                        if !actor.actor_id.is_empty() {
-                            valuations.update(actor.actor_id.clone(), fv, valid, src.clone());
-                        }
-                        if !actor.valuation.is_empty() {
-                            valuations.update(actor.valuation.clone(), fv, valid, src.clone());
-                        }
-                        if !actor.instrument.is_empty() {
-                            valuations.update(actor.instrument.clone(), fv, valid, src);
+                        let keys: Vec<&str> = [
+                            actor.actor_id.as_str(),
+                            actor.valuation.as_str(),
+                            actor.instrument.as_str(),
+                        ]
+                        .into_iter()
+                        .filter(|k| !k.is_empty())
+                        .collect();
+
+                        for k in keys {
+                            let sk = scoped_key(Some(sid), k);
+                            match actor.fair_value_number {
+                                Some(fv) if valid && fv.is_finite() && fv > 0.0 => {
+                                    valuations.update_with_timestamp(
+                                        sk,
+                                        fv,
+                                        true,
+                                        status.timestamp_ns,
+                                        src.clone(),
+                                    );
+                                    if write_unscoped {
+                                        valuations.update_with_timestamp(
+                                            k.to_owned(),
+                                            fv,
+                                            true,
+                                            status.timestamp_ns,
+                                            src.clone(),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    // Null or invalid fair value MUST invalidate previously cached marks!
+                                    valuations.invalidate(sk, src.clone());
+                                    if write_unscoped {
+                                        valuations.invalidate(k.to_owned(), src.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+
                 for pos in &status.positions {
-                    shorts.update(pos.instrument.clone(), pos.position, format!("monte:{}", status.strategy_id));
+                    let sk = scoped_key(Some(sid), &pos.instrument);
+                    shorts.update_with_timestamp(sk, pos.position, true, status.timestamp_ns, src.clone());
+                    if write_unscoped {
+                        shorts.update_with_timestamp(
+                            pos.instrument.clone(),
+                            pos.position,
+                            true,
+                            status.timestamp_ns,
+                            src.clone(),
+                        );
+                    }
                 }
             }
         }
         SubjectKind::DirectValuation => {
+            if !tracker.accept_valuations {
+                return;
+            }
             if let Ok(msg) = serde_json::from_slice::<DirectValuationMsg>(payload) {
+                let src = format!("nats:{subject}");
                 match msg {
                     DirectValuationMsg::Single {
                         symbol,
                         price_usd,
                         valid,
+                        timestamp_ns,
+                    } => match price_usd {
+                        Some(px) if valid && px.is_finite() && px > 0.0 => {
+                            valuations.update_with_timestamp(symbol, px, true, timestamp_ns, src);
+                        }
+                        _ => valuations.invalidate(symbol, src),
+                    },
+                    DirectValuationMsg::Batch {
+                        prices,
+                        valid,
+                        timestamp_ns,
                     } => {
-                        valuations.update(symbol, price_usd, valid, format!("nats:{subject}"));
-                    }
-                    DirectValuationMsg::Batch { prices, valid } => {
-                        for (sym, px) in prices {
-                            valuations.update(sym, px, valid, format!("nats:{subject}"));
+                        for (sym, px_opt) in prices {
+                            match px_opt {
+                                Some(px) if valid && px.is_finite() && px > 0.0 => {
+                                    valuations.update_with_timestamp(sym, px, true, timestamp_ns, src.clone());
+                                }
+                                _ => valuations.invalidate(sym, src.clone()),
+                            }
                         }
                     }
                 }
@@ -256,13 +407,23 @@ pub fn apply_nats_payload(
         }
         SubjectKind::DirectShort => {
             if let Ok(msg) = serde_json::from_slice::<DirectShortMsg>(payload) {
+                let src = format!("nats:{subject}");
                 match msg {
-                    DirectShortMsg::Single { instrument, position } => {
-                        shorts.update(instrument, position, format!("nats:{subject}"));
+                    DirectShortMsg::Single {
+                        instrument,
+                        position,
+                        valid,
+                        timestamp_ns,
+                    } => {
+                        shorts.update_with_timestamp(instrument, position, valid, timestamp_ns, src);
                     }
-                    DirectShortMsg::Batch { positions } => {
+                    DirectShortMsg::Batch {
+                        positions,
+                        valid,
+                        timestamp_ns,
+                    } => {
                         for (inst, pos) in positions {
-                            shorts.update(inst, pos, format!("nats:{subject}"));
+                            shorts.update_with_timestamp(inst, pos, valid, timestamp_ns, src.clone());
                         }
                     }
                 }
@@ -294,6 +455,8 @@ mod tests {
     fn parses_monte_strategy_status_valuations_and_offchain_shorts() {
         let sample = br#"{
             "strategy_id": "mon_mm_v1",
+            "session_id": "sess-1",
+            "sequence": 1,
             "feeds_valid": true,
             "actors": [
                 {
@@ -311,10 +474,83 @@ mod tests {
 
         let vals = ValuationStore::new();
         let shorts = OffchainShortStore::new();
-        apply_nats_payload(SubjectKind::StrategyStatus, "strategy.mon_mm_v1.status", sample, &vals, &shorts);
+        let tracker = StrategyStreamTracker::new(&["mon_mm_v1".to_owned()], true);
+        apply_nats_payload_tracked(
+            SubjectKind::StrategyStatus,
+            "strategy.mon_mm_v1.status",
+            sample,
+            &tracker,
+            &vals,
+            &shorts,
+        );
 
         assert_eq!(vals.get_fresh("weth_fair_usd", Duration::from_secs(5)), Some(2450.75));
-        assert_eq!(vals.get_fresh("quoter_weth", Duration::from_secs(5)), Some(2450.75));
-        assert_eq!(shorts.get("HYPERLIQUID.ETHUSDCP"), Some(-14.25));
+        assert_eq!(
+            vals.get_fresh_scoped(Some("mon_mm_v1"), "weth_fair_usd", Duration::from_secs(5)),
+            Some(2450.75)
+        );
+        assert_eq!(
+            shorts.get_fresh_scoped(Some("mon_mm_v1"), "HYPERLIQUID.ETHUSDCP", Duration::from_secs(5)),
+            Some(-14.25)
+        );
+    }
+
+    #[test]
+    fn enforces_sequence_order_strategy_isolation_and_null_invalidation() {
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        let tracker = StrategyStreamTracker::new(&["strat_a".to_owned()], true);
+
+        // 1. Sequence 12 lands first with $2000 and -10.0 short
+        let msg_12 = br#"{
+            "strategy_id": "strat_a",
+            "session_id": "s1",
+            "sequence": 12,
+            "feeds_valid": true,
+            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 2000.0, "fair_value_is_valid": true}],
+            "positions": [{"instrument": "HL.ETH", "position": -10.0}]
+        }"#;
+        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_12, &tracker, &vals, &shorts);
+        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), Some(2000.0));
+        assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-10.0));
+
+        // 2. Late sequence 11 arrives -> MUST NOT regress mark or position!
+        let msg_11 = br#"{
+            "strategy_id": "strat_a",
+            "session_id": "s1",
+            "sequence": 11,
+            "feeds_valid": true,
+            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 1500.0, "fair_value_is_valid": true}],
+            "positions": [{"instrument": "HL.ETH", "position": -1.0}]
+        }"#;
+        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_11, &tracker, &vals, &shorts);
+        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), Some(2000.0));
+        assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-10.0));
+
+        // 3. Different unallowed strategy with same alias -> MUST NOT overwrite!
+        let msg_b = br#"{
+            "strategy_id": "strat_b",
+            "session_id": "s9",
+            "sequence": 99,
+            "feeds_valid": true,
+            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 9999.0, "fair_value_is_valid": true}],
+            "positions": [{"instrument": "HL.ETH", "position": 0.0}]
+        }"#;
+        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_b.status", msg_b, &tracker, &vals, &shorts);
+        assert_eq!(vals.get_fresh("eth_fv", Duration::from_secs(5)), Some(2000.0));
+        assert_eq!(shorts.get("HL.ETH"), Some(-10.0));
+
+        // 4. Sequence 13 with null fair_value_number -> MUST invalidate cached mark immediately!
+        let msg_13_null = br#"{
+            "strategy_id": "strat_a",
+            "session_id": "s1",
+            "sequence": 13,
+            "feeds_valid": true,
+            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": null, "fair_value_is_valid": false}],
+            "positions": [{"instrument": "HL.ETH", "position": -10.0}]
+        }"#;
+        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_13_null, &tracker, &vals, &shorts);
+        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), None);
+        assert_eq!(vals.get_fresh("eth_fv", Duration::from_secs(5)), None);
     }
 }

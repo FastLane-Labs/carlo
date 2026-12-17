@@ -28,20 +28,25 @@ pub const SLOT_PRICE: u16 = 29;
 pub const SLOT_CATEGORY: u16 = 34;
 pub const SLOT_COVARIANCE: u16 = 41;
 pub const SLOT_PAIR_SPREAD: u16 = 55;
-pub const SLOT_WRAPPER: u16 = 67;
-pub const SLOT_TARGET: u16 = 72;
-pub const SLOT_TOKEN_CAP: u16 = 77;
-pub const SLOT_CATEGORY_CAP: u16 = 79;
-pub const SLOT_INVENTORY: u16 = 81;
-pub const SLOT_INVENTORY_ZERO: u16 = 91;
-pub const SLOT_MULTIPLIER: u16 = 92;
-pub const SLOT_NEVERLAND_POOL: u16 = 102;
-pub const SLOT_NEVERLAND_PROVIDER: u16 = 103;
-pub const SLOT_NEVERLAND_ORACLE: u16 = 104;
-pub const SLOT_NEVERLAND_COLLATERAL: u16 = 105;
-pub const SLOT_EULER_EVC: u16 = 106;
-pub const SLOT_NATIVE_WRAPPER: u16 = 107;
-pub const SLOT_FASTLANE_AUCTION: u16 = 108;
+pub const SLOT_WRAPPER: u16 = 68;
+pub const SLOT_TARGET: u16 = 73;
+pub const SLOT_TOKEN_CAP: u16 = 78;
+pub const SLOT_CATEGORY_CAP: u16 = 80;
+pub const SLOT_INVENTORY: u16 = 82;
+pub const SLOT_INVENTORY_ZERO: u16 = 92;
+pub const SLOT_MULTIPLIER: u16 = 93;
+pub const SLOT_NEVERLAND_POOL: u16 = 103;
+pub const SLOT_NEVERLAND_PROVIDER: u16 = 104;
+pub const SLOT_NEVERLAND_ORACLE: u16 = 105;
+pub const SLOT_NEVERLAND_COLLATERAL: u16 = 106;
+pub const SLOT_EULER_EVC: u16 = 107;
+pub const SLOT_NATIVE_WRAPPER: u16 = 108;
+pub const SLOT_FASTLANE_AUCTION: u16 = 109;
+pub const SLOT_LAST: u16 = 127;
+
+pub const COVARIANCE_PER_WORD: usize = 15;
+pub const PAIR_SPREAD_PER_WORD: usize = 15;
+pub const MAX_SAFE_U64: u64 = (1u64 << 63) - 1;
 
 /// 256-bit word helper (big-endian bytes as used by EVM calldata & storage).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +113,13 @@ impl Word {
         };
         (shifted & mask).to_u64().unwrap_or(0)
     }
+}
+
+pub fn event_topic(signature: &str) -> [u8; 32] {
+    let hash = Keccak256::digest(signature.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hash);
+    out
 }
 
 pub fn function_selector(signature: &str) -> [u8; 4] {
@@ -193,11 +205,13 @@ pub fn sequence_advances(previous: u16, next: u16) -> bool {
 }
 
 /// Pack lane-1 `pushPrices` payload matching `PropAMMRiskPublication.pushPrices`.
+/// Includes `valid_until_block` so delayed/mempool-stalled price transactions can never revive an expired market.
 pub fn pack_prices_payload(
     sequence: u16,
     enabled: bool,
     sides: u64,
     registry_generation: u32,
+    valid_until_block: u32,
     packed_prices: &[u64],
 ) -> Result<Vec<u8>> {
     let count = packed_prices.len();
@@ -206,6 +220,9 @@ pub fn pack_prices_payload(
     }
     if sequence == 0 {
         bail!("price sequence must be non-zero");
+    }
+    if valid_until_block == 0 {
+        bail!("valid_until_block must be non-zero");
     }
     if count < 32 && (sides >> (count * 2)) != 0 {
         bail!("dirty side bits above token count {count}");
@@ -219,6 +236,7 @@ pub fn pack_prices_payload(
     header.or_bits(81, 8, count as u128)?;
     header.or_bits(89, 8, u128::from(WIRE_VERSION))?;
     header.or_bits(97, 32, u128::from(registry_generation))?;
+    header.or_bits(129, 32, u128::from(valid_until_block))?;
 
     let price_words = count.div_ceil(4);
     let mut out = Vec::with_capacity((1 + price_words) * 32);
@@ -243,6 +261,8 @@ pub struct RiskParamsInput {
     pub widen_per_block_bps: f64,
     pub lending_sequence: u32,
     pub registry_generation: u32,
+    /// Strictly increasing per-observation sequence preventing reordered risk/hedge updates.
+    pub risk_sequence: u32,
     /// Per category: signed external-minus-target offset in micro anchor units.
     pub category_offsets_micro: Vec<i64>,
     /// Per category: spread in bps.
@@ -359,6 +379,9 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
     let widen_u16 = bps_to_u16_units(input.widen_per_block_bps)?;
     let cov_triangle = encode_psd_covariance(&input.covariance_matrix)?;
 
+    if input.risk_sequence == 0 {
+        bail!("risk_sequence must be non-zero");
+    }
     let mut header = Word::zero();
     header.or_bits(0, 8, u128::from(WIRE_VERSION))?;
     header.or_bits(8, 8, tokens as u128)?;
@@ -368,6 +391,7 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
     header.or_bits(64, 16, u128::from(widen_u16))?;
     header.or_bits(112, 32, u128::from(input.lending_sequence))?;
     header.or_bits(144, 32, u128::from(input.registry_generation))?;
+    header.or_bits(176, 32, u128::from(input.risk_sequence))?;
 
     let mut words = vec![header];
 
@@ -393,8 +417,8 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
         words.push(w);
     }
 
-    // Covariance lower triangle: 16 x int16 per word
-    for chunk in cov_triangle.chunks(16) {
+    // Covariance lower triangle: 15 x int16 per word (bits 0..239; bit 255 always 0, never collides with ZERO)
+    for chunk in cov_triangle.chunks(COVARIANCE_PER_WORD) {
         let mut w = Word::zero();
         for (j, &v) in chunk.iter().enumerate() {
             w.or_bits(j * 16, 16, u128::from(v as u16))?;
@@ -420,8 +444,8 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
         words.push(w);
     }
 
-    // Unordered pair spreads: 16 x uint16 per word
-    for chunk in input.pair_spreads_bps.chunks(16) {
+    // Unordered pair spreads: 15 x uint16 per word (bits 0..239; bit 255 always 0, never collides with ZERO)
+    for chunk in input.pair_spreads_bps.chunks(PAIR_SPREAD_PER_WORD) {
         let mut w = Word::zero();
         for (j, &bps) in chunk.iter().enumerate() {
             let u = bps_to_u16_units(bps)?;
@@ -442,6 +466,8 @@ pub struct WrapperParamsInput {
     pub token_count: usize,
     pub category_count: usize,
     pub registry_generation: u32,
+    /// Strictly increasing per-observation sequence preventing reordered wrapper updates.
+    pub wrapper_sequence: u32,
     pub coefficients_wad: Vec<u64>,
     pub kinds: Vec<u8>,
     pub refunds_permille: Vec<u16>,
@@ -454,6 +480,9 @@ pub fn pack_wrapper_params_payload(input: &WrapperParamsInput) -> Result<Vec<u8>
     let cats = input.category_count;
     if tokens == 0 || tokens > MAX_TOKENS || cats == 0 || cats > MAX_CATEGORIES {
         bail!("invalid wrapper counts");
+    }
+    if input.wrapper_sequence == 0 {
+        bail!("wrapper_sequence must be non-zero");
     }
     if input.coefficients_wad.len() != tokens
         || input.kinds.len() != tokens
@@ -468,6 +497,7 @@ pub fn pack_wrapper_params_payload(input: &WrapperParamsInput) -> Result<Vec<u8>
     header.or_bits(8, 8, tokens as u128)?;
     header.or_bits(16, 8, cats as u128)?;
     header.or_bits(32, 32, u128::from(input.registry_generation))?;
+    header.or_bits(64, 32, u128::from(input.wrapper_sequence))?;
 
     let mut words = vec![header];
     let w_words = tokens.div_ceil(3);
@@ -481,7 +511,7 @@ pub fn pack_wrapper_params_payload(input: &WrapperParamsInput) -> Result<Vec<u8>
             let kind = input.kinds[i];
             let refund = input.refunds_permille[i];
             let coeff = input.coefficients_wad[i];
-            if kind > 2 || refund > 1000 {
+            if kind > 2 || refund > 1000 || coeff > MAX_SAFE_U64 {
                 bail!("invalid wrapper policy at token {i}");
             }
             if kind == 0 && (coeff != 0 || refund != 0) {
@@ -499,6 +529,9 @@ pub fn pack_wrapper_params_payload(input: &WrapperParamsInput) -> Result<Vec<u8>
     for chunk in input.category_targets_micro_usd.chunks(4) {
         let mut w = Word::zero();
         for (j, &t) in chunk.iter().enumerate() {
+            if t > MAX_SAFE_U64 {
+                bail!("category target {t} exceeds safe 63-bit bound");
+            }
             w.or_bits(j * 64, 64, u128::from(t))?;
         }
         words.push(w);
@@ -525,9 +558,9 @@ pub fn encode_single_bytes_call(signature: &str, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// ABI-encode `syncMultipliers(address[])`.
-pub fn encode_sync_multipliers_call(tokens: &[[u8; 20]]) -> Vec<u8> {
-    let sel = function_selector("syncMultipliers(address[])");
+/// ABI-encode `syncMultipliers(address[])` or `syncInventory(address[])`.
+pub fn encode_address_array_call(signature: &str, tokens: &[[u8; 20]]) -> Vec<u8> {
+    let sel = function_selector(signature);
     let mut out = Vec::with_capacity(4 + 64 + tokens.len() * 32);
     out.extend_from_slice(&sel);
     out.extend_from_slice(&Word::from_u64(32).0);
@@ -537,6 +570,24 @@ pub fn encode_sync_multipliers_call(tokens: &[[u8; 20]]) -> Vec<u8> {
         w[12..32].copy_from_slice(addr);
         out.extend_from_slice(&w);
     }
+    out
+}
+
+pub fn encode_sync_multipliers_call(tokens: &[[u8; 20]]) -> Vec<u8> {
+    encode_address_array_call("syncMultipliers(address[])", tokens)
+}
+
+pub fn encode_sync_inventory_call(tokens: &[[u8; 20]]) -> Vec<u8> {
+    encode_address_array_call("syncInventory(address[])", tokens)
+}
+
+/// ABI-encode `getPoolData(uint8,uint8)`.
+pub fn encode_get_pool_data_call(start: u8, stop: u8) -> Vec<u8> {
+    let sel = function_selector("getPoolData(uint8,uint8)");
+    let mut out = Vec::with_capacity(4 + 64);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(u64::from(start)).0);
+    out.extend_from_slice(&Word::from_u64(u64::from(stop)).0);
     out
 }
 
@@ -572,16 +623,11 @@ pub fn encode_fastlane_flash_bid(
     out
 }
 
-/// Build EIP-2930 Page-0 storage keys touched by `pushPrices(bytes)`.
-pub fn price_push_access_list_keys(token_count: usize) -> Vec<[u8; 32]> {
-    let price_words = token_count.div_ceil(4).min(5);
-    let mut keys = Vec::with_capacity(2 + price_words);
-    keys.push(Word::from_u64(u64::from(SLOT_CONTROL)).0);
-    keys.push(Word::from_u64(u64::from(SLOT_METADATA)).0);
-    for i in 0..price_words {
-        keys.push(Word::from_u64(u64::from(SLOT_PRICE) + i as u64).0);
-    }
-    keys
+/// Build minimal EIP-2930 MIP-8 Page-0 access list for `pushPrices(bytes)`.
+/// Under Monad MIP-8, warming ANY single key in slots `0..127` warms the entire 128-slot page,
+/// so listing more than one Page 0 key only wastes 1,900 gas per extra key.
+pub fn price_push_access_list_keys(_token_count: usize) -> Vec<[u8; 32]> {
+    vec![Word::from_u64(u64::from(SLOT_CONTROL)).0]
 }
 
 /// Unpack DefenseConfig from storage slot 3 (`DEFENSE_CONFIG`).
@@ -678,7 +724,7 @@ mod tests {
     fn pack_prices_and_defense_roundtrip() {
         let p0 = encode_price_usd(1.0).unwrap();
         let p1 = encode_price_usd(2000.0).unwrap();
-        let payload = pack_prices_payload(7, true, 0x0f, 3, &[p0, p1]).unwrap();
+        let payload = pack_prices_payload(7, true, 0x0f, 3, 1005, &[p0, p1]).unwrap();
         assert_eq!(payload.len(), 64);
 
         let header = Word(payload[0..32].try_into().unwrap());
@@ -688,6 +734,7 @@ mod tests {
         assert_eq!(header.get_u64(81, 8), 2);
         assert_eq!(header.get_u64(89, 8), u64::from(WIRE_VERSION));
         assert_eq!(header.get_u64(97, 32), 3);
+        assert_eq!(header.get_u64(129, 32), 1005);
 
         let def = DefenseConfig {
             enabled: true,
@@ -713,8 +760,15 @@ mod tests {
     fn wire_v9_vectors_match_solidity_layout() {
         let p0 = encode_price_usd(1.0).unwrap();
         let p1 = encode_price_usd(2000.0).unwrap();
-        let price_payload = pack_prices_payload(1, true, 0x0f, 3, &[p0, p1]).unwrap();
+        let price_payload = pack_prices_payload(1, true, 0x0f, 3, 1005, &[p0, p1]).unwrap();
         assert_eq!(price_payload.len(), 64);
+        assert_eq!(
+            hex::encode(&price_payload),
+            concat!(
+                "000000000000000000000000000007da000000061204000000000000001f0001",
+                "000000000000000000000000000000000d470de4df820000102386f26fc10000",
+            )
+        );
 
         let risk_payload = pack_risk_params_payload(&RiskParamsInput {
             token_count: 2,
@@ -724,6 +778,7 @@ mod tests {
             widen_per_block_bps: 0.50,
             lending_sequence: 0,
             registry_generation: 3,
+            risk_sequence: 1,
             category_offsets_micro: vec![0, -10_000_000],
             category_spreads_bps: vec![0.0, 1.0],
             category_anchors: vec![0, 1],
@@ -735,11 +790,22 @@ mod tests {
         })
         .unwrap();
         assert_eq!(risk_payload.len(), 5 * 32);
+        assert_eq!(
+            hex::encode(&risk_payload),
+            concat!(
+                "00000000000000000001000000030000000000000000003214000001f4020209",
+                "0000000000000000000000200c9fffffffffeced300000000000000000000000",
+                "000000000000000000000000000000000000000000000000000003e800000000",
+                "0000000000000000000000000000000000000000001900c800c8000000640064",
+                "00000000000000000000000000000000000000000000000000000000000001f4",
+            )
+        );
 
         let wrapper_payload = pack_wrapper_params_payload(&WrapperParamsInput {
             token_count: 2,
             category_count: 2,
             registry_generation: 3,
+            wrapper_sequence: 1,
             coefficients_wad: vec![0, 500_000_000_000_000], // 5 bps fixed on token 1
             kinds: vec![0, 1],
             refunds_permille: vec![0, 0],
@@ -747,10 +813,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(wrapper_payload.len(), 3 * 32);
+        assert_eq!(
+            hex::encode(&wrapper_payload),
+            concat!(
+                "0000000000000000000000000000000000000000000000010000000300020209",
+                "000000000000000000000000000010001c6bf526340000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+        );
 
-        // Print deterministic hex vectors so Solidity parity tests can pin them directly.
-        println!("PRICE_PAYLOAD={}", hex::encode(&price_payload));
-        println!("RISK_PAYLOAD={}", hex::encode(&risk_payload));
-        println!("WRAPPER_PAYLOAD={}", hex::encode(&wrapper_payload));
+        // Regression test: sparse 327.68 bps (0x8000) pair premium at index 15 (7 tokens) never sets bit 255!
+        let mut pair_spreads = vec![0.0f64; 21];
+        pair_spreads[15] = 327.68;
+        let sparse_risk = pack_risk_params_payload(&RiskParamsInput {
+            token_count: 7,
+            category_count: 7,
+            lambda: 0.0,
+            max_age_blocks: 20,
+            widen_per_block_bps: 0.5,
+            lending_sequence: 0,
+            registry_generation: 8,
+            risk_sequence: 1,
+            category_offsets_micro: vec![0; 7],
+            category_spreads_bps: vec![0.0; 7],
+            category_anchors: (0..7).collect(),
+            covariance_matrix: vec![vec![0.0; 7]; 7],
+            token_bid_spreads_bps: vec![0.0; 7],
+            token_ask_spreads_bps: vec![0.0; 7],
+            token_volume_rates_bps: vec![0.0; 7],
+            pair_spreads_bps: pair_spreads,
+        })
+        .unwrap();
+        // Verify no word in the payload equals ZERO (1 << 255)
+        for chunk in sparse_risk.chunks_exact(32) {
+            assert_ne!(chunk[0] & 0x80, 0x80, "word top bit 255 must stay 0");
+        }
+        // Verify MIP-8 single-key access list
+        assert_eq!(price_push_access_list_keys(20).len(), 1);
     }
 }

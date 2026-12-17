@@ -120,13 +120,13 @@ library PropAMMPoolData {
     function pairLocation(uint8 left, uint8 right) internal pure returns (uint16 slot, uint8 offset) {
         if (left > right) (left, right) = (right, left);
         uint256 idx = uint256(right) * (right - 1) / 2 + left;
-        return (S.PAIR_SPREAD + uint16(idx / 16), uint8((idx % 16) * 16));
+        return (S.PAIR_SPREAD + uint16(idx / S.PAIR_SPREAD_PER_WORD), uint8((idx % S.PAIR_SPREAD_PER_WORD) * 16));
     }
 
     function covarianceLocation(uint8 left, uint8 right) internal pure returns (uint16 slot, uint8 offset) {
         if (left > right) (left, right) = (right, left);
         uint256 idx = uint256(right) * (right + 1) / 2 + left;
-        return (S.COVARIANCE + uint16(idx / 16), uint8((idx % 16) * 16));
+        return (S.COVARIANCE + uint16(idx / S.COVARIANCE_PER_WORD), uint8((idx % S.COVARIANCE_PER_WORD) * 16));
     }
 
     function covariance(uint8 left, uint8 right) internal view returns (int256) {
@@ -206,7 +206,7 @@ library PropAMMPoolData {
             );
             for (uint8 left; left <= categories; ++left) {
                 uint256 idx = uint256(categories) * (categories + 1) / 2 + left;
-                S.setField(S.COVARIANCE, idx, 16, 16, uint16(n.covariance[left]));
+                S.setField(S.COVARIANCE, idx, 16, S.COVARIANCE_PER_WORD, uint16(n.covariance[left]));
                 require(
                     covariance(left, left) + n.covariance[categories] - 2 * int256(n.covariance[left]) >= 0,
                     "maker: negative pair variance"
@@ -232,19 +232,22 @@ library PropAMMPoolData {
             S.setWmonTokenIndex(index, true);
         }
 
-        // Token and all pairs involving it start DISABLED by default.
+        // Token, all pairs involving it, and per-token risk/wrapper readiness start DISABLED by default.
+        // Existing tokens retain their readiness bits so live pairs suffer zero downtime on listing.
         S.setTokenEnabledBit(index, false);
+        S.clearTokenReadyBits(index);
 
         if (isRebasing) {
             I.syncMultiplierByIndex(index, n.token);
         } else {
             S.setField(S.MULTIPLIER, index, 128, 2, 0);
         }
-        I.set(index, I.physicalUnits(n.token, isRebasing));
+        uint256 initialUnits = I.physicalUnits(n.token, isRebasing);
+        I.set(index, initialUnits);
         S.setField(S.PRICE, index, 64, 4, n.price);
 
         for (uint8 left; left < index; ++left) {
-            S.setField(S.PAIR_SPREAD, uint256(index) * (index - 1) / 2 + left, 16, 16, n.pairSpreads[left]);
+            S.setField(S.PAIR_SPREAD, uint256(index) * (index - 1) / 2 + left, 16, S.PAIR_SPREAD_PER_WORD, n.pairSpreads[left]);
         }
 
         uint256 control = S.read(S.CONTROL);
@@ -255,8 +258,26 @@ library PropAMMPoolData {
                 | (uint256(categories) << S.CATEGORY_COUNT_SHIFT)
         );
         S.advanceRegistryGeneration();
+        _emitTokenAddedEvents(index, n, isRebasing, uint128(initialUnits));
+    }
+
+    function _emitTokenAddedEvents(uint8 index, R.NewToken memory n, bool isRebasing, uint128 initialUnits) private {
         emit R.MakerTokenAdded(
             index, n.token, metadata(index), categoryMetadata(n.category), ERC20(n.token).balanceOf(address(this))
+        );
+        emit R.MakerTokenAddedDetails(
+            index,
+            n.token,
+            isRebasing,
+            n.price,
+            n.pairSpreads,
+            n.covariance,
+            n.inventory,
+            n.categorySpread,
+            initialUnits,
+            uint128(I.storedMultiplierByIndex(index)),
+            S.read(S.CONTROL),
+            S.read(S.METADATA)
         );
     }
 
@@ -290,13 +311,25 @@ library PropAMMPoolData {
             | S.RISK_READY
             | S.WRAPPER_READY
             | (uint256(type(uint56).max) << S.MAX_AGE_SHIFT);
-        S.write(
-            S.CONTROL,
-            (control & ~reset) | (uint256(last) << S.TOKEN_COUNT_SHIFT)
-                | (uint256(nextCategories) << S.CATEGORY_COUNT_SHIFT)
-        );
+        uint256 nextControl = (control & ~reset) | (uint256(last) << S.TOKEN_COUNT_SHIFT)
+            | (uint256(nextCategories) << S.CATEGORY_COUNT_SHIFT);
+        S.write(S.CONTROL, nextControl);
+        S.setTokenRiskReadyMask(0);
+        S.setTokenWrapperReadyMask(0);
         uint32 generation = S.advanceRegistryGeneration();
         emit R.MakerTokenRetired(index, retired, last, generation);
+        emit R.MakerTokenRetiredDetails(
+            index,
+            retired,
+            last,
+            nextCategories,
+            generation,
+            nextControl,
+            S.read(S.METADATA),
+            S.read(S.TAKER_AND_FLAGS),
+            S.read(S.PAIR_ENABLED),
+            S.read(S.PAIR_ENABLED + 1)
+        );
     }
 
     function _updateRetirementMetadata(uint8 index, uint8 last, address retired) private {

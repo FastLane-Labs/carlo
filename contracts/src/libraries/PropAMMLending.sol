@@ -29,6 +29,7 @@ library PropAMMLending {
     );
     event EulerConfigured(address indexed evc);
     event EulerVaultConfigured(address indexed liabilityVault, address indexed collateralVault, bool allowed);
+    event EulerVaultBorrowPausedSet(address indexed liabilityVault, bool paused);
     event EulerAccountAccessEnabled(address indexed liabilityVault, address indexed collateralVault);
     event EulerCollateralSupplied(address indexed liabilityVault, address indexed collateralVault, uint256 amount);
     event EulerBorrowed(address indexed liabilityVault, address indexed asset, uint256 amount);
@@ -69,6 +70,7 @@ library PropAMMLending {
 
     function setNeverlandBorrowAssets(address[] calldata assets, bool[] calldata allowed) internal {
         require(assets.length == allowed.length, "neverland length mismatch");
+        bool changed;
         for (uint256 i; i < assets.length; ++i) {
             address asset = assets[i];
             _requireContract(asset, "invalid borrow asset");
@@ -76,9 +78,14 @@ library PropAMMLending {
             require(known, "neverland: register borrow asset");
             uint256 word = S.read(S.NEVERLAND_POOL);
             uint256 bit = uint256(1) << (S.BORROW_MASK_SHIFT + info.index);
-            S.write(S.NEVERLAND_POOL, allowed[i] ? word | bit : word & ~bit);
+            uint256 next = allowed[i] ? word | bit : word & ~bit;
+            if (next != word) {
+                S.write(S.NEVERLAND_POOL, next);
+                changed = true;
+            }
             emit NeverlandBorrowAssetSet(asset, allowed[i]);
         }
+        if (changed) S.advanceLendingSequence();
     }
 
     function neverlandBorrowAllowed(address asset) internal view returns (bool) {
@@ -95,7 +102,7 @@ library PropAMMLending {
         Inventory.reconcile(asset);
         _resetAndApprove(asset, pool, amount);
         INeverlandPool(pool).supply(asset, amount, address(this), 0);
-        Inventory.change(asset, 0, amount);
+        Inventory.reconcile(asset);
         emit NeverlandCollateralSupplied(asset, amount, useAsCollateral);
         if (useAsCollateral) {
             INeverlandPool(pool).setUserUseReserveAsCollateral(asset, true);
@@ -111,7 +118,7 @@ library PropAMMLending {
         require(neverlandBorrowAllowed(asset), "neverland borrow asset not allowed");
         Inventory.reconcile(asset);
         INeverlandPool(pool).borrow(asset, amount, NEVERLAND_VARIABLE_RATE_MODE, 0, address(this));
-        Inventory.change(asset, amount, 0);
+        Inventory.reconcile(asset);
         emit NeverlandBorrowed(asset, amount);
         (,, uint256 scaledATokenBalance, uint256 scaledVariableDebt,) = neverlandReservePosition(asset);
         emit NeverlandReserveInvariantCheckpoint(asset, scaledATokenBalance, scaledVariableDebt);
@@ -121,11 +128,12 @@ library PropAMMLending {
     function repayNeverlandAsset(address asset, uint256 amount) internal returns (uint256 repaid) {
         address pool = S.addressAt(S.NEVERLAND_POOL);
         require(pool != address(0), "neverland pool not configured");
-        require(neverlandBorrowAllowed(asset), "neverland borrow asset not allowed");
+        (, bool known) = P.resolve(asset);
+        require(known, "maker: unregistered debt asset");
         Inventory.reconcile(asset);
         _resetAndApprove(asset, pool, amount);
         repaid = INeverlandPool(pool).repay(asset, amount, NEVERLAND_VARIABLE_RATE_MODE, address(this));
-        Inventory.change(asset, 0, repaid);
+        Inventory.reconcile(asset);
         emit NeverlandRepaid(asset, repaid);
         (,, uint256 scaledATokenBalance, uint256 scaledVariableDebt,) = neverlandReservePosition(asset);
         emit NeverlandReserveInvariantCheckpoint(asset, scaledATokenBalance, scaledVariableDebt);
@@ -139,7 +147,7 @@ library PropAMMLending {
         require(collateralAsset != address(0), "neverland collateral not configured");
         Inventory.reconcile(collateralAsset);
         withdrawn = INeverlandPool(pool).withdraw(collateralAsset, amount, address(this));
-        Inventory.change(collateralAsset, withdrawn, 0);
+        Inventory.reconcile(collateralAsset);
         emit NeverlandCollateralWithdrawn(collateralAsset, withdrawn);
         (,, uint256 scaledATokenBalance, uint256 scaledVariableDebt,) = neverlandReservePosition(collateralAsset);
         emit NeverlandReserveInvariantCheckpoint(collateralAsset, scaledATokenBalance, scaledVariableDebt);
@@ -181,12 +189,30 @@ library PropAMMLending {
         bool allowed,
         mapping(address => bool) storage vaultAllowed,
         mapping(address => address) storage collateralOf,
+        mapping(address => bool) storage vaultBorrowPaused,
         mapping(address => bool) storage vaultListed,
         address[] storage vaultList
     ) internal {
         _requireContract(liability, "invalid euler liability");
-        if (allowed) {
+        address prevCollateral = collateralOf[liability];
+        if (!allowed) {
+            // Require zero live debt and zero collateral shares before removing a vault from tracking.
+            // To freeze new borrows while unwinding, use `setEulerVaultBorrowPaused(liability, true)`.
+            require(IEVault(liability).debtOfExact(address(this)) == 0, "lending: euler debt nonzero");
+            if (prevCollateral != address(0)) {
+                require(IEVault(prevCollateral).balanceOf(address(this)) == 0, "lending: euler collateral nonzero");
+            }
+            vaultBorrowPaused[liability] = false;
+            collateralOf[liability] = address(0);
+        } else {
             _requireContract(collateral, "invalid euler collateral");
+            if (prevCollateral != address(0) && prevCollateral != collateral) {
+                require(
+                    IEVault(liability).debtOfExact(address(this)) == 0
+                        && IEVault(prevCollateral).balanceOf(address(this)) == 0,
+                    "lending: euler remap active position"
+                );
+            }
             collateralOf[liability] = collateral;
             if (!vaultListed[liability]) {
                 vaultListed[liability] = true;
@@ -194,7 +220,19 @@ library PropAMMLending {
             }
         }
         vaultAllowed[liability] = allowed;
+        S.advanceLendingSequence();
         emit EulerVaultConfigured(liability, collateral, allowed);
+    }
+
+    function setEulerVaultBorrowPaused(
+        address liability,
+        bool paused,
+        mapping(address => bool) storage vaultAllowed,
+        mapping(address => bool) storage vaultBorrowPaused
+    ) internal {
+        require(vaultAllowed[liability], "euler liability vault not allowed");
+        vaultBorrowPaused[liability] = paused;
+        emit EulerVaultBorrowPausedSet(liability, paused);
     }
 
     function ensureEulerAccess(
@@ -232,7 +270,7 @@ library PropAMMLending {
         Inventory.reconcile(collateralAsset);
         _resetAndApprove(collateralAsset, collateralVault, amount);
         shares = IEVault(collateralVault).deposit(amount, address(this));
-        Inventory.change(collateralAsset, 0, amount);
+        Inventory.reconcile(collateralAsset);
         if (enableAccount) ensureEulerAccess(liabilityVault, vaultAllowed, collateralOf);
         emit EulerCollateralSupplied(liabilityVault, collateralVault, amount);
         emit EulerCollateralSharesCheckpoint(
@@ -244,13 +282,15 @@ library PropAMMLending {
         address liabilityVault,
         uint256 amount,
         mapping(address => bool) storage vaultAllowed,
-        mapping(address => address) storage collateralOf
+        mapping(address => address) storage collateralOf,
+        mapping(address => bool) storage vaultBorrowPaused
     ) internal returns (uint256 debtShares) {
+        require(!vaultBorrowPaused[liabilityVault], "euler vault borrow paused");
         ensureEulerAccess(liabilityVault, vaultAllowed, collateralOf);
         address debtAsset = IEVault(liabilityVault).asset();
         Inventory.reconcile(debtAsset);
         debtShares = IEVault(liabilityVault).borrow(amount, address(this));
-        Inventory.change(debtAsset, amount, 0);
+        Inventory.reconcile(debtAsset);
         emit EulerBorrowed(liabilityVault, debtAsset, amount);
         emit EulerDebtInvariantCheckpoint(
             liabilityVault, IEVault(liabilityVault).debtOfExact(address(this)), IEVault(liabilityVault).interestAccumulator()
@@ -269,7 +309,7 @@ library PropAMMLending {
         Inventory.reconcile(debtAsset);
         _resetAndApprove(debtAsset, liabilityVault, amount);
         repaid = IEVault(liabilityVault).repay(amount, address(this));
-        Inventory.change(debtAsset, 0, repaid);
+        Inventory.reconcile(debtAsset);
         emit EulerRepaid(liabilityVault, debtAsset, repaid);
         emit EulerDebtInvariantCheckpoint(
             liabilityVault, IEVault(liabilityVault).debtOfExact(address(this)), IEVault(liabilityVault).interestAccumulator()
@@ -293,7 +333,7 @@ library PropAMMLending {
         IEVault(collateralVault).withdraw(amount, address(this), address(this));
         uint256 sharesAfter = IEVault(collateralVault).balanceOf(address(this));
         withdrawn = ERC20(collateralAsset).balanceOf(address(this)) - balBefore;
-        Inventory.change(collateralAsset, withdrawn, 0);
+        Inventory.reconcile(collateralAsset);
         emit EulerCollateralWithdrawnV2(liabilityVault, collateralVault, withdrawn, sharesBefore - sharesAfter);
         emit EulerCollateralSharesCheckpoint(liabilityVault, collateralVault, sharesAfter);
     }

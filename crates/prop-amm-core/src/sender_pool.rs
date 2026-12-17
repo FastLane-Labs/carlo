@@ -27,6 +27,10 @@ pub struct SenderAssignment {
     pub signer: LocalSigner,
     pub nonce: u64,
     pub balance_wei: u128,
+    /// Final effective maxFeePerGas (already incorporates >=15% replacement bump if replacing an unmined nonce).
+    pub effective_fee_cap: u128,
+    /// Final effective maxPriorityFeePerGas (already incorporates >=15% replacement bump if replacing an unmined nonce).
+    pub effective_tip_cap: u128,
     /// If replacing an unmined tx at the same nonce, caller MUST ensure fee_cap and tip_cap
     /// are bumped at least to these minimums so Monad's mempool accepts the replacement.
     pub min_replacement_fee_cap: u128,
@@ -83,10 +87,19 @@ pub struct SenderPool {
     next_cursor: usize,
     next_assignment_id: u64,
     reuse_after_blocks: u64,
+    idle_poll_interval_blocks: u64,
 }
 
 impl SenderPool {
     pub fn new(signers: Vec<LocalSigner>, reuse_after_blocks: u64) -> Result<Self> {
+        Self::new_with_idle_poll(signers, reuse_after_blocks, 15)
+    }
+
+    pub fn new_with_idle_poll(
+        signers: Vec<LocalSigner>,
+        reuse_after_blocks: u64,
+        idle_poll_interval_blocks: u64,
+    ) -> Result<Self> {
         if signers.is_empty() {
             bail!("sender pool requires at least one updater signer");
         }
@@ -123,7 +136,16 @@ impl SenderPool {
             next_cursor: 0,
             next_assignment_id: 1,
             reuse_after_blocks: reuse_after_blocks.max(1),
+            idle_poll_interval_blocks: idle_poll_interval_blocks.max(1),
         })
+    }
+
+    /// Flag an EOA so the next poll refreshes its canonical RPC balance/nonce
+    /// (e.g. after a FastLane bid or external/refill transfer).
+    pub fn mark_needs_balance_refresh(&mut self, address: [u8; 20]) {
+        if let Some(&idx) = self.by_address.get(&address) {
+            self.slots[idx].last_synced_block = 0;
+        }
     }
 
     pub fn addresses(&self) -> Vec<[u8; 20]> {
@@ -150,6 +172,7 @@ impl SenderPool {
     /// Returns addresses that currently need an RPC nonce/balance poll:
     /// - uninitialized or explicitly flagged `needs_resync`
     /// - in-flight transactions whose target block is at least `reuse_after_blocks` behind `head_block`
+    /// - idle senders whose last sync is at least `idle_poll_interval_blocks` old (discovers external top-ups!)
     /// - all addresses on periodic sweep when `include_all == true`
     pub fn addresses_needing_poll(&self, head_block: u64, include_all: bool) -> Vec<[u8; 20]> {
         self.slots
@@ -159,6 +182,8 @@ impl SenderPool {
                     || !s.initialized
                     || s.needs_resync
                     || (s.in_use && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
+                    || (!s.in_use
+                        && head_block >= s.last_synced_block.saturating_add(self.idle_poll_interval_blocks))
             })
             .map(|s| s.address)
             .collect()
@@ -233,10 +258,19 @@ impl SenderPool {
     }
 
     /// Acquire the next idle, synced, sufficiently funded EOA via round-robin rotation.
-    pub fn acquire(&mut self, required_balance_wei: u128) -> Result<SenderAssignment> {
+    /// Computes each candidate's final effective fees (including >=15% replacement bump if reusing an
+    /// unmined nonce) BEFORE checking balance affordability!
+    pub fn acquire_for_tx(
+        &mut self,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+    ) -> Result<SenderAssignment> {
         let len = self.slots.len();
         let mut saw_synced = false;
         let mut saw_idle = false;
+        let mut min_needed_wei = u128::MAX;
         for offset in 0..len {
             let idx = (self.next_cursor + offset) % len;
             let slot = &mut self.slots[idx];
@@ -248,7 +282,24 @@ impl SenderPool {
                 continue;
             }
             saw_idle = true;
-            if slot.balance_wei < required_balance_wei {
+
+            // Compute replacement minimums FIRST so affordability checks use final fees.
+            let (min_fee, min_tip) = if !slot.was_last_mined && slot.last_fee_cap > 0 {
+                (
+                    bump_15_pct(slot.last_fee_cap),
+                    bump_15_pct(slot.last_tip_cap).max(1),
+                )
+            } else {
+                (0, 0)
+            };
+            let effective_tip = desired_tip_cap.max(min_tip);
+            let effective_fee = desired_fee_cap.max(min_fee).max(effective_tip);
+            let required_balance = u128::from(gas_limit)
+                .saturating_mul(effective_fee)
+                .saturating_add(value_wei);
+            min_needed_wei = min_needed_wei.min(required_balance);
+
+            if slot.balance_wei < required_balance {
                 continue;
             }
 
@@ -258,22 +309,14 @@ impl SenderPool {
             slot.assignment_id = assignment_id;
             self.next_cursor = (idx + 1) % len;
 
-            // If reusing an unmined nonce, enforce Monad's >= 15% replacement fee bump.
-            let (min_fee, min_tip) = if !slot.was_last_mined && slot.last_fee_cap > 0 {
-                (
-                    bump_15_pct(slot.last_fee_cap),
-                    bump_15_pct(slot.last_tip_cap).max(1),
-                )
-            } else {
-                (0, 0)
-            };
-
             return Ok(SenderAssignment {
                 assignment_id,
                 address: slot.address,
                 signer: slot.signer.clone(),
                 nonce: slot.nonce,
                 balance_wei: slot.balance_wei,
+                effective_fee_cap: effective_fee,
+                effective_tip_cap: effective_tip,
                 min_replacement_fee_cap: min_fee,
                 min_replacement_tip_cap: min_tip,
             });
@@ -285,7 +328,7 @@ impl SenderPool {
         if !saw_idle {
             bail!("all updater EOAs currently in use");
         }
-        bail!("no idle updater EOA has at least {required_balance_wei} wei MON");
+        bail!("no idle updater EOA has at least {min_needed_wei} wei MON (including replacement bump)")
     }
 
     /// Record successful broadcast of a signed tx for `assignment`.
@@ -421,12 +464,12 @@ mod tests {
         });
 
         // Round-robin acquires addr0 then addr1
-        let a0 = pool.acquire(1_000_000).unwrap();
+        let a0 = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
         assert_eq!(a0.address, addr0);
         assert_eq!(a0.nonce, 10);
         pool.mark_submitted(&a0, [1u8; 32], 101, 100, 10);
 
-        let a1 = pool.acquire(1_000_000).unwrap();
+        let a1 = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
         assert_eq!(a1.address, addr1);
         assert_eq!(a1.nonce, 20);
 
@@ -443,7 +486,7 @@ mod tests {
             balance_wei: 49_000_000_000_000_000_000,
             block_number: 102,
         });
-        let a1_next = pool.acquire(1_000_000).unwrap();
+        let a1_next = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
         assert_eq!(a1_next.address, addr1);
         assert_eq!(a1_next.nonce, 22);
 
@@ -455,10 +498,50 @@ mod tests {
             balance_wei: 50_000_000_000_000_000_000,
             block_number: 106,
         });
-        let a0_retry = pool.acquire(1_000_000).unwrap();
+        let a0_retry = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
         assert_eq!(a0_retry.address, addr0);
         assert_eq!(a0_retry.nonce, 10);
         assert!(a0_retry.min_replacement_fee_cap >= 115);
         assert!(a0_retry.min_replacement_tip_cap >= 12);
+        assert!(a0_retry.effective_fee_cap >= 115);
+    }
+
+    #[test]
+    fn idle_poll_discovers_external_funding_and_replacement_checks_bumped_affordability() {
+        let signers = vec![test_signers()[0].clone()];
+        let addr0 = signers[0].address();
+        let mut pool = SenderPool::new_with_idle_poll(signers, 5, 10).unwrap();
+
+        // Seed zero-balance account at block 100
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 0,
+            pending_nonce: 0,
+            balance_wei: 0,
+            block_number: 100,
+        });
+        assert!(pool.addresses_needing_poll(105, false).is_empty());
+        // After idle_poll_interval_blocks (10 blocks), idle sender IS scheduled for balance poll!
+        assert_eq!(pool.addresses_needing_poll(110, false), vec![addr0]);
+
+        // Fund with 110 wei, submit tx at gas=1, fee_cap=100, then expire -> replacement needs >=115 wei!
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 0,
+            pending_nonce: 0,
+            balance_wei: 110,
+            block_number: 110,
+        });
+        let a = pool.acquire_for_tx(1, 100, 10, 0).unwrap();
+        pool.mark_submitted(&a, [9u8; 32], 111, 100, 10);
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 0,
+            pending_nonce: 1,
+            balance_wei: 110,
+            block_number: 116,
+        });
+        // Base fee 100 fits 110, but bumped replacement fee 115 does NOT -> must reject!
+        assert!(pool.acquire_for_tx(1, 100, 10, 0).is_err());
     }
 }

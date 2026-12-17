@@ -5,7 +5,7 @@
 //! `(token_count, category_count)` and optionally tightens/raises them against
 //! live `eth_estimateGas` observations whenever `registry_generation` changes.
 
-use crate::wire::MAX_TOKENS;
+use crate::wire::{COVARIANCE_PER_WORD, MAX_TOKENS, PAIR_SPREAD_PER_WORD};
 
 #[derive(Clone, Debug)]
 pub struct ScaledGasLimits {
@@ -17,6 +17,7 @@ pub struct ScaledGasLimits {
     pub price_push_fastlane: u64,
     pub risk_push: u64,
     pub wrapper_push: u64,
+    pub xstock_sync_base: u64,
     pub xstock_sync_per_token: u64,
 }
 
@@ -27,6 +28,7 @@ pub struct GasScaler {
     observed_price_direct: Option<(u32, u64)>,
     observed_risk: Option<(u32, u64)>,
     observed_wrapper: Option<(u32, u64)>,
+    observed_xstock_per_token: Option<(u32, u64)>,
 }
 
 impl GasScaler {
@@ -37,6 +39,7 @@ impl GasScaler {
             observed_price_direct: None,
             observed_risk: None,
             observed_wrapper: None,
+            observed_xstock_per_token: None,
         }
     }
 
@@ -62,6 +65,28 @@ impl GasScaler {
         });
     }
 
+    pub fn observe_xstock_sync_gas(&mut self, generation: u32, count: usize, total_gas: u64) {
+        if count == 0 {
+            return;
+        }
+        let per = total_gas.saturating_sub(45_000).div_ceil(count as u64);
+        self.observed_xstock_per_token = Some(match self.observed_xstock_per_token {
+            Some((g, prev)) if g == generation => (g, prev.max(per)),
+            _ => (generation, per),
+        });
+    }
+
+    pub fn compute_xstock_sync_limit(&self, generation: u32, stale_count: usize, live_estimate: Option<u64>) -> u64 {
+        let s = self.compute(generation, stale_count.max(1), 1);
+        let formula = s
+            .xstock_sync_base
+            .saturating_add((stale_count as u64).saturating_mul(s.xstock_sync_per_token));
+        match live_estimate {
+            Some(est) => formula.max(self.with_headroom(est)),
+            None => formula,
+        }
+    }
+
     fn with_headroom(&self, base: u64) -> u64 {
         let factor = 1.0 + self.headroom_pct / 100.0;
         ((base as f64) * factor).ceil() as u64
@@ -84,20 +109,20 @@ impl GasScaler {
         };
         let price_push_direct = self.with_headroom(price_direct_base);
 
-        // EIP-2930 access list adds 2,400 per account + 1,900 per storage key (CONTROL + METADATA + price_words).
-        let al_keys = 2 + price_words;
-        let al_cost = 2_400 + al_keys * 1_900;
+        // Monad MIP-8: ONE storage key in slots 0..127 warms the entire Page 0!
+        // Listing redundant Page 0 keys only wastes 1,900 gas each on Monad's gas-limit billing.
+        let al_cost = 2_400 + 1_900;
         let price_push_access_list = price_push_direct + al_cost;
         let price_push_fastlane = price_push_direct + self.fastlane_overhead;
 
         // 2. pushRiskParams(bytes):
-        //    Writes ceil(c/3) category words, ceil(c*(c+1)/32) covariance words,
-        //    n token policy words, ceil(n*(n-1)/32) pair spread words, plus O(c^2) PSD check loop!
+        //    Writes ceil(c/3) category words, ceil(c*(c+1)/30) covariance words (15/word),
+        //    n token policy words, ceil(n*(n-1)/30) pair spread words (15/word), plus O(c^2) PSD check!
         let cat_words = c.div_ceil(3);
         let cov_fields = c * (c + 1) / 2;
-        let cov_words = cov_fields.div_ceil(16);
+        let cov_words = cov_fields.div_ceil(COVARIANCE_PER_WORD as u64);
         let pair_fields = n * (n.saturating_sub(1)) / 2;
-        let pair_words = pair_fields.div_ceil(16);
+        let pair_words = pair_fields.div_ceil(PAIR_SPREAD_PER_WORD as u64);
         let formula_risk = 95_000
             + (cat_words + cov_words + n + pair_words) * 8_500
             + cov_fields * 900
@@ -119,8 +144,13 @@ impl GasScaler {
         };
         let wrapper_push = self.with_headroom(wrapper_base);
 
-        // 4. syncMultipliers(address[]): per-token issuer read + SSTORE + event
-        let xstock_sync_per_token = self.with_headroom(55_000);
+        // 4. syncMultipliers(address[]): accounts for proxy beacon + proxied xStock issuer calls
+        let xstock_sync_base = self.with_headroom(65_000);
+        let xstock_per_base = match self.observed_xstock_per_token {
+            Some((g, obs)) if g == registry_generation => 95_000u64.max(obs),
+            _ => 95_000u64,
+        };
+        let xstock_sync_per_token = self.with_headroom(xstock_per_base);
 
         ScaledGasLimits {
             registry_generation,
@@ -131,6 +161,7 @@ impl GasScaler {
             price_push_fastlane,
             risk_push,
             wrapper_push,
+            xstock_sync_base,
             xstock_sync_per_token,
         }
     }

@@ -17,6 +17,7 @@ pub enum TriggerReason {
     MaxBlocks { elapsed: u64, threshold: u64 },
     PriceMoveBps { token_index: usize, move_bps_x100: u64 },
     SpreadMovePct { token_index: usize, move_pct_x100: u64 },
+    SidesChanged { previous: u64, next: u64 },
     InitialBootstrap,
 }
 
@@ -43,14 +44,44 @@ pub struct CadenceSnapshot {
     pub effective_spreads_bps: Vec<f64>,
     /// Whether each token is currently valid/active for trigger evaluation.
     pub token_active: Vec<bool>,
+    /// Desired onchain trading-side bitmask (2 bits per token: bid at 2*i, ask at 2*i+1).
+    pub current_sides_mask: u64,
+    /// Confirmed (or latest submitted) onchain trading-side bitmask (`None` before first sync).
+    pub last_sides_mask: Option<u64>,
     /// Whether the upcoming target block's validator is FastLane-enabled (`None` if unknown).
     pub target_validator_fastlane: Option<bool>,
 }
 
 pub fn evaluate_cadence(cfg: &CadenceConfig, snap: &CadenceSnapshot) -> UpdateRoute {
-    // First publication always goes out immediately on the regular lane (or FastLane if bootstrap).
+    // 0. Side-mask transitions ALWAYS take priority over heartbeat/price thresholds!
+    //    - Pulling/disabling any previously live side (including going all-zero!) is URGENT
+    //      so stale/invalidated quotes are pulled immediately rather than waiting for `maxAge`.
+    //    - Re-enabling a side at an unchanged price immediately triggers on the regular lane.
+    if let Some(prev_sides) = snap.last_sides_mask {
+        if prev_sides != snap.current_sides_mask {
+            let reason = TriggerReason::SidesChanged {
+                previous: prev_sides,
+                next: snap.current_sides_mask,
+            };
+            let disabling_live_side = (prev_sides & !snap.current_sides_mask) != 0;
+            if disabling_live_side && cfg.fastlane.enabled {
+                return if snap.target_validator_fastlane == Some(true) {
+                    UpdateRoute::UrgentFastLane { reason }
+                } else {
+                    UpdateRoute::UrgentPgaFallback { reason }
+                };
+            }
+            return UpdateRoute::RegularDirect { reason };
+        }
+        // If all sides are already off onchain AND still desired off, do not burn gas heartbeating.
+        if snap.current_sides_mask == 0 {
+            return UpdateRoute::Skip;
+        }
+    }
+
+    // First publication always goes out immediately on the regular lane.
     let (Some(last_block), Some(last_prices)) = (snap.last_sent_block, snap.last_sent_prices_usd.as_ref()) else {
-        if snap.token_active.iter().any(|&a| a) {
+        if snap.current_sides_mask != 0 && snap.token_active.iter().any(|&a| a) {
             return UpdateRoute::RegularDirect {
                 reason: TriggerReason::InitialBootstrap,
             };
@@ -154,9 +185,38 @@ mod tests {
             last_sent_prices_usd: Some(vec![1.0, 2000.0]),
             effective_spreads_bps: vec![20.0, 20.0],
             token_active: vec![true, true],
+            current_sides_mask: 0x0f,
+            last_sides_mask: Some(0x0f),
             target_validator_fastlane: Some(true),
         };
         assert_eq!(evaluate_cadence(&cfg, &snap), UpdateRoute::Skip);
+
+        // Pulling sides to 0 (all-off invalidation) MUST trigger urgently!
+        let mut s_pull = snap.clone();
+        s_pull.current_sides_mask = 0x00;
+        s_pull.token_active = vec![false, false];
+        assert!(matches!(
+            evaluate_cadence(&cfg, &s_pull),
+            UpdateRoute::UrgentFastLane {
+                reason: TriggerReason::SidesChanged { previous: 0x0f, next: 0x00 }
+            }
+        ));
+
+        // Once already 0 onchain and still 0, skip (no idle heartbeat spam)
+        s_pull.last_sides_mask = Some(0x00);
+        assert_eq!(evaluate_cadence(&cfg, &s_pull), UpdateRoute::Skip);
+
+        // Recovery at an unchanged price immediately re-enables!
+        let mut s_recover = snap.clone();
+        s_recover.last_sides_mask = Some(0x03);
+        s_recover.current_sides_mask = 0x0f;
+        s_recover.current_prices_usd = vec![1.0, 2000.0];
+        assert!(matches!(
+            evaluate_cadence(&cfg, &s_recover),
+            UpdateRoute::RegularDirect {
+                reason: TriggerReason::SidesChanged { previous: 0x03, next: 0x0f }
+            }
+        ));
 
         // 3 blocks elapsed -> RegularDirect
         let mut s_blocks = snap.clone();

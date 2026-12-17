@@ -1,11 +1,17 @@
-//! Resilient JSON-RPC client with endpoint failover for RPC-polling operators.
+//! Resilient JSON-RPC client with endpoint failover and block-pinned atomic reads.
+//!
+//! Uses a SINGLE `eth_call` (`getPoolData(0, 20)`) pinned to an exact block tag/hash
+//! so registry metadata, token addresses, prices, inventory, and multipliers are ALWAYS
+//! read atomically from one consistent state (eliminating multi-call torn-read races
+//! and reducing 30 sequential round trips down to 1).
 
 use anyhow::{Context, Result, anyhow, bail};
 use prop_amm_core::sender_pool::SenderAccountSnapshot;
+use prop_amm_core::signer::AccessListEntry;
+use prop_amm_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
 use prop_amm_core::wire::{
-    DefenseConfig, LAYOUT_VERSION, MAX_TOKENS, SLOT_CONTROL, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC,
-    SLOT_METADATA, SLOT_NATIVE, SLOT_NEVERLAND_POOL, SLOT_NEVERLAND_PROVIDER, SLOT_PAIR_ENABLED,
-    SLOT_TAKER_AND_FLAGS, SLOT_TOKEN, Word, format_address, function_selector,
+    MAX_TOKENS, SLOT_NATIVE, Word, encode_get_pool_data_call, event_topic, format_address,
+    function_selector,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +22,21 @@ const ZERO_MARKER_TOP_BYTE: u8 = 0x80;
 #[derive(Clone, Debug)]
 pub struct BlockHead {
     pub block_number: u64,
+    pub block_hash: [u8; 32],
     pub base_fee_wei: u128,
+}
+
+impl BlockHead {
+    pub fn block_tag(&self) -> String {
+        format!("0x{:x}", self.block_number)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiptLog {
+    pub address: [u8; 20],
+    pub topics: Vec<[u8; 32]>,
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -25,46 +45,37 @@ pub struct TxReceipt {
     pub block_number: u64,
     pub gas_used: u64,
     pub effective_gas_price: u128,
+    pub logs: Vec<ReceiptLog>,
 }
 
-#[derive(Clone, Debug)]
-pub struct OnchainTokenRecord {
-    pub index: u8,
-    pub address: [u8; 20],
-    pub decimals: u8,
-    pub category: u8,
-    pub is_rebasing: bool,
-    pub bid_spread_units: u16,
-    pub ask_spread_units: u16,
-    pub volume_rate_units: u16,
-    pub enabled: bool,
+impl TxReceipt {
+    /// Returns true if the receipt emitted `MakerPageUpdated(lane, ...)` from `prop_amm`.
+    pub fn has_maker_page_updated(&self, prop_amm: &[u8; 20], lane: u8) -> bool {
+        let topic0 = event_topic("MakerPageUpdated(uint8,bytes,uint256)");
+        let mut lane_topic = [0u8; 32];
+        lane_topic[31] = lane;
+        self.logs.iter().any(|l| {
+            l.address == *prop_amm
+                && l.topics.len() >= 2
+                && l.topics[0] == topic0
+                && l.topics[1] == lane_topic
+        })
+    }
+
+    /// Returns true if the receipt emitted `FastLaneCallFailed(...)` from `prop_amm`.
+    pub fn has_fastlane_call_failed(&self, prop_amm: &[u8; 20]) -> bool {
+        let topic0 = event_topic("FastLaneCallFailed(address,bytes4,bytes)");
+        self.logs
+            .iter()
+            .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct OnchainPropAmmState {
-    pub layout_version: u8,
-    pub token_count: usize,
-    pub category_count: usize,
-    pub price_sequence: u16,
-    pub posted_block: u32,
-    pub paused: bool,
-    pub enabled: bool,
-    pub risk_ready: bool,
-    pub wrapper_ready: bool,
-    pub max_age: u8,
-    pub widen_per_block_units: u16,
-    pub registry_generation: u32,
-    pub lending_sequence: u32,
+    pub snapshot: DecodedPoolSnapshot,
     pub native_floor_wei: u128,
     pub native_target_wei: u128,
-    pub taker_contract: [u8; 20],
-    pub defense: DefenseConfig,
-    pub pair_mask_0: Word,
-    pub pair_mask_1: Word,
-    pub tokens: Vec<OnchainTokenRecord>,
-    pub neverland_pool: [u8; 20],
-    pub neverland_provider: [u8; 20],
-    pub euler_evc: [u8; 20],
 }
 
 #[derive(Clone)]
@@ -110,7 +121,6 @@ impl RpcClient {
                         }
                     };
                     if let Some(err_obj) = parsed.get("error") {
-                        // Execution / mempool errors come from the node itself; do not swallow them.
                         let msg = err_obj
                             .get("message")
                             .and_then(|v| v.as_str())
@@ -136,19 +146,26 @@ impl RpcClient {
             .get("number")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("missing block number"))?;
+        let hash_hex = blk.get("hash").and_then(|v| v.as_str()).unwrap_or("0x");
         let base_hex = blk
             .get("baseFeePerGas")
             .and_then(|v| v.as_str())
             .unwrap_or("0x0");
+        let block_hash = parse_hex_word(hash_hex).map(|w| w.0).unwrap_or([0u8; 32]);
         Ok(BlockHead {
             block_number: parse_hex_u64(num_hex)?,
+            block_hash,
             base_fee_wei: parse_hex_u128(base_hex)?,
         })
     }
 
     pub async fn get_balance(&self, address: [u8; 20]) -> Result<u128> {
+        self.get_balance_at(address, "latest").await
+    }
+
+    pub async fn get_balance_at(&self, address: [u8; 20], block_tag: &str) -> Result<u128> {
         let hex_addr = format_address(&address);
-        let res = self.call("eth_getBalance", json!([hex_addr, "latest"])).await?;
+        let res = self.call("eth_getBalance", json!([hex_addr, block_tag])).await?;
         parse_hex_u128(res.as_str().ok_or_else(|| anyhow!("bad balance result"))?)
     }
 
@@ -177,17 +194,17 @@ impl RpcClient {
         })
     }
 
-    pub async fn get_storage_word(&self, contract: [u8; 20], slot: u16) -> Result<Word> {
+    pub async fn get_storage_word_at(&self, contract: [u8; 20], slot: u16, block_tag: &str) -> Result<Word> {
         let hex_addr = format_address(&contract);
         let slot_hex = format!("0x{slot:x}");
         let res = self
-            .call("eth_getStorageAt", json!([hex_addr, slot_hex, "latest"]))
+            .call("eth_getStorageAt", json!([hex_addr, slot_hex, block_tag]))
             .await?;
         let raw = parse_hex_word(res.as_str().ok_or_else(|| anyhow!("bad storage result"))?)?;
         Ok(decode_logical_word(raw))
     }
 
-    pub async fn eth_call(&self, to: [u8; 20], data: &[u8]) -> Result<Vec<u8>> {
+    pub async fn eth_call_at(&self, to: [u8; 20], data: &[u8], block_tag: &str) -> Result<Vec<u8>> {
         let res = self
             .call(
                 "eth_call",
@@ -195,7 +212,7 @@ impl RpcClient {
                     "to": format_address(&to),
                     "data": format!("0x{}", hex::encode(data)),
                     "gasPrice": "0x1",
-                }, "latest"]),
+                }, block_tag]),
             )
             .await?;
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
@@ -207,18 +224,32 @@ impl RpcClient {
         to: [u8; 20],
         data: &[u8],
         value_wei: u128,
+        access_list: &[AccessListEntry],
     ) -> Result<u64> {
-        let res = self
-            .call(
-                "eth_estimateGas",
-                json!([{
-                    "from": format_address(&from),
-                    "to": format_address(&to),
-                    "data": format!("0x{}", hex::encode(data)),
-                    "value": format!("0x{:x}", value_wei),
-                }]),
-            )
-            .await?;
+        let mut tx_obj = json!({
+            "from": format_address(&from),
+            "to": format_address(&to),
+            "data": format!("0x{}", hex::encode(data)),
+            "value": format!("0x{value_wei:x}"),
+        });
+        if !access_list.is_empty() {
+            let al_json: Vec<Value> = access_list
+                .iter()
+                .map(|e| {
+                    let keys: Vec<String> = e
+                        .storage_keys
+                        .iter()
+                        .map(|k| format!("0x{}", hex::encode(k)))
+                        .collect();
+                    json!({
+                        "address": format_address(&e.address),
+                        "storageKeys": keys,
+                    })
+                })
+                .collect();
+            tx_obj["accessList"] = Value::Array(al_json);
+        }
+        let res = self.call("eth_estimateGas", json!([tx_obj])).await?;
         parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad estimateGas result"))?)
     }
 
@@ -253,57 +284,79 @@ impl RpcClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("0x0"),
         )?;
+        let mut logs = Vec::new();
+        if let Some(arr) = res.get("logs").and_then(|v| v.as_array()) {
+            for item in arr {
+                let addr_str = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                let Ok(addr) = prop_amm_core::wire::parse_address(addr_str) else {
+                    continue;
+                };
+                let mut topics = Vec::new();
+                if let Some(ts) = item.get("topics").and_then(|v| v.as_array()) {
+                    for t in ts {
+                        if let Some(ts_str) = t.as_str() {
+                            if let Ok(w) = parse_hex_word(ts_str) {
+                                topics.push(w.0);
+                            }
+                        }
+                    }
+                }
+                let data = item
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| parse_hex_bytes(s).ok())
+                    .unwrap_or_default();
+                logs.push(ReceiptLog {
+                    address: addr,
+                    topics,
+                    data,
+                });
+            }
+        }
         Ok(Some(TxReceipt {
             status,
             block_number,
             gas_used,
             effective_gas_price,
+            logs,
         }))
     }
 
-    pub async fn read_erc20_balance(&self, token: [u8; 20], holder: [u8; 20]) -> Result<u128> {
+    pub async fn read_erc20_balance_at(
+        &self,
+        token: [u8; 20],
+        holder: [u8; 20],
+        block_tag: &str,
+    ) -> Result<u128> {
         let mut data = Vec::with_capacity(36);
         data.extend_from_slice(&function_selector("balanceOf(address)"));
         let mut w = [0u8; 32];
         w[12..32].copy_from_slice(&holder);
         data.extend_from_slice(&w);
-        let ret = self.eth_call(token, &data).await?;
+        let ret = self.eth_call_at(token, &data, block_tag).await?;
         if ret.len() < 32 {
-            bail!("short balanceOf response");
+            bail!("short balanceOf response ({} bytes)", ret.len());
         }
         Ok(u128_from_word(&ret[0..32]))
     }
 
-    /// Reads an xStock issuer's `getCurrentMultiplier()` (first return word).
-    pub async fn read_xstock_issuer_multiplier(&self, token: [u8; 20]) -> Result<u128> {
+    /// Reads an xStock issuer's `getCurrentMultiplier()` (first return word) at `block_tag`.
+    pub async fn read_xstock_issuer_multiplier_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
         let sel = function_selector("getCurrentMultiplier()");
-        let ret = self.eth_call(token, &sel).await?;
+        let ret = self.eth_call_at(token, &sel, block_tag).await?;
         if ret.len() < 32 {
-            bail!("short getCurrentMultiplier response");
+            bail!("short getCurrentMultiplier response ({} bytes)", ret.len());
         }
         Ok(u128_from_word(&ret[0..32]))
     }
 
-    /// Reads `PropAMM.storedMultiplier(address)`.
-    pub async fn read_stored_multiplier(&self, prop_amm: [u8; 20], token: [u8; 20]) -> Result<u128> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("storedMultiplier(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&token);
-        data.extend_from_slice(&w);
-        let ret = self.eth_call(prop_amm, &data).await?;
-        if ret.len() < 32 {
-            bail!("short storedMultiplier response");
-        }
-        Ok(u128_from_word(&ret[0..32]))
-    }
-
-    /// Reads Neverland variable debt for `(asset, prop_amm)` via `getUserReserveData(address,address)`.
-    pub async fn read_neverland_variable_debt(
+    /// Reads Neverland variable debt for `(asset, prop_amm)` at `block_tag`.
+    pub async fn read_neverland_variable_debt_at(
         &self,
         data_provider: [u8; 20],
         asset: [u8; 20],
         user: [u8; 20],
+        block_tag: &str,
     ) -> Result<u128> {
         let mut data = Vec::with_capacity(68);
         data.extend_from_slice(&function_selector("getUserReserveData(address,address)"));
@@ -313,28 +366,39 @@ impl RpcClient {
         w2[12..32].copy_from_slice(&user);
         data.extend_from_slice(&w1);
         data.extend_from_slice(&w2);
-        let ret = self.eth_call(data_provider, &data).await?;
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
         if ret.len() < 96 {
-            bail!("short Neverland getUserReserveData response");
+            bail!("short Neverland getUserReserveData response ({} bytes)", ret.len());
         }
-        // Return tuple word #2 is currentVariableDebt
         Ok(u128_from_word(&ret[64..96]))
     }
 
-    /// Reads active Euler liability vaults registered on `PropAMM.getEulerVaults()`.
-    pub async fn read_euler_vaults(&self, prop_amm: [u8; 20]) -> Result<Vec<[u8; 20]>> {
+    /// Reads active Euler liability vaults registered on `PropAMM.getEulerVaults()` at `block_tag`.
+    /// Rejects truncated/malformed ABI payloads so unavailable debt is never mistaken for zero.
+    pub async fn read_euler_vaults_at(&self, prop_amm: [u8; 20], block_tag: &str) -> Result<Vec<[u8; 20]>> {
         let sel = function_selector("getEulerVaults()");
-        let ret = self.eth_call(prop_amm, &sel).await?;
+        let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
         if ret.len() < 64 {
-            return Ok(Vec::new());
+            bail!("truncated getEulerVaults() response ({} bytes)", ret.len());
         }
-        let len = u128_from_word(&ret[32..64]) as usize;
+        let offset = u128_from_word(&ret[0..32]) as usize;
+        if offset + 32 > ret.len() {
+            bail!("invalid getEulerVaults() ABI offset {offset}");
+        }
+        let len = u128_from_word(&ret[offset..offset + 32]) as usize;
+        let needed = offset
+            .checked_add(32)
+            .and_then(|v| v.checked_add(len.saturating_mul(32)))
+            .ok_or_else(|| anyhow!("getEulerVaults() length overflow"))?;
+        if needed > ret.len() {
+            bail!(
+                "truncated getEulerVaults() array: declared {len} entries needing {needed} bytes, got {}",
+                ret.len()
+            );
+        }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
-            let start = 64 + i * 32;
-            if start + 32 > ret.len() {
-                break;
-            }
+            let start = offset + 32 + i * 32;
             let mut addr = [0u8; 20];
             addr.copy_from_slice(&ret[start + 12..start + 32]);
             out.push(addr);
@@ -342,110 +406,60 @@ impl RpcClient {
         Ok(out)
     }
 
-    /// Reads Euler liability vault `(asset, debtOf(prop_amm))`.
-    pub async fn read_euler_vault_debt(&self, vault: [u8; 20], account: [u8; 20]) -> Result<([u8; 20], u128)> {
-        let asset_ret = self.eth_call(vault, &function_selector("asset()")).await?;
-        if asset_ret.len() < 32 {
-            bail!("short Euler vault asset() response");
-        }
-        let mut asset = [0u8; 20];
-        asset.copy_from_slice(&asset_ret[12..32]);
-
+    /// Reads Euler liability vault `(asset, debtOf(prop_amm))` at `block_tag`.
+    pub async fn read_euler_vault_debt_at(
+        &self,
+        vault: [u8; 20],
+        account: [u8; 20],
+        block_tag: &str,
+    ) -> Result<([u8; 20], u128)> {
         let mut debt_call = Vec::with_capacity(36);
         debt_call.extend_from_slice(&function_selector("debtOf(address)"));
         let mut w = [0u8; 32];
         w[12..32].copy_from_slice(&account);
         debt_call.extend_from_slice(&w);
-        let debt_ret = self.eth_call(vault, &debt_call).await?;
+        let asset_sel = function_selector("asset()");
+        let (asset_ret, debt_ret) = tokio::try_join!(
+            self.eth_call_at(vault, &asset_sel, block_tag),
+            self.eth_call_at(vault, &debt_call, block_tag),
+        )?;
+        if asset_ret.len() < 32 {
+            bail!("short Euler vault asset() response");
+        }
         if debt_ret.len() < 32 {
             bail!("short Euler vault debtOf() response");
         }
+        let mut asset = [0u8; 20];
+        asset.copy_from_slice(&asset_ret[12..32]);
         Ok((asset, u128_from_word(&debt_ret[0..32])))
     }
 
-    /// Reads the complete PropAMM MIP-8 Page 0 control, defense, registry, and token metadata.
-    pub async fn read_prop_amm_state(&self, prop_amm: [u8; 20]) -> Result<OnchainPropAmmState> {
-        let (native, control, defense_word, metadata, taker_flags, pair0, pair1, nv_pool, nv_prov, euler_word) = tokio::try_join!(
-            self.get_storage_word(prop_amm, SLOT_NATIVE),
-            self.get_storage_word(prop_amm, SLOT_CONTROL),
-            self.get_storage_word(prop_amm, SLOT_DEFENSE_CONFIG),
-            self.get_storage_word(prop_amm, SLOT_METADATA),
-            self.get_storage_word(prop_amm, SLOT_TAKER_AND_FLAGS),
-            self.get_storage_word(prop_amm, SLOT_PAIR_ENABLED),
-            self.get_storage_word(prop_amm, SLOT_PAIR_ENABLED + 1),
-            self.get_storage_word(prop_amm, SLOT_NEVERLAND_POOL),
-            self.get_storage_word(prop_amm, SLOT_NEVERLAND_PROVIDER),
-            self.get_storage_word(prop_amm, SLOT_EULER_EVC),
+    /// Atomically reads the complete PropAMM MIP-8 Page 0 state at `block_tag` via a SINGLE
+    /// `getPoolData(0, 20)` `eth_call` (plus `SLOT_NATIVE` at the exact same `block_tag`).
+    pub async fn read_prop_amm_state_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<OnchainPropAmmState> {
+        let call_data = encode_get_pool_data_call(0, MAX_TOKENS as u8);
+        let (pool_ret, native_word) = tokio::try_join!(
+            self.eth_call_at(prop_amm, &call_data, block_tag),
+            self.get_storage_word_at(prop_amm, SLOT_NATIVE, block_tag),
         )?;
-
-        let layout_version = control.get_u64(0, 8) as u8;
-        if layout_version != LAYOUT_VERSION {
-            bail!("unexpected PropAMM layout version {layout_version} (expected {LAYOUT_VERSION})");
-        }
-        let token_count = (control.get_u64(8, 6) as usize).min(MAX_TOKENS);
-        let category_count = (control.get_u64(14, 6) as usize).min(MAX_TOKENS);
-        let enabled_mask = taker_flags.get_u64(160, 20);
-
-        let mut tokens = Vec::with_capacity(token_count);
-        for i in 0..token_count {
-            let tw = self.get_storage_word(prop_amm, SLOT_TOKEN + i as u16).await?;
-            let mut addr = [0u8; 20];
-            addr.copy_from_slice(&tw.0[12..32]);
-            tokens.push(OnchainTokenRecord {
-                index: i as u8,
-                address: addr,
-                decimals: tw.get_u64(160, 5) as u8,
-                category: tw.get_u64(165, 5) as u8,
-                is_rebasing: tw.get_u64(170, 1) != 0,
-                bid_spread_units: tw.get_u64(171, 16) as u16,
-                ask_spread_units: tw.get_u64(187, 16) as u16,
-                volume_rate_units: tw.get_u64(203, 16) as u16,
-                enabled: ((enabled_mask >> i) & 1) != 0,
-            });
-        }
+        let snapshot = decode_pool_data_return(&pool_ret)?;
 
         // Unpack 120-bit native reserve floor (bits 8..127) and target (bits 128..247)
-        let native_big = native.to_biguint();
+        let native_big = native_word.to_biguint();
         let mask_120 = (num_bigint::BigUint::from(1u8) << 120usize) - num_bigint::BigUint::from(1u8);
-        let floor_u128 = ((&native_big >> 8usize) & &mask_120)
-            .try_into()
-            .unwrap_or(0u128);
-        let target_u128 = ((&native_big >> 128usize) & &mask_120)
-            .try_into()
-            .unwrap_or(0u128);
+        let floor_u128 = ((&native_big >> 8usize) & &mask_120).try_into().unwrap_or(0u128);
+        let target_u128 = ((&native_big >> 128usize) & &mask_120).try_into().unwrap_or(0u128);
 
         Ok(OnchainPropAmmState {
-            layout_version,
-            token_count,
-            category_count,
-            price_sequence: control.get_u64(20, 16) as u16,
-            posted_block: control.get_u64(36, 32) as u32,
-            paused: control.get_u64(132, 1) != 0,
-            enabled: control.get_u64(133, 1) != 0,
-            risk_ready: control.get_u64(134, 1) != 0,
-            wrapper_ready: control.get_u64(135, 1) != 0,
-            max_age: control.get_u64(138, 8) as u8,
-            widen_per_block_units: control.get_u64(146, 16) as u16,
-            registry_generation: metadata.get_u64(24, 32) as u32,
-            lending_sequence: euler_word.get_u64(160, 32) as u32,
+            snapshot,
             native_floor_wei: floor_u128,
             native_target_wei: target_u128,
-            taker_contract: word_to_address(&taker_flags),
-            defense: DefenseConfig::unpack(&defense_word),
-            pair_mask_0: pair0,
-            pair_mask_1: pair1,
-            tokens,
-            neverland_pool: word_to_address(&nv_pool),
-            neverland_provider: word_to_address(&nv_prov),
-            euler_evc: word_to_address(&euler_word),
         })
     }
-}
-
-fn word_to_address(w: &Word) -> [u8; 20] {
-    let mut addr = [0u8; 20];
-    addr.copy_from_slice(&w.0[12..32]);
-    addr
 }
 
 /// Decode PropAMMStorage's `ZERO = 1 << 255` sentinel to logical zero.

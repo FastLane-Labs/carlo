@@ -29,6 +29,23 @@ contract PropAMMV2Mock is PropAMM {
     }
 }
 
+contract WarmAuctionSwapHelper {
+    function warmAndSwap(
+        PropAMM amm,
+        address auction,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        address recipient
+    ) external returns (uint256) {
+        // Warm FastLane auction address inside the same transaction so test passes under --isolate.
+        require(auction.code.length > 0, "no auction code");
+        MockERC20(tokenIn).transferFrom(msg.sender, address(this), amountIn);
+        MockERC20(tokenIn).approve(address(amm), amountIn);
+        return amm.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, recipient, block.number);
+    }
+}
+
 contract PropAMMTest is Test {
     address internal factoryOwner = makeAddr("factoryOwner");
     address internal admin = makeAddr("admin");
@@ -49,6 +66,8 @@ contract PropAMMTest is Test {
     MockFastLaneAuction internal auction;
 
     uint16 internal priceSeq;
+    uint32 internal riskSeq;
+    uint32 internal wrapperSeq;
 
     function setUp() public {
         vm.roll(1000);
@@ -76,11 +95,13 @@ contract PropAMMTest is Test {
     // Helpers for Wire v9 Payloads
     // -------------------------------------------------------------------------
 
-    function _packPrices(uint16 seq, bool enabled, uint64 sides, uint64[] memory prices)
-        internal
-        view
-        returns (bytes memory)
-    {
+    function _packPricesWithExpiry(
+        uint16 seq,
+        bool enabled,
+        uint64 sides,
+        uint32 validUntilBlock,
+        uint64[] memory prices
+    ) internal view returns (bytes memory) {
         uint8 count = uint8(prices.length);
         uint32 gen = amm.registryGeneration();
         uint256 header = uint256(seq)
@@ -88,7 +109,8 @@ contract PropAMMTest is Test {
             | (uint256(sides) << 17)
             | (uint256(count) << 81)
             | (uint256(S.WIRE_VERSION) << 89)
-            | (uint256(gen) << 97);
+            | (uint256(gen) << 97)
+            | (uint256(validUntilBlock) << 129);
 
         uint256 priceWords = (uint256(count) + 3) / 4;
         uint256[] memory words = new uint256[](1 + priceWords);
@@ -97,6 +119,14 @@ contract PropAMMTest is Test {
             words[1 + i / 4] |= uint256(prices[i]) << ((i % 4) * 64);
         }
         return _wordsToBytes(words);
+    }
+
+    function _packPrices(uint16 seq, bool enabled, uint64 sides, uint64[] memory prices)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return _packPricesWithExpiry(seq, enabled, sides, uint32(block.number + 5), prices);
     }
 
     struct RiskPackInput {
@@ -113,11 +143,12 @@ contract PropAMMTest is Test {
         uint16[] pairSpreads;
     }
 
-    function _packRisk(RiskPackInput memory r) internal view returns (bytes memory) {
+    function _packRiskWithSeq(RiskPackInput memory r, uint32 seq) internal view returns (bytes memory) {
         uint8 tokens = uint8(r.bidSpreads.length);
         uint8 cats = uint8(r.anchors.length);
-        uint256 totalWords = 1 + (uint256(cats) + 2) / 3 + (r.covTriangle.length + 15) / 16
-            + (uint256(tokens) + 4) / 5 + (r.pairSpreads.length + 15) / 16;
+        uint256 covWords = (r.covTriangle.length + S.COVARIANCE_PER_WORD - 1) / S.COVARIANCE_PER_WORD;
+        uint256 pairWords = (r.pairSpreads.length + S.PAIR_SPREAD_PER_WORD - 1) / S.PAIR_SPREAD_PER_WORD;
+        uint256 totalWords = 1 + (uint256(cats) + 2) / 3 + covWords + (uint256(tokens) + 4) / 5 + pairWords;
         uint256[] memory words = new uint256[](totalWords);
 
         words[0] = uint256(S.WIRE_VERSION)
@@ -127,7 +158,8 @@ contract PropAMMTest is Test {
             | (uint256(r.maxAge) << 56)
             | (uint256(r.widenPerBlock) << 64)
             | (uint256(amm.makerLendingSequence()) << 112)
-            | (uint256(amm.registryGeneration()) << 144);
+            | (uint256(amm.registryGeneration()) << 144)
+            | (uint256(seq) << 176);
 
         uint256 cursor = 1;
         for (uint256 c; c < cats; ++c) {
@@ -138,9 +170,10 @@ contract PropAMMTest is Test {
         cursor += (uint256(cats) + 2) / 3;
 
         for (uint256 k; k < r.covTriangle.length; ++k) {
-            words[cursor + k / 16] |= uint256(uint16(r.covTriangle[k])) << ((k % 16) * 16);
+            words[cursor + k / S.COVARIANCE_PER_WORD] |=
+                uint256(uint16(r.covTriangle[k])) << ((k % S.COVARIANCE_PER_WORD) * 16);
         }
-        cursor += (r.covTriangle.length + 15) / 16;
+        cursor += covWords;
 
         for (uint256 i; i < tokens; ++i) {
             uint48 policy =
@@ -150,9 +183,38 @@ contract PropAMMTest is Test {
         cursor += (uint256(tokens) + 4) / 5;
 
         for (uint256 k; k < r.pairSpreads.length; ++k) {
-            words[cursor + k / 16] |= uint256(r.pairSpreads[k]) << ((k % 16) * 16);
+            words[cursor + k / S.PAIR_SPREAD_PER_WORD] |=
+                uint256(r.pairSpreads[k]) << ((k % S.PAIR_SPREAD_PER_WORD) * 16);
         }
 
+        return _wordsToBytes(words);
+    }
+
+    function _packRisk(RiskPackInput memory r) internal returns (bytes memory) {
+        return _packRiskWithSeq(r, ++riskSeq);
+    }
+
+    function _packWrappersWithSeq(
+        uint64[] memory coeffs,
+        uint8[] memory kinds,
+        uint16[] memory refunds,
+        uint64[] memory targets,
+        uint32 seq
+    ) internal view returns (bytes memory) {
+        uint256 wWords = (coeffs.length + 2) / 3;
+        uint256[] memory words = new uint256[](1 + wWords + (targets.length + 3) / 4);
+        words[0] = uint256(S.WIRE_VERSION)
+            | (uint256(uint8(coeffs.length)) << 8)
+            | (uint256(uint8(targets.length)) << 16)
+            | (uint256(amm.registryGeneration()) << 32)
+            | (uint256(seq) << 64);
+        for (uint256 i; i < coeffs.length; ++i) {
+            words[1 + i / 3] |=
+                (uint256(coeffs[i]) | (uint256(kinds[i]) << 64) | (uint256(refunds[i]) << 66)) << ((i % 3) * 76);
+        }
+        for (uint256 c; c < targets.length; ++c) {
+            words[1 + wWords + c / 4] |= uint256(targets[c]) << ((c % 4) * 64);
+        }
         return _wordsToBytes(words);
     }
 
@@ -161,27 +223,8 @@ contract PropAMMTest is Test {
         uint8[] memory kinds,
         uint16[] memory refunds,
         uint64[] memory targets
-    ) internal view returns (bytes memory) {
-        uint8 tokens = uint8(coeffs.length);
-        uint8 cats = uint8(targets.length);
-        uint32 gen = amm.registryGeneration();
-        uint256 header = uint256(S.WIRE_VERSION)
-            | (uint256(tokens) << 8)
-            | (uint256(cats) << 16)
-            | (uint256(gen) << 32);
-
-        uint256 wWords = (uint256(tokens) + 2) / 3;
-        uint256 tWords = (uint256(cats) + 3) / 4;
-        uint256[] memory words = new uint256[](1 + wWords + tWords);
-        words[0] = header;
-        for (uint256 i; i < tokens; ++i) {
-            uint256 f = uint256(coeffs[i]) | (uint256(kinds[i]) << 64) | (uint256(refunds[i]) << 66);
-            words[1 + i / 3] |= f << ((i % 3) * 76);
-        }
-        for (uint256 c; c < cats; ++c) {
-            words[1 + wWords + c / 4] |= uint256(targets[c]) << ((c % 4) * 64);
-        }
-        return _wordsToBytes(words);
+    ) internal returns (bytes memory) {
+        return _packWrappersWithSeq(coeffs, kinds, refunds, targets, ++wrapperSeq);
     }
 
     function _wordsToBytes(uint256[] memory words) internal pure returns (bytes memory out) {
@@ -577,6 +620,7 @@ contract PropAMMTest is Test {
         assertEq(outCustom, M.applyExecutionFriction(quoteAge2, 2500));
 
         // FastLane hot defense with custom 18 bp penalty when gasPrice == baseFee
+        // Uses single-tx helper so warming + swap occur in the same transaction even under `forge test --isolate`.
         vm.revertToState(snap);
         S.DefenseConfig memory flCfg = amm.getDefenseConfig();
         flCfg.fastlaneEnabled = true;
@@ -584,11 +628,12 @@ contract PropAMMTest is Test {
         vm.prank(admin);
         amm.setDefenseConfig(flCfg);
 
-        // Warm the FastLane auction address inside this tx, with zero priority fee
-        assertGt(address(auction).code.length, 0);
+        WarmAuctionSwapHelper helper = new WarmAuctionSwapHelper();
         vm.txGasPrice(50 gwei);
-        vm.prank(trader);
-        uint256 outFlHot = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+        vm.startPrank(trader);
+        usdc.approve(address(helper), 2000e6);
+        uint256 outFlHot = helper.warmAndSwap(amm, address(auction), address(usdc), address(weth), 2000e6, trader);
+        vm.stopPrank();
         assertEq(outFlHot, M.applyExecutionFriction(quoteAge2, 1800));
     }
 
@@ -822,11 +867,11 @@ contract PropAMMTest is Test {
         uint256[] memory borrowAmts = new uint256[](1);
         borrowAmts[0] = 10e18;
         amm.neverlandBorrowMany(borrowAssets, borrowAmts);
-        assertEq(amm.makerLendingSequence(), 1);
+        assertEq(amm.makerLendingSequence(), 2);
         assertEq(weth.balanceOf(address(amm)), 260e18);
 
         amm.neverlandRepayMany(borrowAssets, borrowAmts);
-        assertEq(amm.makerLendingSequence(), 2);
+        assertEq(amm.makerLendingSequence(), 3);
 
         // Setup dynamic Euler vaults
         MockEulerEVC evc = new MockEulerEVC();
@@ -838,9 +883,9 @@ contract PropAMMTest is Test {
         amm.setEulerVault(address(debtVault), address(colVault), true);
         amm.eulerDepositCollateral(address(debtVault), 25_000e6, true);
         amm.eulerBorrow(address(debtVault), 5e18);
-        assertEq(amm.makerLendingSequence(), 3);
+        assertEq(amm.makerLendingSequence(), 5);
         amm.eulerRepay(address(debtVault), 5e18);
-        assertEq(amm.makerLendingSequence(), 4);
+        assertEq(amm.makerLendingSequence(), 6);
         vm.stopPrank();
     }
 
@@ -989,17 +1034,17 @@ contract PropAMMTest is Test {
 
         // Exact hex payloads produced by `prop-amm-core::wire` Rust tests:
         bytes memory rustRisk =
-            hex"00000000000000000000000000030000000000000000003214000001f4020209"
+            hex"00000000000000000001000000030000000000000000003214000001f4020209"
             hex"0000000000000000000000200c9fffffffffeced300000000000000000000000"
             hex"00000000000000000000000000000000000000000000000000003e8000000000"
             hex"0000000000000000000000000000000000000000001900c800c8000000640064"
             hex"00000000000000000000000000000000000000000000000000000000000001f4";
         bytes memory rustWrappers =
-            hex"0000000000000000000000000000000000000000000000000000000300020209"
+            hex"0000000000000000000000000000000000000000000000010000000300020209"
             hex"000000000000000000000000000010001c6bf526340000000000000000000000"
             hex"0000000000000000000000000000000000000000000000000000000000000000";
         bytes memory rustPrices =
-            hex"00000000000000000000000000000000000000061204000000000000001f0001"
+            hex"000000000000000000000000000007da000000061204000000000000001f0001"
             hex"000000000000000000000000000000000d470de4df820000102386f26fc10000";
 
         vm.startPrank(updater1);
@@ -1013,5 +1058,436 @@ contract PropAMMTest is Test {
         uint256 out = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
         assertGt(out, 0.99e18);
         assertLt(out, 1.0e18);
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Regression: depositToken & syncInventory Enforce Category Caps
+    // -------------------------------------------------------------------------
+
+    function testDepositTokenAndSyncInventoryEnforceCategoryCap() public {
+        _bootstrapTwoTokenPool();
+        MockERC20 usdt = new MockERC20("Tether USD", "USDT", 6);
+
+        // Register USDT in category 0 (same stablecoin category as USDC)
+        uint16[] memory ps2 = new uint16[](2);
+        ps2[0] = 100;
+        ps2[1] = 500;
+        vm.startPrank(admin);
+        amm.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(usdt),
+                decimals: 6,
+                category: 0,
+                price: P.encodePrice(1e18),
+                tokenBidSpread: 100,
+                tokenAskSpread: 100,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](0),
+                pairSpreads: ps2
+            })
+        );
+
+        // Category 0 cap = $600,000; pool already has $500,000 USDC
+        address[] memory toks = new address[](3);
+        toks[0] = address(usdc);
+        toks[1] = address(weth);
+        toks[2] = address(usdt);
+        uint256[] memory tCaps = new uint256[](3);
+        tCaps[0] = 10_000_000e6;
+        tCaps[1] = 10_000e18;
+        tCaps[2] = 10_000_000e6;
+        uint8[] memory cats = new uint8[](2);
+        cats[0] = 0;
+        cats[1] = 1;
+        uint256[] memory cCaps = new uint256[](2);
+        cCaps[0] = 600_000e18;
+        cCaps[1] = 20_000_000e18;
+        amm.setInventoryCaps(toks, tCaps, cats, cCaps);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+
+        // Deposit $150,000 USDT via supported depositToken path -> total cat 0 = $650,000 > $600,000 cap!
+        usdt.mint(admin, 150_000e6);
+        usdt.approve(address(amm), 150_000e6);
+        amm.depositToken(address(usdt), 150_000e6);
+        vm.stopPrank();
+
+        // Publish risk/wrapper/prices for 3 tokens
+        RiskPackInput memory r;
+        r.maxAge = 20;
+        r.widenPerBlock = 50;
+        r.offsets = new int64[](2);
+        r.catSpreads = new uint16[](2);
+        r.anchors = new uint8[](2);
+        r.anchors[0] = 0;
+        r.anchors[1] = 1;
+        r.covTriangle = new int16[](3);
+        r.covTriangle[2] = 1000;
+        r.bidSpreads = new uint16[](3);
+        r.askSpreads = new uint16[](3);
+        r.volumeRates = new uint16[](3);
+        r.pairSpreads = new uint16[](3);
+        uint64[] memory prices = new uint64[](3);
+        prices[0] = P.encodePrice(1e18);
+        prices[1] = P.encodePrice(2000e18);
+        prices[2] = P.encodePrice(1e18);
+
+        bytes memory rp = _packRisk(r);
+        bytes memory wp = _packWrappers(new uint64[](3), new uint8[](3), new uint16[](3), new uint64[](2));
+        bytes memory pp = _packPrices(++priceSeq, true, 0x3f, prices);
+        vm.startPrank(updater1);
+        amm.pushRiskParams(rp);
+        amm.pushWrapperParams(wp);
+        amm.pushPrices(pp);
+        vm.stopPrank();
+
+        // Category 0 is at $650,000 > $600,000 cap -> accepting $10,000 more USDC MUST revert!
+        vm.expectRevert();
+        amm.makerQuoteExactInput(address(usdc), address(weth), 10_000e6);
+
+        // Now verify syncInventory also reconciles direct transfers (e.g. withdraw USDT, mint directly, sync)
+        vm.prank(admin);
+        amm.withdrawToken(address(usdt), 150_000e6);
+        (uint256 okOut,) = amm.makerQuoteExactInput(address(usdc), address(weth), 10_000e6);
+        assertGt(okOut, 0);
+
+        usdt.mint(address(amm), 150_000e6);
+        address[] memory syncList = new address[](1);
+        syncList[0] = address(usdt);
+        vm.prank(updater1);
+        amm.syncInventory(syncList);
+
+        vm.expectRevert();
+        amm.makerQuoteExactInput(address(usdc), address(weth), 10_000e6);
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. Regression: Replay & Reordering Guards (Prices, Risk, Wrappers)
+    // -------------------------------------------------------------------------
+
+    function testDelayedPriceAndOutOfOrderRiskAndWrapperRejected() public {
+        _bootstrapTwoTokenPool();
+        vm.startPrank(admin);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+        vm.stopPrank();
+
+        // Build a price payload valid only through block.number + 3
+        uint64[] memory prices = new uint64[](2);
+        prices[0] = P.encodePrice(1e18);
+        prices[1] = P.encodePrice(2050e18);
+        bytes memory expiringPrice = _packPricesWithExpiry(++priceSeq, true, 0x0f, uint32(block.number + 3), prices);
+
+        // Advance 100 blocks -> market expires AND delayed tx cannot revive it!
+        vm.roll(block.number + 100);
+        assertFalse(amm.isPairReady(address(usdc), address(weth)));
+        vm.prank(updater1);
+        vm.expectRevert("maker: expired price tx");
+        amm.pushPrices(expiringPrice);
+
+        // Risk sequence monotonicity: apply seq N+2 first, then older seq N+1 MUST revert!
+        RiskPackInput memory rNew;
+        rNew.maxAge = 20;
+        rNew.widenPerBlock = 50;
+        rNew.offsets = new int64[](2);
+        rNew.offsets[1] = -99_000_000;
+        rNew.catSpreads = new uint16[](2);
+        rNew.anchors = new uint8[](2);
+        rNew.anchors[0] = 0;
+        rNew.anchors[1] = 1;
+        rNew.covTriangle = new int16[](3);
+        rNew.covTriangle[2] = 1000;
+        rNew.bidSpreads = new uint16[](2);
+        rNew.askSpreads = new uint16[](2);
+        rNew.volumeRates = new uint16[](2);
+        rNew.pairSpreads = new uint16[](1);
+
+        RiskPackInput memory rOld = rNew;
+        rOld.offsets = new int64[](2);
+        rOld.offsets[1] = -7_000_000;
+
+        uint32 curRiskSeq = amm.riskSequence();
+        bytes memory payloadOld = _packRiskWithSeq(rOld, curRiskSeq + 1);
+        bytes memory payloadNew = _packRiskWithSeq(rNew, curRiskSeq + 2);
+        vm.startPrank(updater1);
+        amm.pushRiskParams(payloadNew);
+        vm.expectRevert("maker: stale risk seq");
+        amm.pushRiskParams(payloadOld);
+
+        // Wrapper sequence monotonicity: seq M+2 first, then M+1 MUST revert!
+        uint32 curWrapSeq = amm.wrapperSequence();
+        bytes memory wOld =
+            _packWrappersWithSeq(new uint64[](2), new uint8[](2), new uint16[](2), new uint64[](2), curWrapSeq + 1);
+        bytes memory wNew =
+            _packWrappersWithSeq(new uint64[](2), new uint8[](2), new uint16[](2), new uint64[](2), curWrapSeq + 2);
+        amm.pushWrapperParams(wNew);
+        vm.expectRevert("maker: stale wrapper seq");
+        amm.pushWrapperParams(wOld);
+        vm.stopPrank();
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Regression: Per-Token Readiness Gates New Token Without Halting Live Pairs
+    // -------------------------------------------------------------------------
+
+    function testNewTokenGatedByPerTokenReadinessWithoutHaltingExistingPairs() public {
+        _bootstrapTwoTokenPool();
+        vm.startPrank(admin);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+
+        // Add 3rd token (SPYx) and immediately enable it BEFORE risk/wrappers are republished
+        int16[] memory cov2 = new int16[](3);
+        cov2[2] = 500;
+        uint16[] memory ps2 = new uint16[](2);
+        amm.addNewTokenWithRebasing(
+            IPropAMMRegistry.NewToken({
+                token: address(spyx),
+                decimals: 18,
+                category: 2,
+                price: P.encodePrice(500e18),
+                tokenBidSpread: 100,
+                tokenAskSpread: 100,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: cov2,
+                pairSpreads: ps2
+            }),
+            true
+        );
+        amm.setTokenEnabled(address(spyx), true);
+        amm.setPairEnabled(address(usdc), address(spyx), true);
+        vm.stopPrank();
+        spyx.mintShares(address(amm), 1000e18);
+
+        // Push ONLY prices for 3 tokens (no risk/wrappers yet for token 2)
+        uint64[] memory prices = new uint64[](3);
+        prices[0] = P.encodePrice(1e18);
+        prices[1] = P.encodePrice(2000e18);
+        prices[2] = P.encodePrice(500e18);
+        bytes memory pp = _packPrices(++priceSeq, true, 0x3f, prices);
+        vm.prank(updater1);
+        amm.pushPrices(pp);
+
+        // Existing USDC <-> WETH pair STILL quotes with zero downtime!
+        assertTrue(amm.isPairReady(address(usdc), address(weth)));
+        (uint256 ethOut,) = amm.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
+        assertGt(ethOut, 0);
+
+        // New USDC <-> SPYx pair MUST stay unavailable until BOTH risk & wrappers are published!
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+        vm.expectRevert("maker: risk uninitialized");
+        amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
+
+        // Publish risk ONLY -> still not ready (wrapper missing for token 2)
+        RiskPackInput memory r;
+        r.maxAge = 20;
+        r.widenPerBlock = 50;
+        r.offsets = new int64[](3);
+        r.catSpreads = new uint16[](3);
+        r.anchors = new uint8[](3);
+        r.anchors[0] = 0;
+        r.anchors[1] = 1;
+        r.anchors[2] = 2;
+        r.covTriangle = new int16[](6);
+        r.covTriangle[2] = 1000;
+        r.covTriangle[5] = 500;
+        r.bidSpreads = new uint16[](3);
+        r.askSpreads = new uint16[](3);
+        r.volumeRates = new uint16[](3);
+        r.pairSpreads = new uint16[](3);
+        bytes memory rp = _packRisk(r);
+        bytes memory wp = _packWrappers(new uint64[](3), new uint8[](3), new uint16[](3), new uint64[](3));
+
+        vm.startPrank(updater1);
+        amm.pushRiskParams(rp);
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+        amm.pushWrapperParams(wp);
+        vm.stopPrank();
+
+        // Now SPYx is ready and quotes!
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
+        (uint256 spyxOut,) = amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
+        assertGt(spyxOut, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. Regression: Euler Deactivation Guard & Borrow Pause Unwind
+    // -------------------------------------------------------------------------
+
+    function testEulerDeactivationBlockedWhileDebtLiveAndBorrowPauseAllowsRepay() public {
+        _bootstrapTwoTokenPool();
+        MockEulerEVC evc = new MockEulerEVC();
+        MockEulerVault colVault = new MockEulerVault(address(usdc));
+        MockEulerVault debtVault = new MockEulerVault(address(weth));
+        weth.mint(address(debtVault), 50e18);
+
+        vm.startPrank(admin);
+        amm.configureEuler(address(evc));
+        amm.setEulerVault(address(debtVault), address(colVault), true);
+        amm.eulerDepositCollateral(address(debtVault), 25_000e6, true);
+        amm.eulerBorrow(address(debtVault), 5e18);
+
+        // Cannot remove vault while debt is live!
+        vm.expectRevert("lending: euler debt nonzero");
+        amm.setEulerVault(address(debtVault), address(colVault), false);
+
+        // Pause new borrows while keeping vault visible and repayable!
+        amm.setEulerVaultBorrowPaused(address(debtVault), true);
+        assertEq(amm.getEulerVaults().length, 1);
+
+        vm.expectRevert("euler vault borrow paused");
+        amm.eulerBorrow(address(debtVault), 1e18);
+
+        // Repayment and collateral withdrawal still work while borrow-paused!
+        amm.eulerRepay(address(debtVault), 5e18);
+
+        // Still blocked until collateral is withdrawn too
+        vm.expectRevert("lending: euler collateral nonzero");
+        amm.setEulerVault(address(debtVault), address(colVault), false);
+
+        amm.eulerWithdrawCollateral(address(debtVault), 25_000e6);
+        amm.setEulerVault(address(debtVault), address(colVault), false);
+        assertEq(amm.getEulerVaults().length, 0);
+        vm.stopPrank();
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Regression: xStock Withdrawal Across Rebase Preserves Exact Share Ledger
+    // -------------------------------------------------------------------------
+
+    function testXStockWithdrawAcrossRebaseKeepsExactShareLedger() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+        assertEq(spyx.sharesOf(address(amm)), 1000e18);
+
+        // Rebase multiplier from 1.05 to 1.20 BEFORE syncMultipliers runs
+        spyx.setMultiplier(1.2e18);
+
+        // Admin withdraws 120 token units (= 100 shares at actual 1.20 multiplier -> 900 actual shares left)
+        vm.prank(admin);
+        amm.withdrawToken(address(spyx), 120e18);
+
+        uint256 actualShares = spyx.sharesOf(address(amm));
+        assertEq(actualShares, 900e18);
+
+        // Verify accounted inventory in Page 0 matches exact physical shares (900e18), NOT ~885.714e18!
+        IPropAMMRegistry.PoolData memory data = amm.getPoolData(0, 20);
+        // Token 2 is at INVENTORY slot = S.INVENTORY + 1 (low 128 bits), word index = (S.INVENTORY + 1) - 2
+        uint256 invWord = data.words[(S.INVENTORY + 1) - 2].value;
+        uint256 accountedShares = uint128(invWord);
+        assertEq(accountedShares, actualShares);
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. Regression: Sparse High-Bit Pair Premium (0x8000) & Lossless Events
+    // -------------------------------------------------------------------------
+
+    function testSparseHighBitPairSpreadNoZeroCollisionAndUniquePoolIds() public {
+        // Two proxies from the same factory must have distinct poolIds!
+        (address secondProxy,) = factory.deployPropAMM(updater2);
+        assertTrue(amm.PROP_AMM_POOL_ID() != PropAMM(payable(secondProxy)).PROP_AMM_POOL_ID());
+
+        // List 7 tokens with zero premiums except pair (0, 6) = 32768 (0x8000 = 327.68 bps).
+        // Under 15-fields/word packing, bit 255 is never used so ZERO sentinel collision is impossible!
+        vm.startPrank(admin);
+        for (uint8 i; i < 7; ++i) {
+            MockERC20 tok = new MockERC20("T", "T", 18);
+            int16[] memory cov = new int16[](uint256(i) + 1);
+            uint16[] memory ps = new uint16[](i);
+            if (i == 6) ps[0] = 0x8000; // 327.68 bps on pair (0, 6)
+            amm.addNewToken(
+                IPropAMMRegistry.NewToken({
+                    token: address(tok),
+                    decimals: 18,
+                    category: i,
+                    price: P.encodePrice(1e18),
+                    tokenBidSpread: 0,
+                    tokenAskSpread: 0,
+                    volumeRate: 0,
+                    categorySpread: 0,
+                    inventory: 0,
+                    covariance: cov,
+                    pairSpreads: ps
+                })
+            );
+        }
+        vm.stopPrank();
+
+        // Also test pushing 0x8000 on pair (0, 6) via pushRiskParams
+        RiskPackInput memory r;
+        r.maxAge = 20;
+        r.widenPerBlock = 50;
+        r.offsets = new int64[](7);
+        r.catSpreads = new uint16[](7);
+        r.anchors = new uint8[](7);
+        for (uint8 i; i < 7; ++i) {
+            r.anchors[i] = i;
+        }
+        r.covTriangle = new int16[](28);
+        r.bidSpreads = new uint16[](7);
+        r.askSpreads = new uint16[](7);
+        r.volumeRates = new uint16[](7);
+        r.pairSpreads = new uint16[](21);
+        r.pairSpreads[15] = 0x8000; // unordered pair (0, 6)
+        bytes memory rp = _packRisk(r);
+        vm.prank(updater1);
+        amm.pushRiskParams(rp);
+
+        // Verify MakerTokenAddedDetails emits distinct logs for different initial prices/pair spreads
+        MockERC20 tok8 = new MockERC20("T8", "T8", 18);
+        uint256 snap = vm.snapshotState();
+        uint16[] memory psA = new uint16[](7);
+        psA[0] = 100;
+        vm.recordLogs();
+        vm.prank(admin);
+        amm.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(tok8),
+                decimals: 18,
+                category: 0,
+                price: P.encodePrice(1e18),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](0),
+                pairSpreads: psA
+            })
+        );
+        Vm.Log[] memory logsA = vm.getRecordedLogs();
+
+        vm.revertToState(snap);
+        uint16[] memory psB = new uint16[](7);
+        psB[0] = 900;
+        vm.recordLogs();
+        vm.prank(admin);
+        amm.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(tok8),
+                decimals: 18,
+                category: 0,
+                price: P.encodePrice(2e18),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](0),
+                pairSpreads: psB
+            })
+        );
+        Vm.Log[] memory logsB = vm.getRecordedLogs();
+
+        bytes32 hashA = keccak256(abi.encode(logsA[logsA.length - 1].data));
+        bytes32 hashB = keccak256(abi.encode(logsB[logsB.length - 1].data));
+        assertTrue(hashA != hashB, "MakerTokenAddedDetails must distinguish different initial prices/spreads");
     }
 }

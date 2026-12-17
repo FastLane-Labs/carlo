@@ -31,22 +31,22 @@ library PropAMMStorage {
     uint16 internal constant TOKEN = 9; // 20 slots (9..28), 1 slot per token (address + metadata + spreads + wrapper)
     uint16 internal constant PRICE = 29; // 5 slots (29..33), 20 uint64 prices, 4 per word
     uint16 internal constant CATEGORY = 34; // 7 slots (34..40), 20 85-bit category policies, 3 per word
-    uint16 internal constant COVARIANCE = 41; // 14 slots (41..54), 210 int16 lower-triangle entries, 16 per word
-    uint16 internal constant PAIR_SPREAD = 55; // 12 slots (55..66), 190 uint16 unordered pair spreads, 16 per word
-    uint16 internal constant WRAPPER = 67; // 5 slots (67..71), 20 uint64 wrapper coefficients, 4 per word
-    uint16 internal constant TARGET = 72; // 5 slots (72..76), 20 uint64 category micro-USD targets, 4 per word
-    uint16 internal constant TOKEN_CAP = 77; // 2 slots (77..78), 20 uint24 caps, 10 per word
-    uint16 internal constant CATEGORY_CAP = 79; // 2 slots (79..80), 20 uint24 USD caps, 10 per word
-    uint16 internal constant INVENTORY = 81; // 10 slots (81..90), 20 uint128 accounted units, 2 per word
-    uint16 internal constant INVENTORY_ZERO = 91; // 1 slot (91), 10-bit zero-encoding bitmap for slots 81..90
-    uint16 internal constant MULTIPLIER = 92; // 10 slots (92..101), 20 uint128 stored xStock multipliers, 2 per word
-    uint16 internal constant NEVERLAND_POOL = 102; // address:160 | borrowMask:20
-    uint16 internal constant NEVERLAND_PROVIDER = 103;
-    uint16 internal constant NEVERLAND_ORACLE = 104;
-    uint16 internal constant NEVERLAND_COLLATERAL = 105;
-    uint16 internal constant EULER_EVC = 106; // address:160 | lendingSequence:32
-    uint16 internal constant NATIVE_WRAPPER = 107; // wmon:160 | wmonIndex:8 | hasWmon:1
-    uint16 internal constant FASTLANE_AUCTION = 108; // fastlaneAuction:160
+    uint16 internal constant COVARIANCE = 41; // 14 slots (41..54), 210 int16 lower-triangle entries, 15 per word (bits 0..239)
+    uint16 internal constant PAIR_SPREAD = 55; // 13 slots (55..67), 190 uint16 unordered pair spreads, 15 per word (bits 0..239)
+    uint16 internal constant WRAPPER = 68; // 5 slots (68..72), 20 uint64 wrapper coefficients, 4 per word (< 2^63)
+    uint16 internal constant TARGET = 73; // 5 slots (73..77), 20 uint64 category micro-USD targets, 4 per word (< 2^63)
+    uint16 internal constant TOKEN_CAP = 78; // 2 slots (78..79), 20 uint24 caps, 10 per word
+    uint16 internal constant CATEGORY_CAP = 80; // 2 slots (80..81), 20 uint24 USD caps, 10 per word
+    uint16 internal constant INVENTORY = 82; // 10 slots (82..91), 20 uint128 accounted units, 2 per word
+    uint16 internal constant INVENTORY_ZERO = 92; // 1 slot (92), 10-bit zero-encoding bitmap for slots 82..91
+    uint16 internal constant MULTIPLIER = 93; // 10 slots (93..102), 20 uint128 stored xStock multipliers, 2 per word
+    uint16 internal constant NEVERLAND_POOL = 103; // address:160 | borrowMask:20
+    uint16 internal constant NEVERLAND_PROVIDER = 104;
+    uint16 internal constant NEVERLAND_ORACLE = 105;
+    uint16 internal constant NEVERLAND_COLLATERAL = 106;
+    uint16 internal constant EULER_EVC = 107; // address:160 | lendingSequence:32
+    uint16 internal constant NATIVE_WRAPPER = 108; // wmon:160 | wmonIndex:8 | hasWmon:1
+    uint16 internal constant FASTLANE_AUCTION = 109; // fastlaneAuction:160
     uint16 internal constant LAST = 127;
 
     // -------------------------------------------------------------------------
@@ -70,10 +70,16 @@ library PropAMMStorage {
     // -------------------------------------------------------------------------
     uint8 internal constant CONFIG_DATA_SHIFT = 160;
     uint8 internal constant TOKEN_ENABLED_SHIFT = 160;
+    uint8 internal constant TOKEN_RISK_READY_SHIFT = 180;
+    uint8 internal constant TOKEN_WRAPPER_READY_SHIFT = 200;
+    uint8 internal constant RISK_SEQUENCE_SHIFT = 64;
+    uint8 internal constant WRAPPER_SEQUENCE_SHIFT = 96;
     uint8 internal constant BORROW_MASK_SHIFT = 160;
     uint8 internal constant WMON_INDEX_SHIFT = 160;
     uint8 internal constant HAS_WMON_SHIFT = 168;
     uint256 internal constant PAIR_BITS_PER_WORD = 250;
+    uint8 internal constant COVARIANCE_PER_WORD = 15;
+    uint8 internal constant PAIR_SPREAD_PER_WORD = 15;
 
     uint256 internal constant INITIAL_METADATA = uint256(LAYOUT_VERSION)
         | (uint256(WIRE_VERSION) << 8)
@@ -118,22 +124,22 @@ library PropAMMStorage {
         uint256[5] prices; // 29..33
         uint256[7] categories; // 34..40
         uint256[14] covariance; // 41..54
-        uint256[12] pairSpreads; // 55..66
-        uint256[5] wrapper; // 67..71
-        uint256[5] targets; // 72..76
-        uint256[2] tokenCaps; // 77..78
-        uint256[2] categoryCaps; // 79..80
-        uint256[10] inventory; // 81..90
-        uint256 inventoryZero; // 91
-        uint256[10] multipliers; // 92..101
-        uint256 neverlandPoolConfig; // 102
-        uint256 neverlandDataProvider; // 103
-        uint256 neverlandOracle; // 104
-        uint256 neverlandCollateral; // 105
-        uint256 eulerEvcAndSeq; // 106
-        uint256 nativeWrapperConfig; // 107
-        uint256 fastlaneAuction; // 108
-        uint256[19] pageReserved; // 109..127
+        uint256[13] pairSpreads; // 55..67
+        uint256[5] wrapper; // 68..72
+        uint256[5] targets; // 73..77
+        uint256[2] tokenCaps; // 78..79
+        uint256[2] categoryCaps; // 80..81
+        uint256[10] inventory; // 82..91
+        uint256 inventoryZero; // 92
+        uint256[10] multipliers; // 93..102
+        uint256 neverlandPoolConfig; // 103
+        uint256 neverlandDataProvider; // 104
+        uint256 neverlandOracle; // 105
+        uint256 neverlandCollateral; // 106
+        uint256 eulerEvcAndSeq; // 107
+        uint256 nativeWrapperConfig; // 108
+        uint256 fastlaneAuction; // 109
+        uint256[18] pageReserved; // 110..127
     }
 
     function defaultDefenseConfig() internal pure returns (DefenseConfig memory cfg) {
@@ -331,17 +337,19 @@ library PropAMMStorage {
         if (slot == NATIVE) return ((uint256(1) << 249) - 1) & ~uint256(254);
         if (slot == CONTROL) return ((uint256(1) << 194) - 1) & ~(uint256(3) << 136);
         if (slot == DEFENSE_CONFIG) return (uint256(1) << 156) - 1;
-        if (slot == METADATA) return (uint256(1) << 64) - 1;
+        if (slot == METADATA) return (uint256(1) << 128) - 1;
         if (slot == ADMIN) return type(uint160).max;
-        if (slot == TAKER_AND_FLAGS) return (uint256(1) << 180) - 1;
+        if (slot == TAKER_AND_FLAGS) return (uint256(1) << 220) - 1;
         if (slot == PAIR_ENABLED) return (uint256(1) << 250) - 1;
         if (slot == PAIR_ENABLED + 1) return (uint256(1) << 130) - 1;
         if (slot >= TOKEN && slot < PRICE) return (uint256(1) << 231) - 1;
         if (slot >= CATEGORY && slot < COVARIANCE) {
             return (uint256(1) << (slot == COVARIANCE - 1 ? 170 : 255)) - 1;
         }
-        if (slot == PAIR_SPREAD - 1) return (uint256(1) << 32) - 1; // 210 % 16 = 2 fields * 16 bits
-        if (slot == WRAPPER - 1) return (uint256(1) << 224) - 1; // 190 % 16 = 14 fields * 16 bits
+        if (slot >= COVARIANCE && slot < PAIR_SPREAD) return (uint256(1) << 240) - 1; // 15 * 16 = 240 bits (14 * 15 = 210 exact)
+        if (slot >= PAIR_SPREAD && slot < WRAPPER) {
+            return (uint256(1) << (slot == WRAPPER - 1 ? 160 : 240)) - 1; // 190 % 15 = 10 fields * 16 bits
+        }
         if (slot >= TOKEN_CAP && slot < INVENTORY) return (uint256(1) << 240) - 1;
         if (slot == INVENTORY_ZERO) return (uint256(1) << 10) - 1;
         if (slot == NEVERLAND_POOL) return (uint256(1) << 180) - 1;
@@ -434,6 +442,40 @@ library PropAMMStorage {
         maskAfter = (next >> TOKEN_ENABLED_SHIFT) & ((uint256(1) << MAX_TOKENS) - 1);
     }
 
+    function tokenRiskReadyMask() internal view returns (uint256) {
+        return (read(TAKER_AND_FLAGS) >> TOKEN_RISK_READY_SHIFT) & ((uint256(1) << MAX_TOKENS) - 1);
+    }
+
+    function tokenWrapperReadyMask() internal view returns (uint256) {
+        return (read(TAKER_AND_FLAGS) >> TOKEN_WRAPPER_READY_SHIFT) & ((uint256(1) << MAX_TOKENS) - 1);
+    }
+
+    function isTokenRiskReady(uint8 index) internal view returns (bool) {
+        return (read(TAKER_AND_FLAGS) >> (TOKEN_RISK_READY_SHIFT + index)) & 1 != 0;
+    }
+
+    function isTokenWrapperReady(uint8 index) internal view returns (bool) {
+        return (read(TAKER_AND_FLAGS) >> (TOKEN_WRAPPER_READY_SHIFT + index)) & 1 != 0;
+    }
+
+    function setTokenRiskReadyMask(uint256 mask) internal {
+        uint256 widthMask = ((uint256(1) << MAX_TOKENS) - 1);
+        writeMasked(TAKER_AND_FLAGS, widthMask << TOKEN_RISK_READY_SHIFT, (mask & widthMask) << TOKEN_RISK_READY_SHIFT);
+    }
+
+    function setTokenWrapperReadyMask(uint256 mask) internal {
+        uint256 widthMask = ((uint256(1) << MAX_TOKENS) - 1);
+        writeMasked(
+            TAKER_AND_FLAGS, widthMask << TOKEN_WRAPPER_READY_SHIFT, (mask & widthMask) << TOKEN_WRAPPER_READY_SHIFT
+        );
+    }
+
+    function clearTokenReadyBits(uint8 index) internal {
+        uint256 clearMask = (uint256(1) << (TOKEN_RISK_READY_SHIFT + index))
+            | (uint256(1) << (TOKEN_WRAPPER_READY_SHIFT + index));
+        writeMasked(TAKER_AND_FLAGS, clearMask, 0);
+    }
+
     /// @dev Directed pair index in [0, 379] for MAX_TOKENS = 20.
     function directedPairBitIndex(uint8 inIdx, uint8 outIdx) internal pure returns (uint256) {
         require(inIdx < MAX_TOKENS && outIdx < MAX_TOKENS && inIdx != outIdx, "propamm: bad pair");
@@ -462,6 +504,24 @@ library PropAMMStorage {
     function advanceRegistryGeneration() internal returns (uint32 next) {
         next = registryGeneration() + 1;
         writeMasked(METADATA, uint256(type(uint32).max) << 24, uint256(next) << 24);
+    }
+
+    function riskSequence() internal view returns (uint32) {
+        return uint32(read(METADATA) >> RISK_SEQUENCE_SHIFT);
+    }
+
+    function setRiskSequence(uint32 next) internal {
+        writeMasked(METADATA, uint256(type(uint32).max) << RISK_SEQUENCE_SHIFT, uint256(next) << RISK_SEQUENCE_SHIFT);
+    }
+
+    function wrapperSequence() internal view returns (uint32) {
+        return uint32(read(METADATA) >> WRAPPER_SEQUENCE_SHIFT);
+    }
+
+    function setWrapperSequence(uint32 next) internal {
+        writeMasked(
+            METADATA, uint256(type(uint32).max) << WRAPPER_SEQUENCE_SHIFT, uint256(next) << WRAPPER_SEQUENCE_SHIFT
+        );
     }
 
     function lendingSequence() internal view returns (uint32) {
