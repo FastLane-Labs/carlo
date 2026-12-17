@@ -86,13 +86,22 @@ async fn async_main() -> Result<()> {
                 cfg.cadence.fastlane.triggers.spread_move_pct
             );
             println!(
-                "  Auto-scaled gas:     price_direct={} price_al={} price_fastlane={} risk={} wrapper={} xstock_sync_1={}",
+                "  Auto-scaled gas:     price_direct={} price_al={} price_fastlane={} price_fastlane_al={} risk={} wrapper={} xstock_sync_1={}",
                 scaled.price_push_direct,
                 scaled.price_push_access_list,
                 scaled.price_push_fastlane,
+                scaled.price_push_fastlane_access_list,
                 scaled.risk_push,
                 scaled.wrapper_push,
                 scaled.xstock_sync_base + scaled.xstock_sync_per_token,
+            );
+            println!(
+                "  Lending maintenance: enabled={} (neverland={} targets={}, euler={} targets={})",
+                cfg.lending.enabled,
+                cfg.lending.neverland.enabled,
+                cfg.lending.neverland.target_borrows_usd.len(),
+                cfg.lending.euler.enabled,
+                cfg.lending.euler.target_borrows_usd.len(),
             );
             Ok(())
         }
@@ -101,8 +110,11 @@ async fn async_main() -> Result<()> {
             let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
             let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
             let head = rpc.latest_block_head().await?;
-            let state = rpc.read_prop_amm_state_at(prop_amm, &head.block_tag()).await?;
-            let snap = &state.snapshot;
+            let tag = head.block_tag();
+            let (snap, (native_floor_wei, native_target_wei)) = tokio::try_join!(
+                rpc.read_prop_amm_state_at(prop_amm, &tag),
+                rpc.read_native_reserve_config_at(prop_amm, &tag),
+            )?;
             let scaler = GasScaler::new(cfg.gas.auto_gas_headroom_pct, cfg.cadence.fastlane.gas_overhead);
             let scaled = scaler.compute(snap.registry_generation, snap.token_count, snap.category_count);
 
@@ -112,8 +124,8 @@ async fn async_main() -> Result<()> {
                 snap.block_number,
                 (snap.base_fee_per_gas as f64) / 1e9,
                 (snap.native_balance_wei as f64) / 1e18,
-                (state.native_floor_wei as f64) / 1e18,
-                (state.native_target_wei as f64) / 1e18,
+                (native_floor_wei as f64) / 1e18,
+                (native_target_wei as f64) / 1e18,
             );
             println!(
                 "Layout v{}  Schema v{}  Gen={}  Tokens={}/20  Categories={}  PriceSeq={}  RiskSeq={}  WrapSeq={}  LendSeq={}",

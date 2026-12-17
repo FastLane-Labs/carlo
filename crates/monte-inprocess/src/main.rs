@@ -293,15 +293,14 @@ impl FeedSequences {
     fn release_expired_holds(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
         let mut changed = false;
         for (inst, entry) in &mut self.feeds {
-            if let Some(until) = entry.hold_until_ns {
-                if now_ns >= until {
+            if let Some(until) = entry.hold_until_ns
+                && now_ns >= until {
                     entry.hold_until_ns = None;
                     if engine.set_feed_gapped(inst, false) {
                         info!(instrument = %inst, "Monte feed gap hold expired");
                         changed = true;
                     }
                 }
-            }
         }
         changed
     }

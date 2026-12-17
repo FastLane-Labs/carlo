@@ -68,6 +68,9 @@ struct SenderSlot {
     signer: LocalSigner,
     address: [u8; 20],
     nonce: u64,
+    /// Highest nonce strictly confirmed mined via canonical receipt or RPC `latest_nonce`.
+    /// Prevents a load-balanced lagging RPC backend from rolling `nonce` backward after `mark_mined`.
+    confirmed_nonce: u64,
     pending_nonce: u64,
     balance_wei: u128,
     in_use: bool,
@@ -117,6 +120,7 @@ impl SenderPool {
                 signer,
                 address: addr,
                 nonce: 0,
+                confirmed_nonce: 0,
                 pending_nonce: 0,
                 balance_wei: 0,
                 in_use: false,
@@ -212,6 +216,7 @@ impl SenderPool {
             // On startup, use canonical latest nonce; if pending > latest there is an unknown
             // in-flight tx, so mark `was_last_mined = false` so replacement rules apply if reused.
             slot.nonce = snap.latest_nonce;
+            slot.confirmed_nonce = snap.latest_nonce;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.in_use = false;
             return;
@@ -223,6 +228,7 @@ impl SenderPool {
                 slot.desync_recoveries += 1;
             }
             slot.nonce = snap.latest_nonce;
+            slot.confirmed_nonce = slot.confirmed_nonce.max(snap.latest_nonce);
             slot.in_use = false;
             slot.needs_resync = false;
             slot.was_last_mined = true;
@@ -232,9 +238,16 @@ impl SenderPool {
             return;
         }
 
-        // Case 2: Canonical nonce is strictly behind our local nonce (local nonce drifted ahead!).
+        // Case 2: Canonical nonce is strictly behind our local nonce.
         if snap.latest_nonce < slot.nonce {
+            // Protect against load-balanced lagging RPC nodes returning a stale pre-mined nonce
+            // immediately after `mark_mined` observed a receipt! Only roll backward if an explicit
+            // resync was requested (e.g. after a reorg / `nonce too high` error).
+            if !slot.needs_resync && snap.latest_nonce < slot.confirmed_nonce {
+                return;
+            }
             slot.nonce = snap.latest_nonce;
+            slot.confirmed_nonce = snap.latest_nonce;
             slot.in_use = false;
             slot.needs_resync = false;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
@@ -360,6 +373,7 @@ impl SenderPool {
             let slot = &mut self.slots[idx];
             if mined_nonce >= slot.nonce {
                 slot.nonce = mined_nonce + 1;
+                slot.confirmed_nonce = slot.confirmed_nonce.max(slot.nonce);
                 slot.pending_nonce = slot.pending_nonce.max(slot.nonce);
                 slot.balance_wei = slot.balance_wei.saturating_sub(gas_spent_wei);
                 slot.in_use = false;
@@ -593,5 +607,49 @@ mod tests {
         });
         // Base fee 100 fits 110, but bumped replacement fee 115 does NOT -> must reject!
         assert!(pool.acquire_for_tx(1, 100, 10, 0).is_err());
+    }
+
+    #[test]
+    fn lagging_rpc_snapshot_never_rolls_back_receipt_confirmed_nonce() {
+        let signers = vec![test_signers()[0].clone()];
+        let addr0 = signers[0].address();
+        let mut pool = SenderPool::new(signers, 5).unwrap();
+
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 10,
+            pending_nonce: 10,
+            balance_wei: 10_000_000,
+            block_number: 100,
+        });
+        let a = pool.acquire_for_tx(100, 100, 10, 0).unwrap();
+        assert_eq!(a.nonce, 10);
+        pool.mark_submitted(&a, [7u8; 32], 101, 100, 10);
+        // Receipt confirms nonce 10 mined at block 101 -> confirmed_nonce = 11
+        pool.mark_mined(addr0, 10, 5_000, 101);
+
+        // Load-balanced lagging RPC backend reports block 102 with stale latest_nonce = 10!
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 10,
+            pending_nonce: 10,
+            balance_wei: 10_000_000,
+            block_number: 102,
+        });
+        let next = pool.acquire_for_tx(100, 100, 10, 0).unwrap();
+        assert_eq!(next.nonce, 11, "lagging RPC must not roll confirmed nonce 11 back to 10");
+
+        // Explicit resync (e.g. after a chain reorg causing `nonce too high`) IS allowed to roll back.
+        let action = pool.on_rpc_send_error(&next, "nonce too high: expected 10", 100, 10);
+        assert_eq!(action, RpcErrorAction::NeedsNonceResync);
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 10,
+            pending_nonce: 10,
+            balance_wei: 10_000_000,
+            block_number: 103,
+        });
+        let recovered = pool.acquire_for_tx(100, 100, 10, 0).unwrap();
+        assert_eq!(recovered.nonce, 10);
     }
 }

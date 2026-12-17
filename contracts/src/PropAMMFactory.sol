@@ -26,11 +26,16 @@ contract PropAMMFactory is Ownable {
     mapping(address => bool) public isDeployedPropAMM;
 
     /// @notice Emitted on every new PropAMM deployment for event-driven discovery.
+    /// @dev Consumers such as Takerbot and Moose should also subscribe to `UpgradeableBeacon.Upgraded`
+    ///      on `beacon` and temporarily exclude a pool from routing upon any beacon upgrade until
+    ///      automated quote/swap verification confirms validity.
     event PropAMMDeployed(
         address indexed propAMM,
         address indexed beacon,
         address indexed admin,
         address implementation,
+        address wmon,
+        address fastlaneAuction,
         bytes32 poolId,
         uint256 index
     );
@@ -83,17 +88,20 @@ contract PropAMMFactory is Ownable {
     {
         require(admin != address(0), "factory: zero admin");
 
+        // Scope caller-supplied CREATE2 salt with msg.sender so salts cannot be front-run.
+        bytes32 scopedSalt = salt == bytes32(0) ? bytes32(0) : keccak256(abi.encode(msg.sender, salt));
+
         // Deploy a dedicated UpgradeableBeacon owned DIRECTLY by `admin`.
         // The factory is never the owner, even transiently.
-        UpgradeableBeacon deployedBeacon = salt == bytes32(0)
+        UpgradeableBeacon deployedBeacon = scopedSalt == bytes32(0)
             ? new UpgradeableBeacon(implementation, admin)
-            : new UpgradeableBeacon{salt: salt}(implementation, admin);
+            : new UpgradeableBeacon{salt: scopedSalt}(implementation, admin);
         beacon = address(deployedBeacon);
 
         bytes memory initData = abi.encodeCall(PropAMM.initialize, (admin, wmon, fastlaneAuction));
-        BeaconProxy deployedProxy = salt == bytes32(0)
+        BeaconProxy deployedProxy = scopedSalt == bytes32(0)
             ? new BeaconProxy(beacon, initData)
-            : new BeaconProxy{salt: salt}(beacon, initData);
+            : new BeaconProxy{salt: scopedSalt}(beacon, initData);
         propAMM = address(deployedProxy);
 
         uint256 index = allPropAMMs.length;
@@ -102,7 +110,7 @@ contract PropAMMFactory is Ownable {
         isDeployedPropAMM[propAMM] = true;
 
         bytes32 poolId = PropAMM(payable(propAMM)).PROP_AMM_POOL_ID();
-        emit PropAMMDeployed(propAMM, beacon, admin, implementation, poolId, index);
+        emit PropAMMDeployed(propAMM, beacon, admin, implementation, wmon, fastlaneAuction, poolId, index);
     }
 
     function propAMMCount() external view returns (uint256) {

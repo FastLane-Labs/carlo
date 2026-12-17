@@ -9,22 +9,24 @@
 //! - Runs write-ahead durable EOA refills and xStock multiplier syncs in non-blocking background workers
 
 use crate::leader::FastLaneLeaderClient;
+use crate::lending::run_lending_cycle;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
-use crate::rpc::{BlockHead, OnchainPropAmmState, RpcClient, TxReceipt};
+use crate::rpc::{BlockHead, RpcClient, TxReceipt};
 use crate::state::{OffchainShortStore, ValuationStore};
 use anyhow::{Context, Result, anyhow, bail};
 use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute, evaluate_cadence};
 use prop_amm_core::config::{BorrowsMode, BotConfig, CategoryConfig, TokenConfig};
 use prop_amm_core::gas_scaler::GasScaler;
-use prop_amm_core::refill::{PendingAdminTx, RefillInputs, RefillPlan, build_refill_plan, mon_to_wei};
+use prop_amm_core::refill::{PendingRefillTx, RefillInputs, RefillPlan, build_refill_plan, mon_to_wei};
 use prop_amm_core::sender_pool::{RpcErrorAction, SenderPool};
 use prop_amm_core::signer::{AccessListEntry, Eip1559Tx, LocalSigner, base_fee_cap};
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::wire::{
-    EXPOSURE_SCALE, RiskParamsInput, Word, WrapperParamsInput, encode_fastlane_flash_bid,
-    encode_price_usd, encode_single_bytes_call, encode_sync_multipliers_call, format_address,
-    function_selector, next_price_sequence, pack_prices_payload, pack_risk_params_payload,
-    pack_wrapper_params_payload, parse_address, price_push_access_list_keys, sequence_advances,
+    EXPOSURE_SCALE, RiskParamsInput, WrapperParamsInput, encode_fastlane_flash_bid,
+    encode_maintain_native_reserve_call, encode_price_usd, encode_refill_updaters_call,
+    encode_single_bytes_call, encode_sync_multipliers_call, format_address, next_price_sequence,
+    pack_prices_payload, pack_risk_params_payload, pack_wrapper_params_payload, parse_address,
+    price_push_access_list_keys, sequence_advances,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -173,11 +175,10 @@ impl PublicationTracker {
                         self.pending_risk = None;
                     }
                 }
-                LANE_WRAPPERS => {
-                    if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+                LANE_WRAPPERS
+                    if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) => {
                         self.pending_wrapper = None;
                     }
-                }
                 _ => {}
             }
         }
@@ -192,11 +193,10 @@ impl PublicationTracker {
                     self.pending_risk = None;
                 }
             }
-            LANE_WRAPPERS => {
-                if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+            LANE_WRAPPERS
+                if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) => {
                     self.pending_wrapper = None;
                 }
-            }
             _ => {}
         }
     }
@@ -221,15 +221,14 @@ impl PublicationTracker {
     /// Returns `(baseline_block, baseline_prices, baseline_sides_mask)` using the latest viable
     /// pending tx if one is still in-flight, or falling back immediately to confirmed canonical state.
     fn cadence_baseline(&self, snap: &DecodedPoolSnapshot) -> (Option<u64>, Option<Vec<f64>>, Option<u64>) {
-        if let Some(last) = self.pending_prices.last() {
-            if last.registry_generation == snap.registry_generation && last.prices_usd.len() == snap.token_count {
+        if let Some(last) = self.pending_prices.last()
+            && last.registry_generation == snap.registry_generation && last.prices_usd.len() == snap.token_count {
                 return (
                     Some(last.submitted_block),
                     Some(last.prices_usd.clone()),
                     Some(last.sides_mask),
                 );
             }
-        }
         if snap.posted_block > 0 {
             let canon_prices: Option<Vec<f64>> = snap.tokens.iter().map(|t| t.price_usd).collect();
             return (Some(u64::from(snap.posted_block)), canon_prices, Some(snap.sides_mask));
@@ -255,7 +254,8 @@ struct SharedRuntime {
     valuations: ValuationStore,
     shorts: OffchainShortStore,
     sender_pool: Arc<Mutex<SenderPool>>,
-    admin_signer: Option<LocalSigner>,
+    gas_refiller_signer: Option<LocalSigner>,
+    lending_manager_signer: Option<LocalSigner>,
     gas_scaler: Arc<Mutex<GasScaler>>,
     tracker: Arc<Mutex<PublicationTracker>>,
     prop_amm: [u8; 20],
@@ -263,11 +263,13 @@ struct SharedRuntime {
     fastlane_auction: [u8; 20],
     accept_nats_valuations: bool,
     refill_busy: Arc<AtomicBool>,
+    lending_busy: Arc<AtomicBool>,
     xstock_busy: Arc<AtomicBool>,
     risk_busy: Arc<AtomicBool>,
     wrapper_busy: Arc<AtomicBool>,
     calibrate_busy: Arc<AtomicBool>,
     last_calibrated_gen: Arc<AtomicU32>,
+    last_risk_calibrated_gen: Arc<AtomicU32>,
 }
 
 pub struct PublisherService {
@@ -313,17 +315,41 @@ impl PublisherService {
             cfg.senders.idle_poll_interval_blocks,
         )?;
 
-        // Only require/parse admin key when auto-refill is enabled so unused placeholders never break startup!
-        let admin_signer = if cfg.senders.refill.enabled {
-            let raw = std::env::var(&cfg.senders.admin_key_env).with_context(|| {
+        // Only require/parse least-privilege `gasRefiller` key when auto-refill is enabled.
+        // The root `admin` / beacon-owner key should NEVER be placed on a hot bot server!
+        let gas_refiller_signer = if cfg.senders.refill.enabled {
+            let raw = std::env::var(&cfg.senders.gas_refiller_key_env).with_context(|| {
                 format!(
-                    "senders.refill.enabled=true requires env var {} to be set",
-                    cfg.senders.admin_key_env
+                    "senders.refill.enabled=true requires env var {} (least-privilege gasRefiller EOA key)",
+                    cfg.senders.gas_refiller_key_env
                 )
             })?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                bail!("senders.refill.enabled=true but {} is empty", cfg.senders.admin_key_env);
+                bail!(
+                    "senders.refill.enabled=true but {} is empty",
+                    cfg.senders.gas_refiller_key_env
+                );
+            }
+            Some(LocalSigner::from_hex(trimmed)?)
+        } else {
+            None
+        };
+
+        // Only require/parse least-privilege `lendingManager` key when automated lending maintenance is enabled.
+        let lending_manager_signer = if cfg.lending.enabled {
+            let raw = std::env::var(&cfg.lending.lending_manager_key_env).with_context(|| {
+                format!(
+                    "lending.enabled=true requires env var {} (least-privilege lendingManager EOA key)",
+                    cfg.lending.lending_manager_key_env
+                )
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "lending.enabled=true but {} is empty",
+                    cfg.lending.lending_manager_key_env
+                );
             }
             Some(LocalSigner::from_hex(trimmed)?)
         } else {
@@ -342,7 +368,8 @@ impl PublisherService {
                 valuations,
                 shorts,
                 sender_pool: Arc::new(Mutex::new(sender_pool)),
-                admin_signer,
+                gas_refiller_signer,
+                lending_manager_signer,
                 gas_scaler: Arc::new(Mutex::new(gas_scaler)),
                 tracker: Arc::new(Mutex::new(PublicationTracker::default())),
                 prop_amm,
@@ -350,11 +377,13 @@ impl PublisherService {
                 fastlane_auction,
                 accept_nats_valuations,
                 refill_busy: Arc::new(AtomicBool::new(false)),
+                lending_busy: Arc::new(AtomicBool::new(false)),
                 xstock_busy: Arc::new(AtomicBool::new(false)),
                 risk_busy: Arc::new(AtomicBool::new(false)),
                 wrapper_busy: Arc::new(AtomicBool::new(false)),
                 calibrate_busy: Arc::new(AtomicBool::new(false)),
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
+                last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
             },
         })
     }
@@ -386,16 +415,16 @@ impl PublisherService {
 
         // 2. Initial atomic RPC bootstrap: head + single-call pinned Page 0 snapshot + EOA nonces/balances.
         let mut head = rt.rpc.latest_block_head().await?;
-        let mut onchain = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?;
+        let mut snap = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?;
         info!(
             prop_amm = %format_address(&rt.prop_amm),
             block = head.block_number,
             base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
-            tokens = onchain.snapshot.token_count,
-            categories = onchain.snapshot.category_count,
-            generation = onchain.snapshot.registry_generation,
-            paused = onchain.snapshot.paused,
-            "PropAMM publisher initialized (atomic Page 0 snapshot)"
+            tokens = snap.token_count,
+            categories = snap.category_count,
+            generation = snap.registry_generation,
+            paused = snap.paused,
+            "PropAMM publisher initialized (atomic 1-RPC Page 0 snapshot)"
         );
         let _ = rt.poll_senders_rpc(head.block_number, true).await;
 
@@ -426,6 +455,7 @@ impl PublisherService {
         let mut risk_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.risk_push_interval_secs.max(2)));
         let mut xstock_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.xstock_sync_interval_secs.max(2)));
         let mut refill_tick = tokio::time::interval(Duration::from_secs(rt.cfg.senders.refill.check_interval_secs.max(5)));
+        let mut lending_tick = tokio::time::interval(Duration::from_secs(rt.cfg.lending.check_interval_secs.max(5)));
 
         let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
 
@@ -441,21 +471,21 @@ impl PublisherService {
                             if next_head.block_number > head.block_number {
                                 // Only advance `head` together with a consistent atomic Page 0 snapshot at `next_head`!
                                 match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
-                                    Ok(state) => {
-                                        if state.snapshot.registry_generation != onchain.snapshot.registry_generation {
+                                    Ok(next_snap) => {
+                                        if next_snap.registry_generation != snap.registry_generation {
                                             info!(
-                                                old_gen = onchain.snapshot.registry_generation,
-                                                new_gen = state.snapshot.registry_generation,
-                                                tokens = state.snapshot.token_count,
+                                                old_gen = snap.registry_generation,
+                                                new_gen = next_snap.registry_generation,
+                                                tokens = next_snap.token_count,
                                                 "PropAMM registry generation changed; recalibrating gas & republishing policies"
                                             );
                                         }
                                         {
                                             let mut trk = rt.tracker.lock().expect("tracker lock");
-                                            trk.reconcile_canonical(&state.snapshot, next_head.block_number);
+                                            trk.reconcile_canonical(&next_snap, next_head.block_number);
                                         }
                                         head = next_head;
-                                        onchain = state;
+                                        snap = next_snap;
                                     }
                                     Err(err) => {
                                         warn!(block = next_head.block_number, error = %err, "atomic getPoolData refresh failed");
@@ -470,23 +500,23 @@ impl PublisherService {
                     let _ = rt.poll_senders_rpc(head.block_number, false).await;
                 }
                 _ = eval_tick.tick() => {
-                    if onchain.snapshot.paused || onchain.snapshot.token_count == 0 {
+                    if snap.paused || snap.token_count == 0 {
                         continue;
                     }
                     {
                         let mut trk = rt.tracker.lock().expect("tracker lock");
-                        trk.reconcile_canonical(&onchain.snapshot, head.block_number);
+                        trk.reconcile_canonical(&snap, head.block_number);
                     }
 
                     // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
-                    if rt.last_calibrated_gen.load(Ordering::Acquire) != onchain.snapshot.registry_generation
+                    if rt.last_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation
                         && last_calibration_attempt.elapsed() >= Duration::from_secs(2)
                         && rt.calibrate_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         last_calibration_attempt = Instant::now();
                         let rt_bg = rt.clone();
                         let head_bg = head.clone();
-                        let snap_bg = onchain.snapshot.clone();
+                        let snap_bg = snap.clone();
                         tokio::spawn(async move {
                             if rt_bg.calibrate_gas_limits(&head_bg, &snap_bg).await {
                                 rt_bg.last_calibrated_gen.store(snap_bg.registry_generation, Ordering::Release);
@@ -496,7 +526,7 @@ impl PublisherService {
                     }
 
                     // Publish wrappers on readiness gaps OR config drift (non-blocking background worker + backoff).
-                    let needs_wrappers = match wrappers_need_publish(&rt.cfg, &onchain.snapshot) {
+                    let needs_wrappers = match wrappers_need_publish(&rt.cfg, &snap) {
                         Ok(v) => v,
                         Err(err) => {
                             warn!(error = %err, "wrapper config diff check failed");
@@ -513,7 +543,7 @@ impl PublisherService {
                         {
                             let rt_bg = rt.clone();
                             let head_bg = head.clone();
-                            let snap_bg = onchain.snapshot.clone();
+                            let snap_bg = snap.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = rt_bg.publish_wrappers(&head_bg, &snap_bg).await {
                                     warn!(error = %err, "wrapper parameter publication failed");
@@ -525,15 +555,15 @@ impl PublisherService {
                         }
                     }
 
-                    if !onchain.snapshot.all_tokens_risk_ready() {
-                        rt.spawn_risk_publish(&head, &onchain.snapshot, "initial/generation");
+                    if !snap.all_tokens_risk_ready() {
+                        rt.spawn_risk_publish(&head, &snap, "initial/generation");
                     }
 
-                    rt.maybe_publish_prices(&head, &onchain.snapshot).await;
+                    rt.maybe_publish_prices(&head, &snap).await;
                 }
                 _ = risk_tick.tick() => {
-                    if onchain.snapshot.token_count > 0 && !onchain.snapshot.paused {
-                        rt.spawn_risk_publish(&head, &onchain.snapshot, "periodic");
+                    if snap.token_count > 0 && !snap.paused {
+                        rt.spawn_risk_publish(&head, &snap, "periodic");
                     }
                 }
                 _ = xstock_tick.tick() => {
@@ -541,7 +571,7 @@ impl PublisherService {
                     if rt.xstock_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                         let rt_bg = rt.clone();
                         let head_bg = head.clone();
-                        let snap_bg = onchain.snapshot.clone();
+                        let snap_bg = snap.clone();
                         tokio::spawn(async move {
                             if let Err(err) = rt_bg.maybe_sync_xstock_multipliers(&head_bg, &snap_bg).await {
                                 warn!(error = %err, "xStock multiplier sync check failed");
@@ -551,18 +581,60 @@ impl PublisherService {
                     }
                 }
                 _ = refill_tick.tick() => {
-                    // Run write-ahead durable refill on a non-blocking background worker so 15s receipts never stall quotes!
+                    // Run write-ahead durable gasRefiller refill on a non-blocking background worker!
                     if rt.cfg.senders.refill.enabled
                         && rt.refill_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         let rt_bg = rt.clone();
                         let head_bg = head.clone();
-                        let onchain_bg = onchain.clone();
+                        let snap_bg = snap.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = rt_bg.maybe_run_refill(&head_bg, &onchain_bg).await {
-                                warn!(error = %err, "EOA refill check failed");
+                            if let Err(err) = rt_bg.maybe_run_refill(&head_bg, &snap_bg).await {
+                                warn!(error = %err, "EOA refill / native reserve check failed");
                             }
                             rt_bg.refill_busy.store(false, Ordering::Release);
+                        });
+                    }
+                }
+                _ = lending_tick.tick() => {
+                    // Run automated Neverland / Euler borrow & collateral maintenance on a non-blocking background worker!
+                    if rt.cfg.lending.enabled
+                        && snap.token_count > 0
+                        && !snap.paused
+                        && rt.lending_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                    {
+                        let rt_bg = rt.clone();
+                        let head_bg = head.clone();
+                        let snap_bg = snap.clone();
+                        tokio::spawn(async move {
+                            if let Some(mgr) = rt_bg.lending_manager_signer.as_ref() {
+                                match run_lending_cycle(
+                                    &rt_bg.cfg,
+                                    &rt_bg.rpc,
+                                    mgr,
+                                    rt_bg.prop_amm,
+                                    &rt_bg.valuations,
+                                    &head_bg,
+                                    &snap_bg,
+                                )
+                                .await
+                                {
+                                    Ok(outcome) => {
+                                        if outcome.executed_any {
+                                            // Propagate new lendingSequence & updated debt immediately!
+                                            rt_bg.spawn_risk_publish(
+                                                &outcome.latest_head,
+                                                &outcome.latest_snapshot,
+                                                "post_lending",
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "automated lending maintenance cycle failed");
+                                    }
+                                }
+                            }
+                            rt_bg.lending_busy.store(false, Ordering::Release);
                         });
                     }
                 }
@@ -666,10 +738,11 @@ impl SharedRuntime {
         match self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &al).await {
             Ok(est) => {
                 let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
-                scaler.observe_price_gas(snap.registry_generation, est);
+                scaler.observe_price_gas(snap.registry_generation, est, self.cfg.gas.use_access_list);
                 info!(
                     generation = snap.registry_generation,
                     tokens = snap.token_count,
+                    use_access_list = self.cfg.gas.use_access_list,
                     estimated_price_gas = est,
                     "calibrated auto-scaled price push gas limit via eth_estimateGas"
                 );
@@ -773,13 +846,25 @@ impl SharedRuntime {
                     self.cfg.gas.priority_fee_pct_of_base_fee,
                     self.cfg.gas.min_priority_fee_gwei,
                 );
+                // Warm PropAMM Page 0 via 1-key EIP-2930 access list on FastLane updates too (matching takerbot).
+                let (al, gl) = if self.cfg.gas.use_access_list {
+                    (
+                        vec![AccessListEntry {
+                            address: self.prop_amm,
+                            storage_keys: price_push_access_list_keys(snap.token_count),
+                        }],
+                        scaled.price_push_fastlane_access_list,
+                    )
+                } else {
+                    (Vec::new(), scaled.price_push_fastlane)
+                };
                 (
                     self.fastlane_auction,
                     fl_data,
                     bid_wei,
-                    scaled.price_push_fastlane,
+                    gl,
                     tip,
-                    Vec::new(),
+                    al,
                     "fastlane",
                     true,
                 )
@@ -965,16 +1050,21 @@ impl SharedRuntime {
         let payload = pack_risk_params_payload(&risk_input)?;
         let calldata = encode_single_bytes_call("pushRiskParams(bytes)", &payload);
 
-        // Live gas calibration for actual risk payload!
-        let first_sender = {
-            let pool = self.sender_pool.lock().expect("sender pool lock");
-            pool.addresses().first().copied()
-        };
-        if let Some(from) = first_sender {
-            if let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
-                let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
-                scaler.observe_risk_gas(snap.registry_generation, est);
-            }
+        // Calibrate risk gas ONCE per registry_generation instead of calling eth_estimateGas every 15s!
+        if self.last_risk_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation {
+            let first_sender = {
+                let pool = self.sender_pool.lock().expect("sender pool lock");
+                pool.addresses().first().copied()
+            };
+            if let Some(from) = first_sender
+                && let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
+                    {
+                        let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
+                        scaler.observe_risk_gas(snap.registry_generation, est);
+                    }
+                    self.last_risk_calibrated_gen
+                        .store(snap.registry_generation, Ordering::Release);
+                }
         }
         let gas_limit = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
@@ -1032,12 +1122,11 @@ impl SharedRuntime {
             let pool = self.sender_pool.lock().expect("sender pool lock");
             pool.addresses().first().copied()
         };
-        if let Some(from) = first_sender {
-            if let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
+        if let Some(from) = first_sender
+            && let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
                 let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
                 scaler.observe_wrapper_gas(snap.registry_generation, est);
             }
-        }
         let gas_limit = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
             scaler
@@ -1160,24 +1249,50 @@ impl SharedRuntime {
         Ok(())
     }
 
-    /// Write-ahead durable admin-driven EOA refill cycle.
-    /// Persists the exact signed transaction + nonce to disk BEFORE broadcasting so a lost receipt
-    /// or restart reconciles the exact pending tx/nonce and NEVER double-transfers funds.
-    async fn maybe_run_refill(&self, head: &BlockHead, onchain: &OnchainPropAmmState) -> Result<()> {
-        let Some(admin) = self.admin_signer.as_ref() else {
+    /// Write-ahead durable least-privilege `gasRefiller` refill & native-reserve maintenance cycle.
+    ///
+    /// Executes updater top-ups in ONE atomic `PropAMM.refillUpdaters(recipients, amounts, unwrapWmonAmount)`
+    /// transaction signed by `gasRefiller` (keeping the root `admin` key off hot servers).
+    /// Persists the exact signed tx + nonce to disk BEFORE broadcast, and if baseFee spikes or the
+    /// tx stalls unmined at the same nonce, replaces that EXACT nonce with >=15% bumped fees so a
+    /// pending refill can neither wedge nor double-fund updaters.
+    async fn maybe_run_refill(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
+        let Some(refiller) = self.gas_refiller_signer.as_ref() else {
             return Ok(());
         };
         let state_path = PathBuf::from(&self.cfg.senders.refill.state_file);
+        let block_tag = head.block_tag();
+
+        let refiller_native_wei = self.rpc.get_balance_at(refiller.address(), &block_tag).await?;
+        if refiller_native_wei < 500_000_000_000_000_000 {
+            warn!(
+                gas_refiller = %format_address(&refiller.address()),
+                balance_mon = (refiller_native_wei as f64) / 1e18,
+                "gasRefiller EOA MON balance is low (< 0.5 MON); top up so refills and reserve maintenance can execute"
+            );
+        }
+
+        let (native_floor_wei, native_target_wei) = self
+            .rpc
+            .read_native_reserve_config_at(self.prop_amm, &block_tag)
+            .await?;
+        let contract_wmon_wei = if self.wmon != [0u8; 20] {
+            self.rpc
+                .read_erc20_balance_at(self.wmon, self.prop_amm, &block_tag)
+                .await?
+        } else {
+            0
+        };
 
         let mut plan = match RefillPlan::load(&state_path)? {
             Some(existing) if !existing.completed => {
-                if !existing.matches_scope(self.cfg.chain.chain_id, &self.prop_amm, &admin.address()) {
+                if !existing.matches_scope(self.cfg.chain.chain_id, &self.prop_amm, &refiller.address()) {
                     bail!(
-                        "refill state file {} belongs to another chain/pool/admin (chain={}, pool={}, admin={}); refusing to resume",
+                        "refill state file {} belongs to another chain/pool/refiller (chain={}, pool={}, refiller={}); refusing to resume",
                         state_path.display(),
                         existing.chain_id,
                         existing.prop_amm_hex,
-                        existing.admin_hex
+                        existing.refiller_hex
                     );
                 }
                 existing
@@ -1192,32 +1307,32 @@ impl SharedRuntime {
                     pool.statuses()
                 };
                 let updaters: Vec<([u8; 20], u128)> = statuses.iter().map(|s| (s.address, s.balance_wei)).collect();
-                let block_tag = head.block_tag();
-                let owner_native_wei = self.rpc.get_balance_at(admin.address(), &block_tag).await?;
-                let contract_native_wei = onchain.snapshot.native_balance_wei;
-                let contract_wmon_wei = if self.wmon != [0u8; 20] {
-                    self.rpc.read_erc20_balance_at(self.wmon, self.prop_amm, &block_tag).await?
-                } else {
-                    0
-                };
-
                 let attempt_id = format!("refill-{}-{}", head.block_number, chrono::Utc::now().timestamp());
+
                 let Some(new_plan) = build_refill_plan(
                     attempt_id,
                     &RefillInputs {
                         chain_id: self.cfg.chain.chain_id,
                         prop_amm: self.prop_amm,
-                        admin: admin.address(),
+                        refiller: refiller.address(),
                         trigger_wei: mon_to_wei(self.cfg.senders.refill.trigger_mon),
                         target_wei: mon_to_wei(self.cfg.senders.refill.target_mon),
-                        owner_gas_reserve_wei: mon_to_wei(self.cfg.senders.refill.owner_gas_reserve_mon),
-                        owner_native_wei,
-                        contract_native_wei,
-                        contract_native_floor_wei: onchain.native_floor_wei,
+                        refiller_gas_reserve_wei: mon_to_wei(self.cfg.senders.refill.refiller_gas_reserve_mon),
+                        refiller_native_wei,
+                        contract_native_wei: snap.native_balance_wei,
+                        contract_native_floor_wei: native_floor_wei,
                         contract_wmon_wei,
                         updaters,
                     },
                 ) else {
+                    // No updater needs a refill -> check if PropAMM native bid reserve needs topping up via WMON unwrap!
+                    if self.cfg.senders.refill.maintain_native_reserve
+                        && native_target_wei > 0
+                        && snap.native_balance_wei < native_target_wei
+                        && contract_wmon_wei > 0
+                    {
+                        self.maybe_maintain_native_reserve(refiller, head).await?;
+                    }
                     return Ok(());
                 };
                 new_plan.save(&state_path)?;
@@ -1225,149 +1340,148 @@ impl SharedRuntime {
             }
         };
 
-        // Stage 1: Withdraw excess native MON from PropAMM.
-        if !plan.withdraw_native_done {
-            let amt: u128 = plan.withdraw_native_wei.parse().unwrap_or(0);
-            if amt > 0 {
-                let mut data = Vec::with_capacity(36);
-                data.extend_from_slice(&function_selector("withdrawEth(uint256)"));
-                data.extend_from_slice(&Word::from_u128(amt).0);
-                let _ = self
-                    .execute_durable_admin_step(
-                        admin,
-                        head,
-                        &state_path,
-                        &mut plan,
-                        |p| &mut p.withdraw_native_tx,
-                        self.prop_amm,
-                        data,
-                        0,
-                        120_000,
-                    )
-                    .await?;
-            }
-            plan.withdraw_native_tx = None;
-            plan.withdraw_native_done = true;
-            plan.save(&state_path)?;
+        // Build exact atomic `PropAMM.refillUpdaters(recipients, amounts, unwrapWmonAmount)` calldata
+        let mut recipient_addrs = Vec::with_capacity(plan.recipients.len());
+        let mut recipient_amts = Vec::with_capacity(plan.recipients.len());
+        for r in &plan.recipients {
+            recipient_addrs.push(parse_address(&r.to_hex)?);
+            recipient_amts.push(r.amount_wei.parse::<u128>().unwrap_or(0));
         }
+        let msg_value_wei: u128 = plan.msg_value_wei.parse().unwrap_or(0);
+        let unwrap_wmon_wei: u128 = plan.unwrap_wmon_wei.parse().unwrap_or(0);
+        let calldata = encode_refill_updaters_call(&recipient_addrs, &recipient_amts, unwrap_wmon_wei)?;
 
-        // Stage 2: Withdraw WMON from PropAMM.
-        if !plan.withdraw_wmon_done {
-            let amt: u128 = plan.withdraw_wmon_wei.parse().unwrap_or(0);
-            if amt > 0 {
-                let mut data = Vec::with_capacity(68);
-                data.extend_from_slice(&function_selector("withdrawToken(address,uint256)"));
-                let mut w_tok = [0u8; 32];
-                w_tok[12..32].copy_from_slice(&self.wmon);
-                data.extend_from_slice(&w_tok);
-                data.extend_from_slice(&Word::from_u128(amt).0);
-                let _ = self
-                    .execute_durable_admin_step(
-                        admin,
-                        head,
-                        &state_path,
+        // Dynamic gas limit from preflight estimate (fallback conservative formula scales with recipient count)
+        let fallback_gas = 140_000u64.saturating_add((recipient_addrs.len() as u64).saturating_mul(35_000));
+        let gas_limit = match self
+            .rpc
+            .estimate_gas(refiller.address(), self.prop_amm, &calldata, msg_value_wei, &[])
+            .await
+        {
+            Ok(est) => (((est as f64) * 1.25).ceil() as u64).max(120_000),
+            Err(err) => {
+                if plan.pending_tx.is_none() {
+                    // Fresh plan fails preflight -> abandon cleanly with ZERO gas spent!
+                    abandon_refill_plan(
                         &mut plan,
-                        |p| &mut p.withdraw_wmon_tx,
-                        self.prop_amm,
-                        data,
-                        0,
-                        180_000,
-                    )
-                    .await?;
-            }
-            plan.withdraw_wmon_tx = None;
-            plan.withdraw_wmon_done = true;
-            plan.save(&state_path)?;
-        }
-
-        // Stage 3: Unwrap WMON -> native MON on admin EOA.
-        if !plan.unwrap_wmon_done {
-            let amt: u128 = plan.unwrap_wmon_wei.parse().unwrap_or(0);
-            if amt > 0 {
-                let mut data = Vec::with_capacity(36);
-                data.extend_from_slice(&function_selector("withdraw(uint256)"));
-                data.extend_from_slice(&Word::from_u128(amt).0);
-                let _ = self
-                    .execute_durable_admin_step(
-                        admin,
-                        head,
                         &state_path,
-                        &mut plan,
-                        |p| &mut p.unwrap_wmon_tx,
-                        self.wmon,
-                        data,
-                        0,
-                        100_000,
-                    )
-                    .await?;
-            }
-            plan.unwrap_wmon_tx = None;
-            plan.unwrap_wmon_done = true;
-            plan.save(&state_path)?;
-        }
-
-        // Stage 4: Transfer native MON to each underfunded updater EOA.
-        for idx in 0..plan.transfers.len() {
-            if plan.transfers[idx].done {
-                continue;
-            }
-            let to = parse_address(&plan.transfers[idx].to_hex)?;
-            let amt: u128 = plan.transfers[idx].amount_wei.parse().unwrap_or(0);
-            if amt > 0 {
-                let tx_hash = self
-                    .execute_durable_admin_step(
-                        admin,
-                        head,
-                        &state_path,
-                        &mut plan,
-                        |p| &mut p.transfers[idx].pending_tx,
-                        to,
-                        Vec::new(),
-                        amt,
-                        25_000,
-                    )
-                    .await?;
-                plan.transfers[idx].tx_hash = Some(format!("0x{}", hex::encode(tx_hash)));
-                // Immediately refresh recipient EOA balance in SenderPool so it becomes usable right away!
-                if let Ok(snap) = self.rpc.get_account_snapshot(to, head.block_number).await {
-                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
-                    pool.reconcile_rpc_snapshot(snap);
-                } else {
-                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
-                    pool.mark_needs_balance_refresh(to);
+                        &format!("refillUpdaters preflight estimateGas failed: {err}"),
+                    )?;
+                    bail!("refillUpdaters preflight failed (plan cleared): {err}");
                 }
+                fallback_gas
             }
-            plan.transfers[idx].pending_tx = None;
-            plan.transfers[idx].done = true;
-            plan.save(&state_path)?;
-        }
+        };
 
+        let tx_hash = self
+            .execute_durable_refill_tx(
+                refiller,
+                head,
+                &state_path,
+                &mut plan,
+                calldata,
+                msg_value_wei,
+                gas_limit,
+            )
+            .await?;
+
+        plan.pending_tx = None;
+        plan.confirmed_tx_hash = Some(format!("0x{}", hex::encode(tx_hash)));
         plan.completed = true;
         plan.save(&state_path)?;
-        info!(attempt = %plan.attempt_id, transfers = plan.transfers.len(), "completed durable updater EOA refill");
+
+        // Refresh every funded updater EOA in SenderPool so newly funded updaters become usable immediately!
+        for addr in &recipient_addrs {
+            if let Ok(acct) = self.rpc.get_account_snapshot(*addr, head.block_number).await {
+                let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                pool.reconcile_rpc_snapshot(acct);
+            } else {
+                let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                pool.mark_needs_balance_refresh(*addr);
+            }
+        }
+        info!(
+            attempt = %plan.attempt_id,
+            recipients = recipient_addrs.len(),
+            unwrap_wmon_mon = (unwrap_wmon_wei as f64) / 1e18,
+            tx = %format!("0x{}", hex::encode(tx_hash)),
+            "completed atomic durable gasRefiller updater refill"
+        );
         Ok(())
     }
 
-    /// Executes a single refill stage with write-ahead persistence BEFORE broadcast and
-    /// exact receipt/nonce reconciliation on resume (preventing duplicate payments on crashes/timeouts).
+    /// Calls `PropAMM.maintainNativeReserve()` via `gasRefiller` to unwrap WMON up to
+    /// `nativeBidReserveTarget` inside `PropAMM` (zero funds leave the contract).
+    async fn maybe_maintain_native_reserve(&self, refiller: &LocalSigner, head: &BlockHead) -> Result<()> {
+        let calldata = encode_maintain_native_reserve_call();
+        let est = match self
+            .rpc
+            .estimate_gas(refiller.address(), self.prop_amm, &calldata, 0, &[])
+            .await
+        {
+            Ok(g) => g,
+            Err(err) => {
+                warn!(error = %err, "maintainNativeReserve preflight failed; skipping");
+                return Ok(());
+            }
+        };
+        let gas_limit = (((est as f64) * 1.25).ceil() as u64).max(100_000);
+        let nonce = self.rpc.get_nonce(refiller.address(), "latest").await?;
+        let tip = compute_priority_fee(head.base_fee_wei, self.cfg.gas.priority_fee_pct_of_base_fee, 1.0);
+        let fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks)
+            .saturating_add(tip)
+            .max(tip);
+        let signed = refiller.sign_eip1559(&Eip1559Tx {
+            chain_id: self.cfg.chain.chain_id,
+            nonce,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: fee_cap,
+            gas_limit,
+            to: self.prop_amm,
+            value: 0,
+            data: calldata,
+            access_list: Vec::new(),
+        })?;
+        let tx_hash = self.rpc.send_raw_transaction(&signed.raw_tx).await?;
+        match self.wait_refill_receipt(tx_hash).await? {
+            RefillReceiptOutcome::Confirmed => {
+                info!(
+                    tx = %format!("0x{}", hex::encode(tx_hash)),
+                    "maintained PropAMM native bid reserve via maintainNativeReserve()"
+                );
+            }
+            RefillReceiptOutcome::Reverted => {
+                warn!(tx = %format!("0x{}", hex::encode(tx_hash)), "maintainNativeReserve() reverted");
+            }
+            RefillReceiptOutcome::TimedOut => {
+                warn!(tx = %format!("0x{}", hex::encode(tx_hash)), "maintainNativeReserve() receipt timed out");
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes the atomic `refillUpdaters` transaction with write-ahead persistence BEFORE broadcast,
+    /// exact receipt/nonce reconciliation on resume, AND same-nonce >=15% fee-bump replacement if
+    /// baseFee spiked or the previous tx stalled unmined (preventing both double-sends and fee wedges).
     #[allow(clippy::too_many_arguments)]
-    async fn execute_durable_admin_step<F>(
+    async fn execute_durable_refill_tx(
         &self,
-        admin: &LocalSigner,
+        refiller: &LocalSigner,
         head: &BlockHead,
         state_path: &std::path::Path,
         plan: &mut RefillPlan,
-        mut pending_slot: F,
-        to: [u8; 20],
-        data: Vec<u8>,
+        calldata: Vec<u8>,
         value_wei: u128,
         gas_limit: u64,
-    ) -> Result<[u8; 32]>
-    where
-        F: FnMut(&mut RefillPlan) -> &mut Option<PendingAdminTx>,
-    {
-        // Case A: Reconcile an already-persisted pending tx from an earlier run/timeout!
-        if let Some(existing) = pending_slot(plan).clone() {
+    ) -> Result<[u8; 32]> {
+        let now_unix = chrono::Utc::now().timestamp();
+        let desired_tip = compute_priority_fee(head.base_fee_wei, self.cfg.gas.priority_fee_pct_of_base_fee, 1.0);
+        let desired_fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks)
+            .saturating_add(desired_tip)
+            .max(desired_tip);
+
+        // Case A: Reconcile an already-persisted pending refill tx from an earlier run/timeout!
+        if let Some(existing) = plan.pending_tx.clone() {
             let hash_bytes = hex::decode(existing.tx_hash.trim_start_matches("0x"))?;
             if hash_bytes.len() == 32 {
                 let mut hash = [0u8; 32];
@@ -1376,45 +1490,97 @@ impl SharedRuntime {
                     if rcpt.status {
                         return Ok(hash);
                     }
-                    // Mined and reverted -> abandon this stale plan so the next cycle re-plans from live balances!
-                    *pending_slot(plan) = None;
-                    abandon_refill_plan(plan, state_path, &format!("pending tx reverted: {}", existing.tx_hash))?;
-                    bail!("pending admin refill tx reverted (plan cleared for re-planning): {}", existing.tx_hash);
+                    plan.pending_tx = None;
+                    abandon_refill_plan(plan, state_path, &format!("pending refill tx reverted: {}", existing.tx_hash))?;
+                    bail!("pending refill tx reverted (plan cleared for re-planning): {}", existing.tx_hash);
                 }
-                let latest_nonce = self.rpc.get_nonce(admin.address(), "latest").await?;
+                let latest_nonce = self.rpc.get_nonce(refiller.address(), "latest").await?;
                 if latest_nonce > existing.nonce {
-                    // Nonce already consumed: double-check receipt after a brief pause in case of RPC index lag.
                     if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
                         if rcpt.status {
                             return Ok(hash);
                         }
-                        *pending_slot(plan) = None;
-                        abandon_refill_plan(plan, state_path, &format!("tx reverted after nonce advance: {}", existing.tx_hash))?;
-                        bail!("pending admin refill tx reverted (plan cleared): {}", existing.tx_hash);
+                        plan.pending_tx = None;
+                        abandon_refill_plan(plan, state_path, &format!("refill tx reverted after nonce advance: {}", existing.tx_hash))?;
+                        bail!("pending refill tx reverted (plan cleared): {}", existing.tx_hash);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
-                        if rcpt.status {
+                    if let Some(rcpt) = self.rpc.get_receipt(hash).await?
+                        && rcpt.status {
                             return Ok(hash);
                         }
-                    }
-                    // Another tx consumed this admin nonce so our signed tx can never mine -> abandon plan safely!
-                    // The next cycle re-reads canonical balances and only funds any remaining deficit.
-                    *pending_slot(plan) = None;
+                    // Another tx consumed this refiller nonce so our signed tx can never mine -> abandon safely!
+                    plan.pending_tx = None;
                     abandon_refill_plan(
                         plan,
                         state_path,
                         &format!(
-                            "admin nonce {} consumed externally (latest={latest_nonce}) without receipt for {}",
+                            "gasRefiller nonce {} consumed externally (latest={latest_nonce}) without receipt for {}",
                             existing.nonce, existing.tx_hash
                         ),
                     )?;
                     bail!(
-                        "admin nonce {} consumed externally (latest={latest_nonce}); cleared stale refill plan to re-plan from live balances",
+                        "gasRefiller nonce {} consumed externally (latest={latest_nonce}); cleared stale refill plan",
                         existing.nonce
                     );
                 }
-                // Nonce still unmined -> idempotently rebroadcast the exact saved signed transaction!
+
+                // Nonce still unmined (`latest_nonce <= existing.nonce`)!
+                // If baseFee spiked above saved max_fee_per_gas OR the tx stalled > 20s unmined,
+                // replace the EXACT SAME NONCE with >=15% bumped fees (persisted to disk BEFORE broadcast)!
+                let saved_fee: u128 = existing.max_fee_per_gas.parse().unwrap_or(0);
+                let saved_tip: u128 = existing.max_priority_fee_per_gas.parse().unwrap_or(0);
+                let fee_stale = saved_fee < desired_fee_cap;
+                let tx_stalled = now_unix.saturating_sub(existing.submitted_at_unix) >= 20;
+
+                if fee_stale || tx_stalled {
+                    let bump_15 = |v: u128| v.saturating_mul(115).div_ceil(100).max(v.saturating_add(1));
+                    let new_tip = desired_tip.max(bump_15(saved_tip));
+                    let new_fee = desired_fee_cap.max(bump_15(saved_fee)).max(new_tip);
+                    let signed = refiller.sign_eip1559(&Eip1559Tx {
+                        chain_id: self.cfg.chain.chain_id,
+                        nonce: existing.nonce,
+                        max_priority_fee_per_gas: new_tip,
+                        max_fee_per_gas: new_fee,
+                        gas_limit,
+                        to: self.prop_amm,
+                        value: value_wei,
+                        data: calldata,
+                        access_list: Vec::new(),
+                    })?;
+                    let new_tx_hex = format!("0x{}", hex::encode(signed.tx_hash));
+                    plan.pending_tx = Some(PendingRefillTx {
+                        nonce: existing.nonce,
+                        tx_hash: new_tx_hex.clone(),
+                        raw_tx_hex: format!("0x{}", hex::encode(&signed.raw_tx)),
+                        max_fee_per_gas: new_fee.to_string(),
+                        max_priority_fee_per_gas: new_tip.to_string(),
+                        submitted_at_unix: now_unix,
+                    });
+                    plan.save(state_path)?;
+                    warn!(
+                        nonce = existing.nonce,
+                        old_tx = %existing.tx_hash,
+                        new_tx = %new_tx_hex,
+                        fee_stale,
+                        tx_stalled,
+                        "replacing unmined refill tx at exact same nonce with bumped fees"
+                    );
+                    let rep_hash = match self.rpc.send_raw_transaction(&signed.raw_tx).await {
+                        Ok(h) => h,
+                        Err(err) => {
+                            let lower = err.to_string().to_ascii_lowercase();
+                            if lower.contains("already known") || lower.contains("known transaction") {
+                                signed.tx_hash
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
+                    return self.await_refill_outcome(plan, state_path, rep_hash, &new_tx_hex).await;
+                }
+
+                // Saved fees are still competitive & fresh -> idempotently rebroadcast exact signed tx!
                 let raw_tx = hex::decode(existing.raw_tx_hex.trim_start_matches("0x"))?;
                 if let Err(err) = self.rpc.send_raw_transaction(&raw_tx).await {
                     let msg = err.to_string().to_ascii_lowercase();
@@ -1422,45 +1588,33 @@ impl SharedRuntime {
                         warn!(error = %err, tx = %existing.tx_hash, "rebroadcast of pending refill tx returned error; polling receipt");
                     }
                 }
-                return match self.wait_admin_receipt(hash).await? {
-                    AdminReceiptOutcome::Confirmed => Ok(hash),
-                    AdminReceiptOutcome::Reverted => {
-                        *pending_slot(plan) = None;
-                        abandon_refill_plan(plan, state_path, &format!("rebroadcast tx reverted: {}", existing.tx_hash))?;
-                        bail!("admin refill tx reverted (plan cleared for re-planning): {}", existing.tx_hash)
-                    }
-                    AdminReceiptOutcome::TimedOut => {
-                        bail!("admin refill tx confirmation timed out: {}", existing.tx_hash)
-                    }
-                };
+                return self
+                    .await_refill_outcome(plan, state_path, hash, &existing.tx_hash)
+                    .await;
             }
         }
 
-        // Case B: Fresh step -> sign, PERSIST TO DISK FIRST, then broadcast!
-        let nonce = self.rpc.get_nonce(admin.address(), "latest").await?;
-        let tip = compute_priority_fee(head.base_fee_wei, self.cfg.gas.priority_fee_pct_of_base_fee, 1.0);
-        let fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks)
-            .saturating_add(tip)
-            .max(tip);
-        let signed = admin.sign_eip1559(&Eip1559Tx {
+        // Case B: Fresh refill tx -> sign, PERSIST TO DISK FIRST, then broadcast!
+        let nonce = self.rpc.get_nonce(refiller.address(), "latest").await?;
+        let signed = refiller.sign_eip1559(&Eip1559Tx {
             chain_id: self.cfg.chain.chain_id,
             nonce,
-            max_priority_fee_per_gas: tip,
-            max_fee_per_gas: fee_cap,
+            max_priority_fee_per_gas: desired_tip,
+            max_fee_per_gas: desired_fee_cap,
             gas_limit,
-            to,
+            to: self.prop_amm,
             value: value_wei,
-            data,
+            data: calldata,
             access_list: Vec::new(),
         })?;
         let tx_hex = format!("0x{}", hex::encode(signed.tx_hash));
-        *pending_slot(plan) = Some(PendingAdminTx {
+        plan.pending_tx = Some(PendingRefillTx {
             nonce,
             tx_hash: tx_hex.clone(),
             raw_tx_hex: format!("0x{}", hex::encode(&signed.raw_tx)),
-            max_fee_per_gas: fee_cap.to_string(),
-            max_priority_fee_per_gas: tip.to_string(),
-            submitted_at_unix: chrono::Utc::now().timestamp(),
+            max_fee_per_gas: desired_fee_cap.to_string(),
+            max_priority_fee_per_gas: desired_tip.to_string(),
+            submitted_at_unix: now_unix,
         });
         plan.save(state_path)?;
 
@@ -1475,32 +1629,42 @@ impl SharedRuntime {
                 }
             }
         };
-        match self.wait_admin_receipt(hash).await? {
-            AdminReceiptOutcome::Confirmed => Ok(hash),
-            AdminReceiptOutcome::Reverted => {
-                *pending_slot(plan) = None;
-                abandon_refill_plan(plan, state_path, &format!("fresh admin refill tx reverted: {tx_hex}"))?;
-                bail!("admin refill tx reverted (plan cleared for re-planning): {tx_hex}")
+        self.await_refill_outcome(plan, state_path, hash, &tx_hex).await
+    }
+
+    async fn await_refill_outcome(
+        &self,
+        plan: &mut RefillPlan,
+        state_path: &std::path::Path,
+        hash: [u8; 32],
+        tx_hex: &str,
+    ) -> Result<[u8; 32]> {
+        match self.wait_refill_receipt(hash).await? {
+            RefillReceiptOutcome::Confirmed => Ok(hash),
+            RefillReceiptOutcome::Reverted => {
+                plan.pending_tx = None;
+                abandon_refill_plan(plan, state_path, &format!("refill tx reverted: {tx_hex}"))?;
+                bail!("refill tx reverted (plan cleared for re-planning): {tx_hex}")
             }
-            AdminReceiptOutcome::TimedOut => {
-                bail!("admin refill tx confirmation timed out: {tx_hex}")
+            RefillReceiptOutcome::TimedOut => {
+                bail!("refill tx confirmation timed out: {tx_hex}")
             }
         }
     }
 
-    async fn wait_admin_receipt(&self, hash: [u8; 32]) -> Result<AdminReceiptOutcome> {
+    async fn wait_refill_receipt(&self, hash: [u8; 32]) -> Result<RefillReceiptOutcome> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
                 return Ok(if rcpt.status {
-                    AdminReceiptOutcome::Confirmed
+                    RefillReceiptOutcome::Confirmed
                 } else {
-                    AdminReceiptOutcome::Reverted
+                    RefillReceiptOutcome::Reverted
                 });
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Ok(AdminReceiptOutcome::TimedOut)
+        Ok(RefillReceiptOutcome::TimedOut)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1635,7 +1799,7 @@ impl SharedRuntime {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdminReceiptOutcome {
+enum RefillReceiptOutcome {
     Confirmed,
     Reverted,
     TimedOut,
@@ -1704,18 +1868,15 @@ pub fn build_price_plan(
         // When Kelly risk is active with offchain hedges, a vanished/stale hedge position compromises the category!
         if check_offchain_hedges {
             let c = usize::from(tok.category);
-            if c < cats {
-                if let Some(ct) = cfg_tok {
-                    if let Some(inst) = ct.monte_position_instrument.as_deref() {
-                        if shorts
+            if c < cats
+                && let Some(ct) = cfg_tok
+                    && let Some(inst) = ct.monte_position_instrument.as_deref()
+                        && shorts
                             .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
                             .is_none()
                         {
                             compromised_cats[c] = true;
                         }
-                    }
-                }
-            }
         }
 
         match fresh_px {
@@ -1962,10 +2123,10 @@ pub fn build_risk_input(
             external_units_by_cat[c] -= convert_to_anchor(debt_units)?;
         }
 
-        if matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both) {
-            if let Some(ct) = resolve_token_config(cfg, &tok.address) {
-                if let Some(inst) = ct.monte_position_instrument.as_deref() {
-                    if seen_offchain_instruments.insert((c, inst.to_owned())) {
+        if matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)
+            && let Some(ct) = resolve_token_config(cfg, &tok.address)
+                && let Some(inst) = ct.monte_position_instrument.as_deref()
+                    && seen_offchain_instruments.insert((c, inst.to_owned())) {
                         let pos = shorts
                             .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
                             .ok_or_else(|| {
@@ -1977,9 +2138,6 @@ pub fn build_risk_input(
                         let scaled_units = pos * ct.monte_position_unit_scale;
                         external_units_by_cat[c] += convert_to_anchor(scaled_units)?;
                     }
-                }
-            }
-        }
     }
 
     let mut category_offsets_micro = vec![0i64; cats];
@@ -2094,13 +2252,12 @@ pub fn build_wrapper_input(
 
     let mut targets = vec![0u64; cats];
     for (onchain_c, maybe_cfg_c) in onchain_to_cfg_cat.iter().enumerate() {
-        if let Some(cfg_c) = *maybe_cfg_c {
-            if let Some(cat_cfg) = find_category_config(cfg, cfg_c) {
+        if let Some(cfg_c) = *maybe_cfg_c
+            && let Some(cat_cfg) = find_category_config(cfg, cfg_c) {
                 targets[onchain_c] = (cat_cfg.wrapper_target_usd * 1e6)
                     .round()
                     .clamp(0.0, u64::MAX as f64) as u64;
             }
-        }
     }
 
     Ok(WrapperParamsInput {
@@ -2133,10 +2290,11 @@ fn compute_priority_fee(base_fee_wei: u128, pct_of_base: f64, min_gwei: f64) -> 
 mod tests {
     use super::*;
     use prop_amm_core::config::{
-        CadenceConfig, ChainConfig, ContractConfig, GasConfig, MonteConfig, RiskConfig, SendersConfig,
+        CadenceConfig, ChainConfig, ContractConfig, GasConfig, LendingConfig, MonteConfig,
+        RiskConfig, SendersConfig,
     };
     use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedTokenRecord};
-    use prop_amm_core::wire::DefenseConfig;
+    use prop_amm_core::wire::{DefenseConfig, Word};
 
     fn dummy_snapshot(tokens: Vec<DecodedTokenRecord>, categories: Vec<DecodedCategoryRecord>) -> DecodedPoolSnapshot {
         let n = tokens.len();
@@ -2193,6 +2351,8 @@ mod tests {
             neverland_pool: [0u8; 20],
             neverland_borrow_mask: 0,
             neverland_provider: [0u8; 20],
+            neverland_oracle: [0u8; 20],
+            neverland_collateral: [0u8; 20],
             euler_evc: [0u8; 20],
             wmon: [0u8; 20],
             fastlane_auction: [0u8; 20],
@@ -2253,6 +2413,7 @@ mod tests {
             cadence: CadenceConfig::default(),
             gas: GasConfig::default(),
             senders: SendersConfig::default(),
+            lending: LendingConfig::default(),
         }
     }
 

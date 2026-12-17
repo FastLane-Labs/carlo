@@ -1,4 +1,5 @@
 pub mod leader;
+pub mod lending;
 pub mod monte_nats;
 pub mod publisher;
 pub mod rpc;

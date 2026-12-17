@@ -88,6 +88,8 @@ library PropAMMRiskPublication {
             header >> PRICE_HEADER_BITS != 0 || uint8(header >> PRICE_VERSION_SHIFT) != S.WIRE_VERSION
                 || uint8(header >> PRICE_COUNT_SHIFT) != count
         ) return false;
+        uint32 validUntil = uint32(header >> PRICE_VALID_UNTIL_SHIFT);
+        if (validUntil != 0 && block.number > validUntil) return true;
         uint16 sequence = uint16(header);
         if (sequence == 0) return false;
         uint16 current = uint16(S.read(S.CONTROL) >> S.SEQUENCE_SHIFT);

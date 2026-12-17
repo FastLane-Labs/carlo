@@ -98,15 +98,14 @@ pub fn evaluate_cadence(cfg: &CadenceConfig, snap: &CadenceSnapshot) -> UpdateRo
     let elapsed_blocks = snap.current_block.saturating_sub(last_block);
 
     // 1. Check FastLane trigger thresholds first (higher urgency).
-    if cfg.fastlane.enabled {
-        if let Some(reason) = check_thresholds(&cfg.fastlane.triggers, elapsed_blocks, snap, last_prices) {
+    if cfg.fastlane.enabled
+        && let Some(reason) = check_thresholds(&cfg.fastlane.triggers, elapsed_blocks, snap, last_prices) {
             return if snap.target_validator_fastlane == Some(true) {
                 UpdateRoute::UrgentFastLane { reason }
             } else {
                 UpdateRoute::UrgentPgaFallback { reason }
             };
         }
-    }
 
     // 2. Check regular trigger thresholds (defaults: 3 blocks, 6 bps, 30% of spread).
     if let Some(reason) = check_thresholds(&cfg.regular, elapsed_blocks, snap, last_prices) {
@@ -122,14 +121,13 @@ fn check_thresholds(
     snap: &CadenceSnapshot,
     last_prices: &[f64],
 ) -> Option<TriggerReason> {
-    if let Some(max_blocks) = thresholds.max_blocks {
-        if max_blocks > 0 && elapsed_blocks >= max_blocks {
+    if let Some(max_blocks) = thresholds.max_blocks
+        && max_blocks > 0 && elapsed_blocks >= max_blocks {
             return Some(TriggerReason::MaxBlocks {
                 elapsed: elapsed_blocks,
                 threshold: max_blocks,
             });
         }
-    }
 
     for (i, (&curr, &prev)) in snap.current_prices_usd.iter().zip(last_prices.iter()).enumerate() {
         if !snap.token_active.get(i).copied().unwrap_or(false) {
@@ -140,14 +138,13 @@ fn check_thresholds(
         }
         let move_bps = ((curr - prev).abs() / prev) * 10_000.0;
 
-        if let Some(bps_thresh) = thresholds.price_move_bps {
-            if bps_thresh > 0.0 && move_bps >= bps_thresh {
+        if let Some(bps_thresh) = thresholds.price_move_bps
+            && bps_thresh > 0.0 && move_bps >= bps_thresh {
                 return Some(TriggerReason::PriceMoveBps {
                     token_index: i,
                     move_bps_x100: (move_bps * 100.0).round() as u64,
                 });
             }
-        }
 
         if let Some(spread_pct_thresh) = thresholds.spread_move_pct {
             let spread_bps = snap.effective_spreads_bps.get(i).copied().unwrap_or(0.0);

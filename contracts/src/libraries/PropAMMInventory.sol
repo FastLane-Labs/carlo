@@ -8,7 +8,7 @@ import {PropAMMStorage as S} from "./PropAMMStorage.sol";
 
 /// @notice Accounted token units stored in MIP-8 Page 0: immutable shares for
 ///         rebasing xStocks, raw ERC-20 amounts for standard tokens.
-/// @dev Multipliers for rebasing tokens also live in Page 0 (slots 92..101),
+/// @dev Multipliers for rebasing tokens also live in Page 0 (slots 93..102),
 ///      keyed by active token index, so xStock quotes and swaps never leave Page 0.
 library PropAMMInventory {
     uint8 internal constant TOKEN_CATEGORY_SHIFT = 165;

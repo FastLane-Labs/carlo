@@ -57,6 +57,10 @@ impl Word {
         Self([0u8; 32])
     }
 
+    pub fn max_u256() -> Self {
+        Self([0xffu8; 32])
+    }
+
     pub fn from_u64(v: u64) -> Self {
         let mut b = [0u8; 32];
         b[24..32].copy_from_slice(&v.to_be_bytes());
@@ -581,6 +585,142 @@ pub fn encode_sync_inventory_call(tokens: &[[u8; 20]]) -> Vec<u8> {
     encode_address_array_call("syncInventory(address[])", tokens)
 }
 
+/// ABI-encode `PropAMM.refillUpdaters(address[],uint256[],uint256)`.
+pub fn encode_refill_updaters_call(
+    recipients: &[[u8; 20]],
+    amounts: &[u128],
+    unwrap_wmon_amount: u128,
+) -> Result<Vec<u8>> {
+    if recipients.is_empty() || recipients.len() != amounts.len() {
+        bail!("refillUpdaters requires non-empty equal-length recipients and amounts");
+    }
+    let n = recipients.len();
+    let sel = function_selector("refillUpdaters(address[],uint256[],uint256)");
+    let offset_recipients = 3 * 32u64;
+    let offset_amounts = offset_recipients + 32 + (n as u64) * 32;
+    let mut out = Vec::with_capacity(4 + (5 + 2 * n) * 32);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(offset_recipients).0);
+    out.extend_from_slice(&Word::from_u64(offset_amounts).0);
+    out.extend_from_slice(&Word::from_u128(unwrap_wmon_amount).0);
+    // recipients[]
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for addr in recipients {
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(addr);
+        out.extend_from_slice(&w);
+    }
+    // amounts[]
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for &amt in amounts {
+        out.extend_from_slice(&Word::from_u128(amt).0);
+    }
+    Ok(out)
+}
+
+/// ABI-encode `PropAMM.maintainNativeReserve()`.
+pub fn encode_maintain_native_reserve_call() -> Vec<u8> {
+    function_selector("maintainNativeReserve()").to_vec()
+}
+
+/// ABI-encode `PropAMM.neverlandSupplyCollateral(uint256,bool)`.
+pub fn encode_neverland_supply_collateral_call(amount: u128, use_as_collateral: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 64);
+    out.extend_from_slice(&function_selector("neverlandSupplyCollateral(uint256,bool)"));
+    out.extend_from_slice(&Word::from_u128(amount).0);
+    out.extend_from_slice(&Word::from_u64(u64::from(use_as_collateral)).0);
+    out
+}
+
+/// ABI-encode `PropAMM.neverlandWithdrawCollateral(uint256)`.
+pub fn encode_neverland_withdraw_collateral_call(amount: Word) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&function_selector("neverlandWithdrawCollateral(uint256)"));
+    out.extend_from_slice(&amount.0);
+    out
+}
+
+/// ABI-encode `PropAMM.neverlandBorrowMany(address[],uint256[])`.
+pub fn encode_neverland_borrow_many_call(assets: &[[u8; 20]], amounts: &[u128]) -> Result<Vec<u8>> {
+    let words: Vec<Word> = amounts.iter().copied().map(Word::from_u128).collect();
+    encode_address_uint256_arrays_call("neverlandBorrowMany(address[],uint256[])", assets, &words)
+}
+
+/// ABI-encode `PropAMM.neverlandRepayMany(address[],uint256[])` (accepts `Word::max_u256()` for full unwind).
+pub fn encode_neverland_repay_many_call(assets: &[[u8; 20]], amounts: &[Word]) -> Result<Vec<u8>> {
+    encode_address_uint256_arrays_call("neverlandRepayMany(address[],uint256[])", assets, amounts)
+}
+
+fn encode_address_uint256_arrays_call(
+    signature: &str,
+    assets: &[[u8; 20]],
+    amounts: &[Word],
+) -> Result<Vec<u8>> {
+    if assets.is_empty() || assets.len() != amounts.len() {
+        bail!("{signature} requires non-empty equal-length arrays");
+    }
+    let n = assets.len();
+    let sel = function_selector(signature);
+    let offset_assets = 2 * 32u64;
+    let offset_amounts = offset_assets + 32 + (n as u64) * 32;
+    let mut out = Vec::with_capacity(4 + (4 + 2 * n) * 32);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(offset_assets).0);
+    out.extend_from_slice(&Word::from_u64(offset_amounts).0);
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for addr in assets {
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(addr);
+        out.extend_from_slice(&w);
+    }
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for amt in amounts {
+        out.extend_from_slice(&amt.0);
+    }
+    Ok(out)
+}
+
+/// ABI-encode `PropAMM.eulerDepositCollateral(address,uint256,bool)`.
+pub fn encode_euler_deposit_collateral_call(
+    liability_vault: [u8; 20],
+    amount: u128,
+    enable_account: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 96);
+    out.extend_from_slice(&function_selector("eulerDepositCollateral(address,uint256,bool)"));
+    let mut v = [0u8; 32];
+    v[12..32].copy_from_slice(&liability_vault);
+    out.extend_from_slice(&v);
+    out.extend_from_slice(&Word::from_u128(amount).0);
+    out.extend_from_slice(&Word::from_u64(u64::from(enable_account)).0);
+    out
+}
+
+/// ABI-encode `PropAMM.eulerBorrow(address,uint256)`.
+pub fn encode_euler_borrow_call(liability_vault: [u8; 20], amount: u128) -> Vec<u8> {
+    encode_vault_word_call("eulerBorrow(address,uint256)", liability_vault, Word::from_u128(amount))
+}
+
+/// ABI-encode `PropAMM.eulerRepay(address,uint256)` (accepts `Word::max_u256()` for full unwind).
+pub fn encode_euler_repay_call(liability_vault: [u8; 20], amount: Word) -> Vec<u8> {
+    encode_vault_word_call("eulerRepay(address,uint256)", liability_vault, amount)
+}
+
+/// ABI-encode `PropAMM.eulerWithdrawCollateral(address,uint256)` (accepts `Word::max_u256()` for full unwind).
+pub fn encode_euler_withdraw_collateral_call(liability_vault: [u8; 20], amount: Word) -> Vec<u8> {
+    encode_vault_word_call("eulerWithdrawCollateral(address,uint256)", liability_vault, amount)
+}
+
+fn encode_vault_word_call(signature: &str, vault: [u8; 20], amount: Word) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 64);
+    out.extend_from_slice(&function_selector(signature));
+    let mut v = [0u8; 32];
+    v[12..32].copy_from_slice(&vault);
+    out.extend_from_slice(&v);
+    out.extend_from_slice(&amount.0);
+    out
+}
+
 /// ABI-encode `getPoolData(uint8,uint8)`.
 pub fn encode_get_pool_data_call(start: u8, stop: u8) -> Vec<u8> {
     let sel = function_selector("getPoolData(uint8,uint8)");
@@ -845,10 +985,24 @@ mod tests {
         })
         .unwrap();
         // Verify no word in the payload equals ZERO (1 << 255)
-        for chunk in sparse_risk.chunks_exact(32) {
+        for chunk in sparse_risk.as_chunks::<32>().0 {
             assert_ne!(chunk[0] & 0x80, 0x80, "word top bit 255 must stay 0");
         }
         // Verify MIP-8 single-key access list
         assert_eq!(price_push_access_list_keys(20).len(), 1);
+
+        // Verify gasRefiller and lending calldata ABI headers & lengths
+        let refill_cd = encode_refill_updaters_call(&[[0x11; 20], [0x22; 20]], &[100, 200], 50).unwrap();
+        assert_eq!(&refill_cd[0..4], &function_selector("refillUpdaters(address[],uint256[],uint256)"));
+        assert_eq!(refill_cd.len(), 4 + (5 + 4) * 32);
+        assert_eq!(encode_maintain_native_reserve_call(), function_selector("maintainNativeReserve()"));
+
+        let repay_cd = encode_neverland_repay_many_call(&[[0x33; 20]], &[Word::max_u256()]).unwrap();
+        assert_eq!(&repay_cd[0..4], &function_selector("neverlandRepayMany(address[],uint256[])"));
+        assert_eq!(&repay_cd[repay_cd.len() - 32..], &[0xff; 32]);
+
+        let euler_repay = encode_euler_repay_call([0x44; 20], Word::max_u256());
+        assert_eq!(&euler_repay[0..4], &function_selector("eulerRepay(address,uint256)"));
+        assert_eq!(&euler_repay[36..68], &[0xff; 32]);
     }
 }

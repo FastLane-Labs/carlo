@@ -8,7 +8,8 @@ use crate::wire::{
     COVARIANCE_PER_WORD, DefenseConfig, LAYOUT_VERSION, MAX_CATEGORIES, MAX_TOKENS, SLOT_ADMIN,
     SLOT_CATEGORY, SLOT_CONTROL, SLOT_COVARIANCE, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC,
     SLOT_FASTLANE_AUCTION, SLOT_INVENTORY, SLOT_LAST, SLOT_METADATA, SLOT_MULTIPLIER,
-    SLOT_NATIVE_WRAPPER, SLOT_NEVERLAND_POOL, SLOT_NEVERLAND_PROVIDER, SLOT_PAIR_ENABLED,
+    SLOT_NATIVE_WRAPPER, SLOT_NEVERLAND_COLLATERAL, SLOT_NEVERLAND_ORACLE, SLOT_NEVERLAND_POOL,
+    SLOT_NEVERLAND_PROVIDER, SLOT_PAIR_ENABLED,
     SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TARGET, SLOT_TOKEN, SLOT_WRAPPER, WIRE_VERSION, Word,
     decode_price_usd,
 };
@@ -85,6 +86,8 @@ pub struct DecodedPoolSnapshot {
     pub neverland_pool: [u8; 20],
     pub neverland_borrow_mask: u64,
     pub neverland_provider: [u8; 20],
+    pub neverland_oracle: [u8; 20],
+    pub neverland_collateral: [u8; 20],
     pub euler_evc: [u8; 20],
     pub wmon: [u8; 20],
     pub fastlane_auction: [u8; 20],
@@ -235,6 +238,8 @@ fn parse_page_words(
     let pair_mask_1 = page_words[usize::from(SLOT_PAIR_ENABLED) + 1];
     let nv_pool = page_words[usize::from(SLOT_NEVERLAND_POOL)];
     let nv_prov = page_words[usize::from(SLOT_NEVERLAND_PROVIDER)];
+    let nv_oracle = page_words[usize::from(SLOT_NEVERLAND_ORACLE)];
+    let nv_collateral = page_words[usize::from(SLOT_NEVERLAND_COLLATERAL)];
     let euler_word = page_words[usize::from(SLOT_EULER_EVC)];
     let wmon_word = page_words[usize::from(SLOT_NATIVE_WRAPPER)];
     let auction_word = page_words[usize::from(SLOT_FASTLANE_AUCTION)];
@@ -346,6 +351,8 @@ fn parse_page_words(
         neverland_pool: word_to_address(&nv_pool),
         neverland_borrow_mask: nv_pool.get_u64(160, 20),
         neverland_provider: word_to_address(&nv_prov),
+        neverland_oracle: word_to_address(&nv_oracle),
+        neverland_collateral: word_to_address(&nv_collateral),
         euler_evc: word_to_address(&euler_word),
         wmon: word_to_address(&wmon_word),
         fastlane_auction: word_to_address(&auction_word),

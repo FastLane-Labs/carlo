@@ -1593,4 +1593,161 @@ contract PropAMMTest is Test {
         // Pool must still refuse swaps until risk/wrapper/prices are republished!
         assertFalse(amm.isPairReady(address(usdc), address(spyx)));
     }
+
+    // -------------------------------------------------------------------------
+    // 20. Security: Least-Privilege gasRefiller Role (Admin Key Stays Cold)
+    // -------------------------------------------------------------------------
+
+    function testGasRefillerRoleCanOnlyRefillApprovedUpdatersAndMaintainReserve() public {
+        _bootstrapTwoTokenPool();
+        address refiller = makeAddr("gasRefiller");
+
+        vm.startPrank(admin);
+        amm.setUpdater(updater2, true);
+        amm.setGasRefiller(refiller);
+        amm.setNativeBidReserveFloor(5 ether);
+        amm.setNativeBidReserveTarget(10 ether);
+        vm.stopPrank();
+
+        // Seed PropAMM with 7 MON native (2 MON excess above 5 MON floor) + 20 WMON
+        vm.deal(address(amm), 7 ether);
+        vm.deal(address(this), 20 ether);
+        wmon.deposit{value: 20 ether}();
+        wmon.transfer(address(amm), 20 ether);
+
+        uint256 u1Before = updater1.balance;
+        uint256 u2Before = updater2.balance;
+
+        address[] memory recips = new address[](2);
+        recips[0] = updater1;
+        recips[1] = updater2;
+        uint256[] memory amts = new uint256[](2);
+        amts[0] = 4 ether;
+        amts[1] = 3 ether;
+
+        // Non-refiller cannot call refillUpdaters
+        vm.prank(updater1);
+        vm.expectRevert("propamm: not gas refiller");
+        amm.refillUpdaters(recips, amts, 5 ether);
+
+        // gasRefiller atomically unwraps 5 WMON + uses 2 MON excess to fund updater1 (4) + updater2 (3), keeping 5 MON floor!
+        vm.prank(refiller);
+        amm.refillUpdaters(recips, amts, 5 ether);
+        assertEq(updater1.balance, u1Before + 4 ether);
+        assertEq(updater2.balance, u2Before + 3 ether);
+        assertEq(address(amm).balance, 5 ether);
+        assertEq(wmon.balanceOf(address(amm)), 15 ether);
+
+        // gasRefiller CANNOT send MON to a non-updater (including itself!)
+        address[] memory badRecips = new address[](1);
+        badRecips[0] = refiller;
+        uint256[] memory badAmts = new uint256[](1);
+        badAmts[0] = 1 ether;
+        vm.prank(refiller);
+        vm.expectRevert("propamm: recipient not updater");
+        amm.refillUpdaters(badRecips, badAmts, 1 ether);
+
+        // gasRefiller CANNOT dip below nativeBidReserveFloor
+        address[] memory oneRecip = new address[](1);
+        oneRecip[0] = updater1;
+        uint256[] memory tooMuch = new uint256[](1);
+        tooMuch[0] = 1 ether;
+        vm.prank(refiller);
+        vm.expectRevert("propamm: native floor");
+        amm.refillUpdaters(oneRecip, tooMuch, 0);
+
+        // gasRefiller CAN unwrap WMON up to nativeBidReserveTarget (10 MON) inside PropAMM
+        vm.prank(refiller);
+        uint256 unwrapped = amm.maintainNativeReserve();
+        assertEq(unwrapped, 5 ether);
+        assertEq(address(amm).balance, 10 ether);
+        assertEq(wmon.balanceOf(address(amm)), 10 ether);
+
+        // gasRefiller CANNOT call admin-only token/withdraw/taker/caps methods
+        vm.startPrank(refiller);
+        vm.expectRevert("propamm: not admin");
+        amm.withdrawToken(address(usdc), 1);
+        vm.expectRevert("propamm: not admin");
+        amm.withdrawEth(1);
+        vm.expectRevert("propamm: not admin");
+        amm.setTakerContract(refiller);
+        vm.stopPrank();
+    }
+
+    // -------------------------------------------------------------------------
+    // 21. Security: Least-Privilege lendingManager & Admin-Only setInventoryCaps
+    // -------------------------------------------------------------------------
+
+    function testLendingManagerRoleAndAdminOnlyInventoryCaps() public {
+        _bootstrapTwoTokenPool();
+        address lendMgr = makeAddr("lendingManager");
+
+        // Hot updater EOA MUST NOT be able to raise inventory caps!
+        address[] memory toks = new address[](1);
+        toks[0] = address(usdc);
+        uint256[] memory tCaps = new uint256[](1);
+        tCaps[0] = type(uint256).max;
+        vm.prank(updater1);
+        vm.expectRevert("propamm: not admin");
+        amm.setInventoryCaps(toks, tCaps, new uint8[](0), new uint256[](0));
+
+        // Admin configures Neverland + Euler vaults and delegates execution to lendingManager
+        MockNeverlandPool nvPool = new MockNeverlandPool();
+        MockNeverlandAToken aUsdc = new MockNeverlandAToken();
+        MockNeverlandAToken aWeth = new MockNeverlandAToken();
+        nvPool.registerAToken(address(usdc), address(aUsdc));
+        nvPool.registerAToken(address(weth), address(aWeth));
+        weth.mint(address(nvPool), 100e18);
+
+        MockEulerEVC evc = new MockEulerEVC();
+        MockEulerVault colVault = new MockEulerVault(address(usdc));
+        MockEulerVault debtVault = new MockEulerVault(address(weth));
+        weth.mint(address(debtVault), 50e18);
+
+        address[] memory borrowAssets = new address[](1);
+        borrowAssets[0] = address(weth);
+        bool[] memory allowed = new bool[](1);
+        allowed[0] = true;
+
+        vm.startPrank(admin);
+        amm.configureNeverland(address(nvPool), address(nvPool), address(nvPool), address(usdc));
+        amm.setNeverlandBorrowAssets(borrowAssets, allowed);
+        amm.configureEuler(address(evc));
+        amm.setEulerVault(address(debtVault), address(colVault), true);
+        amm.setLendingManager(lendMgr);
+        vm.stopPrank();
+
+        // lendingManager can execute borrows/repays/collateral against whitelisted venues
+        uint256[] memory borrowAmts = new uint256[](1);
+        borrowAmts[0] = 5e18;
+        vm.startPrank(lendMgr);
+        amm.neverlandSupplyCollateral(25_000e6, true);
+        amm.neverlandBorrowMany(borrowAssets, borrowAmts);
+        amm.neverlandRepayMany(borrowAssets, borrowAmts);
+        amm.neverlandWithdrawCollateral(25_000e6);
+        amm.eulerDepositCollateral(address(debtVault), 25_000e6, true);
+        amm.eulerBorrow(address(debtVault), 3e18);
+        amm.eulerRepay(address(debtVault), 3e18);
+        amm.eulerWithdrawCollateral(address(debtVault), 25_000e6);
+
+        // lendingManager CANNOT change vaults, configure venues, or withdraw tokens!
+        vm.expectRevert("propamm: not admin");
+        amm.setEulerVault(address(debtVault), address(colVault), false);
+        vm.expectRevert("propamm: not admin");
+        amm.withdrawToken(address(usdc), 1);
+        vm.stopPrank();
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. Factory CREATE2 Salt Scoped to Caller (No Salt Front-Running)
+    // -------------------------------------------------------------------------
+
+    function testFactoryCreate2SaltScopedToSender() public {
+        bytes32 salt = keccak256("same-salt");
+        vm.prank(updater1);
+        (address p1,) = factory.deployPropAMMWithConfig(updater1, address(wmon), address(auction), salt);
+        vm.prank(updater2);
+        (address p2,) = factory.deployPropAMMWithConfig(updater2, address(wmon), address(auction), salt);
+        assertTrue(p1 != p2 && p1 != address(0) && p2 != address(0));
+    }
 }

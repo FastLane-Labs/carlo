@@ -21,6 +21,9 @@ pub struct BotConfig {
     pub gas: GasConfig,
     #[serde(default)]
     pub senders: SendersConfig,
+    /// Optional automated Neverland / Euler borrow & collateral maintenance (default: disabled).
+    #[serde(default)]
+    pub lending: LendingConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -322,9 +325,13 @@ pub struct RefillConfig {
     /// Target MON balance after refilling an updater EOA.
     #[serde(default = "default_refill_target_mon")]
     pub target_mon: f64,
-    /// Native MON runway kept on the admin EOA for maintenance & refill gas.
-    #[serde(default = "default_owner_gas_reserve_mon")]
-    pub owner_gas_reserve_mon: f64,
+    /// Native MON runway kept on the `gasRefiller` EOA for refill & reserve-maintenance gas.
+    #[serde(default = "default_refiller_gas_reserve_mon", alias = "owner_gas_reserve_mon")]
+    pub refiller_gas_reserve_mon: f64,
+    /// When true, call `PropAMM.maintainNativeReserve()` if PropAMM native MON falls below
+    /// `nativeBidReserveTarget` and WMON is available to unwrap.
+    #[serde(default = "default_true")]
+    pub maintain_native_reserve: bool,
     /// Durable JSON state file preventing duplicate refills across restarts.
     #[serde(default = "default_refill_state_file")]
     pub state_file: String,
@@ -339,7 +346,8 @@ impl Default for RefillConfig {
             enabled: true,
             trigger_mon: default_refill_trigger_mon(),
             target_mon: default_refill_target_mon(),
-            owner_gas_reserve_mon: default_owner_gas_reserve_mon(),
+            refiller_gas_reserve_mon: default_refiller_gas_reserve_mon(),
+            maintain_native_reserve: true,
             state_file: default_refill_state_file(),
             check_interval_secs: default_refill_check_interval_secs(),
         }
@@ -351,9 +359,10 @@ pub struct SendersConfig {
     /// Environment variable containing comma-separated updater EOA private keys (hex).
     #[serde(default = "default_updater_keys_env")]
     pub updater_keys_env: String,
-    /// Environment variable containing the admin EOA private key (used for refills / admin ops).
-    #[serde(default = "default_admin_key_env")]
-    pub admin_key_env: String,
+    /// Environment variable containing the least-privilege `gasRefiller` EOA private key (hex).
+    /// NEVER place the root `admin` / beacon-owner key on a hot bot server.
+    #[serde(default = "default_gas_refiller_key_env", alias = "admin_key_env")]
+    pub gas_refiller_key_env: String,
     /// Blocks after target block before an unmined EOA nonce is polled & reused/replaced.
     #[serde(default = "default_reuse_after_blocks")]
     pub reuse_after_blocks: u64,
@@ -371,11 +380,133 @@ impl Default for SendersConfig {
     fn default() -> Self {
         Self {
             updater_keys_env: default_updater_keys_env(),
-            admin_key_env: default_admin_key_env(),
+            gas_refiller_key_env: default_gas_refiller_key_env(),
             reuse_after_blocks: default_reuse_after_blocks(),
             rpc_poll_interval_ms: default_sender_poll_ms(),
             idle_poll_interval_blocks: default_idle_poll_interval_blocks(),
             refill: RefillConfig::default(),
+        }
+    }
+}
+
+/// Automated Neverland & Euler borrow and collateral maintenance configuration.
+/// Blank-slate default: disabled (`enabled = false`, empty targets) until operator configures targets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LendingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Environment variable containing the least-privilege `lendingManager` EOA private key (hex).
+    #[serde(default = "default_lending_manager_key_env")]
+    pub lending_manager_key_env: String,
+    /// Interval in seconds between lending health / target-borrow maintenance cycles.
+    #[serde(default = "default_lending_check_interval_secs")]
+    pub check_interval_secs: u64,
+    /// Ignore target borrow/repay deltas smaller than this USD threshold (except full unwinds to 0).
+    #[serde(default = "default_min_debt_delta_usd")]
+    pub min_debt_delta_usd: f64,
+    /// Ignore collateral deposit/withdrawal deltas smaller than this USD threshold (except full unwinds).
+    #[serde(default = "default_min_collateral_delta_usd")]
+    pub min_collateral_delta_usd: f64,
+    /// Minimum idle USD balance of a collateral token kept inside `PropAMM` for active quoting.
+    #[serde(default = "default_min_idle_collateral_usd")]
+    pub min_idle_collateral_usd: f64,
+    /// Safety buffer in bps subtracted from protocol LTV borrow headroom (e.g. 300 = 3%).
+    #[serde(default = "default_borrow_headroom_buffer_bps")]
+    pub borrow_headroom_buffer_bps: u16,
+    /// Allow withdrawing excess collateral back to `PropAMM` when debt is 0 or health/coverage exceeds `excess_withdraw`.
+    #[serde(default = "default_true")]
+    pub allow_excess_collateral_withdraw: bool,
+    /// Allow moving excess collateral between Neverland and Euler vaults that share the same collateral asset.
+    #[serde(default = "default_true")]
+    pub allow_cross_venue_reallocation: bool,
+    #[serde(default)]
+    pub neverland: NeverlandMaintenanceConfig,
+    #[serde(default)]
+    pub euler: EulerMaintenanceConfig,
+}
+
+impl Default for LendingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lending_manager_key_env: default_lending_manager_key_env(),
+            check_interval_secs: default_lending_check_interval_secs(),
+            min_debt_delta_usd: default_min_debt_delta_usd(),
+            min_collateral_delta_usd: default_min_collateral_delta_usd(),
+            min_idle_collateral_usd: default_min_idle_collateral_usd(),
+            borrow_headroom_buffer_bps: default_borrow_headroom_buffer_bps(),
+            allow_excess_collateral_withdraw: true,
+            allow_cross_venue_reallocation: true,
+            neverland: NeverlandMaintenanceConfig::default(),
+            euler: EulerMaintenanceConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NeverlandMaintenanceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_nv_target_hf")]
+    pub target_health_factor: f64,
+    #[serde(default = "default_nv_warning_hf")]
+    pub warning_health_factor: f64,
+    #[serde(default = "default_nv_critical_hf")]
+    pub critical_health_factor: f64,
+    #[serde(default = "default_nv_hard_stop_hf")]
+    pub hard_stop_health_factor: f64,
+    #[serde(default = "default_nv_excess_hf")]
+    pub excess_withdraw_health_factor: f64,
+    /// Target borrow notional in USD keyed by token symbol (e.g. "WETH") or 0x token address.
+    /// Any allowed Neverland asset with active debt omitted here defaults to target 0 (unwind).
+    #[serde(default)]
+    pub target_borrows_usd: BTreeMap<String, f64>,
+}
+
+impl Default for NeverlandMaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_health_factor: default_nv_target_hf(),
+            warning_health_factor: default_nv_warning_hf(),
+            critical_health_factor: default_nv_critical_hf(),
+            hard_stop_health_factor: default_nv_hard_stop_hf(),
+            excess_withdraw_health_factor: default_nv_excess_hf(),
+            target_borrows_usd: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EulerMaintenanceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_euler_target_cov")]
+    pub target_coverage: f64,
+    #[serde(default = "default_euler_warning_cov")]
+    pub warning_coverage: f64,
+    #[serde(default = "default_euler_critical_cov")]
+    pub critical_coverage: f64,
+    #[serde(default = "default_euler_hard_stop_cov")]
+    pub hard_stop_coverage: f64,
+    #[serde(default = "default_euler_excess_cov")]
+    pub excess_withdraw_coverage: f64,
+    /// Target borrow notional in USD keyed by Euler liability vault address (`0x...`).
+    /// Any active Euler vault omitted here defaults to target 0 (unwind).
+    #[serde(default)]
+    pub target_borrows_usd: BTreeMap<String, f64>,
+}
+
+impl Default for EulerMaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_coverage: default_euler_target_cov(),
+            warning_coverage: default_euler_warning_cov(),
+            critical_coverage: default_euler_critical_cov(),
+            hard_stop_coverage: default_euler_hard_stop_cov(),
+            excess_withdraw_coverage: default_euler_excess_cov(),
+            target_borrows_usd: BTreeMap::new(),
         }
     }
 }
@@ -580,6 +711,75 @@ impl BotConfig {
         if self.senders.refill.enabled && self.senders.refill.trigger_mon > self.senders.refill.target_mon {
             bail!("senders.refill.trigger_mon cannot exceed target_mon");
         }
+        self.validate_lending()?;
+        Ok(())
+    }
+
+    fn validate_lending(&self) -> Result<()> {
+        use crate::wire::parse_address;
+        let l = &self.lending;
+        if !l.min_debt_delta_usd.is_finite() || l.min_debt_delta_usd < 0.0 {
+            bail!("lending.min_debt_delta_usd must be finite and nonnegative");
+        }
+        if !l.min_collateral_delta_usd.is_finite() || l.min_collateral_delta_usd < 0.0 {
+            bail!("lending.min_collateral_delta_usd must be finite and nonnegative");
+        }
+        if !l.min_idle_collateral_usd.is_finite() || l.min_idle_collateral_usd < 0.0 {
+            bail!("lending.min_idle_collateral_usd must be finite and nonnegative");
+        }
+        if l.borrow_headroom_buffer_bps >= 5000 {
+            bail!("lending.borrow_headroom_buffer_bps must be < 5000");
+        }
+        if l.enabled && !l.neverland.enabled && !l.euler.enabled {
+            bail!("lending.enabled=true requires lending.neverland.enabled=true and/or lending.euler.enabled=true");
+        }
+        let check_ladder = |name: &str, hard: f64, crit: f64, warn: f64, target: f64, excess: f64| -> Result<()> {
+            for (k, v) in [
+                ("hard_stop", hard),
+                ("critical", crit),
+                ("warning", warn),
+                ("target", target),
+                ("excess_withdraw", excess),
+            ] {
+                if !v.is_finite() || v <= 1.0 {
+                    bail!("{name}.{k} must be finite and > 1.0 (got {v})");
+                }
+            }
+            if !(hard <= crit && crit <= warn && warn <= target && target <= excess) {
+                bail!(
+                    "{name} thresholds must be monotonic: 1.0 < hard_stop ({hard}) <= critical ({crit}) <= warning ({warn}) <= target ({target}) <= excess_withdraw ({excess})"
+                );
+            }
+            Ok(())
+        };
+        check_ladder(
+            "lending.neverland",
+            l.neverland.hard_stop_health_factor,
+            l.neverland.critical_health_factor,
+            l.neverland.warning_health_factor,
+            l.neverland.target_health_factor,
+            l.neverland.excess_withdraw_health_factor,
+        )?;
+        for (asset, &usd) in &l.neverland.target_borrows_usd {
+            if !usd.is_finite() || usd < 0.0 {
+                bail!("lending.neverland.target_borrows_usd[{asset}] must be finite and nonnegative");
+            }
+        }
+        check_ladder(
+            "lending.euler",
+            l.euler.hard_stop_coverage,
+            l.euler.critical_coverage,
+            l.euler.warning_coverage,
+            l.euler.target_coverage,
+            l.euler.excess_withdraw_coverage,
+        )?;
+        for (vault, &usd) in &l.euler.target_borrows_usd {
+            parse_address(vault)
+                .map_err(|e| anyhow::anyhow!("lending.euler.target_borrows_usd key '{vault}' must be an EVM address: {e}"))?;
+            if !usd.is_finite() || usd < 0.0 {
+                bail!("lending.euler.target_borrows_usd[{vault}] must be finite and nonnegative");
+            }
+        }
         Ok(())
     }
 }
@@ -682,8 +882,8 @@ fn default_refill_trigger_mon() -> f64 {
 fn default_refill_target_mon() -> f64 {
     44.0
 }
-fn default_owner_gas_reserve_mon() -> f64 {
-    25.0
+fn default_refiller_gas_reserve_mon() -> f64 {
+    5.0
 }
 fn default_refill_state_file() -> String {
     ".runtime/refill_state.json".to_owned()
@@ -694,8 +894,56 @@ fn default_refill_check_interval_secs() -> u64 {
 fn default_updater_keys_env() -> String {
     "PROP_AMM_UPDATER_KEYS".to_owned()
 }
-fn default_admin_key_env() -> String {
-    "PROP_AMM_ADMIN_KEY".to_owned()
+fn default_gas_refiller_key_env() -> String {
+    "PROP_AMM_GAS_REFILLER_KEY".to_owned()
+}
+fn default_lending_manager_key_env() -> String {
+    "PROP_AMM_LENDING_MANAGER_KEY".to_owned()
+}
+fn default_lending_check_interval_secs() -> u64 {
+    30
+}
+fn default_min_debt_delta_usd() -> f64 {
+    100.0
+}
+fn default_min_collateral_delta_usd() -> f64 {
+    250.0
+}
+fn default_min_idle_collateral_usd() -> f64 {
+    5_000.0
+}
+fn default_borrow_headroom_buffer_bps() -> u16 {
+    300
+}
+fn default_nv_target_hf() -> f64 {
+    1.60
+}
+fn default_nv_warning_hf() -> f64 {
+    1.45
+}
+fn default_nv_critical_hf() -> f64 {
+    1.30
+}
+fn default_nv_hard_stop_hf() -> f64 {
+    1.20
+}
+fn default_nv_excess_hf() -> f64 {
+    1.95
+}
+fn default_euler_target_cov() -> f64 {
+    1.50
+}
+fn default_euler_warning_cov() -> f64 {
+    1.35
+}
+fn default_euler_critical_cov() -> f64 {
+    1.22
+}
+fn default_euler_hard_stop_cov() -> f64 {
+    1.15
+}
+fn default_euler_excess_cov() -> f64 {
+    1.85
 }
 fn default_reuse_after_blocks() -> u64 {
     5
@@ -738,5 +986,26 @@ mod tests {
         let mut bad_cov = cfg.clone();
         bad_cov.monte.categories[1].covariance_row = vec![0.0, 0.0025];
         assert!(bad_cov.validate().is_err());
+
+        // Lending validation: enabled=true with neither venue enabled fails; non-monotonic ladder fails; valid passes!
+        let mut bad_lend = cfg.clone();
+        bad_lend.lending.enabled = true;
+        assert!(bad_lend.validate().is_err());
+
+        bad_lend.lending.neverland.enabled = true;
+        assert!(bad_lend.validate().is_ok());
+
+        bad_lend.lending.neverland.warning_health_factor = 1.90; // > target 1.60 -> invalid!
+        assert!(bad_lend.validate().is_err());
+
+        let mut bad_euler = cfg.clone();
+        bad_euler.lending.enabled = true;
+        bad_euler.lending.euler.enabled = true;
+        bad_euler
+            .lending
+            .euler
+            .target_borrows_usd
+            .insert("not-an-address".to_owned(), 1000.0);
+        assert!(bad_euler.validate().is_err());
     }
 }

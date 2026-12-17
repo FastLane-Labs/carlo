@@ -72,10 +72,57 @@ impl TxReceipt {
 }
 
 #[derive(Clone, Debug)]
-pub struct OnchainPropAmmState {
-    pub snapshot: DecodedPoolSnapshot,
-    pub native_floor_wei: u128,
-    pub native_target_wei: u128,
+pub struct NeverlandAccountData {
+    pub total_collateral_base: u128,
+    pub total_debt_base: u128,
+    pub available_borrows_base: u128,
+    pub current_liquidation_threshold_bps: u64,
+    pub ltv_bps: u64,
+    /// 1e18-scaled health factor (or `u128::MAX` when total_debt_base == 0).
+    pub health_factor_wad: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandReservePosition {
+    pub current_a_token_balance: u128,
+    pub current_variable_debt: u128,
+    pub scaled_a_token_balance: u128,
+    pub scaled_variable_debt: u128,
+    pub usage_as_collateral_enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandReserveConfig {
+    pub decimals: u8,
+    pub ltv_bps: u64,
+    pub liquidation_threshold_bps: u64,
+    pub usage_as_collateral_enabled: bool,
+    pub borrowing_enabled: bool,
+    pub is_active: bool,
+    pub is_frozen: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandReserveCaps {
+    /// Whole-token borrow cap (0 means uncapped).
+    pub borrow_cap_whole: u128,
+    /// Whole-token supply cap (0 means uncapped).
+    pub supply_cap_whole: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct EulerVaultPosition {
+    pub collateral_vault: [u8; 20],
+    pub collateral_asset: [u8; 20],
+    pub debt_asset: [u8; 20],
+    pub unit_of_account: [u8; 20],
+    pub collateral_assets: u128,
+    pub debt_assets: u128,
+    pub collateral_value: u128,
+    pub liability_value: u128,
+    pub collateral_shares: u128,
+    pub debt_exact: u128,
+    pub debt_interest_accumulator: u128,
 }
 
 #[derive(Clone)]
@@ -185,16 +232,24 @@ impl RpcClient {
         parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad nonce result"))?)
     }
 
-    /// Reads canonical `latest` nonce, `pending` nonce, and native MON balance for an EOA.
+    /// Reads canonical nonce and native MON balance pinned to `head_block` (falling back to
+    /// `"latest"` only if an RPC endpoint rejects historical block tags), plus `"pending"` nonce.
     pub async fn get_account_snapshot(&self, address: [u8; 20], head_block: u64) -> Result<SenderAccountSnapshot> {
+        let block_tag = format!("0x{head_block:x}");
         let (latest_res, pending_res, bal_res) = tokio::join!(
-            self.get_nonce(address, "latest"),
+            self.get_nonce(address, &block_tag),
             self.get_nonce(address, "pending"),
-            self.get_balance(address),
+            self.get_balance_at(address, &block_tag),
         );
-        let latest_nonce = latest_res?;
+        let latest_nonce = match latest_res {
+            Ok(n) => n,
+            Err(_) => self.get_nonce(address, "latest").await?,
+        };
         let pending_nonce = pending_res.unwrap_or(latest_nonce);
-        let balance_wei = bal_res?;
+        let balance_wei = match bal_res {
+            Ok(b) => b,
+            Err(_) => self.get_balance_at(address, "latest").await?,
+        };
         Ok(SenderAccountSnapshot {
             address,
             latest_nonce,
@@ -225,6 +280,30 @@ impl RpcClient {
                 }, block_tag]),
             )
             .await?;
+        parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
+    }
+
+    /// Runs `eth_call` with explicit `from`, `value`, and optional `gas` for transaction preflight
+    /// simulation before signing and broadcasting.
+    pub async fn eth_call_from_at(
+        &self,
+        from: [u8; 20],
+        to: [u8; 20],
+        data: &[u8],
+        value_wei: u128,
+        gas_limit: Option<u64>,
+        block_tag: &str,
+    ) -> Result<Vec<u8>> {
+        let mut obj = json!({
+            "from": format_address(&from),
+            "to": format_address(&to),
+            "data": format!("0x{}", hex::encode(data)),
+            "value": format!("0x{value_wei:x}"),
+        });
+        if let Some(gas) = gas_limit {
+            obj["gas"] = json!(format!("0x{gas:x}"));
+        }
+        let res = self.call("eth_call", json!([obj, block_tag])).await?;
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
@@ -304,11 +383,10 @@ impl RpcClient {
                 let mut topics = Vec::new();
                 if let Some(ts) = item.get("topics").and_then(|v| v.as_array()) {
                     for t in ts {
-                        if let Some(ts_str) = t.as_str() {
-                            if let Ok(w) = parse_hex_word(ts_str) {
+                        if let Some(ts_str) = t.as_str()
+                            && let Ok(w) = parse_hex_word(ts_str) {
                                 topics.push(w.0);
                             }
-                        }
                     }
                 }
                 let data = item
@@ -346,6 +424,15 @@ impl RpcClient {
         let ret = self.eth_call_at(token, &data, block_tag).await?;
         if ret.len() < 32 {
             bail!("short balanceOf response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]))
+    }
+
+    pub async fn read_erc20_total_supply_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
+        let sel = function_selector("totalSupply()");
+        let ret = self.eth_call_at(token, &sel, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short totalSupply response ({} bytes)", ret.len());
         }
         Ok(u128_from_word(&ret[0..32]))
     }
@@ -480,30 +567,205 @@ impl RpcClient {
     }
 
     /// Atomically reads the complete PropAMM MIP-8 Page 0 state at `block_tag` via a SINGLE
-    /// `getPoolData(0, 20)` `eth_call` (plus `SLOT_NATIVE` at the exact same `block_tag`).
+    /// `getPoolData(0, 20)` `eth_call` (1 RPC call per block on the hot loop!).
     pub async fn read_prop_amm_state_at(
         &self,
         prop_amm: [u8; 20],
         block_tag: &str,
-    ) -> Result<OnchainPropAmmState> {
+    ) -> Result<DecodedPoolSnapshot> {
         let call_data = encode_get_pool_data_call(0, MAX_TOKENS as u8);
-        let (pool_ret, native_word) = tokio::try_join!(
-            self.eth_call_at(prop_amm, &call_data, block_tag),
-            self.get_storage_word_at(prop_amm, SLOT_NATIVE, block_tag),
-        )?;
-        let snapshot = decode_pool_data_return(&pool_ret)?;
+        let pool_ret = self.eth_call_at(prop_amm, &call_data, block_tag).await?;
+        decode_pool_data_return(&pool_ret)
+    }
 
-        // Unpack 120-bit native reserve floor (bits 8..127) and target (bits 128..247)
+    /// Reads `(nativeBidReserveFloor, nativeBidReserveTarget)` from `SLOT_NATIVE` at `block_tag`.
+    /// Called only on the slow refill timer and in `inspect` (never on the 300ms hot loop).
+    pub async fn read_native_reserve_config_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<(u128, u128)> {
+        let native_word = self.get_storage_word_at(prop_amm, SLOT_NATIVE, block_tag).await?;
         let native_big = native_word.to_biguint();
         let mask_120 = (num_bigint::BigUint::from(1u8) << 120usize) - num_bigint::BigUint::from(1u8);
         let floor_u128 = ((&native_big >> 8usize) & &mask_120).try_into().unwrap_or(0u128);
         let target_u128 = ((&native_big >> 128usize) & &mask_120).try_into().unwrap_or(0u128);
+        Ok((floor_u128, target_u128))
+    }
 
-        Ok(OnchainPropAmmState {
-            snapshot,
-            native_floor_wei: floor_u128,
-            native_target_wei: target_u128,
+    /// Reads `PropAMM.getNeverlandAccountData()` at `block_tag`.
+    pub async fn read_neverland_account_data_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandAccountData> {
+        let sel = function_selector("getNeverlandAccountData()");
+        let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
+        if ret.len() < 6 * 32 {
+            bail!("short getNeverlandAccountData response ({} bytes)", ret.len());
+        }
+        // Saturate 256-bit health factor (type(uint256).max when debt == 0) to u128::MAX.
+        let hf = if ret[5 * 32..5 * 32 + 16].iter().any(|&b| b != 0) {
+            u128::MAX
+        } else {
+            u128_from_word(&ret[5 * 32..6 * 32])
+        };
+        Ok(NeverlandAccountData {
+            total_collateral_base: u128_from_word(&ret[0..32]),
+            total_debt_base: u128_from_word(&ret[32..64]),
+            available_borrows_base: u128_from_word(&ret[64..96]),
+            current_liquidation_threshold_bps: u128_from_word(&ret[96..128]) as u64,
+            ltv_bps: u128_from_word(&ret[128..160]) as u64,
+            health_factor_wad: hf,
         })
+    }
+
+    /// Reads `PropAMM.getNeverlandReservePositionV2(asset)` at `block_tag`.
+    pub async fn read_neverland_reserve_position_at(
+        &self,
+        prop_amm: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandReservePosition> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("getNeverlandReservePositionV2(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&asset);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 5 * 32 {
+            bail!("short getNeverlandReservePositionV2 response ({} bytes)", ret.len());
+        }
+        Ok(NeverlandReservePosition {
+            current_a_token_balance: u128_from_word(&ret[0..32]),
+            current_variable_debt: u128_from_word(&ret[32..64]),
+            scaled_a_token_balance: u128_from_word(&ret[64..96]),
+            scaled_variable_debt: u128_from_word(&ret[96..128]),
+            usage_as_collateral_enabled: u128_from_word(&ret[128..160]) != 0,
+        })
+    }
+
+    /// Reads `PropAMM.getNeverlandAssetPrice(asset)` (8-decimal base currency) at `block_tag`.
+    pub async fn read_neverland_asset_price_at(
+        &self,
+        prop_amm: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<u128> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("getNeverlandAssetPrice(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&asset);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short getNeverlandAssetPrice response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]))
+    }
+
+    /// Reads Neverland `PoolDataProvider.getReserveConfigurationData(asset)` at `block_tag`.
+    pub async fn read_neverland_reserve_config_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandReserveConfig> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("getReserveConfigurationData(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&asset);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 10 * 32 {
+            bail!("short getReserveConfigurationData response ({} bytes)", ret.len());
+        }
+        Ok(NeverlandReserveConfig {
+            decimals: u128_from_word(&ret[0..32]) as u8,
+            ltv_bps: u128_from_word(&ret[32..64]) as u64,
+            liquidation_threshold_bps: u128_from_word(&ret[64..96]) as u64,
+            usage_as_collateral_enabled: u128_from_word(&ret[5 * 32..6 * 32]) != 0,
+            borrowing_enabled: u128_from_word(&ret[6 * 32..7 * 32]) != 0,
+            is_active: u128_from_word(&ret[8 * 32..9 * 32]) != 0,
+            is_frozen: u128_from_word(&ret[9 * 32..10 * 32]) != 0,
+        })
+    }
+
+    /// Reads Neverland `PoolDataProvider.getReserveCaps(asset)` at `block_tag`.
+    pub async fn read_neverland_reserve_caps_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandReserveCaps> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("getReserveCaps(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&asset);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 64 {
+            bail!("short getReserveCaps response ({} bytes)", ret.len());
+        }
+        Ok(NeverlandReserveCaps {
+            borrow_cap_whole: u128_from_word(&ret[0..32]),
+            supply_cap_whole: u128_from_word(&ret[32..64]),
+        })
+    }
+
+    /// Reads `PropAMM.getEulerVaultPositionV2(liabilityVault)` at `block_tag`.
+    pub async fn read_euler_vault_position_at(
+        &self,
+        prop_amm: [u8; 20],
+        liability_vault: [u8; 20],
+        block_tag: &str,
+    ) -> Result<EulerVaultPosition> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("getEulerVaultPositionV2(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&liability_vault);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 11 * 32 {
+            bail!("short getEulerVaultPositionV2 response ({} bytes)", ret.len());
+        }
+        let addr_at = |idx: usize| -> [u8; 20] {
+            let mut a = [0u8; 20];
+            a.copy_from_slice(&ret[idx * 32 + 12..idx * 32 + 32]);
+            a
+        };
+        Ok(EulerVaultPosition {
+            collateral_vault: addr_at(0),
+            collateral_asset: addr_at(1),
+            debt_asset: addr_at(2),
+            unit_of_account: addr_at(3),
+            collateral_assets: u128_from_word(&ret[4 * 32..5 * 32]),
+            debt_assets: u128_from_word(&ret[5 * 32..6 * 32]),
+            collateral_value: u128_from_word(&ret[6 * 32..7 * 32]),
+            liability_value: u128_from_word(&ret[7 * 32..8 * 32]),
+            collateral_shares: u128_from_word(&ret[8 * 32..9 * 32]),
+            debt_exact: u128_from_word(&ret[9 * 32..10 * 32]),
+            debt_interest_accumulator: u128_from_word(&ret[10 * 32..11 * 32]),
+        })
+    }
+
+    /// Reads `PropAMM.eulerVaultBorrowPaused(liabilityVault)` at `block_tag`.
+    pub async fn read_euler_vault_borrow_paused_at(
+        &self,
+        prop_amm: [u8; 20],
+        liability_vault: [u8; 20],
+        block_tag: &str,
+    ) -> Result<bool> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("eulerVaultBorrowPaused(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&liability_vault);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short eulerVaultBorrowPaused response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]) != 0)
     }
 }
 

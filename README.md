@@ -12,14 +12,14 @@ Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory
 - **Pairs & Tokens Default to OFF:** Newly listed tokens and pairs are disabled by default until explicitly enabled by your `admin` key (`setTokenEnabled`, `setPairEnabled`, `setDirectedPairEnabled`).
 - **Configurable Onchain Defenses (Storage Slot 3):** FastLane warm-account detection, 3-tier priority-fee friction, and same-block fresh-price discounts are all stored on `DEFENSE_CONFIG` (slot 3) and freely configurable or toggleable by `admin`.
 - **Standard Crypto Tokens + Rebasing xStocks:** Supports ordinary ERC-20 tokens and rebasing xStocks (`addNewTokenWithRebasing(token, true)`), including share accounting, `transferDust`, stale-multiplier checks, and automated permissionless `syncMultipliers`.
-- **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults, offchain short positions fed from Monte (`strategy.*.status` or direct NATS subjects), or both simultaneously.
+- **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults (plus optional automated borrow, collateral, cross-venue reallocation, and liquidation-protection maintenance via the least-privilege `lendingManager` role), offchain short positions fed from Monte (`strategy.*.status` or direct NATS subjects), or both simultaneously.
 - **Configurable Taker Contract (Starts Blank):** Hold shared inventory that your own deployed taker contract can trade with, automatically reconciling onchain inventory and updating maker quotes atomically. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
 - **Blank-Slate Monte Integration:** Bring your own valuations, spreads, and risk configuration in Monte — run either:
   1. `prop-amm-bot` consuming Monte over NATS (`strategy.*.status` and/or direct JSON subjects), or
   2. `monte-prop-amm-inprocess` embedding Monte's `MarketDataEngine` + `SignalGraph` directly in-process.
 - **Simple, Configurable Cadence + FastLane / PGA Fallback:** Triggers on `max_blocks` (default **3** blocks, 300ms each), `price_move_bps` (default **6 bps**), or `spread_move_pct` (default **30%** of spread) — with **zero validator-specific timing or latency tracking**. Uses a separate set of thresholds for FastLane, polls the FastLane validator schedule API, and automatically falls back to a Priority Gas Auction (PGA) when the upcoming validator does not run FastLane.
 - **Auto-Scaling Gas Limits:** Automatically scales transaction gas limits (`pushPrices`, `pushRiskParams`, `pushWrapperParams`, `syncMultipliers`) as tokens are added/retired, verified via `eth_estimateGas`.
-- **RPC-Polling-First EOA Rotation, Nonce Desync Recovery & Refills:** Rotates across approved updater EOAs, recovers automatically from RPC nonce desyncs, manages WMON/MON reserves, and runs a durable crash-safe refill coordinator.
+- **RPC-Polling-First EOA Rotation, Nonce Desync Recovery & Least-Privilege Refills:** Rotates across approved updater EOAs, guards against lagging-RPC nonce rollbacks, manages WMON/MON reserves, and runs atomic single-tx refills (`PropAMM.refillUpdaters`) via a dedicated least-privilege `gasRefiller` role so your root `admin` / beacon-owner key stays completely off hot bot servers.
 
 ## Repository Layout
 
@@ -33,9 +33,9 @@ Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory
 │   ├── script/                  # DeployFactory.s.sol, DeployPropAMM.s.sol, check_monad_size.sh
 │   └── test/                    # Foundry tests including MIP-8 page access verification
 ├── crates/
-│   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill planner
-│   ├── prop-amm-bot/            # Async Tokio daemon: RPC poller, FastLane leader API, Monte NATS, xStock sync, publisher CLI
-│   └── monte-inprocess/         # Optional in-process Monte MarketDataEngine + SignalGraph runner (Rust 1.95+)
+│   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill & lending planners
+│   ├── prop-amm-bot/            # Async Tokio daemon: RPC poller, FastLane leader API, Monte NATS, xStock sync, gasRefiller & lending maintenance
+│   └── monte-inprocess/         # Unified workspace member: in-process Monte SignalRunner (`../monte`, Rust 1.95+)
 ├── config/
 │   └── prop_amm.example.toml    # Blank-slate configuration template
 └── docs/
@@ -88,26 +88,31 @@ FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN \
 
 ### 3. Onchain Setup Checklist
 
-Using your `admin` key on your new `PropAMM` proxy:
+Using your cold `admin` key on your new `PropAMM` proxy:
 
 1. Approve your updater EOAs: `setUpdaters([eoa1, eoa2, ...], [true, true, ...])`
-2. List tokens: `addNewToken(...)` (or `addNewTokenWithRebasing(..., true)` for xStocks)
-3. Set gross inventory caps: `setInventoryCaps(tokens, tokenLimits, categories, categoryLimits)`
-4. **Fund inventory via `depositToken(token, amount)`** (which updates the Page 0 inventory ledger and emits `MakerInventoryUpdated` atomically so category caps immediately reflect every balance). If you transfer ERC-20 tokens directly instead of using `depositToken`, call `syncInventory([token, ...])` right after transferring (or deposit before calling `addNewToken`). For native MON, send directly to the proxy; for lending borrows, configure Neverland or Euler (`setEulerVault` + `setEulerVaultBorrowPaused` when unwinding).
-5. Review / customize execution defenses if desired: `setDefenseConfig(...)` (defaults match ThogAMM model-3)
-6. Enable tokens and pairs explicitly (all default to **OFF**; newly added tokens also stay gated by per-token risk/wrapper readiness until the bot publishes risk + wrappers for the new generation, without halting existing pairs):
+2. Set your least-privilege `gasRefiller` EOA (so your root `admin` key stays out of `.env`!): `setGasRefiller(refillerEoa)` (and configure `setNativeBidReserveFloor` / `setNativeBidReserveTarget` if using FastLane bids).
+3. Optional: if using automated onchain borrow/collateral maintenance (`[lending]`), configure Neverland (`configureNeverland`, `setNeverlandBorrowAssets`) and/or Euler (`configureEuler`, `setEulerVault`) and set your least-privilege `lendingManager` EOA via `setLendingManager(lendingManagerEoa)`.
+4. List tokens: `addNewToken(...)` (or `addNewTokenWithRebasing(..., true)` for xStocks)
+5. Set gross inventory caps (`admin`-only): `setInventoryCaps(tokens, tokenLimits, categories, categoryLimits)`
+6. **Fund inventory via `depositToken(token, amount)`** (which updates the Page 0 inventory ledger and emits `MakerInventoryUpdated` atomically so category caps immediately reflect every balance). If you transfer ERC-20 tokens directly instead of using `depositToken`, call `syncInventory([token, ...])` right after transferring (or deposit before calling `addNewToken`). For native MON, send directly to the proxy.
+7. Review / customize execution defenses if desired: `setDefenseConfig(...)` (defaults match ThogAMM model-3)
+8. Enable tokens and pairs explicitly (all default to **OFF**; newly added tokens also stay gated by per-token risk/wrapper readiness until the bot publishes risk + wrappers for the new generation, without halting existing pairs):
    - `setTokenEnabled(token, true)`
    - `setPairEnabled(tokenA, tokenB, true)` (or `setDirectedPairEnabled(tokenIn, tokenOut, true)`)
-7. Optional: only after reading [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md), configure your own strictly user-controlled taker contract via `setTakerContract(yourTaker)`.
+9. Optional: only after reading [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md), configure your own strictly user-controlled taker contract via `setTakerContract(yourTaker)`.
 
-### 4. Configure & Run the Rust Publisher
+### 4. Configure & Run the Rust Publisher (Rust 1.95+ alongside `../monte`)
+
+This repository is a unified Cargo workspace built alongside a sibling `../monte` checkout (matching Monte's `rust-toolchain.toml` = Rust `1.95+`). Both `prop-amm-bot` (NATS mode) and `monte-prop-amm-inprocess` (in-process Monte `SignalRunner` mode) compile and test together under `cargo test --workspace`.
 
 `prop-amm-bot` automatically loads `.env` from the current working directory at startup (without overwriting already-exported shell variables).
 
 ```sh
 cp config/prop_amm.example.toml config/prop_amm.toml
 cp .env.example .env
-# Edit config/prop_amm.toml and .env with your deployed PropAMM address, Monte keys, and EOA keys
+# Edit config/prop_amm.toml and .env with your deployed PropAMM address, Monte keys,
+# updater keys, and least-privilege gasRefiller / lendingManager keys (keep admin cold!)
 
 cargo test --workspace
 cargo run --release -p prop-amm-bot -- check-config --config config/prop_amm.toml
@@ -117,12 +122,10 @@ cargo run --release -p prop-amm-bot -- run --config config/prop_amm.toml
 
 *(To syntax-check the unedited placeholder template, pass `--allow-template` to `check-config`.)*
 
-### Optional: In-Process Monte `SignalGraph` Runner (Rust 1.95+)
-
-If you have a sibling `../monte` checkout and Rust `1.95+` (matching Monte's `rust-toolchain.toml`):
+### In-Process Monte `SignalRunner` Mode
 
 ```sh
-cargo run --release --manifest-path crates/monte-inprocess/Cargo.toml -- \
+cargo run --release -p monte-inprocess -- \
   --config config/prop_amm.toml \
   --monte-strategy /path/to/your/monte/strategy.json
 ```

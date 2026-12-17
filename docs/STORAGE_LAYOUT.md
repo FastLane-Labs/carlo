@@ -65,15 +65,16 @@ These slots are **never** touched by read-only quotes or external swaps (`makerQ
 - `pendingAdmin` (2-step admin transfer, slot `128`)
 - `approvedUpdaters` mapping & enumeration list (slots `129..131`)
 - Dynamic Euler vault registry & per-vault borrow pause mapping (`eulerLiabilityVaults`, `eulerCollateralVaultOfLiability`, `_eulerLiabilityVaultListed`, `_eulerLiabilityVaultList`, `eulerVaultBorrowPaused`, slots `132..136`)
-- `__adminGap` (`uint256[39]`, slots `137..175`) for future cold admin state
+- Least-privilege operational roles: `gasRefiller` (slot `137`) and `lendingManager` (slot `138`)
+- `__adminGap` (`uint256[37]`, slots `139..175`) for future cold admin state
 
 The OpenZeppelin `BeaconProxy` stores its `_beacon` address as bytecode `immutable` (zero storage reads on delegatecall).
 
-## Event-Driven Aggregator / Takerbot Discovery
+## Event-Driven Aggregator / Takerbot Discovery & Beacon Upgrade Safety
 
 External systems (such as Takerbot and Moose) can discover and reconstruct every factory-deployed Prop AMM purely via events without restarting:
 
-1. Watch `PropAMMFactory.PropAMMDeployed(propAMM, beacon, admin, implementation, poolId, index)`. Each proxy has a globally unique deterministic `poolId = keccak256(abi.encode(keccak256("MONTE_PROP_AMM_V1"), block.chainid, propAMM))`. Index by `(chainId, propAMM)`.
+1. Watch `PropAMMFactory.PropAMMDeployed(propAMM, beacon, admin, implementation, wmon, fastlaneAuction, poolId, index)`. Each proxy has a globally unique deterministic `poolId = keccak256(abi.encode(keccak256("MONTE_PROP_AMM_V1"), block.chainid, propAMM))`. Index by `(chainId, propAMM)`.
 2. Snapshot `propAMM.getPoolData(0, 20)` at a pinned block (and process complete blocks so initialization logs emitted before `PropAMMDeployed` in the deploy transaction are accounted for).
 3. Follow all pool events:
    - `MakerPageUpdated(lane, payload, control)` (lanes `1`=prices, `2`=risk, `4`=wrappers, `8`=caps)
@@ -87,4 +88,5 @@ External systems (such as Takerbot and Moose) can discover and reconstruct every
    - `PairEnabledSet(tokenIn, tokenOut, inIndex, outIndex, enabled, pairMask0, pairMask1)`
    - `DefenseConfigUpdated(packedConfig)` and `FastLaneAuctionSet(previousAuction, newAuction)`
    - `TakerContractSet(previousTaker, newTaker)` and `Paused(paused)`
-   - `UpgradeableBeacon.Upgraded(implementation)` on the AMM's `beacon` address
+   - `GasRefillerSet(previousRefiller, newRefiller)`, `LendingManagerSet(previousManager, newManager)`, `UpdatersRefilled(...)`, `NativeReserveMaintained(...)`
+4. **Beacon Upgrade Policy (`UpgradeableBeacon.Upgraded`):** Because each Prop AMM's `admin` owns its dedicated `UpgradeableBeacon` and can upgrade its implementation independently, Takerbot and Moose MUST watch `UpgradeableBeacon.Upgraded(implementation)` on every tracked pool's `beacon` address. Upon observing an `Upgraded` event, immediately remove that pool from the live routing universe until datagen re-verifies that all quote and swap paths remain valid against the new implementation.

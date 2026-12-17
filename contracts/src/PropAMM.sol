@@ -64,7 +64,15 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     address[] private _eulerLiabilityVaultList;
     mapping(address => bool) public eulerVaultBorrowPaused;
 
-    uint256[39] private __adminGap;
+    /// @notice Least-privilege EOA allowed to refill approved updater EOAs from excess native MON / WMON
+    ///         and maintain `nativeBidReserveTarget`. Cannot withdraw ERC-20s, send MON to non-updaters,
+    ///         change taker/updaters, or upgrade the beacon.
+    address public gasRefiller;
+    /// @notice Least-privilege EOA allowed to execute borrow/repay/collateral operations strictly against
+    ///         admin-configured Neverland and Euler vaults (funds never leave PropAMM <-> lending venues).
+    address public lendingManager;
+
+    uint256[37] private __adminGap;
 
     // -------------------------------------------------------------------------
     // Transient State (EIP-1153 — zero persistent slots)
@@ -139,6 +147,10 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     event PropAMMInitialized(address indexed admin, address indexed wmon, address indexed fastlaneAuction);
     event AdminTransferStarted(address indexed currentAdmin, address indexed pendingAdmin);
     event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
+    event GasRefillerSet(address indexed previousRefiller, address indexed newRefiller);
+    event LendingManagerSet(address indexed previousManager, address indexed newManager);
+    event UpdatersRefilled(address indexed caller, address[] recipients, uint256[] amounts, uint256 unwrappedWmon);
+    event NativeReserveMaintained(address indexed caller, uint256 unwrappedWmon, uint256 nativeBalance);
     event UpdaterSet(address indexed updater, bool approved);
     event TokenEnabledSet(uint8 indexed tokenIndex, address indexed token, bool enabled, uint256 tokenEnabledMask);
     event PairEnabledSet(
@@ -193,6 +205,22 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     modifier onlyUpdater() {
         require(_isUpdater(msg.sender), "propamm: not updater");
+        _;
+    }
+
+    modifier onlyGasRefiller() {
+        require(
+            msg.sender == S.admin() || (gasRefiller != address(0) && msg.sender == gasRefiller),
+            "propamm: not gas refiller"
+        );
+        _;
+    }
+
+    modifier onlyLendingManager() {
+        require(
+            msg.sender == S.admin() || (lendingManager != address(0) && msg.sender == lendingManager),
+            "propamm: not lending manager"
+        );
         _;
     }
 
@@ -264,6 +292,22 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         pendingAdmin = address(0);
         S.setAddress(S.ADMIN, msg.sender);
         emit AdminTransferred(previous, msg.sender);
+    }
+
+    /// @notice Configures the least-privilege `gasRefiller` EOA (keeps root `admin` key off hot bot servers).
+    ///         Set to `address(0)` to disable delegated refills.
+    function setGasRefiller(address newRefiller) external onlyAdmin {
+        address previous = gasRefiller;
+        gasRefiller = newRefiller;
+        emit GasRefillerSet(previous, newRefiller);
+    }
+
+    /// @notice Configures the least-privilege `lendingManager` EOA for automated Neverland/Euler borrow &
+    ///         collateral maintenance against admin-whitelisted venues. Set to `address(0)` to disable.
+    function setLendingManager(address newManager) external onlyAdmin {
+        address previous = lendingManager;
+        lendingManager = newManager;
+        emit LendingManagerSet(previous, newManager);
     }
 
     function setUpdater(address updater, bool approved) external onlyAdmin {
@@ -1161,7 +1205,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         uint256[] calldata tokenLimits,
         uint8[] calldata categories,
         uint256[] calldata categoryLimits
-    ) external onlyUpdater {
+    ) external onlyAdmin {
         Caps.setInventoryCaps(tokens, tokenLimits, categories, categoryLimits);
     }
 
@@ -1376,6 +1420,56 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         _wrapNativeAndSync(amount);
     }
 
+    /// @notice Atomically refills approved updater EOAs using optional `msg.value`, excess native MON
+    ///         above `nativeBidReserveFloor`, and optional `unwrapWmonAmount` WMON unwrapped inside PropAMM.
+    /// @dev Callable by `gasRefiller` or `admin`. Every recipient MUST be an approved updater EOA,
+    ///      so a compromised `gasRefiller` key can never exfiltrate funds to an external address.
+    function refillUpdaters(address[] calldata recipients, uint256[] calldata amounts, uint256 unwrapWmonAmount)
+        external
+        payable
+        onlyGasRefiller
+        nonReentrant
+    {
+        S.requireInitialized();
+        require(recipients.length == amounts.length && recipients.length > 0, "propamm: refill args");
+        if (unwrapWmonAmount != 0) {
+            _unwrapWmonAndSync(unwrapWmonAmount);
+        }
+        uint256 totalAmount;
+        for (uint256 j; j < recipients.length; ++j) {
+            require(approvedUpdaters[recipients[j]], "propamm: recipient not updater");
+            totalAmount += amounts[j];
+        }
+        uint256 floor = nativeBidReserveFloor();
+        uint256 nativeBal = address(this).balance;
+        require(nativeBal >= floor && totalAmount <= nativeBal - floor, "propamm: native floor");
+
+        for (uint256 j; j < recipients.length; ++j) {
+            if (amounts[j] != 0) {
+                _safeTransferEth(recipients[j], amounts[j]);
+            }
+        }
+        emit UpdatersRefilled(msg.sender, recipients, amounts, unwrapWmonAmount);
+        emit NativeBalanceCheckpoint(address(this).balance);
+    }
+
+    /// @notice Unwraps WMON held by PropAMM into native MON up to `nativeBidReserveTarget` so
+    ///         FastLane bid reserve stays funded. Zero funds leave PropAMM.
+    function maintainNativeReserve() external onlyGasRefiller nonReentrant returns (uint256 unwrapped) {
+        S.requireInitialized();
+        uint256 target = nativeBidReserveTarget();
+        uint256 bal = address(this).balance;
+        if (target == 0 || bal >= target) return 0;
+        address wmonAddr = S.wmon();
+        if (wmonAddr == address(0)) return 0;
+        uint256 wrapped = ERC20(wmonAddr).balanceOf(address(this));
+        unwrapped = Math.min(target - bal, wrapped);
+        if (unwrapped != 0) {
+            _unwrapWmonAndSync(unwrapped);
+            emit NativeReserveMaintained(msg.sender, unwrapped, address(this).balance);
+        }
+    }
+
     function _configuredNativeConfig() private view returns (uint256 config) {
         config = S.read(S.NATIVE);
         require((config & NATIVE_CONFIG_INITIALIZED) != 0, "propamm: not initialized");
@@ -1462,11 +1556,11 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return INeverlandOracle(oracle).getAssetPrice(asset);
     }
 
-    function neverlandSupplyCollateral(uint256 amount, bool useAsCollateral) external onlyAdmin nonReentrant {
+    function neverlandSupplyCollateral(uint256 amount, bool useAsCollateral) external onlyLendingManager nonReentrant {
         Lending.supplyNeverlandCollateral(amount, useAsCollateral);
     }
 
-    function neverlandSetCollateralUsage(bool useAsCollateral) external onlyAdmin nonReentrant {
+    function neverlandSetCollateralUsage(bool useAsCollateral) external onlyLendingManager nonReentrant {
         address pool = S.addressAt(S.NEVERLAND_POOL);
         address collateralAsset = S.addressAt(S.NEVERLAND_COLLATERAL);
         require(pool != address(0) && collateralAsset != address(0), "neverland not configured");
@@ -1476,7 +1570,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     function neverlandBorrowMany(address[] calldata assets, uint256[] calldata amounts)
         external
-        onlyAdmin
+        onlyLendingManager
         nonReentrant
     {
         require(assets.length == amounts.length, "neverland length mismatch");
@@ -1487,7 +1581,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     function neverlandRepayMany(address[] calldata assets, uint256[] calldata amounts)
         external
-        onlyAdmin
+        onlyLendingManager
         nonReentrant
     {
         require(assets.length == amounts.length, "neverland length mismatch");
@@ -1496,7 +1590,12 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         }
     }
 
-    function neverlandWithdrawCollateral(uint256 amount) external onlyAdmin nonReentrant returns (uint256 withdrawn) {
+    function neverlandWithdrawCollateral(uint256 amount)
+        external
+        onlyLendingManager
+        nonReentrant
+        returns (uint256 withdrawn)
+    {
         return Lending.withdrawNeverlandCollateral(amount);
     }
 
@@ -1579,13 +1678,13 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         );
     }
 
-    function eulerEnableCollateralAndController(address liabilityVault) external onlyAdmin nonReentrant {
+    function eulerEnableCollateralAndController(address liabilityVault) external onlyLendingManager nonReentrant {
         Lending.ensureEulerAccess(liabilityVault, eulerLiabilityVaults, eulerCollateralVaultOfLiability);
     }
 
     function eulerDepositCollateral(address liabilityVault, uint256 amount, bool enableAccount)
         external
-        onlyAdmin
+        onlyLendingManager
         nonReentrant
         returns (uint256 shares)
     {
@@ -1596,7 +1695,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     function eulerBorrow(address liabilityVault, uint256 amount)
         external
-        onlyAdmin
+        onlyLendingManager
         nonReentrant
         returns (uint256 debtShares)
     {
@@ -1607,7 +1706,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     function eulerRepay(address liabilityVault, uint256 amount)
         external
-        onlyAdmin
+        onlyLendingManager
         nonReentrant
         returns (uint256 repaid)
     {
@@ -1616,7 +1715,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     function eulerWithdrawCollateral(address liabilityVault, uint256 amount)
         external
-        onlyAdmin
+        onlyLendingManager
         nonReentrant
         returns (uint256 withdrawn)
     {
