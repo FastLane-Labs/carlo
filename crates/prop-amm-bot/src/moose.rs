@@ -1,0 +1,535 @@
+//! Moose Spot Trading API client (`https://api.moose.trade`).
+//!
+//! Uses Moose strictly for:
+//! 1. Verifying the expected `MooseAggregator` proxy and chain ID via `GET /v1/config`.
+//! 2. Extracting route liquidity depth (`maxInput`, normalized `-r1/r0`, `-r2/r0`) stripped of
+//!    Moose's stale `r0Wad` spot quote and filtering out the operator's own `PropAMM`.
+//! 3. Obtaining verbatim EIP-191 signed `MooseAggregator.swapDirect(Trade, bytes)` execution
+//!    calldata for a buffered `amountIn` sized against Monte's own market rate & onchain risk.
+
+use anyhow::{Context, Result, anyhow, bail};
+use prop_amm_core::taker::{MooseCurveRaw, MooseLaneDepth, extract_depth_lane};
+use prop_amm_core::wire::{format_address, function_selector, parse_address};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct MooseClient {
+    base_url: String,
+    expected_aggregator: [u8; 20],
+    expected_chain_id: u64,
+    http: reqwest::Client,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MooseConfigResponse {
+    pub chain_id: u64,
+    pub spender: String,
+    pub aggregator: MooseContractRef,
+    #[serde(default)]
+    pub max_transaction_gas: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MooseContractRef {
+    pub address: String,
+}
+
+/// Exact 4-field request body accepted by `POST /v1/quote` (unknown fields return HTTP 400).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MooseQuoteRequest {
+    token_in: String,
+    token_out: String,
+    amount_in: String,
+    slippage_bps: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMooseQuoteResponse {
+    spender: String,
+    trade: RawMooseTrade,
+    transaction: RawMooseTransaction,
+    #[serde(default)]
+    simulation_block: Option<RawSimulationBlock>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSimulationBlock {
+    #[serde(default)]
+    block_number: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMooseTrade {
+    token_in: String,
+    token_out: String,
+    amount_in: Value,
+    #[serde(default)]
+    deadline: Value,
+    #[serde(default)]
+    execution_gas: Value,
+    #[serde(default)]
+    routes: Vec<RawMooseRoute>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMooseTransaction {
+    chain_id: u64,
+    to: String,
+    data: String,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    gas: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMooseRoute {
+    curve: RawMooseCurve,
+    #[serde(default)]
+    hops: Vec<RawMooseHop>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMooseHop {
+    #[serde(default)]
+    pools: Vec<RawMoosePool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMoosePool {
+    pool: String,
+    curve: RawMooseCurve,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMooseCurve {
+    input_scale: Value,
+    r0_wad: Value,
+    r1_wad: Value,
+    r2_wad: Value,
+    max_input: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct MooseRoutePool {
+    pub pool: [u8; 20],
+    pub curve: MooseCurveRaw,
+}
+
+#[derive(Clone, Debug)]
+pub struct MooseRouteHop {
+    pub pools: Vec<MooseRoutePool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MooseRoute {
+    pub curve: MooseCurveRaw,
+    pub hops: Vec<MooseRouteHop>,
+}
+
+/// Verified Moose `/v1/quote` execution payload & depth routes (intentionally omitting Moose's
+/// stale `quote.amountOut` so callers can never accidentally treat Moose as a price oracle).
+#[derive(Clone, Debug)]
+pub struct MooseQuoteData {
+    pub tx_data: Vec<u8>,
+    pub tx_gas: u64,
+    pub execution_gas: u64,
+    pub deadline: u64,
+    pub simulation_block: u64,
+    pub routes: Vec<MooseRoute>,
+}
+
+impl MooseClient {
+    pub fn new(base_url: String, expected_aggregator: [u8; 20], expected_chain_id: u64) -> Result<Self> {
+        let trimmed = base_url.trim().trim_end_matches('/').to_owned();
+        if trimmed.is_empty() {
+            bail!("taker.moose_api_url cannot be empty");
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(2500))
+            .build()?;
+        Ok(Self {
+            base_url: trimmed,
+            expected_aggregator,
+            expected_chain_id,
+            http,
+        })
+    }
+
+    /// Calls `GET /v1/config` and verifies that the live Moose API matches our configured
+    /// `chain_id` and `moose_aggregator_address`.
+    pub async fn verify_config(&self) -> Result<MooseConfigResponse> {
+        let url = format!("{}/v1/config", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("Moose GET {url} transport error"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Moose GET {url} returned HTTP {status}: {body}");
+        }
+        let cfg: MooseConfigResponse = resp.json().await.context("failed to parse Moose /v1/config")?;
+        if cfg.chain_id != self.expected_chain_id {
+            bail!(
+                "Moose /v1/config chainId {} != configured chain_id {}",
+                cfg.chain_id,
+                self.expected_chain_id
+            );
+        }
+        let agg = parse_address(&cfg.aggregator.address)?;
+        let spender = parse_address(&cfg.spender)?;
+        if agg != self.expected_aggregator || spender != self.expected_aggregator {
+            bail!(
+                "Moose /v1/config aggregator/spender ({}, {}) != configured taker.moose_aggregator_address {}",
+                cfg.aggregator.address,
+                cfg.spender,
+                format_address(&self.expected_aggregator)
+            );
+        }
+        Ok(cfg)
+    }
+
+    /// Calls `POST /v1/quote` with exact 4-field JSON and validates the returned signed `swapDirect`
+    /// transaction against expected aggregator, chain ID, token addresses, and `amountIn`.
+    pub async fn fetch_quote(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in: u128,
+        slippage_bps: u16,
+    ) -> Result<MooseQuoteData> {
+        if amount_in < 20 {
+            bail!("Moose /v1/quote requires amountIn >= 20 (got {amount_in})");
+        }
+        if slippage_bps > 5000 {
+            bail!("Moose /v1/quote requires slippageBps <= 5000 (got {slippage_bps})");
+        }
+        let url = format!("{}/v1/quote", self.base_url);
+        let req_body = MooseQuoteRequest {
+            token_in: format_address(&token_in),
+            token_out: format_address(&token_out),
+            amount_in: amount_in.to_string(),
+            slippage_bps,
+        };
+        let resp = self
+            .http
+            .post(&url)
+            .json(&req_body)
+            .send()
+            .await
+            .with_context(|| format!("Moose POST {url} transport error"))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 429 {
+            bail!("Moose /v1/quote rate-limited (HTTP 429): {body}");
+        }
+        if !status.is_success() {
+            bail!("Moose /v1/quote returned HTTP {status}: {body}");
+        }
+        parse_and_verify_quote_json(
+            &body,
+            self.expected_chain_id,
+            self.expected_aggregator,
+            token_in,
+            token_out,
+            amount_in,
+        )
+    }
+}
+
+pub fn parse_and_verify_quote_json(
+    raw_json: &str,
+    expected_chain_id: u64,
+    expected_aggregator: [u8; 20],
+    expected_token_in: [u8; 20],
+    expected_token_out: [u8; 20],
+    expected_amount_in: u128,
+) -> Result<MooseQuoteData> {
+    let parsed: RawMooseQuoteResponse =
+        serde_json::from_str(raw_json).context("failed to decode Moose /v1/quote JSON")?;
+
+    if parsed.transaction.chain_id != expected_chain_id {
+        bail!(
+            "Moose quote chainId {} != expected {}",
+            parsed.transaction.chain_id,
+            expected_chain_id
+        );
+    }
+    let tx_to = parse_address(&parsed.transaction.to)?;
+    let spender = parse_address(&parsed.spender)?;
+    if tx_to != expected_aggregator || spender != expected_aggregator {
+        bail!(
+            "Moose quote target mismatch: to={}, spender={}, expected={}",
+            parsed.transaction.to,
+            parsed.spender,
+            format_address(&expected_aggregator)
+        );
+    }
+
+    let trade_in = parse_address(&parsed.trade.token_in)?;
+    let trade_out = parse_address(&parsed.trade.token_out)?;
+    let trade_amt = parse_u128_value(&parsed.trade.amount_in)?;
+    if trade_in != expected_token_in || trade_out != expected_token_out || trade_amt != expected_amount_in {
+        bail!(
+            "Moose quote trade mismatch: ({}, {}, {}) != expected ({}, {}, {})",
+            parsed.trade.token_in,
+            parsed.trade.token_out,
+            trade_amt,
+            format_address(&expected_token_in),
+            format_address(&expected_token_out),
+            expected_amount_in
+        );
+    }
+
+    let tx_val = parse_u128_value(&parsed.transaction.value).unwrap_or(0);
+    if tx_val != 0 {
+        bail!("Moose quote unexpected non-zero tx.value={tx_val}; use ERC-20 WMON");
+    }
+
+    let tx_data = parse_hex_bytes(&parsed.transaction.data)?;
+    let expected_sel = swap_direct_selector();
+    if tx_data.len() < 4 + 128 || tx_data[0..4] != expected_sel {
+        bail!("Moose quote tx.data missing swapDirect selector");
+    }
+
+    let tx_gas = parse_u64_value(&parsed.transaction.gas).unwrap_or(0);
+    let execution_gas = parse_u64_value(&parsed.trade.execution_gas).unwrap_or(0);
+    let deadline = parse_u64_value(&parsed.trade.deadline).unwrap_or(0);
+    let simulation_block = parsed
+        .simulation_block
+        .map(|b| b.block_number)
+        .unwrap_or(0);
+
+    let mut routes = Vec::with_capacity(parsed.trade.routes.len());
+    for r in parsed.trade.routes {
+        let r_curve = parse_curve(&r.curve)?;
+        let mut hops = Vec::with_capacity(r.hops.len());
+        for h in r.hops {
+            let mut pools = Vec::with_capacity(h.pools.len());
+            for p in h.pools {
+                if let Ok(addr) = parse_address(&p.pool)
+                    && let Ok(c) = parse_curve(&p.curve)
+                {
+                    pools.push(MooseRoutePool { pool: addr, curve: c });
+                }
+            }
+            hops.push(MooseRouteHop { pools });
+        }
+        routes.push(MooseRoute { curve: r_curve, hops });
+    }
+
+    Ok(MooseQuoteData {
+        tx_data,
+        tx_gas,
+        execution_gas,
+        deadline,
+        simulation_block,
+        routes,
+    })
+}
+
+/// Extracts depth-only `MooseLaneDepth` profiles from Moose routes, stripping stale `r0Wad`
+/// spot prices and excluding any 1-hop pool or multi-hop route touching `exclude_pool` (our own PropAMM).
+pub fn extract_depth_lanes(
+    routes: &[MooseRoute],
+    token_in_decimals: u8,
+    exclude_pool: [u8; 20],
+) -> Vec<MooseLaneDepth> {
+    let mut lanes = Vec::new();
+    for route in routes {
+        if route.hops.len() == 1 {
+            for p in &route.hops[0].pools {
+                if p.pool == exclude_pool {
+                    continue;
+                }
+                let mut curve = p.curve.clone();
+                curve.max_input_raw = curve.max_input_raw.min(route.curve.max_input_raw);
+                if let Some(lane) = extract_depth_lane(&curve, token_in_decimals) {
+                    lanes.push(lane);
+                }
+            }
+        } else if !route.hops.is_empty() {
+            let touches_self = route
+                .hops
+                .iter()
+                .any(|h| h.pools.iter().any(|p| p.pool == exclude_pool));
+            if touches_self {
+                continue;
+            }
+            if let Some(lane) = extract_depth_lane(&route.curve, token_in_decimals) {
+                lanes.push(lane);
+            }
+        }
+    }
+    lanes
+}
+
+fn swap_direct_selector() -> [u8; 4] {
+    // Exact canonical signature of `IMooseAggregator.swapDirect(Trade,bytes)` (verified via `forge inspect`):
+    // = 0x6bfef1b7
+    function_selector(
+        "swapDirect((address,address,uint256,uint256,bytes32,uint64,uint64,bytes32,uint32,((address,address,(address,address,address,bytes32,bytes,(uint256,uint256,int256,int256,int256,uint256))[])[],(uint256,uint256,int256,int256,int256,uint256))[],address[]),bytes)",
+    )
+}
+
+fn parse_curve(raw: &RawMooseCurve) -> Result<MooseCurveRaw> {
+    Ok(MooseCurveRaw {
+        input_scale: parse_f64_value(&raw.input_scale)?,
+        r0_wad: parse_f64_value(&raw.r0_wad)?,
+        r1_wad: parse_f64_value(&raw.r1_wad)?,
+        r2_wad: parse_f64_value(&raw.r2_wad)?,
+        max_input_raw: parse_u128_value(&raw.max_input)?,
+    })
+}
+
+fn parse_f64_value(v: &Value) -> Result<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().ok_or_else(|| anyhow!("non-f64 JSON number")),
+        Value::String(s) => {
+            let t = s.trim();
+            if let Some(hex_part) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                let u = u128::from_str_radix(hex_part, 16)?;
+                Ok(u as f64)
+            } else {
+                Ok(t.parse::<f64>()?)
+            }
+        }
+        _ => bail!("expected number or numeric string"),
+    }
+}
+
+fn parse_u128_value(v: &Value) -> Result<u128> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .map(u128::from)
+            .ok_or_else(|| anyhow!("expected unsigned integer")),
+        Value::String(s) => {
+            let t = s.trim();
+            if let Some(hex_part) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                if hex_part.is_empty() {
+                    return Ok(0);
+                }
+                Ok(u128::from_str_radix(hex_part, 16)?)
+            } else {
+                Ok(t.parse::<u128>()?)
+            }
+        }
+        Value::Null => Ok(0),
+        _ => bail!("expected u128 JSON value"),
+    }
+}
+
+fn parse_u64_value(v: &Value) -> Result<u64> {
+    Ok(u64::try_from(parse_u128_value(v)?)?)
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
+    let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+    Ok(hex::decode(clean)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_direct_selector_matches_live_moose_api() {
+        assert_eq!(hex::encode(swap_direct_selector()), "6bfef1b7");
+    }
+
+    #[test]
+    fn parses_real_moose_quote_shape_and_excludes_self_pool() {
+        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
+        let raw = format!(
+            r#"{{
+                "spender": "0xd1b844a2443704bcb2f737a7434513437438b65e",
+                "simulationBlock": {{ "blockNumber": 131709425 }},
+                "trade": {{
+                    "tokenIn": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+                    "tokenOut": "0x3bd359c1119da7da1d913d1c4d2b7c461115433a",
+                    "amountIn": "1000000000",
+                    "deadline": 1797548743,
+                    "executionGas": 9808197,
+                    "routes": [
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123593537699060843312","r1Wad":"0","r2Wad":"-2122907807","maxInput":"83517562068"}},
+                            "hops": [{{
+                                "pools": [
+                                    {{
+                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
+                                    }},
+                                    {{
+                                        "pool": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"50000000000"}}
+                                    }}
+                                ]
+                            }}]
+                        }},
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123554555043554726851","r1Wad":"-22287328764975","r2Wad":"0","maxInput":"1594367349"}},
+                            "hops": [
+                                {{"pools": [{{"pool": "0x942644106b073e30d72c2c5d7529d5c296ea91ab", "curve": {{"inputScale":"1000000","r0Wad":"1000000000000000000","r1Wad":"-100","r2Wad":"0","maxInput":"25000000000"}}}}]}},
+                                {{"pools": [{{"pool": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "curve": {{"inputScale":"1000000","r0Wad":"123500000000000000000","r1Wad":"-100","r2Wad":"0","maxInput":"6000000000"}}}}]}}
+                            ]
+                        }},
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
+                            "hops": [
+                                {{"pools": [{{"pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44", "curve": {{"inputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}}}]}},
+                                {{"pools": [{{"pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210", "curve": {{"inputScale":"1000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}}}]}}
+                            ]
+                        }}
+                    ]
+                }},
+                "transaction": {{
+                    "chainId": 143,
+                    "to": "0xd1b844a2443704bcb2f737a7434513437438b65e",
+                    "data": "{fake_data}",
+                    "value": "0x0",
+                    "gas": "0xaee50e"
+                }}
+            }}"#
+        );
+
+        let agg = parse_address("0xd1b844a2443704bcb2f737a7434513437438b65e").unwrap();
+        let usdc = parse_address("0x754704bc059f8c67012fed69bc8a327a5aafb603").unwrap();
+        let wmon = parse_address("0x3bd359c1119da7da1d913d1c4d2b7c461115433a").unwrap();
+        let self_amm = parse_address("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+
+        let quote = parse_and_verify_quote_json(&raw, 143, agg, usdc, wmon, 1_000_000_000).unwrap();
+        assert_eq!(quote.tx_gas, 0xaee50e);
+        assert_eq!(quote.execution_gas, 9_808_197);
+        assert_eq!(quote.simulation_block, 131_709_425);
+
+        let lanes = extract_depth_lanes(&quote.routes, 6, self_amm);
+        // Must include: 1-hop pool 0x80c7... AND 2-hop Route 2; MUST exclude self_amm in Route 0 and Route 1!
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].max_input_raw, 3_471_683_793);
+        assert_eq!(lanes[1].max_input_raw, 1_883_234_648);
+        assert!(lanes[0].slope_wad_per_input > 0);
+        assert!(lanes[1].slope_wad_per_input > 0);
+
+        // Wrong aggregator rejected
+        assert!(parse_and_verify_quote_json(&raw, 143, [0x99; 20], usdc, wmon, 1_000_000_000).is_err());
+        // Wrong amountIn rejected
+        assert!(parse_and_verify_quote_json(&raw, 143, agg, usdc, wmon, 999).is_err());
+    }
+}

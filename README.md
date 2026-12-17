@@ -8,12 +8,13 @@ Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory
 
 - **Single Factory, Self-Owned Beacon Proxies:** `PropAMMFactory.deployPropAMM(admin)` deploys a dedicated `UpgradeableBeacon(implementation, admin)` + `BeaconProxy`, emitting `PropAMMDeployed(...)` so aggregators and bots (such as Takerbot and Moose) can discover and integrate new Prop AMMs purely via events without restarting.
 - **MIP-8 Single-Page Storage (`slots 0..127`):** All hot quoting and swapping state — including up to **20 dynamically registered tokens**, token addresses, directed pair enablement flags, configurable execution defenses, inventory accounting, and xStock multipliers — resides strictly inside the first 128 storage slots (one Monad MIP-8 page). See [docs/STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md).
+- **Documented End-to-End Risk & Quoting Model:** Categories vs. token wrappers (`wrapper_kind = 0/1/2`), portfolio Kelly covariance penalties, quadratic size fees, block-age spread widening, gross inventory caps, execution defenses, and automated Neverland/Euler health ladders are fully explained in [docs/RISK_MODEL.md](docs/RISK_MODEL.md), with per-parameter tuning bounds, dependencies, and loss-of-funds warnings inline in [config/prop_amm.example.toml](config/prop_amm.example.toml).
 - **ThogAMM Interface & Event Parity:** Implements `IPropAMM` (`makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`), ERC-7815 (`price`, `swap`, `getLimits`, `getCapabilities`, `getTokens`, `getPoolIds`), and `IPropAMMRegistry` (`getPoolData`, `addNewToken`, `retireToken`, `replaceToken`), emitting the same event signatures as ThogAMM plus explicit events for token/pair enablement and defense config updates.
 - **Pairs & Tokens Default to OFF:** Newly listed tokens and pairs are disabled by default until explicitly enabled by your `admin` key (`setTokenEnabled`, `setPairEnabled`, `setDirectedPairEnabled`).
 - **Configurable Onchain Defenses (Storage Slot 3):** FastLane warm-account detection, 3-tier priority-fee friction, and same-block fresh-price discounts are all stored on `DEFENSE_CONFIG` (slot 3) and freely configurable or toggleable by `admin`.
 - **Standard Crypto Tokens + Rebasing xStocks:** Supports ordinary ERC-20 tokens and rebasing xStocks (`addNewTokenWithRebasing(token, true)`), including share accounting, `transferDust`, stale-multiplier checks, and automated permissionless `syncMultipliers`.
 - **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults (plus optional automated borrow, collateral, cross-venue reallocation, and liquidation-protection maintenance via the least-privilege `lendingManager` role), offchain short positions fed from Monte (`strategy.*.status` or direct NATS subjects), or both simultaneously.
-- **Configurable Taker Contract (Starts Blank):** Hold shared inventory that your own deployed taker contract can trade with, automatically reconciling onchain inventory and updating maker quotes atomically. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
+- **Configurable Taker Contract & Optional Moose Taker (Starts Blank):** Hold shared inventory that your own deployed taker contract can trade with, automatically reconciling onchain inventory and updating maker quotes atomically. Includes an optional, maximally simple reference Moose taker (`PropAMMMooseTaker.sol` + `[taker]` bot loop) that computes inventory leans, Kelly risk, volume-rate, wrapper curves, and `minAmountOut` onchain using the exact Maker formulae, sizes trades from Monte's onchain market rate + Moose liquidity depth + configurable `taker_volume_buffer`, and fires via a simplified `required_surplus_gas_multiplier` gate through Moose's `swapDirect` adaptive router. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
 - **Blank-Slate Monte Integration:** Bring your own valuations, spreads, and risk configuration in Monte — run either:
   1. `prop-amm-bot` consuming Monte over NATS (`strategy.*.status` and/or direct JSON subjects), or
   2. `monte-prop-amm-inprocess` embedding Monte's `MarketDataEngine` + `SignalGraph` directly in-process.
@@ -28,17 +29,19 @@ Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory
 │   ├── src/
 │   │   ├── PropAMMFactory.sol   # Singleton factory (zero post-deploy authority)
 │   │   ├── PropAMM.sol          # MIP-8 single-page PropAMM implementation
-│   │   ├── interfaces/          # IPropAMM, IERC7815, IPropAMMRegistry, IPropAMMTaker, Neverland, Euler
+│   │   ├── PropAMMMooseTaker.sol # Optional Moose swapDirect taker using exact Maker risk formulae onchain
+│   │   ├── interfaces/          # IPropAMM, IERC7815, IPropAMMRegistry, IPropAMMTaker, IMooseAggregator, Neverland, Euler
 │   │   └── libraries/           # Storage, PoolData, Inventory, RoutingMath, Caps, QuoteCache, RiskPublication, Lending
-│   ├── script/                  # DeployFactory.s.sol, DeployPropAMM.s.sol, check_monad_size.sh
-│   └── test/                    # Foundry tests including MIP-8 page access verification
+│   ├── script/                  # DeployFactory.s.sol, DeployPropAMM.s.sol, DeployMooseTaker.s.sol, check_monad_size.sh
+│   └── test/                    # Foundry tests including MIP-8 page access & PropAMMMooseTaker verification
 ├── crates/
-│   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill & lending planners
-│   ├── prop-amm-bot/            # Async Tokio daemon: RPC poller, FastLane leader API, Monte NATS, xStock sync, gasRefiller & lending maintenance
+│   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill, lending & taker sizing/fire gate
+│   ├── prop-amm-bot/            # Async Tokio daemon: RPC poller, FastLane leader API, Monte NATS, Moose taker client, xStock sync, gasRefiller & lending maintenance
 │   └── monte-inprocess/         # Unified workspace member: in-process Monte SignalRunner (`../monte`, Rust 1.95+)
 ├── config/
-│   └── prop_amm.example.toml    # Blank-slate configuration template
+│   └── prop_amm.example.toml    # Blank-slate template with full parameter reference & tuning guide
 └── docs/
+    ├── RISK_MODEL.md            # Complete quoting, Category vs. Wrapper, Kelly, caps, defense & lending risk model
     ├── STORAGE_LAYOUT.md        # Exact MIP-8 Page 0 slot & bit specification
     └── TAKER_SECURITY.md        # Critical security guide for configurable takerContract
 ```
@@ -86,6 +89,18 @@ FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN \
   --broadcast
 ```
 
+Optional: deploy your own dedicated Moose taker contract bound immutably to your `PropAMM` proxy and Monad's `MooseAggregator` (`0xD1B844a2443704BCB2f737A7434513437438B65e`):
+
+```sh
+cd contracts
+PROP_AMM_ADDRESS=0xYOUR_PROP_AMM PROP_AMM_ADMIN=0xYOUR_ADMIN \
+  forge script script/DeployMooseTaker.s.sol \
+  --network monad \
+  --rpc-url "$MONAD_RPC_URL" \
+  --private-key "$DEPLOYER_PRIVATE_KEY" \
+  --broadcast
+```
+
 ### 3. Onchain Setup Checklist
 
 Using your cold `admin` key on your new `PropAMM` proxy:
@@ -100,7 +115,7 @@ Using your cold `admin` key on your new `PropAMM` proxy:
 8. Enable tokens and pairs explicitly (all default to **OFF**; newly added tokens also stay gated by per-token risk/wrapper readiness until the bot publishes risk + wrappers for the new generation, without halting existing pairs):
    - `setTokenEnabled(token, true)`
    - `setPairEnabled(tokenA, tokenB, true)` (or `setDirectedPairEnabled(tokenIn, tokenOut, true)`)
-9. Optional: only after reading [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md), configure your own strictly user-controlled taker contract via `setTakerContract(yourTaker)`.
+9. Optional: only after reading [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md), deploy your own `PropAMMMooseTaker` (via `script/DeployMooseTaker.s.sol`) or your own strictly user-controlled taker contract, register it with `setTakerContract(yourTaker)`, and enable `[taker]` + `[[taker.pairs]]` in your TOML config.
 
 ### 4. Configure & Run the Rust Publisher (Rust 1.95+ alongside `../monte`)
 

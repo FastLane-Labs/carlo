@@ -21,11 +21,8 @@ pub struct LeaderEntry {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-enum LeaderResponse {
-    List(Vec<LeaderEntry>),
-    Envelope { data: Vec<LeaderEntry> },
-    Single(LeaderEntry),
+struct LeaderEnvelope {
+    data: Vec<LeaderEntry>,
 }
 
 struct ScheduleState {
@@ -57,12 +54,8 @@ impl FastLaneLeaderClient {
 
     pub async fn refresh(&self) -> Result<usize> {
         let resp = self.http.get(&self.url).send().await?.error_for_status()?;
-        let parsed: LeaderResponse = resp.json().await?;
-        let entries = match parsed {
-            LeaderResponse::List(v) => v,
-            LeaderResponse::Envelope { data } => data,
-            LeaderResponse::Single(e) => vec![e],
-        };
+        let raw = resp.bytes().await?;
+        let entries = parse_leader_entries(&raw)?;
 
         let mut guard = self.state.write().expect("leader schedule lock poisoned");
         let mut inserted = 0usize;
@@ -91,6 +84,17 @@ impl FastLaneLeaderClient {
         }
         guard.by_block.get(&target_block).copied()
     }
+}
+
+fn parse_leader_entries(raw: &[u8]) -> Result<Vec<LeaderEntry>> {
+    if let Ok(list) = serde_json::from_slice::<Vec<LeaderEntry>>(raw) {
+        return Ok(list);
+    }
+    if let Ok(env) = serde_json::from_slice::<LeaderEnvelope>(raw) {
+        return Ok(env.data);
+    }
+    let single = serde_json::from_slice::<LeaderEntry>(raw)?;
+    Ok(vec![single])
 }
 
 fn parse_block_number(raw: &str) -> Option<u64> {

@@ -67,3 +67,27 @@ Your authenticated EOA calls your `takerContract` directly. Your `takerContract`
 3. Calls `PropAMM.takerReconcileInventory(touchedTokens)` so the onchain ledger and maker
    quotes immediately reflect the new balances.
 4. Optionally calls `PropAMM.takerPushPrices(packedPrices)` in the same transaction.
+
+## Built-In Reference Implementation: `PropAMMMooseTaker`
+
+This repo includes an optional, maximally simple reference taker contract —
+[`contracts/src/PropAMMMooseTaker.sol`](../contracts/src/PropAMMMooseTaker.sol) — built specifically
+for Pattern A (`PropAMM.executeTaker` / `PropAMM.executeTakerWithPrices`) using Moose's adaptive
+onchain router (`MooseAggregator.swapDirect`):
+
+- **Dedicated per-pool deployment:** Deploy **your own** instance via
+  `contracts/script/DeployMooseTaker.s.sol` with immutable `PROP_AMM` (your proxy), immutable
+  `MOOSE_AGGREGATOR` (verified against `GET https://api.moose.trade/v1/config`), and your `admin`.
+  **Never share a `PropAMMMooseTaker` instance across different pools or users.**
+- **Strict `onlyPropAMM` execution:** `executeMooseSwapCalldata` and `executeMooseSwap` revert
+  unless `msg.sender == PROP_AMM`, so execution is strictly gated by your PropAMM's approved
+  `updaters` (or FastLane callback originating from an approved updater).
+- **Exact Maker risk & cap math onchain:** Reads `PropAMM.takerPricingContext(tokenIn, tokenOut)`
+  to compute live Kelly covariance leans, volume-rate costs, wrapper entry/exit curves, and
+  `TOKEN_CAP` / `CATEGORY_CAP` limits before borrowing inventory, executes verbatim EIP-191 signed
+  `MooseAggregator.swapDirect` calldata, resets ERC-20 approval to `0`, enforces `received >= minAmountOut`,
+  and sweeps all output tokens and residual input dust strictly back to `PROP_AMM`.
+- **Onchain `minAmountOut` vs. offchain fire gate:** Because Monad charges gas regardless of revert,
+  onchain `minAmountOut` excludes sunk inclusion gas so any economically profitable fill succeeds,
+  while the Rust backend's `[taker]` loop enforces `required_surplus_gas_multiplier` and applies
+  `taker_volume_buffer` before broadcasting.

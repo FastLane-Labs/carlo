@@ -9,7 +9,7 @@
 //!    - Writes positions with source timestamps and invalidates missing positions on disconnect/staleness.
 //! 2. Direct JSON valuation & offchain-short subjects (`prop_amm.valuation.*`, `prop_amm.shorts.*`).
 
-use crate::state::{OffchainShortStore, ValuationStore, scoped_key};
+use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore, scoped_key};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -58,46 +58,66 @@ struct MontePositionStatus {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum DirectValuationMsg {
-    Single {
-        #[serde(alias = "symbol", alias = "key", alias = "token")]
-        symbol: String,
-        price_usd: Option<f64>,
-        #[serde(default = "default_true")]
-        valid: bool,
-        #[serde(default)]
-        timestamp_ns: Option<u64>,
-    },
-    Batch {
-        prices: HashMap<String, Option<f64>>,
-        #[serde(default = "default_true")]
-        valid: bool,
-        #[serde(default)]
-        timestamp_ns: Option<u64>,
-    },
+struct DirectValuationSingle {
+    #[serde(alias = "key", alias = "token")]
+    symbol: String,
+    #[serde(default)]
+    price_usd: Option<f64>,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum DirectShortMsg {
-    Single {
-        #[serde(alias = "instrument", alias = "symbol", alias = "key")]
-        instrument: String,
-        #[serde(alias = "position", alias = "position_units", alias = "net_external_units")]
-        position: f64,
-        #[serde(default = "default_true")]
-        valid: bool,
-        #[serde(default)]
-        timestamp_ns: Option<u64>,
-    },
-    Batch {
-        positions: HashMap<String, f64>,
-        #[serde(default = "default_true")]
-        valid: bool,
-        #[serde(default)]
-        timestamp_ns: Option<u64>,
-    },
+struct DirectValuationBatch {
+    prices: HashMap<String, Option<f64>>,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectShortSingle {
+    #[serde(alias = "symbol", alias = "key")]
+    instrument: String,
+    #[serde(alias = "position_units", alias = "net_external_units")]
+    position: f64,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectShortBatch {
+    positions: HashMap<String, f64>,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectTakerRateSingle {
+    #[serde(alias = "pair", alias = "symbol")]
+    key: String,
+    #[serde(default, alias = "market_rate", alias = "price")]
+    rate: Option<f64>,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectTakerRateBatch {
+    rates: HashMap<String, Option<f64>>,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -197,6 +217,7 @@ pub struct MonteNatsConfig {
     pub strategy_status_subjects: Vec<String>,
     pub valuation_subjects: Vec<String>,
     pub offchain_short_subjects: Vec<String>,
+    pub taker_rate_subjects: Vec<String>,
     pub allowed_strategy_ids: Vec<String>,
     /// Set `false` in `monte-inprocess` mode so NATS does not overwrite in-process SignalGraph marks.
     pub accept_valuations: bool,
@@ -206,6 +227,7 @@ pub fn spawn_monte_nats_listener(
     cfg: MonteNatsConfig,
     valuations: ValuationStore,
     shorts: OffchainShortStore,
+    market_rates: MarketRateStore,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut subjects = Vec::new();
@@ -220,6 +242,9 @@ pub fn spawn_monte_nats_listener(
         for s in &cfg.offchain_short_subjects {
             subjects.push((s.clone(), SubjectKind::DirectShort));
         }
+        for s in &cfg.taker_rate_subjects {
+            subjects.push((s.clone(), SubjectKind::DirectTakerRate));
+        }
         if subjects.is_empty() {
             info!("no Monte NATS subjects configured; NATS listener idle");
             return;
@@ -227,7 +252,7 @@ pub fn spawn_monte_nats_listener(
         let tracker = StrategyStreamTracker::new(&cfg.allowed_strategy_ids, cfg.accept_valuations);
 
         loop {
-            match run_nats_session(&cfg.nats_addr, &subjects, &tracker, &valuations, &shorts).await {
+            match run_nats_session(&cfg.nats_addr, &subjects, &tracker, &valuations, &shorts, &market_rates).await {
                 Ok(()) => warn!("Monte NATS session ended cleanly; reconnecting in 1s"),
                 Err(err) => warn!(error = %err, addr = %cfg.nats_addr, "Monte NATS error; reconnecting in 1s"),
             }
@@ -241,6 +266,7 @@ pub enum SubjectKind {
     StrategyStatus,
     DirectValuation,
     DirectShort,
+    DirectTakerRate,
 }
 
 async fn run_nats_session(
@@ -249,6 +275,7 @@ async fn run_nats_session(
     tracker: &StrategyStreamTracker,
     valuations: &ValuationStore,
     shorts: &OffchainShortStore,
+    market_rates: &MarketRateStore,
 ) -> Result<()> {
     let (auth_json, host) = split_nats_addr(addr);
     let stream = TcpStream::connect(host)
@@ -311,7 +338,7 @@ async fn run_nats_session(
             payload.truncate(payload_len);
 
             if let Some(&kind) = sid_kinds.get(&sid) {
-                apply_nats_payload_tracked(kind, subject, &payload, tracker, valuations, shorts);
+                apply_nats_payload_with_rates(kind, subject, &payload, tracker, valuations, shorts, market_rates);
             }
         }
     }
@@ -335,6 +362,19 @@ pub fn apply_nats_payload_tracked(
     tracker: &StrategyStreamTracker,
     valuations: &ValuationStore,
     shorts: &OffchainShortStore,
+) {
+    let rates = MarketRateStore::new();
+    apply_nats_payload_with_rates(kind, subject, payload, tracker, valuations, shorts, &rates);
+}
+
+pub fn apply_nats_payload_with_rates(
+    kind: SubjectKind,
+    subject: &str,
+    payload: &[u8],
+    tracker: &StrategyStreamTracker,
+    valuations: &ValuationStore,
+    shorts: &OffchainShortStore,
+    market_rates: &MarketRateStore,
 ) {
     match kind {
         SubjectKind::StrategyStatus => {
@@ -416,58 +456,85 @@ pub fn apply_nats_payload_tracked(
             if !tracker.accept_valuations {
                 return;
             }
-            if let Ok(msg) = serde_json::from_slice::<DirectValuationMsg>(payload) {
-                let src = format!("nats:{subject}");
-                match msg {
-                    DirectValuationMsg::Single {
-                        symbol,
-                        price_usd,
-                        valid,
-                        timestamp_ns,
-                    } => match price_usd {
+            let src = format!("nats:{subject}");
+            if let Ok(DirectValuationBatch {
+                prices,
+                valid,
+                timestamp_ns,
+            }) = serde_json::from_slice::<DirectValuationBatch>(payload)
+            {
+                for (sym, px_opt) in prices {
+                    match px_opt {
                         Some(px) if valid && px.is_finite() && px > 0.0 => {
-                            valuations.update_with_timestamp(symbol, px, true, timestamp_ns, src);
+                            valuations.update_with_timestamp(sym, px, true, timestamp_ns, src.clone());
                         }
-                        _ => valuations.invalidate(symbol, src),
-                    },
-                    DirectValuationMsg::Batch {
-                        prices,
-                        valid,
-                        timestamp_ns,
-                    } => {
-                        for (sym, px_opt) in prices {
-                            match px_opt {
-                                Some(px) if valid && px.is_finite() && px > 0.0 => {
-                                    valuations.update_with_timestamp(sym, px, true, timestamp_ns, src.clone());
-                                }
-                                _ => valuations.invalidate(sym, src.clone()),
-                            }
-                        }
+                        _ => valuations.invalidate(sym, src.clone()),
                     }
+                }
+            } else if let Ok(DirectValuationSingle {
+                symbol,
+                price_usd,
+                valid,
+                timestamp_ns,
+            }) = serde_json::from_slice::<DirectValuationSingle>(payload)
+            {
+                match price_usd {
+                    Some(px) if valid && px.is_finite() && px > 0.0 => {
+                        valuations.update_with_timestamp(symbol, px, true, timestamp_ns, src);
+                    }
+                    _ => valuations.invalidate(symbol, src),
                 }
             }
         }
         SubjectKind::DirectShort => {
-            if let Ok(msg) = serde_json::from_slice::<DirectShortMsg>(payload) {
-                let src = format!("nats:{subject}");
-                match msg {
-                    DirectShortMsg::Single {
-                        instrument,
-                        position,
-                        valid,
-                        timestamp_ns,
-                    } => {
-                        shorts.update_with_timestamp(instrument, position, valid, timestamp_ns, src);
-                    }
-                    DirectShortMsg::Batch {
-                        positions,
-                        valid,
-                        timestamp_ns,
-                    } => {
-                        for (inst, pos) in positions {
-                            shorts.update_with_timestamp(inst, pos, valid, timestamp_ns, src.clone());
+            let src = format!("nats:{subject}");
+            if let Ok(DirectShortBatch {
+                positions,
+                valid,
+                timestamp_ns,
+            }) = serde_json::from_slice::<DirectShortBatch>(payload)
+            {
+                for (inst, pos) in positions {
+                    shorts.update_with_timestamp(inst, pos, valid, timestamp_ns, src.clone());
+                }
+            } else if let Ok(DirectShortSingle {
+                instrument,
+                position,
+                valid,
+                timestamp_ns,
+            }) = serde_json::from_slice::<DirectShortSingle>(payload)
+            {
+                shorts.update_with_timestamp(instrument, position, valid, timestamp_ns, src);
+            }
+        }
+        SubjectKind::DirectTakerRate => {
+            let src = format!("nats:{subject}");
+            if let Ok(DirectTakerRateBatch {
+                rates,
+                valid,
+                timestamp_ns,
+            }) = serde_json::from_slice::<DirectTakerRateBatch>(payload)
+            {
+                for (k, r_opt) in rates {
+                    match r_opt {
+                        Some(r) if valid && r.is_finite() && r > 0.0 => {
+                            market_rates.update_with_timestamp(k, r, true, timestamp_ns, src.clone());
                         }
+                        _ => market_rates.invalidate(k, src.clone()),
                     }
+                }
+            } else if let Ok(DirectTakerRateSingle {
+                key,
+                rate,
+                valid,
+                timestamp_ns,
+            }) = serde_json::from_slice::<DirectTakerRateSingle>(payload)
+            {
+                match rate {
+                    Some(r) if valid && r.is_finite() && r > 0.0 => {
+                        market_rates.update_with_timestamp(key, r, true, timestamp_ns, src);
+                    }
+                    _ => market_rates.invalidate(key, src),
                 }
             }
         }
@@ -632,5 +699,71 @@ mod tests {
         assert_eq!(vals.get_fresh_scoped(Some("strat_b"), "shared_fv", Duration::from_secs(5)), Some(3000.0));
         assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-5.0));
         assert_eq!(shorts.get_fresh_scoped(Some("strat_b"), "HL.ETH", Duration::from_secs(5)), Some(-12.0));
+    }
+
+    #[test]
+    fn parses_direct_taker_rate_messages_and_invalidates_nulls() {
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        let rates = MarketRateStore::new();
+        let tracker = StrategyStreamTracker::new(&[], true);
+
+        let msg = br#"{"pair":"USDC/WMON","rate":123.45,"valid":true}"#;
+        apply_nats_payload_with_rates(
+            SubjectKind::DirectTakerRate,
+            "prop_amm.taker_rate.usdc_wmon",
+            msg,
+            &tracker,
+            &vals,
+            &shorts,
+            &rates,
+        );
+        assert_eq!(rates.get_fresh("USDC/WMON", Duration::from_secs(5)), Some(123.45));
+
+        let batch = br#"{"rates":{"WMON/USDC":0.0081}}"#;
+        apply_nats_payload_with_rates(
+            SubjectKind::DirectTakerRate,
+            "prop_amm.taker_rate.batch",
+            batch,
+            &tracker,
+            &vals,
+            &shorts,
+            &rates,
+        );
+        assert_eq!(rates.get_fresh("WMON/USDC", Duration::from_secs(5)), Some(0.0081));
+
+        // Also verify direct valuation & short JSON parsing under workspace serde_json/arbitrary_precision!
+        apply_nats_payload_with_rates(
+            SubjectKind::DirectValuation,
+            "prop_amm.valuation.weth",
+            br#"{"key":"weth_fv","price_usd":2500.5,"valid":true}"#,
+            &tracker,
+            &vals,
+            &shorts,
+            &rates,
+        );
+        assert_eq!(vals.get_fresh("weth_fv", Duration::from_secs(5)), Some(2500.5));
+        apply_nats_payload_with_rates(
+            SubjectKind::DirectShort,
+            "prop_amm.shorts.eth",
+            br#"{"instrument":"HL.ETH","position":-4.25}"#,
+            &tracker,
+            &vals,
+            &shorts,
+            &rates,
+        );
+        assert_eq!(shorts.get("HL.ETH"), Some(-4.25));
+
+        let invalid = br#"{"pair":"USDC/WMON","rate":null,"valid":false}"#;
+        apply_nats_payload_with_rates(
+            SubjectKind::DirectTakerRate,
+            "prop_amm.taker_rate.usdc_wmon",
+            invalid,
+            &tracker,
+            &vals,
+            &shorts,
+            &rates,
+        );
+        assert_eq!(rates.get_fresh("USDC/WMON", Duration::from_secs(5)), None);
     }
 }

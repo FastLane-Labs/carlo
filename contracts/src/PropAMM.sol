@@ -504,6 +504,16 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return S.takerContract();
     }
 
+    /// @notice Exports live Page 0 inventory risk, covariance gradient, volume-rate, wrapper curves,
+    ///         Monte prices, and inventory caps for a taker swap (`takerTokenIn -> takerTokenOut`).
+    function takerPricingContext(address takerTokenIn, address takerTokenOut)
+        external
+        view
+        returns (Cache.TakerPricingContext memory)
+    {
+        return Cache.loadTakerContextView(takerTokenIn, takerTokenOut);
+    }
+
     /// @notice Executes an arbitrary call on the configured `takerContract` and atomically
     ///         reconciles every touched token's onchain inventory so maker quotes update immediately.
     function executeTaker(address[] calldata tokensTouched, bytes calldata takerCalldata)

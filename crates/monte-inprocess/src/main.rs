@@ -606,6 +606,11 @@ async fn async_main() -> Result<()> {
 
     // Map each watched SignalId -> deduplicated scoped/unscoped ValuationStore keys + transitive feed deps.
     let feed_deps_map = compute_signal_feed_dependencies(&strategy_cfg.signals, &feed_instruments);
+    let defined_signals: HashSet<&str> = strategy_cfg
+        .signals
+        .iter()
+        .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
+        .collect();
     let mut keys_by_signal: BTreeMap<SignalId, BTreeSet<String>> = BTreeMap::new();
     for tok in &cfg.monte.tokens {
         if let Some(key) = tok.monte_valuation_key.as_deref() {
@@ -614,6 +619,33 @@ async fn async_main() -> Result<()> {
             if tok.monte_strategy_id.is_some() {
                 // Also allow unscoped inspection if no strategy collision exists.
                 entry.insert(key.to_owned());
+            }
+        }
+    }
+    // Also watch any optional Moose taker onchain market-rate / MON signals defined in the Monte StrategyConfig!
+    if cfg.taker.enabled {
+        let mut register_if_defined = |sid: Option<&str>, key: &str| {
+            if defined_signals.contains(key) {
+                let entry = keys_by_signal.entry(SignalId::from(key)).or_default();
+                entry.insert(scoped_key(sid, key));
+                if sid.is_some() {
+                    entry.insert(key.to_owned());
+                }
+            }
+        };
+        if let Some(mon_key) = cfg.taker.mon_valuation_key.as_deref() {
+            register_if_defined(None, mon_key);
+        }
+        for pair in &cfg.taker.pairs {
+            let sid = pair.monte_strategy_id.as_deref();
+            if let Some(k) = pair.monte_market_rate_key.as_deref() {
+                register_if_defined(sid, k);
+            }
+            if let Some(k) = pair.monte_onchain_price_in_key.as_deref() {
+                register_if_defined(sid, k);
+            }
+            if let Some(k) = pair.monte_onchain_price_out_key.as_deref() {
+                register_if_defined(sid, k);
             }
         }
     }

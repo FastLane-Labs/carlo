@@ -60,6 +60,10 @@ pub struct ValuationStore {
     inner: Arc<RwLock<HashMap<String, ValuationPoint>>>,
 }
 
+/// Thread-safe live store for Monte-tracked onchain market rates (e.g. `prop_amm.taker_rate.*`).
+/// Reuses the exact same freshness, source-timestamp, and explicit-invalidation semantics as `ValuationStore`.
+pub type MarketRateStore = ValuationStore;
+
 impl ValuationStore {
     pub fn new() -> Self {
         Self::default()

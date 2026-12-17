@@ -12,6 +12,7 @@ from pathlib import Path
 checks = [
     ("out/PropAMM.sol/PropAMM.json", "PropAMM", 131072),
     ("out/PropAMMFactory.sol/PropAMMFactory.json", "PropAMMFactory", 24576),
+    ("out/PropAMMMooseTaker.sol/PropAMMMooseTaker.json", "PropAMMMooseTaker", 24576),
 ]
 for path, name, limit in checks:
     data = json.loads(Path(path).read_text())

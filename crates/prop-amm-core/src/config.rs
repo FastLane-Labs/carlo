@@ -7,6 +7,8 @@ pub const MONAD_MAINNET_CHAIN_ID: u64 = 143;
 pub const MONAD_DEFAULT_WMON: &str = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A";
 pub const MONAD_DEFAULT_FASTLANE_AUCTION: &str = "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58";
 pub const MONAD_DEFAULT_LEADER_API: &str = "https://monad-leader.fastlane.xyz/v1/leaderinfo";
+pub const MONAD_DEFAULT_MOOSE_API_URL: &str = "https://api.moose.trade";
+pub const MONAD_DEFAULT_MOOSE_AGGREGATOR: &str = "0xD1B844a2443704BCB2f737A7434513437438B65e";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BotConfig {
@@ -24,6 +26,9 @@ pub struct BotConfig {
     /// Optional automated Neverland / Euler borrow & collateral maintenance (default: disabled).
     #[serde(default)]
     pub lending: LendingConfig,
+    /// Optional Moose-based taker execution component (default: disabled).
+    #[serde(default)]
+    pub taker: TakerConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -511,6 +516,158 @@ impl Default for EulerMaintenanceConfig {
     }
 }
 
+/// Optional Moose-powered taker component (default: disabled).
+/// Uses Moose strictly for adaptive onchain routing/execution calldata and liquidity depth
+/// (never for price signals), Monte for valuations + onchain market rates, and `PropAMMMooseTaker`
+/// onchain for inventory risk / minAmountOut / sizing using the exact Maker formulae.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TakerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Moose Spot Trading API base URL (default: "https://api.moose.trade").
+    #[serde(default = "default_moose_api_url")]
+    pub moose_api_url: String,
+    /// Expected MooseAggregator proxy address verified against `/v1/config` & `/v1/quote`.
+    #[serde(default = "default_moose_aggregator")]
+    pub moose_aggregator_address: String,
+    /// Wide slippage bps requested on Moose `/v1/quote` so Moose's stale-simulation floor does
+    /// not block swaps that pass our live onchain `minAmountOut` (default: 1000 = 10%, max 5000).
+    #[serde(default = "default_moose_slippage_bps")]
+    pub moose_slippage_bps: u16,
+    /// Fractional volume haircut in `[0.0, 0.95]` applied to ideal volume (`buffered = ideal * (1 - buffer)`).
+    /// Going over the rate causes a revert; going under still fills profitably — default 0.25 (25% buffer).
+    #[serde(default = "default_taker_volume_buffer")]
+    pub taker_volume_buffer: f64,
+    /// Inclusion hurdle multiplier on raw transaction gas cost (`surplus_usd > gas_cost_usd * multiplier`),
+    /// matching takerbot's simplified fire gate (default: 1.20).
+    #[serde(default = "default_required_surplus_gas_multiplier")]
+    pub required_surplus_gas_multiplier: f64,
+    /// Minimum net surplus in USD required above the gas hurdle before firing (default: 0.0).
+    #[serde(default)]
+    pub min_net_surplus_usd: f64,
+    /// Optional extra edge in bps passed to `PropAMMMooseTaker` onchain `minAmountOut` (default: 0.0).
+    #[serde(default)]
+    pub extra_edge_bps: f64,
+    /// Mirror of `PropAMMMooseTaker.allowRiskCredit` (default: true).
+    #[serde(default = "default_true")]
+    pub allow_risk_credit: bool,
+    /// Mirror of `PropAMMMooseTaker.maxRiskCreditBps` (default: 500 = 5%).
+    #[serde(default = "default_max_risk_credit_bps")]
+    pub max_risk_credit_bps: u16,
+    /// Share of net surplus bid on FastLane when the upcoming leader supports FastLane (default: 0.25).
+    #[serde(default = "default_taker_fastlane_bid_pct")]
+    pub fastlane_bid_pct: f64,
+    /// Share of net surplus spent on priority fee when falling back to PGA (default: 0.15).
+    #[serde(default = "default_taker_pga_tip_pct")]
+    pub pga_tip_pct: f64,
+    /// Hard cap on any single taker FastLane bid in MON (default: 10.0).
+    #[serde(default = "default_taker_max_fastlane_bid_mon")]
+    pub max_fastlane_bid_mon: f64,
+    /// Bundle fresh Monte `pushPrices` atomically via `PropAMM.executeTakerWithPrices` (default: true).
+    #[serde(default = "default_true")]
+    pub bundle_fresh_prices: bool,
+    /// Verify & size volume onchain via `PropAMMMooseTaker.estimateIdealVolume` `eth_call` before
+    /// requesting final Moose execution calldata (default: true).
+    #[serde(default = "default_true")]
+    pub use_onchain_sizing_call: bool,
+    /// Extra gas overhead added on top of Moose's `transaction.gas` for `PropAMM` + `PropAMMMooseTaker`
+    /// wrapper frames (default: 650_000).
+    #[serde(default = "default_taker_wrapper_gas_overhead")]
+    pub wrapper_gas_overhead: u64,
+    /// Background interval in seconds to refresh Moose route liquidity-depth profiles (default: 30s).
+    #[serde(default = "default_taker_depth_refresh_secs")]
+    pub depth_refresh_secs: u64,
+    /// Probe USD notional used when fetching background Moose route depth profiles (default: 1000.0).
+    #[serde(default = "default_taker_depth_probe_usd")]
+    pub depth_probe_usd: f64,
+    /// Minimum trade notional in USD to consider firing (default: 50.0).
+    #[serde(default = "default_taker_min_trade_usd")]
+    pub min_trade_usd: f64,
+    /// Maximum trade notional in USD per taker transaction (default: 10000.0).
+    #[serde(default = "default_taker_max_trade_usd")]
+    pub max_trade_usd: f64,
+    /// Minimum cooldown in ms between taker attempts on the same directed pair (default: 1000ms).
+    #[serde(default = "default_taker_cooldown_ms")]
+    pub cooldown_ms: u64,
+    /// Maximum age in ms for Monte's onchain market-rate signal before refusing to fire (default: 5000ms).
+    #[serde(default = "default_stale_valuation_ms")]
+    pub stale_market_rate_ms: u64,
+    /// Optional explicit Monte valuation key for native MON USD price (defaults to configured WMON token).
+    #[serde(default)]
+    pub mon_valuation_key: Option<String>,
+    /// Direct NATS JSON subjects supplying onchain market rates (default: ["prop_amm.taker_rate.*"]).
+    #[serde(default = "default_taker_rate_subjects")]
+    pub rate_subjects: Vec<String>,
+    /// Directed pairs eligible for taker execution.
+    #[serde(default)]
+    pub pairs: Vec<TakerPairConfig>,
+}
+
+impl Default for TakerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            moose_api_url: default_moose_api_url(),
+            moose_aggregator_address: default_moose_aggregator(),
+            moose_slippage_bps: default_moose_slippage_bps(),
+            taker_volume_buffer: default_taker_volume_buffer(),
+            required_surplus_gas_multiplier: default_required_surplus_gas_multiplier(),
+            min_net_surplus_usd: 0.0,
+            extra_edge_bps: 0.0,
+            allow_risk_credit: true,
+            max_risk_credit_bps: default_max_risk_credit_bps(),
+            fastlane_bid_pct: default_taker_fastlane_bid_pct(),
+            pga_tip_pct: default_taker_pga_tip_pct(),
+            max_fastlane_bid_mon: default_taker_max_fastlane_bid_mon(),
+            bundle_fresh_prices: true,
+            use_onchain_sizing_call: true,
+            wrapper_gas_overhead: default_taker_wrapper_gas_overhead(),
+            depth_refresh_secs: default_taker_depth_refresh_secs(),
+            depth_probe_usd: default_taker_depth_probe_usd(),
+            min_trade_usd: default_taker_min_trade_usd(),
+            max_trade_usd: default_taker_max_trade_usd(),
+            cooldown_ms: default_taker_cooldown_ms(),
+            stale_market_rate_ms: default_stale_valuation_ms(),
+            mon_valuation_key: None,
+            rate_subjects: default_taker_rate_subjects(),
+            pairs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TakerPairConfig {
+    /// Input token symbol (from `monte.tokens`) or `0x` ERC-20 address (use WMON, not address(0)).
+    pub token_in: String,
+    /// Output token symbol (from `monte.tokens`) or `0x` ERC-20 address.
+    pub token_out: String,
+    /// Monte signal/actor/NATS key supplying the directed onchain execution rate (human `token_out`
+    /// per 1 human `token_in`) tracked by Monte.
+    #[serde(default)]
+    pub monte_market_rate_key: Option<String>,
+    /// Alternative to `monte_market_rate_key`: derive the directed onchain rate as
+    /// `onchain_price_in_usd / onchain_price_out_usd` from two Monte onchain price keys.
+    #[serde(default)]
+    pub monte_onchain_price_in_key: Option<String>,
+    #[serde(default)]
+    pub monte_onchain_price_out_key: Option<String>,
+    /// Optional Monte strategy ID scope for rate/price lookups.
+    #[serde(default)]
+    pub monte_strategy_id: Option<String>,
+    /// Optional per-pair override of `taker.taker_volume_buffer`.
+    #[serde(default)]
+    pub taker_volume_buffer: Option<f64>,
+    /// Optional per-pair override of `taker.min_trade_usd`.
+    #[serde(default)]
+    pub min_trade_usd: Option<f64>,
+    /// Optional per-pair override of `taker.max_trade_usd`.
+    #[serde(default)]
+    pub max_trade_usd: Option<f64>,
+    /// Optional per-pair override of `taker.depth_probe_usd`.
+    #[serde(default)]
+    pub depth_probe_usd: Option<f64>,
+}
+
 impl BotConfig {
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_with_options(path, false)
@@ -712,6 +869,93 @@ impl BotConfig {
             bail!("senders.refill.trigger_mon cannot exceed target_mon");
         }
         self.validate_lending()?;
+        self.validate_taker()?;
+        Ok(())
+    }
+
+    fn validate_taker(&self) -> Result<()> {
+        use crate::wire::parse_address;
+        let t = &self.taker;
+        let agg = parse_address(&t.moose_aggregator_address)
+            .map_err(|e| anyhow::anyhow!("invalid taker.moose_aggregator_address: {e}"))?;
+        if agg == [0u8; 20] {
+            bail!("taker.moose_aggregator_address cannot be zero");
+        }
+        if t.moose_slippage_bps > 5000 {
+            bail!("taker.moose_slippage_bps {} exceeds Moose API max 5000", t.moose_slippage_bps);
+        }
+        if !t.taker_volume_buffer.is_finite() || !(0.0..=0.95).contains(&t.taker_volume_buffer) {
+            bail!("taker.taker_volume_buffer must be in [0.0, 0.95]");
+        }
+        if !t.required_surplus_gas_multiplier.is_finite() || t.required_surplus_gas_multiplier <= 0.0 {
+            bail!("taker.required_surplus_gas_multiplier must be > 0");
+        }
+        if !t.min_net_surplus_usd.is_finite() || t.min_net_surplus_usd < 0.0 {
+            bail!("taker.min_net_surplus_usd must be finite and >= 0");
+        }
+        if !t.extra_edge_bps.is_finite() || !(0.0..=655.35).contains(&t.extra_edge_bps) {
+            bail!("taker.extra_edge_bps must be in [0.0, 655.35]");
+        }
+        if t.max_risk_credit_bps > 5000 {
+            bail!("taker.max_risk_credit_bps must be <= 5000");
+        }
+        if !t.fastlane_bid_pct.is_finite() || !(0.0..=1.0).contains(&t.fastlane_bid_pct) {
+            bail!("taker.fastlane_bid_pct must be in [0.0, 1.0]");
+        }
+        if !t.pga_tip_pct.is_finite() || !(0.0..=1.0).contains(&t.pga_tip_pct) {
+            bail!("taker.pga_tip_pct must be in [0.0, 1.0]");
+        }
+        if !t.max_fastlane_bid_mon.is_finite() || t.max_fastlane_bid_mon < 0.0 {
+            bail!("taker.max_fastlane_bid_mon must be finite and >= 0");
+        }
+        if !t.min_trade_usd.is_finite() || t.min_trade_usd <= 0.0 || !t.max_trade_usd.is_finite() || t.max_trade_usd < t.min_trade_usd {
+            bail!("taker.min_trade_usd must be > 0 and <= taker.max_trade_usd");
+        }
+        if !t.depth_probe_usd.is_finite() || t.depth_probe_usd <= 0.0 {
+            bail!("taker.depth_probe_usd must be > 0");
+        }
+        if t.stale_market_rate_ms == 0 {
+            bail!("taker.stale_market_rate_ms must be > 0");
+        }
+        if t.enabled && t.pairs.is_empty() {
+            bail!("taker.enabled=true requires at least one [[taker.pairs]] entry");
+        }
+        for pair in &t.pairs {
+            if pair.token_in.trim().is_empty() || pair.token_out.trim().is_empty() {
+                bail!("taker pair token_in and token_out must be non-empty");
+            }
+            if pair.token_in.eq_ignore_ascii_case(&pair.token_out) {
+                bail!("taker pair token_in and token_out must differ ({})", pair.token_in);
+            }
+            let has_direct_rate = pair
+                .monte_market_rate_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_price_pair = pair
+                .monte_onchain_price_in_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && pair
+                    .monte_onchain_price_out_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_direct_rate && !has_price_pair {
+                bail!(
+                    "taker pair {}->{} must set monte_market_rate_key or both monte_onchain_price_in_key & monte_onchain_price_out_key",
+                    pair.token_in,
+                    pair.token_out
+                );
+            }
+            if let Some(buf) = pair.taker_volume_buffer
+                && (!buf.is_finite() || !(0.0..=0.95).contains(&buf))
+            {
+                bail!(
+                    "taker pair {}->{} taker_volume_buffer must be in [0.0, 0.95]",
+                    pair.token_in,
+                    pair.token_out
+                );
+            }
+        }
         Ok(())
     }
 
@@ -945,6 +1189,54 @@ fn default_euler_hard_stop_cov() -> f64 {
 fn default_euler_excess_cov() -> f64 {
     1.85
 }
+fn default_moose_api_url() -> String {
+    MONAD_DEFAULT_MOOSE_API_URL.to_owned()
+}
+fn default_moose_aggregator() -> String {
+    MONAD_DEFAULT_MOOSE_AGGREGATOR.to_owned()
+}
+fn default_moose_slippage_bps() -> u16 {
+    1000
+}
+fn default_taker_volume_buffer() -> f64 {
+    0.25
+}
+fn default_required_surplus_gas_multiplier() -> f64 {
+    1.20
+}
+fn default_max_risk_credit_bps() -> u16 {
+    500
+}
+fn default_taker_fastlane_bid_pct() -> f64 {
+    0.25
+}
+fn default_taker_pga_tip_pct() -> f64 {
+    0.15
+}
+fn default_taker_max_fastlane_bid_mon() -> f64 {
+    10.0
+}
+fn default_taker_wrapper_gas_overhead() -> u64 {
+    650_000
+}
+fn default_taker_depth_refresh_secs() -> u64 {
+    30
+}
+fn default_taker_depth_probe_usd() -> f64 {
+    1_000.0
+}
+fn default_taker_min_trade_usd() -> f64 {
+    50.0
+}
+fn default_taker_max_trade_usd() -> f64 {
+    10_000.0
+}
+fn default_taker_cooldown_ms() -> u64 {
+    1_000
+}
+fn default_taker_rate_subjects() -> Vec<String> {
+    vec!["prop_amm.taker_rate.*".to_owned()]
+}
 fn default_reuse_after_blocks() -> u64 {
     5
 }
@@ -1007,5 +1299,27 @@ mod tests {
             .target_borrows_usd
             .insert("not-an-address".to_owned(), 1000.0);
         assert!(bad_euler.validate().is_err());
+
+        // Taker validation: enabled=true requires at least one pair with an explicit Monte market-rate source
+        let mut bad_taker = cfg.clone();
+        bad_taker.taker.enabled = true;
+        assert!(bad_taker.validate().is_err());
+
+        bad_taker.taker.pairs.push(TakerPairConfig {
+            token_in: "USDC".to_owned(),
+            token_out: "WMON".to_owned(),
+            monte_market_rate_key: Some("usdc_wmon_dex_rate".to_owned()),
+            monte_onchain_price_in_key: None,
+            monte_onchain_price_out_key: None,
+            monte_strategy_id: None,
+            taker_volume_buffer: Some(0.25),
+            min_trade_usd: None,
+            max_trade_usd: None,
+            depth_probe_usd: None,
+        });
+        assert!(bad_taker.validate().is_ok());
+
+        bad_taker.taker.taker_volume_buffer = 0.99; // exceeds 0.95 cap
+        assert!(bad_taker.validate().is_err());
     }
 }

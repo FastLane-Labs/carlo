@@ -6,12 +6,11 @@
 
 use crate::wire::{
     COVARIANCE_PER_WORD, DefenseConfig, LAYOUT_VERSION, MAX_CATEGORIES, MAX_TOKENS, SLOT_ADMIN,
-    SLOT_CATEGORY, SLOT_CONTROL, SLOT_COVARIANCE, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC,
+    SLOT_CATEGORY, SLOT_CATEGORY_CAP, SLOT_CONTROL, SLOT_COVARIANCE, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC,
     SLOT_FASTLANE_AUCTION, SLOT_INVENTORY, SLOT_LAST, SLOT_METADATA, SLOT_MULTIPLIER,
     SLOT_NATIVE_WRAPPER, SLOT_NEVERLAND_COLLATERAL, SLOT_NEVERLAND_ORACLE, SLOT_NEVERLAND_POOL,
-    SLOT_NEVERLAND_PROVIDER, SLOT_PAIR_ENABLED,
-    SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TARGET, SLOT_TOKEN, SLOT_WRAPPER, WIRE_VERSION, Word,
-    decode_price_usd,
+    SLOT_NEVERLAND_PROVIDER, SLOT_PAIR_ENABLED, SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TARGET,
+    SLOT_TOKEN, SLOT_TOKEN_CAP, SLOT_WRAPPER, WIRE_VERSION, Word, decode_price_usd,
 };
 use anyhow::{Result, bail};
 
@@ -124,6 +123,40 @@ impl DecodedPoolSnapshot {
         }
         let expected = (1u64 << self.token_count) - 1;
         self.risk_ready && (self.token_risk_ready_mask & expected) == expected
+    }
+
+    /// Decodes the raw onchain `TOKEN_CAP` (`PropAMMInventoryCaps.decode`, `u128::MAX` for infinity)
+    /// for token `index`.
+    pub fn token_cap_raw(&self, index: usize) -> u128 {
+        if index >= MAX_TOKENS {
+            return 0;
+        }
+        let word = self.page_words[usize::from(SLOT_TOKEN_CAP) + index / 10];
+        let packed = word.get_u64((index % 10) * 24, 24) as u32;
+        decode_inventory_cap(packed)
+    }
+
+    /// Decodes the raw onchain `CATEGORY_CAP` (USD WAD, `u128::MAX` for infinity) for category `cat`.
+    pub fn category_cap_usd_wad(&self, cat: usize) -> u128 {
+        if cat >= MAX_CATEGORIES {
+            return 0;
+        }
+        let word = self.page_words[usize::from(SLOT_CATEGORY_CAP) + cat / 10];
+        let packed = word.get_u64((cat % 10) * 24, 24) as u32;
+        decode_inventory_cap(packed)
+    }
+}
+
+fn decode_inventory_cap(packed: u32) -> u128 {
+    if packed == 0x00ff_ffff {
+        return u128::MAX;
+    }
+    let mantissa = u128::from(packed & 0xffff);
+    let shift = (packed >> 16) & 0xff;
+    if shift >= 128 || mantissa > (u128::MAX >> shift) {
+        u128::MAX
+    } else {
+        mantissa << shift
     }
 }
 

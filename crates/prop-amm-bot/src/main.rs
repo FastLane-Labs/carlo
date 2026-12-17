@@ -103,6 +103,15 @@ async fn async_main() -> Result<()> {
                 cfg.lending.euler.enabled,
                 cfg.lending.euler.target_borrows_usd.len(),
             );
+            println!(
+                "  Moose taker:         enabled={} (pairs={}, buffer={:.0}%, gas_mult={:.2}x, slippage={}bp, api={})",
+                cfg.taker.enabled,
+                cfg.taker.pairs.len(),
+                cfg.taker.taker_volume_buffer * 100.0,
+                cfg.taker.required_surplus_gas_multiplier,
+                cfg.taker.moose_slippage_bps,
+                cfg.taker.moose_api_url,
+            );
             Ok(())
         }
         Command::Inspect { config } => {

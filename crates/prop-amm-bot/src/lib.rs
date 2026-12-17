@@ -1,9 +1,11 @@
 pub mod leader;
 pub mod lending;
 pub mod monte_nats;
+pub mod moose;
 pub mod publisher;
 pub mod rpc;
 pub mod state;
+pub mod taker;
 
 /// Minimal `.env` loader called once at process startup BEFORE spawning worker threads.
 /// Does not overwrite variables already present in the process environment.

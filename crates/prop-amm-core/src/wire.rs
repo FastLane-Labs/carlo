@@ -721,6 +721,146 @@ fn encode_vault_word_call(signature: &str, vault: [u8; 20], amount: Word) -> Vec
     out
 }
 
+/// ABI-encode `PropAMM.executeTaker(address[],bytes)`.
+pub fn encode_execute_taker_call(tokens_touched: &[[u8; 20]], taker_calldata: &[u8]) -> Vec<u8> {
+    let sel = function_selector("executeTaker(address[],bytes)");
+    let offset_tokens = 2 * 32u64;
+    let offset_data = offset_tokens + 32 + (tokens_touched.len() as u64) * 32;
+    let padded_data = taker_calldata.len().div_ceil(32) * 32;
+    let mut out = Vec::with_capacity(4 + (4 + tokens_touched.len()) * 32 + padded_data);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(offset_tokens).0);
+    out.extend_from_slice(&Word::from_u64(offset_data).0);
+    out.extend_from_slice(&Word::from_u64(tokens_touched.len() as u64).0);
+    for addr in tokens_touched {
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(addr);
+        out.extend_from_slice(&w);
+    }
+    out.extend_from_slice(&Word::from_u64(taker_calldata.len() as u64).0);
+    out.extend_from_slice(taker_calldata);
+    out.resize(out.len() + padded_data - taker_calldata.len(), 0);
+    out
+}
+
+/// ABI-encode `PropAMM.executeTakerWithPrices(address[],bytes,bytes,uint256)`.
+pub fn encode_execute_taker_with_prices_call(
+    tokens_touched: &[[u8; 20]],
+    taker_calldata: &[u8],
+    packed_prices: &[u8],
+    taker_gas_limit: u64,
+) -> Vec<u8> {
+    let sel = function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)");
+    let padded_taker = taker_calldata.len().div_ceil(32) * 32;
+    let padded_prices = packed_prices.len().div_ceil(32) * 32;
+    let offset_tokens = 4 * 32u64;
+    let offset_taker = offset_tokens + 32 + (tokens_touched.len() as u64) * 32;
+    let offset_prices = offset_taker + 32 + padded_taker as u64;
+    let mut out = Vec::with_capacity(4 + (7 + tokens_touched.len()) * 32 + padded_taker + padded_prices);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(offset_tokens).0);
+    out.extend_from_slice(&Word::from_u64(offset_taker).0);
+    out.extend_from_slice(&Word::from_u64(offset_prices).0);
+    out.extend_from_slice(&Word::from_u64(taker_gas_limit).0);
+    // tokensTouched[]
+    out.extend_from_slice(&Word::from_u64(tokens_touched.len() as u64).0);
+    for addr in tokens_touched {
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(addr);
+        out.extend_from_slice(&w);
+    }
+    // takerCalldata
+    out.extend_from_slice(&Word::from_u64(taker_calldata.len() as u64).0);
+    out.extend_from_slice(taker_calldata);
+    out.resize(out.len() + padded_taker - taker_calldata.len(), 0);
+    // packedPrices
+    out.extend_from_slice(&Word::from_u64(packed_prices.len() as u64).0);
+    out.extend_from_slice(packed_prices);
+    out.resize(out.len() + padded_prices - packed_prices.len(), 0);
+    out
+}
+
+/// ABI-encode `PropAMMMooseTaker.executeMooseSwapCalldata(bytes,uint256)`.
+pub fn encode_moose_taker_swap_calldata(moose_swap_direct_data: &[u8], extra_spread_units: u64) -> Vec<u8> {
+    let sel = function_selector("executeMooseSwapCalldata(bytes,uint256)");
+    let padded = moose_swap_direct_data.len().div_ceil(32) * 32;
+    let mut out = Vec::with_capacity(4 + 96 + padded);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(64).0); // offset(bytes)
+    out.extend_from_slice(&Word::from_u64(extra_spread_units).0);
+    out.extend_from_slice(&Word::from_u64(moose_swap_direct_data.len() as u64).0);
+    out.extend_from_slice(moose_swap_direct_data);
+    out.resize(4 + 96 + padded, 0);
+    out
+}
+
+/// ABI-encode `PropAMMMooseTaker.estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256)[],uint16,uint256)`.
+pub fn encode_moose_taker_estimate_volume_call(
+    token_in: [u8; 20],
+    token_out: [u8; 20],
+    market_rate_wad: u128,
+    lanes: &[(u128, u128, u128)],
+    volume_buffer_bps: u16,
+    max_input_override: u128,
+) -> Vec<u8> {
+    let sel = function_selector(
+        "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256)[],uint16,uint256)",
+    );
+    let mut out = Vec::with_capacity(4 + (7 + lanes.len() * 3) * 32);
+    out.extend_from_slice(&sel);
+    let mut a_in = [0u8; 32];
+    a_in[12..32].copy_from_slice(&token_in);
+    let mut a_out = [0u8; 32];
+    a_out[12..32].copy_from_slice(&token_out);
+    out.extend_from_slice(&a_in);
+    out.extend_from_slice(&a_out);
+    out.extend_from_slice(&Word::from_u128(market_rate_wad).0);
+    out.extend_from_slice(&Word::from_u64(6 * 32).0); // offset(lanes)
+    out.extend_from_slice(&Word::from_u64(u64::from(volume_buffer_bps)).0);
+    out.extend_from_slice(&Word::from_u128(max_input_override).0);
+    // lanes[]
+    out.extend_from_slice(&Word::from_u64(lanes.len() as u64).0);
+    for &(max_in, slope, quad) in lanes {
+        out.extend_from_slice(&Word::from_u128(max_in).0);
+        out.extend_from_slice(&Word::from_u128(slope).0);
+        out.extend_from_slice(&Word::from_u128(quad).0);
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnchainSizingResult {
+    pub ideal_amount_in: u128,
+    pub buffered_amount_in: u128,
+    pub min_amount_out: u128,
+    pub expected_output: u128,
+    pub expected_surplus_usd_wad: i128,
+}
+
+/// Decodes `PropAMMMooseTaker.SizingResult` (5 static 32-byte words).
+pub fn decode_moose_taker_sizing_result(ret: &[u8]) -> Result<OnchainSizingResult> {
+    if ret.len() < 5 * 32 {
+        bail!("short estimateIdealVolume response ({} bytes)", ret.len());
+    }
+    let read_u128 = |idx: usize| -> u128 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&ret[idx * 32 + 16..idx * 32 + 32]);
+        u128::from_be_bytes(b)
+    };
+    let read_i128 = |idx: usize| -> i128 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&ret[idx * 32 + 16..idx * 32 + 32]);
+        i128::from_be_bytes(b)
+    };
+    Ok(OnchainSizingResult {
+        ideal_amount_in: read_u128(0),
+        buffered_amount_in: read_u128(1),
+        min_amount_out: read_u128(2),
+        expected_output: read_u128(3),
+        expected_surplus_usd_wad: read_i128(4),
+    })
+}
+
 /// ABI-encode `getPoolData(uint8,uint8)`.
 pub fn encode_get_pool_data_call(start: u8, stop: u8) -> Vec<u8> {
     let sel = function_selector("getPoolData(uint8,uint8)");
@@ -1004,5 +1144,46 @@ mod tests {
         let euler_repay = encode_euler_repay_call([0x44; 20], Word::max_u256());
         assert_eq!(&euler_repay[0..4], &function_selector("eulerRepay(address,uint256)"));
         assert_eq!(&euler_repay[36..68], &[0xff; 32]);
+
+        // Verify PropAMMMooseTaker & executeTakerWithPrices codecs
+        let moose_cd = encode_moose_taker_swap_calldata(&[0x6b, 0xfe, 0xf1, 0xb7, 0xaa], 0);
+        assert_eq!(
+            &moose_cd[0..4],
+            &function_selector("executeMooseSwapCalldata(bytes,uint256)")
+        );
+        let exec_wp = encode_execute_taker_with_prices_call(
+            &[[0x11; 20], [0x22; 20]],
+            &moose_cd,
+            &price_payload,
+            0,
+        );
+        assert_eq!(
+            &exec_wp[0..4],
+            &function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)")
+        );
+        let est_cd = encode_moose_taker_estimate_volume_call(
+            [0x11; 20],
+            [0x22; 20],
+            123_000_000_000_000_000_000,
+            &[(10_000_000_000, 1_000_000_000_000, 0)],
+            2500,
+            5_000_000_000,
+        );
+        assert_eq!(
+            &est_cd[0..4],
+            &function_selector(
+                "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256)[],uint16,uint256)"
+            )
+        );
+        let mut fake_ret = Vec::with_capacity(5 * 32);
+        fake_ret.extend_from_slice(&Word::from_u128(1000).0);
+        fake_ret.extend_from_slice(&Word::from_u128(750).0);
+        fake_ret.extend_from_slice(&Word::from_u128(90_000).0);
+        fake_ret.extend_from_slice(&Word::from_u128(92_000).0);
+        fake_ret.extend_from_slice(&Word::from_u128(5_000_000_000_000_000_000).0);
+        let decoded = decode_moose_taker_sizing_result(&fake_ret).unwrap();
+        assert_eq!(decoded.ideal_amount_in, 1000);
+        assert_eq!(decoded.buffered_amount_in, 750);
+        assert_eq!(decoded.expected_surplus_usd_wad, 5_000_000_000_000_000_000);
     }
 }

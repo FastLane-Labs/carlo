@@ -38,6 +38,21 @@ library PropAMMQuoteCache {
         Caps.Snapshot settleCaps;
     }
 
+    /// @notice Read-only pricing, risk, wrapper, and inventory-cap snapshot exported to a
+    ///         configured `takerContract` so taker trades reuse the exact Maker Page 0 state
+    ///         and formulae (`PropAMMRoutingMath`, `PropAMMInventoryCaps`).
+    /// @dev `curve` and `settleCaps` are oriented in Maker coordinates (`makerIn = takerTokenOut`,
+    ///      `makerOut = takerTokenIn`) because the PropAMM pays `takerTokenIn` and receives
+    ///      `takerTokenOut`.
+    struct TakerPricingContext {
+        M.Curve curve;
+        Caps.Snapshot settleCaps;
+        uint256 postedBlock;
+        uint256 availableTokenIn;
+        uint256 availableTokenOut;
+        uint32 registryGeneration;
+    }
+
     struct EndpointState {
         bool havePhysical;
         uint256 inputUnits;
@@ -158,6 +173,96 @@ library PropAMMQuoteCache {
         EndpointState memory ep;
         if (_tryLoadPair(tokenIn, tokenOut, true, ctx, ep)) return ctx;
         _buildContext(tokenIn, tokenOut, routing, false, ctx, ep);
+    }
+
+    /// @notice Builds an onchain taker pricing context for sending `takerTokenIn` out of PropAMM
+    ///         and receiving `takerTokenOut` back into PropAMM, reusing exact Maker risk,
+    ///         covariance, volume-rate, wrapper, and cap calculations.
+    /// @dev Unlike external maker quotes, taker execution does not require maker pair/side flags
+    ///      to be enabled (e.g. a pool may unwind an overweight asset even when maker bids are off),
+    ///      but still enforces initialization, unpaused state, per-token risk/wrapper readiness,
+    ///      and fresh valid prices.
+    function loadTakerContextView(address takerTokenIn, address takerTokenOut)
+        internal
+        view
+        returns (TakerPricingContext memory out)
+    {
+        LoadedContext memory ctx;
+        EndpointState memory ep;
+        uint256 control = S.read(S.CONTROL);
+        require(uint8(control) == S.LAYOUT_VERSION, "propamm: not initialized");
+        require(takerTokenIn != takerTokenOut, "taker: identical tokens");
+        require((control & S.PAUSED) == 0, "taker: paused");
+
+        // Map taker direction (PropAMM sends takerTokenIn, receives takerTokenOut) into Maker
+        // coordinates (makerIn = takerTokenOut, makerOut = takerTokenIn).
+        {
+            bool inOk;
+            bool outOk;
+            (ctx.tokenIn, inOk) = P.resolve(takerTokenOut);
+            (ctx.tokenOut, outOk) = P.resolve(takerTokenIn);
+            require(inOk && outOk, "taker: unknown token");
+
+            require(
+                (control & (S.RISK_READY | S.WRAPPER_READY)) == (S.RISK_READY | S.WRAPPER_READY)
+                    && S.isTokenRiskReady(ctx.tokenIn.index) && S.isTokenRiskReady(ctx.tokenOut.index)
+                    && S.isTokenWrapperReady(ctx.tokenIn.index) && S.isTokenWrapperReady(ctx.tokenOut.index),
+                "taker: risk uninitialized"
+            );
+
+            ctx.postedBlock = uint32(control >> S.BLOCK_SHIFT);
+            uint256 maxAge = uint8(control >> S.MAX_AGE_SHIFT);
+            require(
+                ctx.postedBlock != 0 && ctx.postedBlock <= block.number && maxAge != 0
+                    && block.number - ctx.postedBlock <= maxAge,
+                "taker: stale prices"
+            );
+
+            ctx.inputUnits = I.physicalUnits(takerTokenOut, ctx.tokenIn.isRebasing);
+            ctx.outputUnits = I.physicalUnits(takerTokenIn, ctx.tokenOut.isRebasing);
+            ctx.inputMultiplier = I.multiplierByIndex(ctx.tokenIn.index);
+            ctx.outputMultiplier = I.multiplierByIndex(ctx.tokenOut.index);
+            ctx.inputBalance = I.amountAtMultiplier(ctx.inputUnits, ctx.inputMultiplier);
+            ctx.outputBalance = I.amountAtMultiplier(ctx.outputUnits, ctx.outputMultiplier);
+            require(
+                ctx.inputUnits <= type(uint128).max && ctx.outputUnits <= type(uint128).max, "taker: inventory uint128"
+            );
+
+            // Conservative ULP orientation: lower price on incoming tokenOut, upper price on outgoing tokenIn.
+            ctx.priceInWad = P.price(ctx.tokenIn.index, false);
+            uint64 packedOutPrice = P.packedPrice(ctx.tokenOut.index);
+            ctx.priceOutWad = P.decodePrice(packedOutPrice, true);
+            ep.priceOutLowerWad = P.decodePrice(packedOutPrice, false);
+            require(ctx.priceInWad != 0 && ctx.priceOutWad != 0, "taker: stale prices");
+
+            M.Curve memory curve = ctx.curve;
+            curve.priceInWad = ctx.priceInWad;
+            curve.priceOutWad = ctx.priceOutWad;
+            curve.inputScale = 10 ** ctx.tokenIn.decimals;
+            curve.outputScale = 10 ** ctx.tokenOut.decimals;
+            curve.inputDust = I.transferDust(ctx.inputMultiplier);
+            curve.outputDust = I.transferDust(ctx.outputMultiplier);
+            curve.lambdaQ = uint32(control >> S.LAMBDA_SHIFT);
+            curve.volumeRateUnits = uint16(P.tokenWord(ctx.tokenIn.index) >> P.VOLUME_RATE_SHIFT);
+            curve.inputLimit =
+                Math.mulDiv(M.MAX_NOTIONAL_USD_WAD + 1, curve.inputScale, curve.priceInWad, Math.Rounding.Ceil) - 1;
+        }
+
+        uint256 otherUsd = _computeRiskAndOtherUsdCold(
+            uint8(control >> S.TOKEN_COUNT_SHIFT) & 63, uint8(control >> S.CATEGORY_COUNT_SHIFT) & 63, true, ctx
+        );
+        _loadWrapperCurve(ctx.curve, ctx.inputBalance, ctx.tokenIn, ctx.priceInWad, P.tokenWord(ctx.tokenIn.index), true);
+        _loadWrapperCurve(
+            ctx.curve, ctx.outputBalance, ctx.tokenOut, ep.priceOutLowerWad, P.tokenWord(ctx.tokenOut.index), false
+        );
+        _finalizeCaps(otherUsd, ep.priceOutLowerWad, false, true, ctx);
+
+        out.curve = ctx.curve;
+        out.settleCaps = ctx.settleCaps;
+        out.postedBlock = ctx.postedBlock;
+        out.availableTokenIn = ctx.outputBalance;
+        out.availableTokenOut = ctx.inputBalance;
+        out.registryGeneration = S.registryGeneration();
     }
 
     function _evaluateQuote(LoadedContext memory ctx, uint256 amountIn)
