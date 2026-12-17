@@ -39,6 +39,8 @@ pub struct SenderAssignment {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RpcErrorAction {
+    /// Transaction is already live in the mempool; keep assignment active and watch its receipt!
+    AlreadyKnown,
     /// Nonce desync detected; sender has been marked `needs_resync = true` and released.
     NeedsNonceResync,
     /// Replacement fee too low; sender bumped minimum replacement fee and released.
@@ -398,24 +400,45 @@ impl SenderPool {
             return RpcErrorAction::TransientRelease;
         }
 
+        // Exact tx is already live in the mempool (do NOT release or treat as a nonce failure!).
+        if lower.contains("already known")
+            || lower.contains("known transaction")
+            || lower.contains("already imported")
+            || lower.contains("already have transaction")
+            || lower.contains("already in mempool")
+        {
+            return RpcErrorAction::AlreadyKnown;
+        }
         if lower.contains("nonce too low")
             || lower.contains("nonce too high")
+            || lower.contains("future nonce")
             || lower.contains("invalid nonce")
-            || lower.contains("already known")
-            || lower.contains("known transaction")
+            || lower.contains("incorrect nonce")
+            || lower.contains("nonce has already been used")
         {
             slot.in_use = false;
             slot.needs_resync = true;
             return RpcErrorAction::NeedsNonceResync;
         }
-        if lower.contains("replacement transaction underpriced") || lower.contains("underpriced") {
+        if lower.contains("replacement transaction underpriced")
+            || lower.contains("underpriced")
+            || lower.contains("fee too low")
+            || lower.contains("max fee per gas")
+            || lower.contains("priority fee")
+            || lower.contains("gas price too low")
+            || lower.contains("existing tx")
+            || lower.contains("tx fee")
+        {
             slot.in_use = false;
             slot.was_last_mined = false;
             slot.last_fee_cap = slot.last_fee_cap.max(attempted_fee_cap);
             slot.last_tip_cap = slot.last_tip_cap.max(attempted_tip_cap);
             return RpcErrorAction::NeedsHigherFee;
         }
-        if lower.contains("insufficient funds") {
+        if lower.contains("insufficient funds")
+            || lower.contains("insufficient balance")
+            || lower.contains("not enough funds")
+        {
             slot.in_use = false;
             slot.needs_resync = true;
             return RpcErrorAction::InsufficientFunds;
@@ -477,6 +500,33 @@ mod tests {
         let action = pool.on_rpc_send_error(&a1, "nonce too low: next nonce 22, tx nonce 20", 100, 10);
         assert_eq!(action, RpcErrorAction::NeedsNonceResync);
         assert!(pool.addresses_needing_poll(101, false).contains(&addr1));
+
+        // Verify Monad-specific mempool rejection messages & "already known"
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr1,
+            latest_nonce: 22,
+            pending_nonce: 22,
+            balance_wei: 50_000_000_000_000_000_000,
+            block_number: 102,
+        });
+        let a1_fee = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
+        assert_eq!(
+            pool.on_rpc_send_error(&a1_fee, "fee too low: max fee per gas less than block base fee", 100, 10),
+            RpcErrorAction::NeedsHigherFee
+        );
+        let a1_known = pool.acquire_for_tx(10_000, 200, 20, 0).unwrap();
+        assert_eq!(
+            pool.on_rpc_send_error(&a1_known, "already known", 200, 20),
+            RpcErrorAction::AlreadyKnown
+        );
+        // AlreadyKnown keeps the slot in_use (live in mempool) until mined or timed out.
+        assert!(pool.statuses().iter().find(|s| s.address == addr1).unwrap().in_use);
+        pool.mark_mined(addr1, 22, 1000, 103);
+        let a1_bal = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
+        assert_eq!(
+            pool.on_rpc_send_error(&a1_bal, "insufficient balance for gas * price + value", 100, 10),
+            RpcErrorAction::InsufficientFunds
+        );
 
         // Canonical RPC resync advances addr1 to nonce 22 and makes it immediately usable
         pool.reconcile_rpc_snapshot(SenderAccountSnapshot {

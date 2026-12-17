@@ -59,6 +59,8 @@ forge test --network monad
 
 ### 2. Deploy Your Prop AMM from the Factory
 
+> **Monad Foundry requirement:** `PropAMM` is ~95 KB (within Monad's 128 KiB limit, above Ethereum's 24 KiB EIP-170 limit). Install Monad's Foundry build (`foundryup-monad`) and pass `--network monad` to `forge script` / `forge test`.
+
 Pass your Foundry broadcast signer explicitly via `--private-key "$DEPLOYER_PRIVATE_KEY"` or `--account <keystore>` (`PROP_AMM_ADMIN` sets the *beneficiary* admin/beacon owner, not the Foundry broadcast key).
 
 Deploy the singleton factory (factory operator only):
@@ -66,6 +68,7 @@ Deploy the singleton factory (factory operator only):
 ```sh
 cd contracts
 forge script script/DeployFactory.s.sol \
+  --network monad \
   --rpc-url "$MONAD_RPC_URL" \
   --private-key "$DEPLOYER_PRIVATE_KEY" \
   --broadcast
@@ -77,6 +80,7 @@ Deploy your own self-owned Prop AMM (dedicated `UpgradeableBeacon` + `BeaconProx
 cd contracts
 FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN \
   forge script script/DeployPropAMM.s.sol \
+  --network monad \
   --rpc-url "$MONAD_RPC_URL" \
   --private-key "$DEPLOYER_PRIVATE_KEY" \
   --broadcast

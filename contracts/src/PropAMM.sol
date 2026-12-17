@@ -531,7 +531,10 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
             }
         }
 
-        if (!priceUpdated && !takerExecuted) {
+        // When invoked via FastLane with a nonzero bid and a taker leg, require the taker leg to succeed
+        // so a failed taker trade never burns the FastLane bid just because the price update succeeded.
+        bool requireTaker = bidReserved != 0 && takerCalldata.length != 0;
+        if ((requireTaker || !priceUpdated) && !takerExecuted) {
             revert CompositeExecutionFailed(priceReason, takerReason);
         }
     }

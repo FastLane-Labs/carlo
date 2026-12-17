@@ -76,10 +76,13 @@ interface IPropAMMRegistry {
     );
 
     /// @notice Companion lossless listing delta containing every initialized Page 0 value for strict event-only indexers.
+    ///         `tokenWord` is the exact packed `SLOT_TOKEN + tokenIndex` word (including `tokenBidSpread`,
+    ///         `tokenAskSpread`, `volumeRate`, `decimals`, `category`, and `isRebasing`).
     event MakerTokenAddedDetails(
         uint8 indexed tokenIndex,
         address indexed token,
         bool isRebasing,
+        uint256 tokenWord,
         uint64 initialPrice,
         uint16[] pairSpreads,
         int16[] covariance,
@@ -94,6 +97,8 @@ interface IPropAMMRegistry {
     event MakerTokenRetired(uint8 indexed retiredIndex, address indexed token, uint8 movedFrom, uint32 generation);
 
     /// @notice Companion post-compaction snapshot delta for strict event-only indexers.
+    ///         Surviving tokens deterministically preserve their compacted `price`, `inventory`, and
+    ///         `multiplier` fields (`slot[retiredIndex] = slot[movedFrom]`, `slot[movedFrom] = 0`).
     event MakerTokenRetiredDetails(
         uint8 indexed retiredIndex,
         address indexed token,

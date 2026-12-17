@@ -269,6 +269,7 @@ library PropAMMPoolData {
             index,
             n.token,
             isRebasing,
+            tokenWord(index),
             n.price,
             n.pairSpreads,
             n.covariance,
@@ -377,9 +378,18 @@ library PropAMMPoolData {
         }
     }
 
+    function _compactMovedPerTokenFields(uint8 index, uint8 last) private {
+        if (index != last) {
+            S.setField(S.PRICE, index, 64, 4, S.field(S.PRICE, last, 64, 4));
+            I.set(index, I.units(last));
+            S.setField(S.MULTIPLIER, index, 128, 2, S.field(S.MULTIPLIER, last, 128, 2));
+        }
+        S.setField(S.PRICE, last, 64, 4, 0);
+        S.setField(S.INVENTORY, last, 128, 2, 0);
+        S.setField(S.MULTIPLIER, last, 128, 2, 0);
+    }
+
     function _compactRegistry(uint8 index, uint8 last, uint8 categories) private returns (uint8 nextCategories) {
-        uint256 movedBalance = index == last ? 0 : I.units(last);
-        uint256 movedMultiplier = index == last ? 0 : S.field(S.MULTIPLIER, last, 128, 2);
         uint256[20] memory tokens;
         uint24[20] memory tokenCaps;
         uint24[20] memory categoryCaps;
@@ -399,8 +409,10 @@ library PropAMMPoolData {
             }
         }
 
-        // Clear all policy/price/cov/pair/wrapper/target slots before reinstalling compacted layout.
-        for (uint16 slot = S.PRICE; slot < S.TOKEN_CAP; ++slot) {
+        // Clear all policy/cov/pair/wrapper/target slots before reinstalling compacted layout.
+        // Preserve compacted surviving prices in S.PRICE so unpriced quiet/after-hours tokens
+        // retain their last valid mark while CONTROL.ENABLED/SIDES/RISK_READY/WRAPPER_READY stay cleared.
+        for (uint16 slot = S.CATEGORY; slot < S.TOKEN_CAP; ++slot) {
             S.writeMasked(slot, S.ownedMask(slot), 0);
         }
 
@@ -423,12 +435,7 @@ library PropAMMPoolData {
             setTokenWord(i, tokenMetadata);
         }
 
-        if (index != last) {
-            I.set(index, movedBalance);
-            S.setField(S.MULTIPLIER, index, 128, 2, movedMultiplier);
-        }
-        S.setField(S.INVENTORY, last, 128, 2, 0);
-        S.setField(S.MULTIPLIER, last, 128, 2, 0);
+        _compactMovedPerTokenFields(index, last);
     }
 
     function _clearRetiredPermissions(

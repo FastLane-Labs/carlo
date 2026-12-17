@@ -102,7 +102,7 @@ anchor_symbol = "WMON"
 category_spread_bps = 0.0
 target_anchor_units = 0.0
 wrapper_target_usd = 0.0
-covariance_row = [0.0, 0.0] # Set variance/covariance & risk.lambda > 0 if enabling Kelly penalty
+covariance_row = [0.0, 0.0] # Short-horizon variance/covariance in 1e-9 ticks (max 3.2767e-5; validated by check-config)
 
 [risk]
 # "offchain" (Monte shorts), "onchain" (Neverland/Euler), or "both":

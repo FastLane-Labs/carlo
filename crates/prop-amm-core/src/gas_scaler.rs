@@ -77,14 +77,13 @@ impl GasScaler {
     }
 
     pub fn compute_xstock_sync_limit(&self, generation: u32, stale_count: usize, live_estimate: Option<u64>) -> u64 {
-        let s = self.compute(generation, stale_count.max(1), 1);
-        let formula = s
-            .xstock_sync_base
-            .saturating_add((stale_count as u64).saturating_mul(s.xstock_sync_per_token));
-        match live_estimate {
-            Some(est) => formula.max(self.with_headroom(est)),
-            None => formula,
+        if let Some(est) = live_estimate {
+            // Tighten or raise directly against the live eth_estimateGas observation (Monad charges gas_limit!).
+            return self.with_headroom(est.max(45_000));
         }
+        let s = self.compute(generation, stale_count.max(1), 1);
+        s.xstock_sync_base
+            .saturating_add((stale_count as u64).saturating_mul(s.xstock_sync_per_token))
     }
 
     fn with_headroom(&self, base: u64) -> u64 {
@@ -99,12 +98,13 @@ impl GasScaler {
         let c = category_count.clamp(1, MAX_TOKENS) as u64;
 
         // 1. pushPrices(bytes):
-        //    Base tx (21k) + proxy/beacon dispatch + updater auth + CONTROL + METADATA + event (~32k)
-        //    + ceil(n / 4) price word SSTOREs (~6.5k warm / ~2.5k extra loop + validation per token).
+        //    When live `eth_estimateGas` has been observed for this registry generation, tighten OR
+        //    raise directly to `obs + headroom` (Monad bills `gas_limit`, not `gas_used`!).
+        //    Fall back to the deterministic conservative formula before calibration succeeds.
         let price_words = n.div_ceil(4);
         let formula_price_direct = 58_000 + price_words * 7_500 + n * 1_600;
         let price_direct_base = match self.observed_price_direct {
-            Some((g, obs)) if g == registry_generation => formula_price_direct.max(obs),
+            Some((g, obs)) if g == registry_generation => obs.max(45_000),
             _ => formula_price_direct,
         };
         let price_push_direct = self.with_headroom(price_direct_base);
@@ -128,7 +128,7 @@ impl GasScaler {
             + cov_fields * 900
             + n * 3_200;
         let risk_base = match self.observed_risk {
-            Some((g, obs)) if g == registry_generation => formula_risk.max(obs),
+            Some((g, obs)) if g == registry_generation => obs.max(55_000),
             _ => formula_risk,
         };
         let risk_push = self.with_headroom(risk_base);
@@ -139,7 +139,7 @@ impl GasScaler {
         let target_words = c.div_ceil(4);
         let formula_wrapper = 70_000 + (n + wrapper_words + target_words) * 8_000 + n * 2_500;
         let wrapper_base = match self.observed_wrapper {
-            Some((g, obs)) if g == registry_generation => formula_wrapper.max(obs),
+            Some((g, obs)) if g == registry_generation => obs.max(50_000),
             _ => formula_wrapper,
         };
         let wrapper_push = self.with_headroom(wrapper_base);
@@ -147,7 +147,7 @@ impl GasScaler {
         // 4. syncMultipliers(address[]): accounts for proxy beacon + proxied xStock issuer calls
         let xstock_sync_base = self.with_headroom(65_000);
         let xstock_per_base = match self.observed_xstock_per_token {
-            Some((g, obs)) if g == registry_generation => 95_000u64.max(obs),
+            Some((g, obs)) if g == registry_generation => obs.max(30_000),
             _ => 95_000u64,
         };
         let xstock_sync_per_token = self.with_headroom(xstock_per_base);
@@ -185,11 +185,18 @@ mod tests {
         assert!(g20.wrapper_push > g8.wrapper_push);
         assert_eq!(g20.price_push_fastlane, g20.price_push_direct + 285_000);
 
-        // RPC estimate raises the floor for the same generation, and resets on generation bump
+        // Live RPC estimate tightens below conservative formula (saving gas on Monad's gas-limit billing)
+        scaler.observe_price_gas(3, 80_000);
+        let g20_tight = scaler.compute(3, 20, 20);
+        assert_eq!(g20_tight.price_push_direct, 100_000); // 80k * 1.25
+        assert!(g20_tight.price_push_direct < g20.price_push_direct);
+
+        // RPC estimate also raises above formula when needed, and resets on generation bump
         scaler.observe_risk_gas(3, 900_000);
         let g20_obs = scaler.compute(3, 20, 20);
         assert!(g20_obs.risk_push >= 1_125_000);
         let g20_next_gen = scaler.compute(4, 20, 20);
         assert_eq!(g20_next_gen.risk_push, g20.risk_push);
+        assert_eq!(g20_next_gen.price_push_direct, g20.price_push_direct);
     }
 }

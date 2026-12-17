@@ -109,6 +109,9 @@ pub struct StrategyStreamTracker {
     sessions: Arc<Mutex<HashMap<String, (String, u64)>>>,
     allowed_strategies: Arc<HashSet<String>>,
     accept_valuations: bool,
+    /// Tracks which `strategy_id` owns each unscoped valuation/position key under wildcard
+    /// subscriptions (`allowed_strategies.is_empty()`). `Some(sid)` = single-owner; `None` = collided.
+    unscoped_owners: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 impl StrategyStreamTracker {
@@ -122,6 +125,39 @@ impl StrategyStreamTracker {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             allowed_strategies: Arc::new(allowed),
             accept_valuations,
+            unscoped_owners: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns `Ok(true)` if `sid` may safely write unscoped key `key`, `Ok(false)` if unscoped
+    /// writes are disabled (multi-strategy allowlist), or `Err(true)` on a wildcard collision
+    /// (caller MUST invalidate the ambiguous unscoped key).
+    fn check_unscoped_write(&self, kind_tag: &str, key: &str, sid: &str) -> std::result::Result<bool, bool> {
+        if self.allowed_strategies.len() == 1 {
+            return Ok(true);
+        }
+        if self.allowed_strategies.len() > 1 {
+            return Ok(false);
+        }
+        let owner_key = format!("{kind_tag}:{key}");
+        let mut guard = self.unscoped_owners.lock().expect("unscoped owners lock");
+        match guard.get_mut(&owner_key) {
+            None => {
+                guard.insert(owner_key, Some(sid.to_owned()));
+                Ok(true)
+            }
+            Some(Some(existing)) if existing == sid => Ok(true),
+            Some(slot @ Some(_)) => {
+                let prev = slot.take().unwrap_or_default();
+                warn!(
+                    key = %key,
+                    first_strategy = %prev,
+                    second_strategy = %sid,
+                    "wildcard Monte NATS subscription saw multiple strategies publishing the same key; invalidating ambiguous unscoped key (set monte.allowed_strategy_ids or per-token monte_strategy_id)"
+                );
+                Err(true)
+            }
+            Some(None) => Err(false),
         }
     }
 
@@ -308,7 +344,6 @@ pub fn apply_nats_payload_tracked(
                     return;
                 }
                 let src = format!("monte:{sid}");
-                let write_unscoped = tracker.allowed_strategies.len() <= 1;
 
                 if tracker.accept_valuations {
                     for actor in &status.actors {
@@ -324,6 +359,7 @@ pub fn apply_nats_payload_tracked(
 
                         for k in keys {
                             let sk = scoped_key(Some(sid), k);
+                            let unscoped_perm = tracker.check_unscoped_write("val", k, sid);
                             match actor.fair_value_number {
                                 Some(fv) if valid && fv.is_finite() && fv > 0.0 => {
                                     valuations.update_with_timestamp(
@@ -333,20 +369,22 @@ pub fn apply_nats_payload_tracked(
                                         status.timestamp_ns,
                                         src.clone(),
                                     );
-                                    if write_unscoped {
-                                        valuations.update_with_timestamp(
+                                    match unscoped_perm {
+                                        Ok(true) => valuations.update_with_timestamp(
                                             k.to_owned(),
                                             fv,
                                             true,
                                             status.timestamp_ns,
                                             src.clone(),
-                                        );
+                                        ),
+                                        Err(_) => valuations.invalidate(k.to_owned(), "monte:ambiguous-wildcard"),
+                                        Ok(false) => {}
                                     }
                                 }
                                 _ => {
                                     // Null or invalid fair value MUST invalidate previously cached marks!
                                     valuations.invalidate(sk, src.clone());
-                                    if write_unscoped {
+                                    if matches!(unscoped_perm, Ok(true) | Err(_)) {
                                         valuations.invalidate(k.to_owned(), src.clone());
                                     }
                                 }
@@ -356,16 +394,20 @@ pub fn apply_nats_payload_tracked(
                 }
 
                 for pos in &status.positions {
-                    let sk = scoped_key(Some(sid), &pos.instrument);
-                    shorts.update_with_timestamp(sk, pos.position, true, status.timestamp_ns, src.clone());
-                    if write_unscoped {
-                        shorts.update_with_timestamp(
-                            pos.instrument.clone(),
-                            pos.position,
-                            true,
-                            status.timestamp_ns,
-                            src.clone(),
-                        );
+                    if !pos.instrument.is_empty() && pos.position.is_finite() {
+                        let sk = scoped_key(Some(sid), &pos.instrument);
+                        shorts.update_with_timestamp(sk, pos.position, true, status.timestamp_ns, src.clone());
+                        match tracker.check_unscoped_write("pos", &pos.instrument, sid) {
+                            Ok(true) => shorts.update_with_timestamp(
+                                pos.instrument.clone(),
+                                pos.position,
+                                true,
+                                status.timestamp_ns,
+                                src.clone(),
+                            ),
+                            Err(_) => shorts.invalidate(pos.instrument.clone(), "monte:ambiguous-wildcard"),
+                            Ok(false) => {}
+                        }
                     }
                 }
             }
@@ -552,5 +594,43 @@ mod tests {
         apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_13_null, &tracker, &vals, &shorts);
         assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), None);
         assert_eq!(vals.get_fresh("eth_fv", Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn wildcard_collision_invalidates_unscoped_key_while_preserving_scoped_keys() {
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        // Empty allowed_strategy_ids (default wildcard subscription)
+        let tracker = StrategyStreamTracker::new(&[], true);
+
+        let msg_a = br#"{
+            "strategy_id": "strat_a",
+            "session_id": "s1",
+            "sequence": 1,
+            "feeds_valid": true,
+            "actors": [{"actor_id": "a1", "valuation": "shared_fv", "fair_value_number": 2000.0, "fair_value_is_valid": true}],
+            "positions": [{"instrument": "HL.ETH", "position": -5.0}]
+        }"#;
+        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_a, &tracker, &vals, &shorts);
+        assert_eq!(vals.get_fresh("shared_fv", Duration::from_secs(5)), Some(2000.0));
+
+        // Second strategy publishes the same valuation name -> unscoped key MUST be invalidated instead of silently overwritten!
+        let msg_b = br#"{
+            "strategy_id": "strat_b",
+            "session_id": "s2",
+            "sequence": 1,
+            "feeds_valid": true,
+            "actors": [{"actor_id": "b1", "valuation": "shared_fv", "fair_value_number": 3000.0, "fair_value_is_valid": true}],
+            "positions": [{"instrument": "HL.ETH", "position": -12.0}]
+        }"#;
+        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_b.status", msg_b, &tracker, &vals, &shorts);
+
+        assert_eq!(vals.get_fresh("shared_fv", Duration::from_secs(5)), None);
+        assert_eq!(shorts.get_fresh_scoped(None, "HL.ETH", Duration::from_secs(5)), None);
+        // Scoped keys remain cleanly isolated and accurate!
+        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "shared_fv", Duration::from_secs(5)), Some(2000.0));
+        assert_eq!(vals.get_fresh_scoped(Some("strat_b"), "shared_fv", Duration::from_secs(5)), Some(3000.0));
+        assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-5.0));
+        assert_eq!(shorts.get_fresh_scoped(Some("strat_b"), "HL.ETH", Duration::from_secs(5)), Some(-12.0));
     }
 }

@@ -1489,5 +1489,108 @@ contract PropAMMTest is Test {
         bytes32 hashA = keccak256(abi.encode(logsA[logsA.length - 1].data));
         bytes32 hashB = keccak256(abi.encode(logsB[logsB.length - 1].data));
         assertTrue(hashA != hashB, "MakerTokenAddedDetails must distinguish different initial prices/spreads");
+
+        // Also verify different tokenBidSpread/tokenAskSpread/volumeRate emit distinct tokenWord logs
+        vm.revertToState(snap);
+        vm.recordLogs();
+        vm.prank(admin);
+        amm.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(tok8),
+                decimals: 18,
+                category: 0,
+                price: P.encodePrice(1e18),
+                tokenBidSpread: 250,
+                tokenAskSpread: 350,
+                volumeRate: 75,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](0),
+                pairSpreads: psA
+            })
+        );
+        Vm.Log[] memory logsC = vm.getRecordedLogs();
+        bytes32 hashC = keccak256(abi.encode(logsC[logsC.length - 1].data));
+        assertTrue(hashA != hashC, "MakerTokenAddedDetails must distinguish tokenBidSpread/tokenAskSpread/volumeRate");
+    }
+
+    // -------------------------------------------------------------------------
+    // 18. Regression: Failed FastLane Composite Taker Reverts & Pays Zero Bid
+    // -------------------------------------------------------------------------
+
+    function testFastLaneCompositeRevertsAndPaysZeroBidWhenTakerFails() public {
+        _bootstrapTwoTokenPool();
+
+        MockUserTaker taker = new MockUserTaker(admin, address(amm));
+        vm.prank(admin);
+        amm.setTakerContract(address(taker));
+
+        // Fund AMM with 10 native MON so bid payment would succeed if not reverted
+        vm.deal(address(amm), 10 ether);
+        uint256 auctionBefore = address(auction).balance;
+        uint256 ammBefore = address(amm).balance;
+        uint16 seqBefore = uint16(amm.getPoolData(0, 20).words[0].value >> S.SEQUENCE_SHIFT);
+
+        uint64[] memory newPrices = new uint64[](2);
+        newPrices[0] = P.encodePrice(1e18);
+        newPrices[1] = P.encodePrice(2200e18);
+        bytes memory packedPrices = _packPrices(++priceSeq, true, 0x0f, newPrices);
+        address[] memory touched = new address[](1);
+        touched[0] = address(usdc);
+        bytes memory revertingTaker = abi.encodeCall(MockUserTaker.executeRevertingArb, ());
+        bytes memory compositeCall =
+            abi.encodeCall(PropAMM.executeTakerWithPrices, (touched, revertingTaker, packedPrices, 500_000));
+
+        // FastLane bid of 3 MON: taker leg fails -> entire composite MUST revert, paying 0 MON to auction!
+        (bool flOk,) = auction.relay(address(amm), updater1, 3 ether, compositeCall);
+        assertFalse(flOk, "FastLane composite must fail when taker leg reverts");
+        assertEq(address(auction).balance, auctionBefore, "auction must receive 0 MON when taker fails");
+        assertEq(address(amm).balance, ammBefore, "AMM must retain full MON balance");
+        assertEq(
+            uint16(amm.getPoolData(0, 20).words[0].value >> S.SEQUENCE_SHIFT),
+            seqBefore,
+            "price update must roll back with failed FastLane bid"
+        );
+
+        // Direct non-bid call: price update is still allowed to stand alone even if taker leg fails.
+        vm.prank(updater1);
+        (bool priceOk, bool takerOk,) = amm.executeTakerWithPrices(touched, revertingTaker, packedPrices, 500_000);
+        assertTrue(priceOk, "direct composite may land prices if taker fails");
+        assertFalse(takerOk);
+        assertEq(uint16(amm.getPoolData(0, 20).words[0].value >> S.SEQUENCE_SHIFT), seqBefore + 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // 19. Regression: Token Retirement Preserves Surviving Token Prices
+    // -------------------------------------------------------------------------
+
+    function testRetirementPreservesSurvivingPricesAndZeroesRetiredSlot() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+
+        // Remember USDC (index 0, $1) and SPYx (index 2, $500) packed prices before retiring WETH (index 1).
+        IPropAMMRegistry.PoolData memory beforeData = amm.getPoolData(0, 20);
+        uint256 priceSlotBefore = beforeData.words[S.PRICE - 2].value;
+        uint64 usdcPriceBefore = uint64(priceSlotBefore);
+        uint64 spyxPriceBefore = uint64(priceSlotBefore >> 128);
+        assertGt(usdcPriceBefore, 0);
+        assertGt(spyxPriceBefore, 0);
+
+        // Drain WETH and retire index 1 -> SPYx (last=2) compacts into index 1!
+        vm.startPrank(admin);
+        amm.setPaused(true);
+        amm.withdrawToken(address(weth), weth.balanceOf(address(amm)));
+        amm.retireToken(address(weth));
+        vm.stopPrank();
+
+        IPropAMMRegistry.PoolData memory afterData = amm.getPoolData(0, 20);
+        assertEq(afterData.tokenCount, 2);
+        uint256 priceSlotAfter = afterData.words[S.PRICE - 2].value;
+        assertEq(uint64(priceSlotAfter), usdcPriceBefore, "USDC price at index 0 must be preserved");
+        assertEq(uint64(priceSlotAfter >> 64), spyxPriceBefore, "SPYx price must compact from index 2 into index 1");
+        assertEq(uint64(priceSlotAfter >> 128), 0, "retired last slot price must be zeroed");
+
+        // Pool must still refuse swaps until risk/wrapper/prices are republished!
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
     }
 }

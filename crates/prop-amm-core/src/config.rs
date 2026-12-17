@@ -522,6 +522,37 @@ impl BotConfig {
             }
         }
 
+        if !self.monte.categories.is_empty() {
+            // Validate covariance rows can actually be wire-encoded into PSD int16 ticks!
+            let max_cat = self
+                .monte
+                .categories
+                .iter()
+                .map(|c| usize::from(c.category))
+                .max()
+                .unwrap_or(0);
+            let dim = max_cat + 1;
+            let mut cov_matrix = vec![vec![0.0f64; dim]; dim];
+            for cat in &self.monte.categories {
+                let row_idx = usize::from(cat.category);
+                if cat.covariance_row.len() > dim {
+                    bail!(
+                        "category {} covariance_row length {} exceeds configured category dimension {}",
+                        cat.category,
+                        cat.covariance_row.len(),
+                        dim
+                    );
+                }
+                for (col_idx, &val) in cat.covariance_row.iter().enumerate() {
+                    cov_matrix[row_idx][col_idx] = val;
+                    cov_matrix[col_idx][row_idx] = val;
+                }
+            }
+            crate::wire::encode_psd_covariance(&cov_matrix).map_err(|e| {
+                anyhow::anyhow!("monte.categories covariance matrix cannot be wire-encoded: {e}")
+            })?;
+        }
+
         if self.risk.max_age_blocks == 0 {
             bail!("risk.max_age_blocks must be >= 1");
         }
@@ -702,5 +733,10 @@ mod tests {
         // Setting wrapper_target_usd > 0 makes sliding wrapper valid
         bad_wrapper.monte.categories[1].wrapper_target_usd = 100_000.0;
         assert!(bad_wrapper.validate().is_ok());
+
+        // Unencodable covariance variance (e.g. 5% daily volatility^2 = 0.0025 > i16::MAX / 1e9) rejected at check-config!
+        let mut bad_cov = cfg.clone();
+        bad_cov.monte.categories[1].covariance_row = vec![0.0, 0.0025];
+        assert!(bad_cov.validate().is_err());
     }
 }

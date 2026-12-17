@@ -27,8 +27,9 @@ contract MockWMON is ERC20 {
 
     function withdraw(uint256 wad) external {
         _burn(msg.sender, wad);
-        (bool ok,) = msg.sender.call{value: wad}("");
-        require(ok, "wmon: withdraw failed");
+        // Enforce WMON/WETH9's real 2,300-gas transfer stipend so tests catch any
+        // accidental storage read/write regression in PropAMM.receive().
+        payable(msg.sender).transfer(wad);
     }
 
     receive() external payable {
@@ -183,6 +184,10 @@ contract MockUserTaker {
         if (packedPrices.length != 0) {
             IPropAMMTakerHost(propAMM).takerPushPrices(packedPrices);
         }
+    }
+
+    function executeRevertingArb() external view onlyAuthorized {
+        revert("taker: arb unprofitable");
     }
 }
 

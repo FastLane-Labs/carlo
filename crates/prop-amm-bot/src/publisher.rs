@@ -28,10 +28,11 @@ use prop_amm_core::wire::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 const LANE_PRICES: u8 = 1;
@@ -57,16 +58,77 @@ struct PendingLaneTx {
     submitted_at: Instant,
 }
 
+#[derive(Clone, Debug, Default)]
+struct LaneBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl LaneBackoff {
+    fn is_active(&self) -> bool {
+        self.next_retry_at.is_some_and(|t| Instant::now() < t)
+    }
+
+    fn record_failure(&mut self, base_ms: u64, max_ms: u64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
+        let delay_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+        self.next_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+}
+
 #[derive(Default)]
 struct PublicationTracker {
     pending_prices: Vec<PendingPriceTx>,
     pending_risk: Option<PendingLaneTx>,
     pending_wrapper: Option<PendingLaneTx>,
+    last_seen_gen: u32,
+    price_backoff: LaneBackoff,
+    risk_backoff: LaneBackoff,
+    wrapper_backoff: LaneBackoff,
 }
 
 impl PublicationTracker {
+    fn is_backed_off(&self, lane: u8) -> bool {
+        match lane {
+            LANE_PRICES => self.price_backoff.is_active(),
+            LANE_RISK => self.risk_backoff.is_active(),
+            LANE_WRAPPERS => self.wrapper_backoff.is_active(),
+            _ => false,
+        }
+    }
+
+    fn record_failure(&mut self, lane: u8) {
+        match lane {
+            LANE_PRICES => self.price_backoff.record_failure(500, 10_000),
+            LANE_RISK => self.risk_backoff.record_failure(1_000, 15_000),
+            LANE_WRAPPERS => self.wrapper_backoff.record_failure(1_000, 15_000),
+            _ => {}
+        }
+    }
+
+    fn reset_backoff(&mut self, lane: u8) {
+        match lane {
+            LANE_PRICES => self.price_backoff.reset(),
+            LANE_RISK => self.risk_backoff.reset(),
+            LANE_WRAPPERS => self.wrapper_backoff.reset(),
+            _ => {}
+        }
+    }
+
     fn reconcile_canonical(&mut self, snap: &DecodedPoolSnapshot, head_block: u64) {
         let reg_gen = snap.registry_generation;
+        if reg_gen != self.last_seen_gen {
+            self.last_seen_gen = reg_gen;
+            self.price_backoff.reset();
+            self.risk_backoff.reset();
+            self.wrapper_backoff.reset();
+        }
         let canon_price_seq = snap.price_sequence;
         self.pending_prices.retain(|p| {
             p.registry_generation == reg_gen
@@ -75,16 +137,20 @@ impl PublicationTracker {
         });
 
         if let Some(pr) = &self.pending_risk {
-            if pr.registry_generation != reg_gen
-                || snap.risk_sequence >= pr.sequence
+            if snap.risk_sequence >= pr.sequence && pr.registry_generation == reg_gen {
+                self.risk_backoff.reset();
+                self.pending_risk = None;
+            } else if pr.registry_generation != reg_gen
                 || pr.submitted_at.elapsed() > Duration::from_secs(12)
             {
                 self.pending_risk = None;
             }
         }
         if let Some(pw) = &self.pending_wrapper {
-            if pw.registry_generation != reg_gen
-                || snap.wrapper_sequence >= pw.sequence
+            if snap.wrapper_sequence >= pw.sequence && pw.registry_generation == reg_gen {
+                self.wrapper_backoff.reset();
+                self.pending_wrapper = None;
+            } else if pw.registry_generation != reg_gen
                 || pw.submitted_at.elapsed() > Duration::from_secs(12)
             {
                 self.pending_wrapper = None;
@@ -96,7 +162,10 @@ impl PublicationTracker {
         let applied = rcpt.status
             && !rcpt.has_fastlane_call_failed(prop_amm)
             && rcpt.has_maker_page_updated(prop_amm, lane);
-        if !applied {
+        if applied {
+            self.reset_backoff(lane);
+        } else {
+            self.record_failure(lane);
             match lane {
                 LANE_PRICES => self.pending_prices.retain(|p| p.tx_hash != tx_hash),
                 LANE_RISK => {
@@ -195,6 +264,10 @@ struct SharedRuntime {
     accept_nats_valuations: bool,
     refill_busy: Arc<AtomicBool>,
     xstock_busy: Arc<AtomicBool>,
+    risk_busy: Arc<AtomicBool>,
+    wrapper_busy: Arc<AtomicBool>,
+    calibrate_busy: Arc<AtomicBool>,
+    last_calibrated_gen: Arc<AtomicU32>,
 }
 
 pub struct PublisherService {
@@ -278,6 +351,10 @@ impl PublisherService {
                 accept_nats_valuations,
                 refill_busy: Arc::new(AtomicBool::new(false)),
                 xstock_busy: Arc::new(AtomicBool::new(false)),
+                risk_busy: Arc::new(AtomicBool::new(false)),
+                wrapper_busy: Arc::new(AtomicBool::new(false)),
+                calibrate_busy: Arc::new(AtomicBool::new(false)),
+                last_calibrated_gen: Arc::new(AtomicU32::new(0)),
             },
         })
     }
@@ -350,7 +427,6 @@ impl PublisherService {
         let mut xstock_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.xstock_sync_interval_secs.max(2)));
         let mut refill_tick = tokio::time::interval(Duration::from_secs(rt.cfg.senders.refill.check_interval_secs.max(5)));
 
-        let mut last_calibrated_gen: u32 = 0;
         let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
 
         loop {
@@ -402,44 +478,62 @@ impl PublisherService {
                         trk.reconcile_canonical(&onchain.snapshot, head.block_number);
                     }
 
-                    // Retry gas calibration until it actually succeeds for this generation!
-                    if last_calibrated_gen != onchain.snapshot.registry_generation
+                    // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
+                    if rt.last_calibrated_gen.load(Ordering::Acquire) != onchain.snapshot.registry_generation
                         && last_calibration_attempt.elapsed() >= Duration::from_secs(2)
+                        && rt.calibrate_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         last_calibration_attempt = Instant::now();
-                        if rt.calibrate_gas_limits(&head, &onchain.snapshot).await {
-                            last_calibrated_gen = onchain.snapshot.registry_generation;
+                        let rt_bg = rt.clone();
+                        let head_bg = head.clone();
+                        let snap_bg = onchain.snapshot.clone();
+                        tokio::spawn(async move {
+                            if rt_bg.calibrate_gas_limits(&head_bg, &snap_bg).await {
+                                rt_bg.last_calibrated_gen.store(snap_bg.registry_generation, Ordering::Release);
+                            }
+                            rt_bg.calibrate_busy.store(false, Ordering::Release);
+                        });
+                    }
+
+                    // Publish wrappers on readiness gaps OR config drift (non-blocking background worker + backoff).
+                    let needs_wrappers = match wrappers_need_publish(&rt.cfg, &onchain.snapshot) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(error = %err, "wrapper config diff check failed");
+                            false
+                        }
+                    };
+                    if needs_wrappers {
+                        let can_send = {
+                            let trk = rt.tracker.lock().expect("tracker lock");
+                            trk.pending_wrapper.is_none() && !trk.is_backed_off(LANE_WRAPPERS)
+                        };
+                        if can_send
+                            && rt.wrapper_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                        {
+                            let rt_bg = rt.clone();
+                            let head_bg = head.clone();
+                            let snap_bg = onchain.snapshot.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = rt_bg.publish_wrappers(&head_bg, &snap_bg).await {
+                                    warn!(error = %err, "wrapper parameter publication failed");
+                                    let mut trk = rt_bg.tracker.lock().expect("tracker lock");
+                                    trk.record_failure(LANE_WRAPPERS);
+                                }
+                                rt_bg.wrapper_busy.store(false, Ordering::Release);
+                            });
                         }
                     }
 
-                    // Immediately publish wrappers & risk whenever any token lacks readiness for current generation!
-                    if !onchain.snapshot.all_tokens_wrapper_ready() {
-                        let pending = rt.tracker.lock().expect("tracker lock").pending_wrapper.is_some();
-                        if !pending {
-                            if let Err(err) = rt.publish_wrappers(&head, &onchain.snapshot).await {
-                                warn!(error = %err, "wrapper parameter publication failed");
-                            }
-                        }
-                    }
                     if !onchain.snapshot.all_tokens_risk_ready() {
-                        let pending = rt.tracker.lock().expect("tracker lock").pending_risk.is_some();
-                        if !pending {
-                            if let Err(err) = rt.publish_risk(&head, &onchain.snapshot).await {
-                                warn!(error = %err, "initial/generation risk parameter publication failed");
-                            }
-                        }
+                        rt.spawn_risk_publish(&head, &onchain.snapshot, "initial/generation");
                     }
 
                     rt.maybe_publish_prices(&head, &onchain.snapshot).await;
                 }
                 _ = risk_tick.tick() => {
                     if onchain.snapshot.token_count > 0 && !onchain.snapshot.paused {
-                        let pending = rt.tracker.lock().expect("tracker lock").pending_risk.is_some();
-                        if !pending {
-                            if let Err(err) = rt.publish_risk(&head, &onchain.snapshot).await {
-                                warn!(error = %err, "periodic risk parameter publication failed");
-                            }
-                        }
+                        rt.spawn_risk_publish(&head, &onchain.snapshot, "periodic");
                     }
                 }
                 _ = xstock_tick.tick() => {
@@ -480,6 +574,35 @@ impl PublisherService {
 }
 
 impl SharedRuntime {
+    /// Launches a non-blocking single-flight background risk publication if not pending or backed off.
+    fn spawn_risk_publish(&self, head: &BlockHead, snap: &DecodedPoolSnapshot, reason: &'static str) {
+        let can_send = {
+            let trk = self.tracker.lock().expect("tracker lock");
+            trk.pending_risk.is_none() && !trk.is_backed_off(LANE_RISK)
+        };
+        if !can_send {
+            return;
+        }
+        if self
+            .risk_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let rt_bg = self.clone();
+        let head_bg = head.clone();
+        let snap_bg = snap.clone();
+        tokio::spawn(async move {
+            if let Err(err) = rt_bg.publish_risk(&head_bg, &snap_bg).await {
+                warn!(reason, error = %err, "risk parameter publication failed");
+                let mut trk = rt_bg.tracker.lock().expect("tracker lock");
+                trk.record_failure(LANE_RISK);
+            }
+            rt_bg.risk_busy.store(false, Ordering::Release);
+        });
+    }
+
     /// Polls senders needing RPC sync. Returns `true` only if EVERY requested sender snapshot succeeded.
     async fn poll_senders_rpc(&self, head_block: u64, force_all: bool) -> bool {
         let addrs = {
@@ -564,7 +687,10 @@ impl SharedRuntime {
     }
 
     async fn maybe_publish_prices(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
-        let plan = match build_price_plan(&self.cfg, snap, &self.valuations) {
+        if self.tracker.lock().expect("tracker lock").is_backed_off(LANE_PRICES) {
+            return;
+        }
+        let plan = match build_price_plan(&self.cfg, snap, &self.valuations, &self.shorts) {
             Ok(p) => p,
             Err(err) => {
                 warn!(error = %err, "cannot build valid price plan; skipping price update");
@@ -638,7 +764,10 @@ impl SharedRuntime {
         let (to, data, value_wei, gas_limit, tip_wei, access_list, lane_name, is_fastlane) = match &route {
             UpdateRoute::UrgentFastLane { .. } => {
                 let bid_wei = mon_to_wei(self.cfg.cadence.fastlane.bid_mon);
-                let fl_data = encode_fastlane_flash_bid(bid_wei, target_block, self.prop_amm, &push_calldata);
+                // FastLane's auction treats `targetBlockNumber` as an expiry block (`block.number <= targetBlockNumber`);
+                // align it with `valid_until_block` so a 1-block propagation delay never reverts urgent updates!
+                let fl_expiry_block = valid_until_block.max(target_block);
+                let fl_data = encode_fastlane_flash_bid(bid_wei, fl_expiry_block, self.prop_amm, &push_calldata);
                 let tip = compute_priority_fee(
                     head.base_fee_wei,
                     self.cfg.gas.priority_fee_pct_of_base_fee,
@@ -737,6 +866,10 @@ impl SharedRuntime {
                 );
             }
             Err(err) => {
+                {
+                    let mut trk = self.tracker.lock().expect("tracker lock");
+                    trk.record_failure(LANE_PRICES);
+                }
                 warn!(lane = lane_name, error = %err, "price update submission failed");
             }
         }
@@ -745,25 +878,40 @@ impl SharedRuntime {
     async fn publish_risk(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
         let block_tag = head.block_tag();
 
-        // Read all configured onchain lending liabilities pinned to the EXACT same block_tag!
-        // Any RPC failure or truncated ABI response aborts publication (NEVER zeroes out live debt!).
+        // Read all configured onchain lending liabilities concurrently pinned to the EXACT same block_tag!
+        // Unlisted Neverland tokens (e.g. xStocks) return 0 cleanly; any actual RPC/ABI error fails closed!
         let mut onchain_debt_by_addr: HashMap<[u8; 20], f64> = HashMap::new();
         if matches!(self.cfg.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
             if self.cfg.risk.neverland_enabled && snap.neverland_provider != [0u8; 20] {
+                let mut set: JoinSet<Result<([u8; 20], u8, u128)>> = JoinSet::new();
                 for tok in &snap.tokens {
-                    let raw_debt = self
-                        .rpc
-                        .read_neverland_variable_debt_at(snap.neverland_provider, tok.address, self.prop_amm, &block_tag)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Neverland debt RPC failed for token {} at block {}",
-                                format_address(&tok.address),
-                                head.block_number
-                            )
-                        })?;
-                    let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
-                    *onchain_debt_by_addr.entry(tok.address).or_default() += units;
+                    let rpc = self.rpc.clone();
+                    let provider = snap.neverland_provider;
+                    let asset = tok.address;
+                    let decimals = tok.decimals;
+                    let prop_amm = self.prop_amm;
+                    let tag = block_tag.clone();
+                    let blk = head.block_number;
+                    set.spawn(async move {
+                        let raw = rpc
+                            .read_neverland_variable_debt_at(provider, asset, prop_amm, &tag)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Neverland debt RPC failed for token {} at block {}",
+                                    format_address(&asset),
+                                    blk
+                                )
+                            })?;
+                        Ok((asset, decimals, raw))
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let (asset, decimals, raw_debt) = joined.context("Neverland debt task panicked")??;
+                    if raw_debt > 0 {
+                        let units = (raw_debt as f64) / 10f64.powi(i32::from(decimals));
+                        *onchain_debt_by_addr.entry(asset).or_default() += units;
+                    }
                 }
             }
             if self.cfg.risk.euler_enabled && snap.euler_evc != [0u8; 20] {
@@ -772,14 +920,24 @@ impl SharedRuntime {
                     .read_euler_vaults_at(self.prop_amm, &block_tag)
                     .await
                     .context("Euler getEulerVaults() RPC failed")?;
+                type EulerDebtTask = Result<([u8; 20], [u8; 20], u128)>;
+                let mut set: JoinSet<EulerDebtTask> = JoinSet::new();
                 for vault in vaults {
-                    let (asset, raw_debt) = self
-                        .rpc
-                        .read_euler_vault_debt_at(vault, self.prop_amm, &block_tag)
-                        .await
-                        .with_context(|| {
-                            format!("Euler debt RPC failed for vault {}", format_address(&vault))
-                        })?;
+                    let rpc = self.rpc.clone();
+                    let prop_amm = self.prop_amm;
+                    let tag = block_tag.clone();
+                    set.spawn(async move {
+                        let (asset, raw_debt) = rpc
+                            .read_euler_vault_debt_at(vault, prop_amm, &tag)
+                            .await
+                            .with_context(|| {
+                                format!("Euler debt RPC failed for vault {}", format_address(&vault))
+                            })?;
+                        Ok((vault, asset, raw_debt))
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let (vault, asset, raw_debt) = joined.context("Euler debt task panicked")??;
                     let tok = snap.tokens.iter().find(|t| t.address == asset).ok_or_else(|| {
                         anyhow!(
                             "Euler vault {} debt asset {} is not in active registry",
@@ -787,8 +945,10 @@ impl SharedRuntime {
                             format_address(&asset)
                         )
                     })?;
-                    let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
-                    *onchain_debt_by_addr.entry(asset).or_default() += units;
+                    if raw_debt > 0 {
+                        let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
+                        *onchain_debt_by_addr.entry(asset).or_default() += units;
+                    }
                 }
             }
         }
@@ -1216,24 +1376,42 @@ impl SharedRuntime {
                     if rcpt.status {
                         return Ok(hash);
                     }
-                    // Mined and reverted -> clear pending record and abort so balances are re-evaluated.
+                    // Mined and reverted -> abandon this stale plan so the next cycle re-plans from live balances!
                     *pending_slot(plan) = None;
-                    plan.save(state_path)?;
-                    bail!("pending admin refill tx reverted: {}", existing.tx_hash);
+                    abandon_refill_plan(plan, state_path, &format!("pending tx reverted: {}", existing.tx_hash))?;
+                    bail!("pending admin refill tx reverted (plan cleared for re-planning): {}", existing.tx_hash);
                 }
                 let latest_nonce = self.rpc.get_nonce(admin.address(), "latest").await?;
                 if latest_nonce > existing.nonce {
-                    // Nonce was already consumed (either our tx mined on another node or was replaced).
-                    // Check receipt one more time before refusing blind resend!
+                    // Nonce already consumed: double-check receipt after a brief pause in case of RPC index lag.
+                    if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
+                        if rcpt.status {
+                            return Ok(hash);
+                        }
+                        *pending_slot(plan) = None;
+                        abandon_refill_plan(plan, state_path, &format!("tx reverted after nonce advance: {}", existing.tx_hash))?;
+                        bail!("pending admin refill tx reverted (plan cleared): {}", existing.tx_hash);
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
                         if rcpt.status {
                             return Ok(hash);
                         }
                     }
+                    // Another tx consumed this admin nonce so our signed tx can never mine -> abandon plan safely!
+                    // The next cycle re-reads canonical balances and only funds any remaining deficit.
+                    *pending_slot(plan) = None;
+                    abandon_refill_plan(
+                        plan,
+                        state_path,
+                        &format!(
+                            "admin nonce {} consumed externally (latest={latest_nonce}) without receipt for {}",
+                            existing.nonce, existing.tx_hash
+                        ),
+                    )?;
                     bail!(
-                        "admin nonce {} already consumed (latest={latest_nonce}) without confirmed receipt for {}; inspect balances before resuming",
-                        existing.nonce,
-                        existing.tx_hash
+                        "admin nonce {} consumed externally (latest={latest_nonce}); cleared stale refill plan to re-plan from live balances",
+                        existing.nonce
                     );
                 }
                 // Nonce still unmined -> idempotently rebroadcast the exact saved signed transaction!
@@ -1244,7 +1422,17 @@ impl SharedRuntime {
                         warn!(error = %err, tx = %existing.tx_hash, "rebroadcast of pending refill tx returned error; polling receipt");
                     }
                 }
-                return self.wait_admin_receipt(hash).await;
+                return match self.wait_admin_receipt(hash).await? {
+                    AdminReceiptOutcome::Confirmed => Ok(hash),
+                    AdminReceiptOutcome::Reverted => {
+                        *pending_slot(plan) = None;
+                        abandon_refill_plan(plan, state_path, &format!("rebroadcast tx reverted: {}", existing.tx_hash))?;
+                        bail!("admin refill tx reverted (plan cleared for re-planning): {}", existing.tx_hash)
+                    }
+                    AdminReceiptOutcome::TimedOut => {
+                        bail!("admin refill tx confirmation timed out: {}", existing.tx_hash)
+                    }
+                };
             }
         }
 
@@ -1265,9 +1453,10 @@ impl SharedRuntime {
             data,
             access_list: Vec::new(),
         })?;
+        let tx_hex = format!("0x{}", hex::encode(signed.tx_hash));
         *pending_slot(plan) = Some(PendingAdminTx {
             nonce,
-            tx_hash: format!("0x{}", hex::encode(signed.tx_hash)),
+            tx_hash: tx_hex.clone(),
             raw_tx_hex: format!("0x{}", hex::encode(&signed.raw_tx)),
             max_fee_per_gas: fee_cap.to_string(),
             max_priority_fee_per_gas: tip.to_string(),
@@ -1275,22 +1464,43 @@ impl SharedRuntime {
         });
         plan.save(state_path)?;
 
-        let hash = self.rpc.send_raw_transaction(&signed.raw_tx).await?;
-        self.wait_admin_receipt(hash).await
+        let hash = match self.rpc.send_raw_transaction(&signed.raw_tx).await {
+            Ok(h) => h,
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("already known") || lower.contains("known transaction") {
+                    signed.tx_hash
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        match self.wait_admin_receipt(hash).await? {
+            AdminReceiptOutcome::Confirmed => Ok(hash),
+            AdminReceiptOutcome::Reverted => {
+                *pending_slot(plan) = None;
+                abandon_refill_plan(plan, state_path, &format!("fresh admin refill tx reverted: {tx_hex}"))?;
+                bail!("admin refill tx reverted (plan cleared for re-planning): {tx_hex}")
+            }
+            AdminReceiptOutcome::TimedOut => {
+                bail!("admin refill tx confirmation timed out: {tx_hex}")
+            }
+        }
     }
 
-    async fn wait_admin_receipt(&self, hash: [u8; 32]) -> Result<[u8; 32]> {
+    async fn wait_admin_receipt(&self, hash: [u8; 32]) -> Result<AdminReceiptOutcome> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if let Some(rcpt) = self.rpc.get_receipt(hash).await? {
-                if !rcpt.status {
-                    bail!("admin refill tx reverted: 0x{}", hex::encode(hash));
-                }
-                return Ok(hash);
+                return Ok(if rcpt.status {
+                    AdminReceiptOutcome::Confirmed
+                } else {
+                    AdminReceiptOutcome::Reverted
+                });
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        bail!("admin refill tx confirmation timed out: 0x{}", hex::encode(hash))
+        Ok(AdminReceiptOutcome::TimedOut)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1338,80 +1548,103 @@ impl SharedRuntime {
             }
         };
 
-        match self.rpc.send_raw_transaction(&signed.raw_tx).await {
-            Ok(tx_hash) => {
-                {
-                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
-                    pool.mark_submitted(&assignment, tx_hash, target_block, final_fee_cap, final_tip);
-                }
-                // Lightweight receipt watcher releases EOA nonce AND verifies `MakerPageUpdated` logs!
-                let rpc = self.rpc.clone();
-                let pool_ref = self.sender_pool.clone();
-                let tracker_ref = self.tracker.clone();
-                let prop_amm = self.prop_amm;
-                let addr = assignment.address;
-                let nonce = assignment.nonce;
-                tokio::spawn(async move {
-                    let deadline = Instant::now() + Duration::from_secs(6);
-                    while Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        if let Ok(Some(rcpt)) = rpc.get_receipt(tx_hash).await {
-                            let gas_spent = u128::from(rcpt.gas_used).saturating_mul(rcpt.effective_gas_price);
-                            {
-                                let mut pool = pool_ref.lock().expect("sender pool lock");
-                                pool.mark_mined(addr, nonce, gas_spent, rcpt.block_number);
-                                if is_fastlane {
-                                    // Refresh canonical balance after FastLane bids (net bid paid vs refunded).
-                                    pool.mark_needs_balance_refresh(addr);
-                                }
-                            }
-                            if let Some(lane) = publication_lane {
-                                let applied = {
-                                    let mut trk = tracker_ref.lock().expect("tracker lock");
-                                    trk.on_tx_receipt(lane, tx_hash, &prop_amm, &rcpt)
-                                };
-                                if !applied {
-                                    warn!(
-                                        lane,
-                                        status = rcpt.status,
-                                        tx = %format!("0x{}", hex::encode(tx_hash)),
-                                        "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed); cleared from pending state"
-                                    );
-                                }
-                            }
-                            return;
-                        }
-                    }
-                    if let Some(lane) = publication_lane {
-                        let mut trk = tracker_ref.lock().expect("tracker lock");
-                        trk.on_tx_timeout(lane, tx_hash);
-                    }
-                });
-                Ok(tx_hash)
-            }
+        let tx_hash = match self.rpc.send_raw_transaction(&signed.raw_tx).await {
+            Ok(h) => h,
             Err(err) => {
                 let err_str = err.to_string();
                 let action = {
                     let mut pool = self.sender_pool.lock().expect("sender pool lock");
                     pool.on_rpc_send_error(&assignment, &err_str, final_fee_cap, final_tip)
                 };
-                if action == RpcErrorAction::NeedsNonceResync || action == RpcErrorAction::InsufficientFunds {
-                    error!(
+                if action == RpcErrorAction::AlreadyKnown {
+                    info!(
                         sender = %format_address(&assignment.address),
                         nonce = assignment.nonce,
-                        action = ?action,
-                        error = %err_str,
-                        "updater EOA nonce/balance desync detected; triggering immediate RPC resync"
+                        tx = %format!("0x{}", hex::encode(signed.tx_hash)),
+                        "sendRawTransaction reported already known; tracking live in-flight tx"
                     );
-                    if let Ok(snap) = self.rpc.get_account_snapshot(assignment.address, head.block_number).await {
-                        let mut pool = self.sender_pool.lock().expect("sender pool lock");
-                        pool.reconcile_rpc_snapshot(snap);
+                    signed.tx_hash
+                } else {
+                    if action == RpcErrorAction::NeedsNonceResync || action == RpcErrorAction::InsufficientFunds {
+                        error!(
+                            sender = %format_address(&assignment.address),
+                            nonce = assignment.nonce,
+                            action = ?action,
+                            error = %err_str,
+                            "updater EOA nonce/balance desync detected; triggering immediate RPC resync"
+                        );
+                        if let Ok(snap) = self.rpc.get_account_snapshot(assignment.address, head.block_number).await {
+                            let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                            pool.reconcile_rpc_snapshot(snap);
+                        }
                     }
+                    return Err(anyhow!("sendRawTransaction failed ({action:?}): {err_str}"));
                 }
-                Err(anyhow!("sendRawTransaction failed ({action:?}): {err_str}"))
             }
+        };
+
+        {
+            let mut pool = self.sender_pool.lock().expect("sender pool lock");
+            pool.mark_submitted(&assignment, tx_hash, target_block, final_fee_cap, final_tip);
         }
+        // Lightweight receipt watcher releases EOA nonce AND verifies `MakerPageUpdated` logs!
+        let rpc = self.rpc.clone();
+        let pool_ref = self.sender_pool.clone();
+        let tracker_ref = self.tracker.clone();
+        let prop_amm = self.prop_amm;
+        let addr = assignment.address;
+        let nonce = assignment.nonce;
+        tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Ok(Some(rcpt)) = rpc.get_receipt(tx_hash).await {
+                    let gas_spent = u128::from(rcpt.gas_used).saturating_mul(rcpt.effective_gas_price);
+                    {
+                        let mut pool = pool_ref.lock().expect("sender pool lock");
+                        pool.mark_mined(addr, nonce, gas_spent, rcpt.block_number);
+                        if is_fastlane {
+                            // Refresh canonical balance after FastLane bids (net bid paid vs refunded).
+                            pool.mark_needs_balance_refresh(addr);
+                        }
+                    }
+                    if let Some(lane) = publication_lane {
+                        let applied = {
+                            let mut trk = tracker_ref.lock().expect("tracker lock");
+                            trk.on_tx_receipt(lane, tx_hash, &prop_amm, &rcpt)
+                        };
+                        if !applied {
+                            warn!(
+                                lane,
+                                status = rcpt.status,
+                                tx = %format!("0x{}", hex::encode(tx_hash)),
+                                "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed); cleared from pending state with backoff"
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(lane) = publication_lane {
+                let mut trk = tracker_ref.lock().expect("tracker lock");
+                trk.on_tx_timeout(lane, tx_hash);
+            }
+        });
+        Ok(tx_hash)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdminReceiptOutcome {
+    Confirmed,
+    Reverted,
+    TimedOut,
+}
+
+fn abandon_refill_plan(plan: &mut RefillPlan, state_path: &std::path::Path, reason: &str) -> Result<()> {
+    warn!(attempt = %plan.attempt_id, reason = %reason, "abandoning stuck/reverted refill plan; next cycle will re-plan from live balances");
+    plan.completed = true;
+    plan.save(state_path)
 }
 
 fn resolve_token_config<'a>(cfg: &'a BotConfig, addr: &[u8; 20]) -> Option<&'a TokenConfig> {
@@ -1435,16 +1668,23 @@ fn resolve_explicit_valuation(
     (px.is_finite() && px > 0.0).then_some(px)
 }
 
-/// Builds a safe price update plan with explicit valuation dependency propagation:
+/// Builds a safe price update plan with explicit valuation & offchain-hedge dependency propagation:
 /// - NEVER fabricates `$1` for an unpriced token (preserves existing valid onchain mark if present).
 /// - If an unpriced token has nonzero inventory (or anchors a nonzero external offset), disables
 ///   trading sides for every token in that category AND every covariance-linked category when `lambda > 0`.
+/// - When `lambda > 0` and offchain borrows/shorts are enabled, if any token's configured
+///   `monte_position_instrument` is missing or stale, marks its category (and covariance-linked
+///   categories) compromised so the pool stops quoting on a stale hedge offset!
 pub fn build_price_plan(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
     valuations: &ValuationStore,
+    shorts: &OffchainShortStore,
 ) -> Result<PricePlan> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
+    let check_offchain_hedges = (snap.lambda_q > 0 || cfg.risk.lambda > 0.0)
+        && matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both);
     let n = snap.token_count;
     let cats = snap.category_count;
     if n == 0 {
@@ -1460,6 +1700,23 @@ pub fn build_price_plan(
     for (i, tok) in snap.tokens.iter().enumerate() {
         let cfg_tok = resolve_token_config(cfg, &tok.address);
         let fresh_px = cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, valuations, max_age));
+
+        // When Kelly risk is active with offchain hedges, a vanished/stale hedge position compromises the category!
+        if check_offchain_hedges {
+            let c = usize::from(tok.category);
+            if c < cats {
+                if let Some(ct) = cfg_tok {
+                    if let Some(inst) = ct.monte_position_instrument.as_deref() {
+                        if shorts
+                            .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
+                            .is_none()
+                        {
+                            compromised_cats[c] = true;
+                        }
+                    }
+                }
+            }
+        }
 
         match fresh_px {
             Some(px) => {
@@ -1787,6 +2044,33 @@ pub fn build_risk_input(
     })
 }
 
+/// Returns true if wrappers must be published because either any token lacks wrapper readiness
+/// for the current registry generation OR any configured token/category wrapper setting differs
+/// from the live onchain Page 0 state.
+pub fn wrappers_need_publish(cfg: &BotConfig, snap: &DecodedPoolSnapshot) -> Result<bool> {
+    if snap.token_count == 0 {
+        return Ok(false);
+    }
+    if !snap.all_tokens_wrapper_ready() {
+        return Ok(true);
+    }
+    let desired = build_wrapper_input(cfg, snap, snap.wrapper_sequence.saturating_add(1))?;
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        if tok.wrapper_kind != desired.kinds[i]
+            || tok.wrapper_refund_permille != desired.refunds_permille[i]
+            || tok.wrapper_coeff_wad != desired.coefficients_wad[i]
+        {
+            return Ok(true);
+        }
+    }
+    for (c, cat) in snap.categories.iter().enumerate() {
+        if cat.wrapper_target_micro_usd != desired.category_targets_micro_usd[c] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Builds a compaction-safe `WrapperParamsInput` remapping category targets via live token identity.
 pub fn build_wrapper_input(
     cfg: &BotConfig,
@@ -1928,6 +2212,7 @@ mod tests {
             volume_rate_units: 0,
             wrapper_kind: 0,
             wrapper_refund_permille: 0,
+            wrapper_coeff_wad: 0,
             enabled: true,
             risk_ready: true,
             wrapper_ready: true,
@@ -1982,8 +2267,8 @@ mod tests {
                 make_tok(2, 0x03, 6, 0, 2.0, 100_000_000_000),
             ],
             vec![
-                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0 },
-                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1 },
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
             ],
         );
         let cfg = base_cfg(
@@ -2013,10 +2298,11 @@ mod tests {
             vec![],
         );
         let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
         vals.update("weth_fv", 2000.0, true, "test");
         // Intentionally DO NOT populate "stable2_fv"
 
-        let plan = build_price_plan(&cfg, &snap, &vals).unwrap();
+        let plan = build_price_plan(&cfg, &snap, &vals, &shorts).unwrap();
         // Token 2 retains its $2 onchain mark (NOT fabricated $1!)
         assert!((plan.prices_usd[2] - 2.0).abs() < 1e-6);
         // BOTH token 0 (USDC) and token 2 (STABLE2) in category 0 MUST have sides cleared!
@@ -2035,8 +2321,8 @@ mod tests {
                 make_tok(2, 0x03, 6, 1, 2.0, 100_000_000), // C_ALT ($2)
             ],
             vec![
-                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0 },
-                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1 },
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
             ],
         );
         let mut cfg = base_cfg(
@@ -2092,7 +2378,7 @@ mod tests {
     #[test]
     fn sequence_tracker_never_strands_outside_window_after_reverts() {
         let snap = dummy_snapshot(vec![make_tok(0, 0x01, 6, 0, 1.0, 100)], vec![
-            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0 },
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
         ]);
         let mut trk = PublicationTracker::default();
         let prop_amm = [0xaa; 20];
@@ -2114,5 +2400,110 @@ mod tests {
             assert!(!trk.on_tx_receipt(LANE_PRICES, h, &prop_amm, &reverted));
         }
         assert_eq!(trk.next_admissible_price_sequence(snap.price_sequence), Some(2));
+        // Repeated reverts activate backoff; registry generation bump clears it immediately.
+        assert!(trk.is_backed_off(LANE_PRICES));
+        let mut next_gen_snap = snap.clone();
+        next_gen_snap.registry_generation += 1;
+        trk.reconcile_canonical(&next_gen_snap, 1002);
+        assert!(!trk.is_backed_off(LANE_PRICES));
+    }
+
+    #[test]
+    fn wrappers_need_publish_detects_config_drift_even_when_ready() {
+        let snap = dummy_snapshot(
+            vec![
+                make_tok(0, 0x01, 6, 0, 1.0, 100),
+                make_tok(1, 0x02, 18, 1, 2000.0, 100),
+            ],
+            vec![
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+            ],
+        );
+        let mut cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "USDC".into(), address: format_address(&[0x01; 20]), decimals: 6, category: 0,
+                    is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "WETH".into(), address: format_address(&[0x02; 20]), decimals: 18, category: 1,
+                    is_rebasing: false, fixed_price_usd: Some(2000.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 2.0, ask_spread_bps: 2.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+            ],
+            vec![
+                CategoryConfig { category: 0, anchor_symbol: "USDC".into(), category_spread_bps: 0.0, target_anchor_units: 0.0, wrapper_target_usd: 0.0, covariance_row: vec![0.0] },
+                CategoryConfig { category: 1, anchor_symbol: "WETH".into(), category_spread_bps: 0.0, target_anchor_units: 0.0, wrapper_target_usd: 0.0, covariance_row: vec![0.0, 0.0] },
+            ],
+        );
+        // Onchain matches config -> no republish needed
+        assert!(!wrappers_need_publish(&cfg, &snap).unwrap());
+
+        // Operator changes wrapper_kind & coeff in config and restarts -> MUST detect drift!
+        cfg.monte.tokens[1].wrapper_kind = 1;
+        cfg.monte.tokens[1].wrapper_coeff = 0.002;
+        assert!(wrappers_need_publish(&cfg, &snap).unwrap());
+
+        // Revert token wrapper and change only category wrapper_target_usd -> MUST detect drift!
+        cfg.monte.tokens[1].wrapper_kind = 0;
+        cfg.monte.tokens[1].wrapper_coeff = 0.0;
+        cfg.monte.categories[1].wrapper_target_usd = 50_000.0;
+        assert!(wrappers_need_publish(&cfg, &snap).unwrap());
+    }
+
+    #[test]
+    fn missing_offchain_hedge_pulls_category_sides_when_lambda_positive() {
+        let mut snap = dummy_snapshot(
+            vec![
+                make_tok(0, 0x01, 6, 0, 1.0, 100_000_000_000),
+                make_tok(1, 0x02, 18, 1, 2000.0, 50_000_000_000_000_000_000),
+            ],
+            vec![
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: -50_000_000, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+            ],
+        );
+        snap.lambda_q = 100_000; // lambda = 0.1 > 0
+
+        let mut cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "USDC".into(), address: format_address(&[0x01; 20]), decimals: 6, category: 0,
+                    is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "WETH".into(), address: format_address(&[0x02; 20]), decimals: 18, category: 1,
+                    is_rebasing: false, fixed_price_usd: None, monte_valuation_key: Some("weth_fv".into()),
+                    monte_position_instrument: Some("HL.ETHUSDCP".into()), monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 2.0, ask_spread_bps: 2.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+            ],
+            vec![],
+        );
+        cfg.risk.borrows_mode = BorrowsMode::Offchain;
+        cfg.risk.lambda = 0.1;
+
+        let vals = ValuationStore::new();
+        vals.update("weth_fv", 2000.0, true, "test");
+        let shorts = OffchainShortStore::new();
+
+        // Hedge position vanished/missing -> WETH sides MUST be pulled (only USDC bits 0..1 = 0x03 live)!
+        let plan_missing = build_price_plan(&cfg, &snap, &vals, &shorts).unwrap();
+        assert_eq!(plan_missing.sides_mask, 0x03);
+
+        // Once fresh hedge position arrives -> BOTH USDC and WETH sides become live (0x0f)!
+        shorts.update("HL.ETHUSDCP", -50.0, "test");
+        let plan_fresh = build_price_plan(&cfg, &snap, &vals, &shorts).unwrap();
+        assert_eq!(plan_fresh.sides_mask, 0x0f);
     }
 }

@@ -1,37 +1,59 @@
-//! In-process Monte SignalGraph + PropAMM publisher binary.
+//! In-process Monte MarketDataEngine + SignalGraph + PropAMM publisher binary.
 //!
-//! Runs Monte's exact `MarketDataEngine` and `SignalGraph` directly inside the
-//! PropAMM publisher process on a dedicated market-data OS thread:
-//! - Constructs `SignalRegistry` and `MarketDataEngine::from_signal_configs_and_feeds`
-//!   inside its owning thread (`Box<dyn Signal>` is `!Send`), propagating startup errors back.
-//! - Subscribes to Monte's live NATS market-data subjects for all feeds extracted from
-//!   `StrategyConfig.feeds[*].params["instrument"]`.
-//! - Executes Monte's full packet lifecycle (`set_live_now_ns`, `on_packet_signal_notifications`,
-//!   `on_before_end_of_packet`, `on_after_packet`) and updates ONLY watched signals that actually
-//!   emitted notifications — ensuring quiet feeds expire rather than getting refreshed by busy feeds.
-//! - Runs `PublisherService` with `accept_nats_valuations = false` so NATS never races with the
-//!   in-process `MarketDataEngine` (while still consuming NATS offchain short positions if configured).
+//! Runs Monte's exact `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` directly inside the
+//! PropAMM publisher process on a dedicated market-data OS thread, enforcing Monte's live feed
+//! validity and clock rules:
+//! - Constructs `SignalRegistry`, `MarketDataEngine`, and `EventLoopClockConfig` inside its owning
+//!   thread (`Box<dyn Signal>` is `!Send`), propagating startup errors back.
+//! - Subscribes to Monte's live NATS market-data subjects for all feeds in `StrategyConfig.feeds`.
+//! - Enforces Monte's live feed-validity checks on every envelope:
+//!   * Publisher sequence gap detection & 10s gap holds (`set_feed_gapped`)
+//!   * Publisher session-change reseeding & dropping redundant recorder snapshots once seeded
+//!   * Packet wall-clock staleness (`age_ns > stale_feed_age_ns`, recovering only under `2s`)
+//!   * Per-feed silence detection ignoring repeated off-chain minute-image timestamps
+//!   * Per-signal transitive feed-validity gating (`engine.feed_is_valid`: seeded, fresh, ungapped, uncrossed)
+//! - Drives Monte's `VenueEventLoop::live` clocks (`on_time_clock` + `on_time_clock_cleanup`) so
+//!   `TimeClock`-driven signals (e.g. EMAs) tick and become valid.
+//! - Refreshes valid watched valuations on a 250ms heartbeat so quiet prices on healthy live feeds
+//!   stay fresh while dead/stale/unseeded feeds invalidate dependent signals immediately.
+//! - Respects per-token `monte_strategy_id` scoping when writing into `ValuationStore`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
-use monte_config::StrategyConfig;
+use monte_config::{SignalConfig, StrategyConfig};
 use monte_core::{InstrumentId, SignalId};
-use monte_engine::MarketDataEngine;
+use monte_engine::{
+    ClockTick, EventLoopClockConfig, EventLoopHandler, MarketDataEngine, MarketDataPacket,
+    MarketDataUpdate, SourceExchange, VenueEventLoop,
+};
 use monte_market_data::live_consume::{
-    NatsClient, market_data_subject_for_instrument, parse_market_data_envelope,
+    EnvelopeMeta, NatsClient, ParsedEnvelope, market_data_subject_for_instrument,
+    parse_market_data_envelope,
 };
 use monte_signals::SignalRegistry;
 use prop_amm_bot::load_dotenv_file;
 use prop_amm_bot::publisher::PublisherService;
-use prop_amm_bot::state::{OffchainShortStore, ValuationStore};
+use prop_amm_bot::state::{OffchainShortStore, ValuationStore, scoped_key};
 use prop_amm_core::config::BotConfig;
-use std::collections::{HashMap, HashSet};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
+
+/// A stale feed recovers only once data arrives younger than 2 seconds (matching Monte's live runtime).
+const FRESH_FEED_AGE_NS: u64 = 2_000_000_000;
+/// Hold duration after a publisher sequence gap (matching Monte's live runtime).
+const FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
+/// On-chain recorders publish whole-book snapshots every minute, so silence allowance adds 60s.
+const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
+/// Heartbeat cadence for refreshing healthy quiet signals into `ValuationStore`.
+const VALUATION_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_NATS_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Parser)]
 #[command(
@@ -48,8 +70,8 @@ struct Cli {
     /// Market-data NATS channel ("default" for finalized onchain blocks, or "proposed").
     #[arg(long, default_value = "default")]
     channel: String,
-    /// Seconds of feed silence before marking a feed stale in `MarketDataEngine`.
-    #[arg(long, default_value_t = 5.0)]
+    /// Seconds of feed silence or packet age before marking an off-chain feed stale (default 30s, matching Monte).
+    #[arg(long, default_value_t = 30.0)]
     max_feed_silence_secs: f64,
 }
 
@@ -72,6 +94,474 @@ fn extract_feed_instruments(strategy_cfg: &StrategyConfig) -> Vec<InstrumentId> 
         }
     }
     out
+}
+
+#[derive(Clone, Debug)]
+struct WatchedSignal {
+    signal_id: SignalId,
+    valuation_keys: Vec<String>,
+    required_feeds: Vec<InstrumentId>,
+}
+
+/// Computes each watched signal's transitive market-data feed dependencies from `strategy_cfg.signals`.
+/// Falls back conservatively to all configured `feed_instruments` for non-`Constant` signals whose
+/// dependencies cannot be statically isolated.
+fn compute_signal_feed_dependencies(
+    signals: &[SignalConfig],
+    feed_instruments: &[InstrumentId],
+) -> HashMap<SignalId, Vec<InstrumentId>> {
+    let feed_set: HashSet<&str> = feed_instruments.iter().map(|i| i.as_str()).collect();
+    let sig_set: HashSet<&str> = signals
+        .iter()
+        .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
+        .collect();
+
+    let mut direct_feeds: HashMap<SignalId, BTreeSet<InstrumentId>> = HashMap::new();
+    let mut direct_sigs: HashMap<SignalId, Vec<SignalId>> = HashMap::new();
+    let mut sig_types: HashMap<SignalId, String> = HashMap::new();
+
+    for sig in signals {
+        let Some(id) = sig.id.clone() else { continue };
+        if let Some(st) = sig.signal_type.as_deref() {
+            sig_types.insert(id.clone(), st.to_owned());
+        }
+        let mut feeds = BTreeSet::new();
+        let mut deps = Vec::new();
+        collect_json_refs(
+            &Value::Object(sig.params.clone()),
+            &feed_set,
+            &sig_set,
+            &id,
+            &mut feeds,
+            &mut deps,
+        );
+        direct_feeds.insert(id.clone(), feeds);
+        direct_sigs.insert(id, deps);
+    }
+
+    let mut resolved = HashMap::new();
+    for sig in signals {
+        let Some(id) = sig.id.clone() else { continue };
+        let mut visited_sigs: HashSet<SignalId> = HashSet::new();
+        let mut stack = vec![id.clone()];
+        let mut feeds: BTreeSet<InstrumentId> = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited_sigs.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(f) = direct_feeds.get(&cur) {
+                feeds.extend(f.iter().cloned());
+            }
+            if let Some(ds) = direct_sigs.get(&cur) {
+                for dep in ds {
+                    if !visited_sigs.contains(dep) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+        let is_constant = sig_types
+            .get(&id)
+            .is_some_and(|t| t.eq_ignore_ascii_case("Constant"));
+        let final_feeds = if feeds.is_empty() && !is_constant {
+            feed_instruments.to_vec()
+        } else {
+            feeds.into_iter().collect()
+        };
+        resolved.insert(id, final_feeds);
+    }
+    resolved
+}
+
+fn collect_json_refs(
+    val: &Value,
+    feed_set: &HashSet<&str>,
+    sig_set: &HashSet<&str>,
+    self_id: &SignalId,
+    out_feeds: &mut BTreeSet<InstrumentId>,
+    out_sigs: &mut Vec<SignalId>,
+) {
+    match val {
+        Value::String(s) => {
+            if feed_set.contains(s.as_str()) {
+                out_feeds.insert(InstrumentId::from(s.as_str()));
+            }
+            if sig_set.contains(s.as_str()) && s.as_str() != self_id.as_str() {
+                out_sigs.push(SignalId::from(s.as_str()));
+            }
+            // Also scan expression/formula tokens so Expression signals capture upstream signal refs.
+            for token in s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')) {
+                if token.is_empty() || token == s {
+                    continue;
+                }
+                if feed_set.contains(token) {
+                    out_feeds.insert(InstrumentId::from(token));
+                }
+                if sig_set.contains(token) && token != self_id.as_str() {
+                    out_sigs.push(SignalId::from(token));
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_refs(item, feed_set, sig_set, self_id, out_feeds, out_sigs);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if feed_set.contains(k.as_str()) {
+                    out_feeds.insert(InstrumentId::from(k.as_str()));
+                }
+                if sig_set.contains(k.as_str()) && k.as_str() != self_id.as_str() {
+                    out_sigs.push(SignalId::from(k.as_str()));
+                }
+                collect_json_refs(v, feed_set, sig_set, self_id, out_feeds, out_sigs);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct FeedSequences {
+    feeds: BTreeMap<InstrumentId, FeedSequence>,
+    reseeding: BTreeSet<InstrumentId>,
+}
+
+struct FeedSequence {
+    session: Option<String>,
+    last_sequence: u64,
+    hold_until_ns: Option<u64>,
+}
+
+impl FeedSequences {
+    fn observe(&mut self, engine: &mut MarketDataEngine, meta: &EnvelopeMeta, now_ns: u64) -> bool {
+        let inst = &meta.instrument;
+        if !engine.feeds.contains_key(inst) {
+            return false;
+        }
+        let Some(seq) = meta.publisher_sequence else {
+            return false;
+        };
+        let session = meta.publisher_session_id.as_deref();
+        match self.feeds.get_mut(inst) {
+            Some(entry) => {
+                if entry.session.as_deref() != session {
+                    entry.session = session.map(str::to_owned);
+                    entry.last_sequence = seq;
+                    entry.hold_until_ns = None;
+                    self.reseeding.insert(inst.clone());
+                    let cleared = engine.set_feed_gapped(inst, false);
+                    warn!(instrument = %inst, "Monte feed publisher session changed; reseeding book");
+                    return cleared;
+                }
+                if seq > entry.last_sequence.saturating_add(1) {
+                    let skipped = seq - entry.last_sequence - 1;
+                    entry.last_sequence = seq;
+                    entry.hold_until_ns = Some(now_ns.saturating_add(FEED_GAP_HOLD_NS));
+                    let changed = engine.set_feed_gapped(inst, true);
+                    warn!(
+                        instrument = %inst,
+                        skipped,
+                        "Monte NATS feed sequence gap detected; holding feed invalid for 10s"
+                    );
+                    return changed;
+                }
+                if seq > entry.last_sequence {
+                    entry.last_sequence = seq;
+                }
+                false
+            }
+            None => {
+                self.feeds.insert(
+                    inst.clone(),
+                    FeedSequence {
+                        session: session.map(str::to_owned),
+                        last_sequence: seq,
+                        hold_until_ns: None,
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    fn next_release_ns(&self) -> Option<u64> {
+        self.feeds.values().filter_map(|f| f.hold_until_ns).min()
+    }
+
+    fn release_expired_holds(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
+        let mut changed = false;
+        for (inst, entry) in &mut self.feeds {
+            if let Some(until) = entry.hold_until_ns {
+                if now_ns >= until {
+                    entry.hold_until_ns = None;
+                    if engine.set_feed_gapped(inst, false) {
+                        info!(instrument = %inst, "Monte feed gap hold expired");
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
+struct HeardFeed {
+    last_heard_ns: u64,
+    session: Option<String>,
+    last_packet_ts_ns: Option<u64>,
+    last_envelope_was_new: bool,
+    limit_ns: u64,
+    silent: bool,
+}
+
+struct FeedSilence {
+    offchain_limit_ns: u64,
+    feeds: BTreeMap<InstrumentId, HeardFeed>,
+}
+
+impl FeedSilence {
+    fn new(offchain_limit_ns: u64) -> Self {
+        Self {
+            offchain_limit_ns,
+            feeds: BTreeMap::new(),
+        }
+    }
+
+    fn limit_for(&self, inst: &InstrumentId) -> u64 {
+        if SourceExchange::from_instrument(inst).is_onchain() {
+            ONCHAIN_SNAPSHOT_INTERVAL_NS.saturating_add(self.offchain_limit_ns)
+        } else {
+            self.offchain_limit_ns
+        }
+    }
+
+    fn last_envelope_was_new(&self, inst: &InstrumentId) -> bool {
+        self.feeds.get(inst).is_none_or(|f| f.last_envelope_was_new)
+    }
+
+    fn heard_envelope(&mut self, engine: &MarketDataEngine, env: &ParsedEnvelope, now_ns: u64) {
+        let inst = &env.meta.instrument;
+        let session = env.meta.publisher_session_id.as_deref();
+        let packet_ts_ns = env
+            .packet
+            .as_ref()
+            .filter(|_| !SourceExchange::from_instrument(inst).is_onchain())
+            .map(MarketDataPacket::timestamp);
+
+        if let Some(feed) = self.feeds.get_mut(inst) {
+            if feed.session.as_deref() != session {
+                feed.session = session.map(str::to_owned);
+                feed.last_packet_ts_ns = None;
+            }
+            if let Some(ts) = packet_ts_ns {
+                if feed.last_packet_ts_ns.is_some_and(|prev| ts <= prev) {
+                    // Synthetic minute image repeating an old off-chain receive timestamp MUST NOT reset silence!
+                    feed.last_envelope_was_new = false;
+                    return;
+                }
+                feed.last_packet_ts_ns = Some(ts);
+            }
+            feed.last_envelope_was_new = true;
+            feed.last_heard_ns = now_ns;
+            feed.silent = false;
+            return;
+        }
+        if !engine.feeds.contains_key(inst) {
+            return;
+        }
+        let limit_ns = self.limit_for(inst);
+        let initial_heard_ns = packet_ts_ns.map_or(now_ns, |ts| now_ns.min(ts));
+        self.feeds.insert(
+            inst.clone(),
+            HeardFeed {
+                last_heard_ns: initial_heard_ns,
+                session: session.map(str::to_owned),
+                last_packet_ts_ns: packet_ts_ns,
+                last_envelope_was_new: true,
+                limit_ns,
+                silent: false,
+            },
+        );
+    }
+
+    fn next_check_ns(&self) -> Option<u64> {
+        self.feeds
+            .values()
+            .filter(|f| !f.silent)
+            .map(|f| f.last_heard_ns.saturating_add(f.limit_ns).saturating_add(1))
+            .min()
+    }
+
+    fn hold_silent(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
+        let mut changed = false;
+        for (inst, feed) in &mut self.feeds {
+            let silence_ns = now_ns.saturating_sub(feed.last_heard_ns);
+            if feed.silent || silence_ns <= feed.limit_ns {
+                continue;
+            }
+            feed.silent = true;
+            if engine.set_feed_stale(inst, true) {
+                warn!(
+                    instrument = %inst,
+                    silence_secs = silence_ns as f64 / 1e9,
+                    limit_secs = feed.limit_ns as f64 / 1e9,
+                    "Monte feed silent past limit; marking stale and invalidating dependent valuations"
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn is_unexpected_snapshot(packet: &MarketDataPacket, engine: &MarketDataEngine) -> bool {
+    let Some(first) = packet.updates().first() else {
+        return false;
+    };
+    first.as_book_snapshot().is_some()
+        && !first.is_recorder_book_snapshot()
+        && SourceExchange::instrument_is_order_by_order(first.instrument())
+        && engine.feed_is_seeded_order_by_order(first.instrument())
+}
+
+fn update_feed_age(
+    engine: &mut MarketDataEngine,
+    packet: &MarketDataPacket,
+    meta: &EnvelopeMeta,
+    now_ns: u64,
+    stale_age_ns: u64,
+) -> bool {
+    let inst = packet.instrument().clone();
+    let block_ns = SourceExchange::from_instrument(&inst)
+        .is_onchain()
+        .then_some(meta.event_ts_ns)
+        .flatten();
+    let age_ns = now_ns.saturating_sub(block_ns.unwrap_or(packet.timestamp()));
+    let stale = if engine.feed_is_stale(&inst) {
+        age_ns >= FRESH_FEED_AGE_NS
+    } else {
+        age_ns > stale_age_ns
+    };
+    if engine.set_feed_stale(&inst, stale) {
+        if stale {
+            warn!(
+                instrument = %inst,
+                age_secs = age_ns as f64 / 1e9,
+                "Monte feed data arrived stale; invalidating dependent valuations until fresh"
+            );
+        } else {
+            info!(
+                instrument = %inst,
+                age_secs = age_ns as f64 / 1e9,
+                "Monte feed fresh again"
+            );
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn without_seeded_recorder_snapshots(
+    packet: MarketDataPacket,
+    engine: &MarketDataEngine,
+    sequences: &mut FeedSequences,
+) -> Option<MarketDataPacket> {
+    let needs_check = |u: &MarketDataUpdate| {
+        u.is_recorder_book_snapshot()
+            || (u.as_book_snapshot().is_some() && SourceExchange::instrument_is_order_by_order(u.instrument()))
+    };
+    if !packet.updates().iter().any(needs_check) {
+        return Some(packet);
+    }
+    let mut reseeded = Vec::new();
+    let mut kept = Vec::with_capacity(packet.updates().len());
+    for update in packet.into_updates() {
+        if update.is_recorder_book_snapshot() {
+            let inst = update.instrument();
+            if sequences.reseeding.contains(inst) {
+                reseeded.push(inst.clone());
+            } else if engine.feed_is_valid(inst) {
+                continue;
+            }
+        } else if update.as_book_snapshot().is_some() && engine.feed_is_seeded_order_by_order(update.instrument()) {
+            continue;
+        }
+        kept.push(update);
+    }
+    for inst in reseeded {
+        sequences.reseeding.remove(&inst);
+    }
+    (!kept.is_empty()).then(|| MarketDataPacket::new(kept))
+}
+
+struct InProcessEventHandler<'a> {
+    engine: &'a mut MarketDataEngine,
+}
+
+impl EventLoopHandler for InProcessEventHandler<'_> {
+    type Error = Infallible;
+
+    fn on_clock_tick(&mut self, tick: ClockTick) -> std::result::Result<(), Self::Error> {
+        let ts_ns = self.engine.set_live_now_ns(tick.timestamp_ns);
+        if tick.has_time_clock() {
+            let _ = self.engine.on_time_clock(ts_ns, &tick.time_clock_intervals_ns);
+            let _ = self.engine.on_time_clock_cleanup();
+        }
+        Ok(())
+    }
+
+    fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> std::result::Result<(), Self::Error> {
+        let _ = self.engine.on_packet_signal_notifications(packet);
+        let _ = self.engine.on_before_end_of_packet();
+        let _ = self.engine.on_after_packet();
+        Ok(())
+    }
+}
+
+/// Synchronizes all watched signals into `ValuationStore`, strictly gating every signal on BOTH
+/// `snap.is_valid` AND `engine.feed_is_valid(inst)` across all transitive feed dependencies.
+fn sync_watched_valuations(
+    engine: &MarketDataEngine,
+    watched: &[WatchedSignal],
+    valuations: &ValuationStore,
+    now_ns: u64,
+) {
+    for w in watched {
+        let feeds_ok = w.required_feeds.iter().all(|inst| engine.feed_is_valid(inst));
+        if !feeds_ok {
+            for k in &w.valuation_keys {
+                valuations.invalidate(k.clone(), "monte-inprocess:feed-invalid");
+            }
+            continue;
+        }
+        match engine.signal_snapshot(&w.signal_id) {
+            Some(snap) if snap.is_valid => {
+                if let Some(px) = snap.value.as_f64().filter(|p| p.is_finite() && *p > 0.0) {
+                    for k in &w.valuation_keys {
+                        valuations.update_with_timestamp(
+                            k.clone(),
+                            px,
+                            true,
+                            Some(now_ns),
+                            "monte-inprocess",
+                        );
+                    }
+                } else {
+                    for k in &w.valuation_keys {
+                        valuations.invalidate(k.clone(), "monte-inprocess:non-numeric");
+                    }
+                }
+            }
+            _ => {
+                for k in &w.valuation_keys {
+                    valuations.invalidate(k.clone(), "monte-inprocess:signal-invalid");
+                }
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -115,34 +605,58 @@ async fn async_main() -> Result<()> {
         .map(|inst| market_data_subject_for_instrument(inst, &cli.channel))
         .collect();
 
-    // Map Monte SignalIds -> configured token valuation key(s).
-    let mut watched_by_signal: HashMap<SignalId, Vec<String>> = HashMap::new();
+    // Map each watched SignalId -> deduplicated scoped/unscoped ValuationStore keys + transitive feed deps.
+    let feed_deps_map = compute_signal_feed_dependencies(&strategy_cfg.signals, &feed_instruments);
+    let mut keys_by_signal: BTreeMap<SignalId, BTreeSet<String>> = BTreeMap::new();
     for tok in &cfg.monte.tokens {
-        if let Some(key) = tok.monte_valuation_key.clone() {
-            watched_by_signal
-                .entry(SignalId::from(key.as_str()))
-                .or_default()
-                .push(key);
+        if let Some(key) = tok.monte_valuation_key.as_deref() {
+            let entry = keys_by_signal.entry(SignalId::from(key)).or_default();
+            entry.insert(scoped_key(tok.monte_strategy_id.as_deref(), key));
+            if tok.monte_strategy_id.is_some() {
+                // Also allow unscoped inspection if no strategy collision exists.
+                entry.insert(key.to_owned());
+            }
         }
     }
+    let watched_signals: Vec<WatchedSignal> = keys_by_signal
+        .into_iter()
+        .map(|(signal_id, keys)| {
+            let required_feeds = feed_deps_map
+                .get(&signal_id)
+                .cloned()
+                .unwrap_or_else(|| feed_instruments.clone());
+            WatchedSignal {
+                signal_id,
+                valuation_keys: keys.into_iter().collect(),
+                required_feeds,
+            }
+        })
+        .collect();
 
     let valuations = ValuationStore::new();
     let shorts = OffchainShortStore::new();
-    // Disable NATS valuation ingestion in PublisherService so NATS and in-process SignalGraph never collide!
+    // Disable NATS valuation ingestion in PublisherService so NATS and in-process SignalGraph never collide.
     let service = PublisherService::new_with_nats_options(cfg.clone(), valuations.clone(), shorts, false)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop_flag.clone();
     let nats_addr = cfg.monte.nats_addr.clone();
     let valuations_for_thread = valuations.clone();
-    let silence_limit = Duration::from_secs_f64(cli.max_feed_silence_secs.max(0.5));
+    let stale_feed_age_ns = (cli.max_feed_silence_secs.max(1.0) * 1e9) as u64;
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
 
-    // Dedicated OS thread owns the non-Send `MarketDataEngine` + `SignalGraph`.
+    // Dedicated OS thread owns the non-Send `MarketDataEngine` + `SignalGraph` + `VenueEventLoop`.
     let engine_thread = std::thread::Builder::new()
         .name("monte-signal-graph".to_owned())
         .spawn(move || {
             let registry = SignalRegistry::with_builtins();
+            let clock_config = match EventLoopClockConfig::from_signal_configs(&strategy_cfg.signals) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(anyhow!("failed to build Monte clock config: {err}")));
+                    return;
+                }
+            };
             let mut engine = match MarketDataEngine::from_signal_configs_and_feeds(
                 &strategy_cfg.signals,
                 &strategy_cfg.feeds,
@@ -156,9 +670,10 @@ async fn async_main() -> Result<()> {
             };
             let _ = ready_tx.send(Ok(()));
 
-            let mut last_feed_seen: HashMap<InstrumentId, Instant> = HashMap::new();
-            let mut feed_marked_stale: HashSet<InstrumentId> = HashSet::new();
-            let watched_ids: Vec<SignalId> = watched_by_signal.keys().cloned().collect();
+            let mut event_loop = VenueEventLoop::live(clock_config);
+            let mut sequences = FeedSequences::default();
+            let mut silence = FeedSilence::new(stale_feed_age_ns);
+            let mut last_heartbeat = Instant::now();
 
             while !stop_for_thread.load(Ordering::Relaxed) {
                 match NatsClient::connect(&nats_addr, "monte-prop-amm-inprocess", &subjects) {
@@ -166,62 +681,101 @@ async fn async_main() -> Result<()> {
                         info!(
                             addr = %nats_addr,
                             feeds = subjects.len(),
-                            watched_signals = watched_ids.len(),
+                            watched_signals = watched_signals.len(),
                             "in-process Monte SignalGraph connected to NATS"
                         );
                         while !stop_for_thread.load(Ordering::Relaxed) {
-                            // Check per-feed silence and mark silent feeds stale independently!
-                            let now_inst = Instant::now();
-                            let live_ns = now_unix_ns();
-                            for inst in &feed_instruments {
-                                if let Some(seen) = last_feed_seen.get(inst) {
-                                    if now_inst.duration_since(*seen) > silence_limit
-                                        && feed_marked_stale.insert(inst.clone())
-                                    {
-                                        engine.set_feed_stale(inst, true);
-                                        let notifs = engine.set_now_ns(live_ns);
-                                        apply_signal_notifications(
-                                            &engine,
-                                            &notifs,
-                                            &watched_by_signal,
-                                            &valuations_for_thread,
-                                            live_ns,
-                                        );
-                                    }
-                                }
+                            let now_ns = engine.set_live_now_ns(now_unix_ns());
+                            let mut state_changed = false;
+
+                            if silence.hold_silent(&mut engine, now_ns) {
+                                state_changed = true;
+                            }
+                            if sequences.release_expired_holds(&mut engine, now_ns) {
+                                state_changed = true;
                             }
 
-                            match client.next_message_timeout(Duration::from_millis(50)) {
+                            // Fire due TimeClock ticks only once no NATS packet is waiting (packets go first).
+                            let clock_due = event_loop
+                                .next_live_clock_ns()
+                                .is_some_and(|next| next <= now_ns)
+                                && !client.has_pending_data().unwrap_or(false);
+                            if clock_due {
+                                let mut handler = InProcessEventHandler { engine: &mut engine };
+                                let _ = event_loop.process_live_clock(now_ns, &mut handler);
+                                sync_watched_valuations(&engine, &watched_signals, &valuations_for_thread, now_ns);
+                                last_heartbeat = Instant::now();
+                                continue;
+                            }
+
+                            if state_changed || last_heartbeat.elapsed() >= VALUATION_HEARTBEAT_INTERVAL {
+                                sync_watched_valuations(&engine, &watched_signals, &valuations_for_thread, now_ns);
+                                last_heartbeat = Instant::now();
+                            }
+
+                            let next_wakeup_ns = [
+                                event_loop.next_live_clock_ns(),
+                                silence.next_check_ns(),
+                                sequences.next_release_ns(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .min();
+                            let timeout = match next_wakeup_ns {
+                                Some(target_ns) => {
+                                    let wait_ns = target_ns.saturating_sub(now_ns);
+                                    Duration::from_nanos(wait_ns).clamp(Duration::from_millis(1), MAX_NATS_POLL_TIMEOUT)
+                                }
+                                None => MAX_NATS_POLL_TIMEOUT,
+                            };
+
+                            match client.next_message_timeout(timeout) {
                                 Ok(Some(msg)) => {
                                     if let Ok(Some(env)) = parse_market_data_envelope(&msg.payload) {
-                                        let inst = env.meta.instrument.clone();
-                                        last_feed_seen.insert(inst.clone(), Instant::now());
-                                        if feed_marked_stale.remove(&inst) {
-                                            engine.set_feed_stale(&inst, false);
-                                        }
+                                        let rx_ns = engine.set_live_now_ns(now_unix_ns());
+                                        sequences.observe(&mut engine, &env.meta, rx_ns);
+                                        silence.heard_envelope(&engine, &env, rx_ns);
                                         if let Some(packet) = env.packet {
-                                            let ts_ns = engine.set_live_now_ns(now_unix_ns());
-                                            let mut notifs = engine.on_packet_signal_notifications(packet);
-                                            notifs.extend(engine.on_before_end_of_packet());
-                                            notifs.extend(engine.on_after_packet());
-                                            apply_signal_notifications(
-                                                &engine,
-                                                &notifs,
-                                                &watched_by_signal,
-                                                &valuations_for_thread,
-                                                ts_ns,
-                                            );
+                                            let skip_age = !silence.last_envelope_was_new(packet.instrument())
+                                                || is_unexpected_snapshot(&packet, &engine);
+                                            if !skip_age {
+                                                update_feed_age(
+                                                    &mut engine,
+                                                    &packet,
+                                                    &env.meta,
+                                                    rx_ns,
+                                                    stale_feed_age_ns,
+                                                );
+                                            }
+                                            if let Some(filtered) =
+                                                without_seeded_recorder_snapshots(packet, &engine, &mut sequences)
+                                            {
+                                                let mut handler = InProcessEventHandler { engine: &mut engine };
+                                                let _ = event_loop.process_live_packet(filtered, rx_ns, &mut handler);
+                                            }
                                         }
+                                        sync_watched_valuations(
+                                            &engine,
+                                            &watched_signals,
+                                            &valuations_for_thread,
+                                            rx_ns,
+                                        );
+                                        last_heartbeat = Instant::now();
                                     }
                                 }
                                 Ok(None) => continue,
                                 Err(err) => {
                                     warn!(error = %err, "Monte NATS read failed; invalidating watched marks and reconnecting");
-                                    for keys in watched_by_signal.values() {
-                                        for k in keys {
+                                    for inst in &feed_instruments {
+                                        engine.set_feed_stale(inst, true);
+                                    }
+                                    for w in &watched_signals {
+                                        for k in &w.valuation_keys {
                                             valuations_for_thread.invalidate(k.clone(), "monte-inprocess:disconnect");
                                         }
                                     }
+                                    sequences = FeedSequences::default();
+                                    silence = FeedSilence::new(stale_feed_age_ns);
                                     break;
                                 }
                             }
@@ -252,50 +806,4 @@ async fn async_main() -> Result<()> {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = engine_thread.join();
     res
-}
-
-/// Applies ONLY signals that actually emitted a notification in this cycle so quiet feeds
-/// properly age out rather than having their timestamps refreshed by unrelated busy feeds.
-fn apply_signal_notifications(
-    engine: &MarketDataEngine,
-    notifications: &[monte_signals::SignalNotification],
-    watched_by_signal: &HashMap<SignalId, Vec<String>>,
-    valuations: &ValuationStore,
-    timestamp_ns: u64,
-) {
-    let mut updated_ids: HashSet<&SignalId> = HashSet::new();
-    for n in notifications {
-        if watched_by_signal.contains_key(&n.id) {
-            updated_ids.insert(&n.id);
-        }
-    }
-    for sig_id in updated_ids {
-        let Some(keys) = watched_by_signal.get(sig_id) else {
-            continue;
-        };
-        match engine.signal_snapshot(sig_id) {
-            Some(snap) if snap.is_valid => {
-                if let Some(px) = snap.value.as_f64() {
-                    for k in keys {
-                        valuations.update_with_timestamp(
-                            k.clone(),
-                            px,
-                            true,
-                            Some(timestamp_ns),
-                            "monte-inprocess",
-                        );
-                    }
-                } else {
-                    for k in keys {
-                        valuations.invalidate(k.clone(), "monte-inprocess");
-                    }
-                }
-            }
-            _ => {
-                for k in keys {
-                    valuations.invalidate(k.clone(), "monte-inprocess");
-                }
-            }
-        }
-    }
 }

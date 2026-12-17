@@ -9,7 +9,8 @@ use crate::wire::{
     SLOT_CATEGORY, SLOT_CONTROL, SLOT_COVARIANCE, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC,
     SLOT_FASTLANE_AUCTION, SLOT_INVENTORY, SLOT_LAST, SLOT_METADATA, SLOT_MULTIPLIER,
     SLOT_NATIVE_WRAPPER, SLOT_NEVERLAND_POOL, SLOT_NEVERLAND_PROVIDER, SLOT_PAIR_ENABLED,
-    SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TOKEN, WIRE_VERSION, Word, decode_price_usd,
+    SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TARGET, SLOT_TOKEN, SLOT_WRAPPER, WIRE_VERSION, Word,
+    decode_price_usd,
 };
 use anyhow::{Result, bail};
 
@@ -25,6 +26,7 @@ pub struct DecodedTokenRecord {
     pub volume_rate_units: u16,
     pub wrapper_kind: u8,
     pub wrapper_refund_permille: u16,
+    pub wrapper_coeff_wad: u64,
     pub enabled: bool,
     pub risk_ready: bool,
     pub wrapper_ready: bool,
@@ -41,6 +43,7 @@ pub struct DecodedCategoryRecord {
     pub external_offset_micro: i64,
     pub category_spread_units: u16,
     pub anchor_token_index: u8,
+    pub wrapper_target_micro_usd: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +254,8 @@ fn parse_page_words(
         let accounted_units = word_u128_half(&inv_word, i & 1);
         let mult_word = page_words[usize::from(SLOT_MULTIPLIER) + i / 2];
         let stored_multiplier = word_u128_half(&mult_word, i & 1);
+        let wrap_word = page_words[usize::from(SLOT_WRAPPER) + i / 4];
+        let wrapper_coeff_wad = wrap_word.get_u64((i % 4) * 64, 64);
 
         tokens.push(DecodedTokenRecord {
             index: i as u8,
@@ -263,6 +268,7 @@ fn parse_page_words(
             volume_rate_units: tw.get_u64(203, 16) as u16,
             wrapper_kind: tw.get_u64(219, 2) as u8,
             wrapper_refund_permille: tw.get_u64(221, 10) as u16,
+            wrapper_coeff_wad,
             enabled: ((token_enabled_mask >> i) & 1) != 0,
             risk_ready: ((token_risk_ready_mask >> i) & 1) != 0,
             wrapper_ready: ((token_wrapper_ready_mask >> i) & 1) != 0,
@@ -281,11 +287,14 @@ fn parse_page_words(
         let offset_u64 = cw.get_u64(bit_base, 64);
         let spread = cw.get_u64(bit_base + 64, 16) as u16;
         let anchor = cw.get_u64(bit_base + 80, 5) as u8;
+        let target_word = page_words[usize::from(SLOT_TARGET) + c / 4];
+        let wrapper_target_micro_usd = target_word.get_u64((c % 4) * 64, 64);
         categories.push(DecodedCategoryRecord {
             category: c as u8,
             external_offset_micro: offset_u64 as i64,
             category_spread_units: spread,
             anchor_token_index: anchor,
+            wrapper_target_micro_usd,
         });
     }
 
@@ -420,6 +429,14 @@ mod tests {
         pw.or_bits(64, 64, u128::from(encode_price_usd(2500.0).unwrap())).unwrap();
         page[usize::from(SLOT_PRICE)] = pw;
 
+        let mut ww = Word::zero();
+        ww.or_bits(64, 64, 5_000_000_000_000_000u128).unwrap(); // 0.005 WAD coeff on token 1
+        page[usize::from(SLOT_WRAPPER)] = ww;
+
+        let mut tw_target = Word::zero();
+        tw_target.or_bits(64, 64, 250_000_000_000u128).unwrap(); // $250,000 target on cat 1
+        page[usize::from(SLOT_TARGET)] = tw_target;
+
         // Build minimal ABI-encoded PoolData
         let mut abi = Vec::new();
         abi.extend_from_slice(&Word::from_u64(32).0); // outer tuple offset
@@ -464,5 +481,7 @@ mod tests {
         assert_eq!(snap.tokens.len(), 2);
         assert_eq!(snap.tokens[0].physical_balance, 500_000_000_000);
         assert!((snap.tokens[1].price_usd.unwrap() - 2500.0).abs() < 1e-3);
+        assert_eq!(snap.tokens[1].wrapper_coeff_wad, 5_000_000_000_000_000);
+        assert_eq!(snap.categories[1].wrapper_target_micro_usd, 250_000_000_000);
     }
 }

@@ -81,8 +81,8 @@ External systems (such as Takerbot and Moose) can discover and reconstruct every
    - `MakerMultiplierUpdated(token, multiplier)`
    - `MakerLendingExposureUpdated(venue, category, sequence, offset)`
    - `MakerWmonBalanceCheckpoint(balance)` and `NativeBalanceCheckpoint(balance)`
-   - `MakerTokenAdded(...)` + companion lossless `MakerTokenAddedDetails(...)` (carries initial price, pair spreads, covariance, inventory, multiplier, `control`, and `metadata`)
-   - `MakerTokenRetired(...)` + companion `MakerTokenRetiredDetails(...)` (carries post-compaction counts, `control`, `metadata`, `takerAndFlags`, `pairMask0`, `pairMask1`)
+   - `MakerTokenAdded(...)` + companion lossless `MakerTokenAddedDetails(...)` (carries exact `tokenWord` including bid/ask spreads & volume rate, plus initial price, pair spreads, covariance, inventory, multiplier, `control`, and `metadata`)
+   - `MakerTokenRetired(...)` + companion `MakerTokenRetiredDetails(...)` (carries post-compaction counts, `control`, `metadata`, `takerAndFlags`, `pairMask0`, `pairMask1`; surviving `price`, `inventory`, and `multiplier` fields compact deterministically from `movedFrom -> retiredIndex`)
    - `TokenEnabledSet(index, token, enabled, tokenEnabledMask)`
    - `PairEnabledSet(tokenIn, tokenOut, inIndex, outIndex, enabled, pairMask0, pairMask1)`
    - `DefenseConfigUpdated(packedConfig)` and `FastLaneAuctionSet(previousAuction, newAuction)`

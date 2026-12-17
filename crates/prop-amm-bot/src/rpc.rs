@@ -113,19 +113,29 @@ impl RpcClient {
         for url in &self.urls {
             match self.http.post(url).json(&body).send().await {
                 Ok(resp) => {
+                    let status = resp.status();
                     let parsed: Value = match resp.json().await {
                         Ok(v) => v,
                         Err(e) => {
-                            last_err = Some(anyhow!("{url} decode error: {e}"));
+                            last_err = Some(anyhow!("{url} HTTP {status} decode error: {e}"));
                             continue;
                         }
                     };
                     if let Some(err_obj) = parsed.get("error") {
+                        let code = err_obj.get("code").and_then(|v| v.as_i64());
                         let msg = err_obj
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown rpc error");
+                        if is_failover_rpc_error(status, code, msg) {
+                            last_err = Some(anyhow!("{url} rpc {method} (HTTP {status}, code={code:?}): {msg}"));
+                            continue;
+                        }
                         return Err(anyhow!("rpc {method}: {msg}"));
+                    }
+                    if status.as_u16() == 429 || status.is_server_error() {
+                        last_err = Some(anyhow!("{url} HTTP {status} for {method}"));
+                        continue;
                     }
                     if let Some(res) = parsed.get("result") {
                         return Ok(res.clone());
@@ -350,7 +360,36 @@ impl RpcClient {
         Ok(u128_from_word(&ret[0..32]))
     }
 
-    /// Reads Neverland variable debt for `(asset, prop_amm)` at `block_tag`.
+    /// Reads Neverland reserve token addresses `(aToken, stableDebtToken, variableDebtToken)` at `block_tag`.
+    /// Unlisted assets (e.g. xStocks like SPYx) return `(0, 0, 0)` on Neverland's PoolDataProvider.
+    pub async fn read_neverland_reserve_tokens_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<([u8; 20], [u8; 20], [u8; 20])> {
+        let mut data = Vec::with_capacity(36);
+        data.extend_from_slice(&function_selector("getReserveTokensAddresses(address)"));
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(&asset);
+        data.extend_from_slice(&w);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 96 {
+            bail!("short Neverland getReserveTokensAddresses response ({} bytes)", ret.len());
+        }
+        let mut a_tok = [0u8; 20];
+        let mut s_debt = [0u8; 20];
+        let mut v_debt = [0u8; 20];
+        a_tok.copy_from_slice(&ret[12..32]);
+        s_debt.copy_from_slice(&ret[44..64]);
+        v_debt.copy_from_slice(&ret[76..96]);
+        Ok((a_tok, s_debt, v_debt))
+    }
+
+    /// Reads Neverland variable debt for `(asset, prop_amm)` at `block_tag`, skipping assets that are
+    /// not listed on Neverland (`getReserveTokensAddresses(asset) == (0, 0, 0)`) so unlisted tokens
+    /// (such as xStocks) never revert `getUserReserveData` and halt risk publication.
+    /// Actual RPC/transport errors still fail closed.
     pub async fn read_neverland_variable_debt_at(
         &self,
         data_provider: [u8; 20],
@@ -358,6 +397,12 @@ impl RpcClient {
         user: [u8; 20],
         block_tag: &str,
     ) -> Result<u128> {
+        let (a_tok, s_debt, v_debt) = self
+            .read_neverland_reserve_tokens_at(data_provider, asset, block_tag)
+            .await?;
+        if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
+            return Ok(0);
+        }
         let mut data = Vec::with_capacity(68);
         data.extend_from_slice(&function_selector("getUserReserveData(address,address)"));
         let mut w1 = [0u8; 32];
@@ -462,6 +507,39 @@ impl RpcClient {
     }
 }
 
+/// Returns true if an HTTP/JSON-RPC error indicates rate-limiting, node overload, or a
+/// transient backend failure that should fail over to the next configured RPC endpoint
+/// rather than short-circuiting immediately.
+pub(crate) fn is_failover_rpc_error(status: reqwest::StatusCode, code: Option<i64>, msg: &str) -> bool {
+    if status.as_u16() == 429 || status.is_server_error() {
+        return true;
+    }
+    if matches!(
+        code,
+        Some(-32005 | -32016 | -32097 | -32098 | -32603 | 429 | 502 | 503 | 504)
+    ) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("limit exceeded")
+        || lower.contains("compute units")
+        || lower.contains("quota")
+        || lower.contains("throttl")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("overloaded")
+        || lower.contains("try again")
+        || lower.contains("bad gateway")
+        || lower.contains("header not found")
+        || lower.contains("block not found")
+        || lower.contains("missing trie node")
+        || lower.contains("internal error")
+}
+
 /// Decode PropAMMStorage's `ZERO = 1 << 255` sentinel to logical zero.
 fn decode_logical_word(w: Word) -> Word {
     if w.0[0] == ZERO_MARKER_TOP_BYTE && w.0[1..].iter().all(|&b| b == 0) {
@@ -514,4 +592,55 @@ fn parse_hex_word(s: &str) -> Result<Word> {
     let mut b = [0u8; 32];
     b[32 - raw.len()..].copy_from_slice(&raw);
     Ok(Word(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failover_classifies_rate_limits_and_preserves_deterministic_reverts() {
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some(-32005),
+            "request limit exceeded"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32005),
+            "daily request count exceeded"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "Too many requests, please slow down"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "header not found"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            "backend busy"
+        ));
+
+        // Deterministic contract/mempool errors MUST NOT fail over blindly
+        assert!(!is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(3),
+            "execution reverted: propamm: not updater"
+        ));
+        assert!(!is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "nonce too low"
+        ));
+        assert!(!is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "already known"
+        ));
+    }
 }
