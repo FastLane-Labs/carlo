@@ -127,6 +127,45 @@ cargo run -p prop-amm-bot --example custom_modules -- config/quickstart.toml
 
 ---
 
+## Custom Monte Signals and Modules In-Process
+
+The example above uses `run_bot_with_modules`, which receives valuations over NATS. To keep the
+recommended in-process `SignalGraph` and still use your own modules, or your own Rust signal
+types, call the in-process runner as a library instead of running the stock binary:
+
+```rust
+use monte_signals::SignalRegistry;
+use prop_amm_bot::BotModules;
+
+fn main() -> anyhow::Result<()> {
+    // Monte's built-in signals plus your own signal types.
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("MySignal", my_signals::build_my_signal);
+
+    monte_prop_amm_inprocess::run_cli_with_extension(
+        std::env::args_os(),
+        registry,
+        // Chain `.with_*_module(...)` overrides here, exactly as above.
+        |cfg, shadow_mode| BotModules::defaults(cfg, shadow_mode),
+    )
+}
+```
+
+The resulting binary takes the same flags as `monte-prop-amm-inprocess` (`--config`,
+`--monte-strategy`, `--doctor`, `--shadow-mode`), and its Monte JSON may use `"type": "MySignal"`.
+This mirrors Monte's own `run_cli_with_extension` entrypoints, so one registry function can serve
+your `signal_sampling`, `strategy_simulation` and PropAMM binaries. Depend on
+`monte-prop-amm-inprocess` by path or git next to `prop-amm-bot`.
+
+See the compile-verified example in [`crates/monte-inprocess/examples/custom_signal.rs`](../crates/monte-inprocess/examples/custom_signal.rs):
+
+```sh
+cargo run -p monte-prop-amm-inprocess --example custom_signal -- \
+  --config config/quickstart.toml --shadow-mode local
+```
+
+---
+
 ## Built-In Prometheus / Grafana Metrics (`[metrics]`)
 
 By default, `PrometheusMetricsModule` serves Prometheus 0.0.4 text exposition on `http://127.0.0.1:9108/metrics` and a health check on `http://127.0.0.1:9108/healthz` (zero extra dependencies, non-blocking atomic hot path).
