@@ -6,6 +6,7 @@ import {ERC20} from "solmate/tokens/ERC20.sol";
 import {SafeTransferLib} from "solmate/utils/SafeTransferLib.sol";
 import {IPropAMMTakerHost} from "./interfaces/IPropAMMTaker.sol";
 import {IMooseAggregator} from "./interfaces/IMooseAggregator.sol";
+import {IXStockShares} from "./interfaces/IXStock.sol";
 import {PropAMMQuoteCache as Cache} from "./libraries/PropAMMQuoteCache.sol";
 import {PropAMMRoutingMath as M} from "./libraries/PropAMMRoutingMath.sol";
 import {PropAMMInventoryCaps as Caps} from "./libraries/PropAMMInventoryCaps.sol";
@@ -42,13 +43,17 @@ contract PropAMMMooseTaker {
     uint16 public constant MAX_RISK_CREDIT_BPS_LIMIT = 5_000;
 
     /// @notice Liquidity depth extracted from a single Moose route/pool curve, stripped of Moose's
-    ///         stale starting spot rate `r0Wad`.
-    /// @dev Given a Moose `SwapMath.Curve` (`r0Wad`, `r1Wad`, `r2Wad`, `maxInput`), normalize:
-    ///      `slopeWadPerInput = max(0, -r1Wad) * 1e18 / r0Wad`
-    ///      `quadWadPerInput2 = max(0, -r2Wad) * 1e18 / r0Wad`
-    ///      At human input `u`, fractional price impact is `k1 * u + 0.5 * k2 * u^2`.
+    ///         stale absolute spot rate while preserving each lane's relative tier offset below
+    ///         the best lane (`startOffsetWad = (r0_best - r0_i) * 1e18 / r0_best`).
+    /// @dev Given a Moose `SwapMath.Curve` (`r0Wad`, `r1Wad`, `r2Wad`, `maxInput`, `inputScale`), normalize:
+    ///      `startOffsetWad = max(0, r0Best - r0Wad) * 1e18 / r0Best`
+    ///      `slopeWadPerInput = max(0, -r1Wad) * 1e18 / r0Wad * (tokenInScale / inputScale)`
+    ///      `quadWadPerInput2 = max(0, -r2Wad) * 1e18 / r0Wad * (tokenInScale / inputScale)^2`
+    ///      At human input `u`, marginal fractional discount below `marketRateWad` is
+    ///      `startOffsetWad + k1 * u + 0.5 * k2 * u^2`.
     struct MooseLaneDepth {
         uint256 maxInput; // Raw tokenIn capacity of this lane
+        uint256 startOffsetWad; // Relative starting discount below best lane (WAD; 0 for top lane)
         uint256 slopeWadPerInput; // Linear fractional impact per 1 human tokenIn (WAD)
         uint256 quadWadPerInput2; // Quadratic fractional curvature per (1 human tokenIn)^2 (WAD)
     }
@@ -154,32 +159,34 @@ contract PropAMMMooseTaker {
 
     /// @notice Sizes an ideal taker volume onchain using `PROP_AMM`'s live inventory risk & caps,
     ///         the backend's own `marketRateWad` (from Monte's onchain liquidity view), and ONLY the
-    ///         liquidity depth (`maxInput`, normalized `r1/r0`, `r2/r0`) from Moose calldata.
-    ///         Applies `volumeBufferBps` to err toward smaller fills rather than reverting.
+    ///         liquidity depth (`maxInput`, relative `startOffsetWad`, normalized `r1/r0`, `r2/r0`)
+    ///         from Moose calldata. Applies `volumeBufferBps` to err toward smaller fills rather than reverting.
     function estimateIdealVolume(
         address tokenIn,
         address tokenOut,
         uint256 marketRateWad,
         MooseLaneDepth[] calldata lanes,
         uint16 volumeBufferBps,
-        uint256 maxInputOverride
+        uint256 maxInputOverride,
+        uint256 extraSpreadUnits
     ) external view returns (SizingResult memory res) {
         require(marketRateWad > 0, "taker: zero rate");
         require(volumeBufferBps <= MAX_VOLUME_BUFFER_BPS, "taker: invalid buffer");
+        require(extraSpreadUnits < M.SPREAD_DENOMINATOR, "taker: invalid spread");
         if (lanes.length == 0) return res;
 
         Cache.TakerPricingContext memory ctx = IPropAMMTakerPricing(PROP_AMM).takerPricingContext(tokenIn, tokenOut);
         uint256 hardMaxIn = _hardMaxInput(ctx, marketRateWad, lanes, maxInputOverride);
         if (hardMaxIn == 0) return res;
 
-        (uint256 bestX, int256 bestS) = _findOptimalInput(ctx, marketRateWad, lanes, hardMaxIn);
+        (uint256 bestX, int256 bestS) = _findOptimalInput(ctx, marketRateWad, lanes, hardMaxIn, extraSpreadUnits);
         if (bestX == 0 || bestS <= 0) return res;
 
         res.idealAmountIn = bestX;
         res.bufferedAmountIn = Math.mulDiv(bestX, BPS_DENOM - volumeBufferBps, BPS_DENOM);
         if (res.bufferedAmountIn == 0) return res;
 
-        (uint256 minOut, uint256 reqUsd,) = _minAmountOut(ctx, res.bufferedAmountIn, defaultExtraSpreadUnits);
+        (uint256 minOut, uint256 reqUsd,) = _minAmountOut(ctx, res.bufferedAmountIn, extraSpreadUnits);
         uint256 expOut = _mooseModeledOutput(ctx.curve, marketRateWad, lanes, res.bufferedAmountIn);
         if (expOut <= minOut) {
             res.bufferedAmountIn = 0;
@@ -194,7 +201,8 @@ contract PropAMMMooseTaker {
         Cache.TakerPricingContext memory ctx,
         uint256 marketRateWad,
         MooseLaneDepth[] calldata lanes,
-        uint256 hardMaxIn
+        uint256 hardMaxIn,
+        uint256 extraSpreadUnits
     ) private view returns (uint256 bestX, int256 bestS) {
         // Unimodal ternary search maximizing `surplusUsd(x) = mooseOutputUsd(x) - requiredOutUsd(x)`
         // over `[0, hardMaxIn]`. Both `mooseOutputUsd` (concave) and `-requiredOutUsd` (concave)
@@ -205,7 +213,10 @@ contract PropAMMMooseTaker {
             uint256 third = (hi - lo) / 3;
             uint256 m1 = lo + third;
             uint256 m2 = hi - third;
-            if (_surplusUsdAt(ctx, marketRateWad, lanes, m1) < _surplusUsdAt(ctx, marketRateWad, lanes, m2)) {
+            if (
+                _surplusUsdAt(ctx, marketRateWad, lanes, m1, extraSpreadUnits)
+                    < _surplusUsdAt(ctx, marketRateWad, lanes, m2, extraSpreadUnits)
+            ) {
                 lo = m1;
             } else {
                 hi = m2;
@@ -215,7 +226,7 @@ contract PropAMMMooseTaker {
         for (uint256 i; i < 3; ++i) {
             uint256 x = probes[i];
             if (x == 0) continue;
-            int256 s = _surplusUsdAt(ctx, marketRateWad, lanes, x);
+            int256 s = _surplusUsdAt(ctx, marketRateWad, lanes, x, extraSpreadUnits);
             if (s > bestS) {
                 bestS = s;
                 bestX = x;
@@ -268,6 +279,8 @@ contract PropAMMMooseTaker {
     struct SwapExec {
         address tokenIn;
         address tokenOut;
+        bool inRebasing;
+        bool outRebasing;
         uint256 tradeAmountIn;
         uint256 borrowAmount;
         uint256 availableTokenIn;
@@ -294,6 +307,8 @@ contract PropAMMMooseTaker {
             SwapExec({
                 tokenIn: tokenIn,
                 tokenOut: tokenOut,
+                inRebasing: ctx.curve.outputDust != 0,
+                outRebasing: ctx.curve.inputDust != 0,
                 tradeAmountIn: tradeAmountIn,
                 borrowAmount: tradeAmountIn + ctx.curve.outputDust,
                 availableTokenIn: ctx.availableTokenIn,
@@ -309,7 +324,6 @@ contract PropAMMMooseTaker {
 
     function _runMooseSwapAndSweep(SwapExec memory ex) private returns (uint256 received, uint256 netSpentIn) {
         require(ex.borrowAmount <= ex.availableTokenIn, "taker: insufficient inventory");
-        uint256 inBefore = ERC20(ex.tokenIn).balanceOf(address(this));
         uint256 outBefore = ERC20(ex.tokenOut).balanceOf(address(this));
 
         IPropAMMTakerHost(PROP_AMM).takerBorrowInventory(ex.tokenIn, ex.borrowAmount, address(this));
@@ -330,13 +344,29 @@ contract PropAMMMooseTaker {
         received = outAfter - outBefore;
         require(received >= ex.minAmountOut, "taker: min out");
 
-        SafeTransferLib.safeTransfer(ERC20(ex.tokenOut), PROP_AMM, received);
+        // Sweep full tokenOut and residual tokenIn balances strictly back to PROP_AMM.
+        // For rebasing xStocks, use `transferShares` so ZERO shares or wei dust can remain!
+        _sweepToPropAMM(ex.tokenOut, ex.outRebasing);
         uint256 inRem = ERC20(ex.tokenIn).balanceOf(address(this));
-        uint256 returnedIn = inRem > inBefore ? inRem - inBefore : 0;
-        if (returnedIn != 0) {
-            SafeTransferLib.safeTransfer(ERC20(ex.tokenIn), PROP_AMM, returnedIn);
+        uint256 returnedIn;
+        if (inRem != 0 || ex.inRebasing) {
+            _sweepToPropAMM(ex.tokenIn, ex.inRebasing);
+            uint256 inPost = ERC20(ex.tokenIn).balanceOf(address(this));
+            returnedIn = inRem > inPost ? inRem - inPost : 0;
         }
         netSpentIn = ex.borrowAmount > returnedIn ? ex.borrowAmount - returnedIn : 0;
+    }
+
+    function _sweepToPropAMM(address token, bool rebasing) private {
+        if (rebasing) {
+            uint256 shares = IXStockShares(token).sharesOf(address(this));
+            if (shares != 0) {
+                require(IXStockShares(token).transferShares(PROP_AMM, shares), "taker: share sweep");
+            }
+        } else {
+            uint256 bal = ERC20(token).balanceOf(address(this));
+            if (bal != 0) SafeTransferLib.safeTransfer(ERC20(token), PROP_AMM, bal);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -395,10 +425,11 @@ contract PropAMMMooseTaker {
         Cache.TakerPricingContext memory ctx,
         uint256 marketRateWad,
         MooseLaneDepth[] calldata lanes,
-        uint256 amountIn
+        uint256 amountIn,
+        uint256 extraSpreadUnits
     ) private view returns (int256) {
         if (amountIn == 0) return 0;
-        (, uint256 reqOutUsd,) = _minAmountOut(ctx, amountIn, defaultExtraSpreadUnits);
+        (, uint256 reqOutUsd,) = _minAmountOut(ctx, amountIn, extraSpreadUnits);
         uint256 expOut = _mooseModeledOutput(ctx.curve, marketRateWad, lanes, amountIn);
         uint256 expOutUsd = Math.mulDiv(expOut, ctx.curve.priceInWad, ctx.curve.inputScale);
         return int256(expOutUsd) - int256(reqOutUsd);
@@ -490,11 +521,12 @@ contract PropAMMMooseTaker {
             if (rawAlloc == 0) continue;
             remaining -= rawAlloc;
             uint256 uWad = Math.mulDiv(rawAlloc, WAD, inScale);
-            // Effective rate integral: u * (1 - 0.5*k1*u - (1/6)*k2*u^2)
+            // Effective rate integral: u * (1 - startOffset - 0.5*k1*u - (1/6)*k2*u^2)
             uint256 impact1 = Math.mulDiv(lanes[i].slopeWadPerInput, uWad, 2 * WAD);
             uint256 impact2 = Math.mulDiv(lanes[i].quadWadPerInput2, Math.mulDiv(uWad, uWad, WAD), 6 * WAD);
-            if (impact1 + impact2 < WAD) {
-                totalEffectiveInHumanWad += Math.mulDiv(uWad, WAD - impact1 - impact2, WAD);
+            uint256 totalImpact = lanes[i].startOffsetWad + impact1 + impact2;
+            if (totalImpact < WAD) {
+                totalEffectiveInHumanWad += Math.mulDiv(uWad, WAD - totalImpact, WAD);
             }
         }
     }
@@ -511,25 +543,29 @@ contract PropAMMMooseTaker {
         }
     }
 
-    /// @dev Solves `k1 * u + 0.5 * k2 * u^2 = deltaWad` for human input `u` (capped at `lane.maxInput`).
+    /// @dev Solves `startOffsetWad + k1 * u + 0.5 * k2 * u^2 = deltaWad` for human input `u`
+    ///      (capped at `lane.maxInput`).
     function _laneInputAtDelta(uint256 inScale, MooseLaneDepth calldata lane, uint256 deltaWad)
         private
         pure
         returns (uint256)
     {
-        if (lane.maxInput == 0) return 0;
+        if (lane.maxInput == 0 || lane.startOffsetWad >= WAD) return 0;
+        if (deltaWad < lane.startOffsetWad) return 0;
+        uint256 effDelta = deltaWad - lane.startOffsetWad;
         uint256 k1 = lane.slopeWadPerInput;
         uint256 k2 = lane.quadWadPerInput2;
         if (k1 == 0 && k2 == 0) {
             return lane.maxInput;
         }
+        if (effDelta == 0) return 0;
         uint256 uWad;
         if (k2 == 0) {
-            // Linear impact: k1 * u = delta -> u = delta / k1
-            uWad = Math.mulDiv(deltaWad, WAD, k1);
+            // Linear impact: k1 * u = effDelta -> u = effDelta / k1
+            uWad = Math.mulDiv(effDelta, WAD, k1);
         } else if (k1 <= 1e36 && k2 <= 1e36) {
-            // Quadratic impact: 0.5*k2*u^2 + k1*u - delta = 0 -> u = (-k1 + sqrt(k1^2 + 2*k2*delta)) / k2
-            uint256 disc = k1 * k1 + 2 * k2 * deltaWad;
+            // Quadratic impact: 0.5*k2*u^2 + k1*u - effDelta = 0 -> u = (-k1 + sqrt(k1^2 + 2*k2*effDelta)) / k2
+            uint256 disc = k1 * k1 + 2 * k2 * effDelta;
             uint256 root = Math.sqrt(disc);
             uWad = root > k1 ? Math.mulDiv(root - k1, WAD, k2) : 0;
         } else {

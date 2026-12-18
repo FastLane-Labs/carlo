@@ -563,6 +563,10 @@ pub struct TakerConfig {
     /// Hard cap on any single taker FastLane bid in MON (default: 10.0).
     #[serde(default = "default_taker_max_fastlane_bid_mon")]
     pub max_fastlane_bid_mon: f64,
+    /// Hard cap on total priority fee (tip * gas_limit) spent on any single PGA taker tx in MON
+    /// (default: 2.0). Unlike FastLane bids, PGA tips are NOT refunded if the swap reverts!
+    #[serde(default = "default_taker_max_pga_tip_mon")]
+    pub max_pga_tip_mon: f64,
     /// Bundle fresh Monte `pushPrices` atomically via `PropAMM.executeTakerWithPrices` (default: true).
     #[serde(default = "default_true")]
     pub bundle_fresh_prices: bool,
@@ -619,6 +623,7 @@ impl Default for TakerConfig {
             fastlane_bid_pct: default_taker_fastlane_bid_pct(),
             pga_tip_pct: default_taker_pga_tip_pct(),
             max_fastlane_bid_mon: default_taker_max_fastlane_bid_mon(),
+            max_pga_tip_mon: default_taker_max_pga_tip_mon(),
             bundle_fresh_prices: true,
             use_onchain_sizing_call: true,
             wrapper_gas_overhead: default_taker_wrapper_gas_overhead(),
@@ -907,6 +912,9 @@ impl BotConfig {
         }
         if !t.max_fastlane_bid_mon.is_finite() || t.max_fastlane_bid_mon < 0.0 {
             bail!("taker.max_fastlane_bid_mon must be finite and >= 0");
+        }
+        if !t.max_pga_tip_mon.is_finite() || t.max_pga_tip_mon < 0.0 {
+            bail!("taker.max_pga_tip_mon must be finite and >= 0");
         }
         if !t.min_trade_usd.is_finite() || t.min_trade_usd <= 0.0 || !t.max_trade_usd.is_finite() || t.max_trade_usd < t.min_trade_usd {
             bail!("taker.min_trade_usd must be > 0 and <= taker.max_trade_usd");
@@ -1215,6 +1223,9 @@ fn default_taker_pga_tip_pct() -> f64 {
 }
 fn default_taker_max_fastlane_bid_mon() -> f64 {
     10.0
+}
+fn default_taker_max_pga_tip_mon() -> f64 {
+    2.0
 }
 fn default_taker_wrapper_gas_overhead() -> u64 {
     650_000

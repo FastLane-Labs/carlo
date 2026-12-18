@@ -1634,12 +1634,14 @@ extra_edge_bps = 0.0
 allow_risk_credit = true
 max_risk_credit_bps = 500
 
-# fastlane_bid_pct / pga_tip_pct / max_fastlane_bid_mon — Share of net surplus spent on
-#   inclusion priority: FastLane bid when the upcoming leader runs FastLane, else PGA tip.
-#   Defaults: fastlane_bid_pct = 0.25, pga_tip_pct = 0.15, max_fastlane_bid_mon = 10.0.
+# fastlane_bid_pct / pga_tip_pct / max_fastlane_bid_mon / max_pga_tip_mon — Share of net
+#   surplus spent on inclusion priority: FastLane bid when the upcoming leader runs FastLane,
+#   else PGA priority tip (capped in MON because PGA tips are NOT refunded on revert!).
+#   Defaults: fastlane_bid_pct = 0.25, pga_tip_pct = 0.15, max_fastlane_bid_mon = 10.0, max_pga_tip_mon = 2.0.
 fastlane_bid_pct = 0.25
 pga_tip_pct = 0.15
 max_fastlane_bid_mon = 10.0
+max_pga_tip_mon = 2.0
 
 # bundle_fresh_prices — Atomically push fresh Monte valuations in the same tx via
 #   `PropAMM.executeTakerWithPrices` (so onchain `minAmountOut` and post-trade maker quotes

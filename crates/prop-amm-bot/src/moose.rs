@@ -8,7 +8,7 @@
 //!    calldata for a buffered `amountIn` sized against Monte's own market rate & onchain risk.
 
 use anyhow::{Context, Result, anyhow, bail};
-use prop_amm_core::taker::{MooseCurveRaw, MooseLaneDepth, extract_depth_lane};
+use prop_amm_core::taker::{MooseCurveRaw, MooseLaneDepth, extract_depth_lane_with_offset};
 use prop_amm_core::wire::{format_address, function_selector, parse_address};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -344,14 +344,16 @@ pub fn parse_and_verify_quote_json(
     })
 }
 
-/// Extracts depth-only `MooseLaneDepth` profiles from Moose routes, stripping stale `r0Wad`
-/// spot prices and excluding any 1-hop pool or multi-hop route touching `exclude_pool` (our own PropAMM).
+/// Extracts depth-only `MooseLaneDepth` profiles from Moose routes, stripping stale absolute `r0Wad`
+/// spot prices while preserving each lane's relative starting offset below the best surviving lane
+/// (`(r0_best - r0_i) / r0_best`), excluding any 1-hop pool or multi-hop route touching `exclude_pool`
+/// (our own PropAMM), and sorting lanes ascending by `start_offset_wad` so top-tier depth fills first.
 pub fn extract_depth_lanes(
     routes: &[MooseRoute],
     token_in_decimals: u8,
     exclude_pool: [u8; 20],
 ) -> Vec<MooseLaneDepth> {
-    let mut lanes = Vec::new();
+    let mut raw_curves = Vec::new();
     for route in routes {
         if route.hops.len() == 1 {
             for p in &route.hops[0].pools {
@@ -360,9 +362,7 @@ pub fn extract_depth_lanes(
                 }
                 let mut curve = p.curve.clone();
                 curve.max_input_raw = curve.max_input_raw.min(route.curve.max_input_raw);
-                if let Some(lane) = extract_depth_lane(&curve, token_in_decimals) {
-                    lanes.push(lane);
-                }
+                raw_curves.push(curve);
             }
         } else if !route.hops.is_empty() {
             let touches_self = route
@@ -372,11 +372,24 @@ pub fn extract_depth_lanes(
             if touches_self {
                 continue;
             }
-            if let Some(lane) = extract_depth_lane(&route.curve, token_in_decimals) {
-                lanes.push(lane);
-            }
+            raw_curves.push(route.curve.clone());
         }
     }
+
+    let best_r0 = raw_curves
+        .iter()
+        .map(|c| c.r0_wad)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .fold(0.0f64, f64::max);
+    if best_r0 <= 0.0 {
+        return Vec::new();
+    }
+
+    let mut lanes: Vec<MooseLaneDepth> = raw_curves
+        .iter()
+        .filter_map(|c| extract_depth_lane_with_offset(c, token_in_decimals, best_r0))
+        .collect();
+    lanes.sort_by_key(|l| l.start_offset_wad);
     lanes
 }
 
@@ -522,8 +535,11 @@ mod tests {
         let lanes = extract_depth_lanes(&quote.routes, 6, self_amm);
         // Must include: 1-hop pool 0x80c7... AND 2-hop Route 2; MUST exclude self_amm in Route 0 and Route 1!
         assert_eq!(lanes.len(), 2);
+        // Best r0 is 1-hop pool 0x80c7 (123.56896e18) -> offset 0, sorted first; Route 2 (123.55720e18) has ~0.95 bps offset!
         assert_eq!(lanes[0].max_input_raw, 3_471_683_793);
+        assert_eq!(lanes[0].start_offset_wad, 0);
         assert_eq!(lanes[1].max_input_raw, 1_883_234_648);
+        assert!(lanes[1].start_offset_wad > 0 && lanes[1].start_offset_wad < 200_000_000_000_000);
         assert!(lanes[0].slope_wad_per_input > 0);
         assert!(lanes[1].slope_wad_per_input > 0);
 

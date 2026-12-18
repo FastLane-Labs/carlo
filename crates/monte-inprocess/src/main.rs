@@ -631,6 +631,11 @@ async fn async_main() -> Result<()> {
                 if sid.is_some() {
                     entry.insert(key.to_owned());
                 }
+            } else {
+                warn!(
+                    signal_key = %key,
+                    "configured [taker] signal key is not defined in Monte strategy JSON; it will only populate if published over taker.rate_subjects NATS"
+                );
             }
         };
         if let Some(mon_key) = cfg.taker.mon_valuation_key.as_deref() {

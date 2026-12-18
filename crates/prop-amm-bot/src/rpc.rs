@@ -69,6 +69,14 @@ impl TxReceipt {
             .iter()
             .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
     }
+
+    /// Returns true if the receipt emitted `TakerExecutionCompleted(address,address,uint256)` from `prop_amm`.
+    pub fn has_taker_execution_completed(&self, prop_amm: &[u8; 20]) -> bool {
+        let topic0 = event_topic("TakerExecutionCompleted(address,address,uint256)");
+        self.logs
+            .iter()
+            .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +275,32 @@ impl RpcClient {
             .await?;
         let raw = parse_hex_word(res.as_str().ok_or_else(|| anyhow!("bad storage result"))?)?;
         Ok(decode_logical_word(raw))
+    }
+
+    /// Reads `(allowRiskCredit, maxRiskCreditBps, defaultExtraSpreadUnits)` from a deployed
+    /// `PropAMMMooseTaker` contract for startup config cross-checking.
+    pub async fn read_moose_taker_risk_policy_at(
+        &self,
+        taker_contract: [u8; 20],
+        block_tag: &str,
+    ) -> Result<(bool, u16, u64)> {
+        let allow_sel = function_selector("allowRiskCredit()");
+        let cap_sel = function_selector("maxRiskCreditBps()");
+        let spread_sel = function_selector("defaultExtraSpreadUnits()");
+        let (allow_ret, cap_ret, spread_ret) = tokio::try_join!(
+            self.eth_call_at(taker_contract, &allow_sel, block_tag),
+            self.eth_call_at(taker_contract, &cap_sel, block_tag),
+            self.eth_call_at(taker_contract, &spread_sel, block_tag),
+        )?;
+        if allow_ret.len() < 32 || cap_ret.len() < 32 || spread_ret.len() < 32 {
+            bail!("short PropAMMMooseTaker risk policy response");
+        }
+        let allow = allow_ret[31] != 0;
+        let max_cap = u16::from_be_bytes([cap_ret[30], cap_ret[31]]);
+        let mut s_bytes = [0u8; 8];
+        s_bytes.copy_from_slice(&spread_ret[24..32]);
+        let default_spread = u64::from_be_bytes(s_bytes);
+        Ok((allow, max_cap, default_spread))
     }
 
     pub async fn eth_call_at(&self, to: [u8; 20], data: &[u8], block_tag: &str) -> Result<Vec<u8>> {

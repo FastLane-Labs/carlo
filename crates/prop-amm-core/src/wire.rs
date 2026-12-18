@@ -794,19 +794,20 @@ pub fn encode_moose_taker_swap_calldata(moose_swap_direct_data: &[u8], extra_spr
     out
 }
 
-/// ABI-encode `PropAMMMooseTaker.estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256)[],uint16,uint256)`.
+/// ABI-encode `PropAMMMooseTaker.estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)`.
 pub fn encode_moose_taker_estimate_volume_call(
     token_in: [u8; 20],
     token_out: [u8; 20],
     market_rate_wad: u128,
-    lanes: &[(u128, u128, u128)],
+    lanes: &[(u128, u128, u128, u128)],
     volume_buffer_bps: u16,
     max_input_override: u128,
+    extra_spread_units: u64,
 ) -> Vec<u8> {
     let sel = function_selector(
-        "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256)[],uint16,uint256)",
+        "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)",
     );
-    let mut out = Vec::with_capacity(4 + (7 + lanes.len() * 3) * 32);
+    let mut out = Vec::with_capacity(4 + (8 + lanes.len() * 4) * 32);
     out.extend_from_slice(&sel);
     let mut a_in = [0u8; 32];
     a_in[12..32].copy_from_slice(&token_in);
@@ -815,13 +816,15 @@ pub fn encode_moose_taker_estimate_volume_call(
     out.extend_from_slice(&a_in);
     out.extend_from_slice(&a_out);
     out.extend_from_slice(&Word::from_u128(market_rate_wad).0);
-    out.extend_from_slice(&Word::from_u64(6 * 32).0); // offset(lanes)
+    out.extend_from_slice(&Word::from_u64(7 * 32).0); // offset(lanes)
     out.extend_from_slice(&Word::from_u64(u64::from(volume_buffer_bps)).0);
     out.extend_from_slice(&Word::from_u128(max_input_override).0);
+    out.extend_from_slice(&Word::from_u64(extra_spread_units).0);
     // lanes[]
     out.extend_from_slice(&Word::from_u64(lanes.len() as u64).0);
-    for &(max_in, slope, quad) in lanes {
+    for &(max_in, start_offset, slope, quad) in lanes {
         out.extend_from_slice(&Word::from_u128(max_in).0);
+        out.extend_from_slice(&Word::from_u128(start_offset).0);
         out.extend_from_slice(&Word::from_u128(slope).0);
         out.extend_from_slice(&Word::from_u128(quad).0);
     }
@@ -1165,14 +1168,15 @@ mod tests {
             [0x11; 20],
             [0x22; 20],
             123_000_000_000_000_000_000,
-            &[(10_000_000_000, 1_000_000_000_000, 0)],
+            &[(10_000_000_000, 0, 1_000_000_000_000, 0)],
             2500,
             5_000_000_000,
+            400,
         );
         assert_eq!(
             &est_cd[0..4],
             &function_selector(
-                "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256)[],uint16,uint256)"
+                "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)"
             )
         );
         let mut fake_ret = Vec::with_capacity(5 * 32);

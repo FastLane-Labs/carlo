@@ -35,7 +35,7 @@ use prop_amm_core::wire::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -164,14 +164,23 @@ impl PublicationTracker {
         }
     }
 
-    fn on_tx_receipt(&mut self, lane: u8, tx_hash: [u8; 32], prop_amm: &[u8; 20], rcpt: &TxReceipt) -> bool {
+    fn on_tx_receipt_with_backoff(
+        &mut self,
+        lane: u8,
+        tx_hash: [u8; 32],
+        prop_amm: &[u8; 20],
+        rcpt: &TxReceipt,
+        apply_backoff_on_fail: bool,
+    ) -> bool {
         let applied = rcpt.status
             && !rcpt.has_fastlane_call_failed(prop_amm)
             && rcpt.has_maker_page_updated(prop_amm, lane);
         if applied {
             self.reset_backoff(lane);
         } else {
-            self.record_failure(lane);
+            if apply_backoff_on_fail {
+                self.record_failure(lane);
+            }
             match lane {
                 LANE_PRICES => self.pending_prices.retain(|p| p.tx_hash != tx_hash),
                 LANE_RISK => {
@@ -260,6 +269,7 @@ struct SharedRuntime {
     shorts: OffchainShortStore,
     market_rates: MarketRateStore,
     taker_state: TakerRuntimeState,
+    latest_head: Arc<RwLock<BlockHead>>,
     sender_pool: Arc<Mutex<SenderPool>>,
     gas_refiller_signer: Option<LocalSigner>,
     lending_manager_signer: Option<LocalSigner>,
@@ -389,6 +399,11 @@ impl PublisherService {
                 shorts,
                 market_rates: MarketRateStore::new(),
                 taker_state: TakerRuntimeState::new(),
+                latest_head: Arc::new(RwLock::new(BlockHead {
+                    block_number: 0,
+                    block_hash: [0u8; 32],
+                    base_fee_wei: 0,
+                })),
                 sender_pool: Arc::new(Mutex::new(sender_pool)),
                 gas_refiller_signer,
                 lending_manager_signer,
@@ -445,6 +460,7 @@ impl PublisherService {
 
         // 2. Initial atomic RPC bootstrap: head + single-call pinned Page 0 snapshot + EOA nonces/balances.
         let mut head = rt.rpc.latest_block_head().await?;
+        *rt.latest_head.write().expect("latest_head lock") = head.clone();
         let mut snap = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?;
         info!(
             prop_amm = %format_address(&rt.prop_amm),
@@ -481,6 +497,30 @@ impl PublisherService {
             }
             if snap.taker_contract == [0u8; 20] {
                 warn!("taker.enabled=true but PropAMM.takerContract is zero; deploy PropAMMMooseTaker and call setTakerContract");
+            } else {
+                match rt
+                    .rpc
+                    .read_moose_taker_risk_policy_at(snap.taker_contract, &head.block_tag())
+                    .await
+                {
+                    Ok((onchain_allow, onchain_cap_bps, onchain_default_spread)) => {
+                        if onchain_allow != rt.cfg.taker.allow_risk_credit
+                            || onchain_cap_bps != rt.cfg.taker.max_risk_credit_bps
+                        {
+                            warn!(
+                                onchain_allow_risk_credit = onchain_allow,
+                                config_allow_risk_credit = rt.cfg.taker.allow_risk_credit,
+                                onchain_max_risk_credit_bps = onchain_cap_bps,
+                                config_max_risk_credit_bps = rt.cfg.taker.max_risk_credit_bps,
+                                onchain_default_extra_spread_units = onchain_default_spread,
+                                "PropAMMMooseTaker onchain risk policy differs from [taker] config; align them so local pre-filtering matches onchain minAmountOut"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "could not cross-check PropAMMMooseTaker risk policy at startup");
+                    }
+                }
             }
         }
 
@@ -541,6 +581,7 @@ impl PublisherService {
                                             let mut trk = rt.tracker.lock().expect("tracker lock");
                                             trk.reconcile_canonical(&next_snap, next_head.block_number);
                                         }
+                                        *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
                                         head = next_head;
                                         snap = next_snap;
                                     }
@@ -1017,6 +1058,7 @@ impl SharedRuntime {
                 access_list,
                 Some(LANE_PRICES),
                 is_fastlane,
+                None,
             )
             .await
         {
@@ -1059,25 +1101,19 @@ impl SharedRuntime {
         let Some(moose) = self.moose.as_ref() else {
             return;
         };
-        let target_block = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
-        let leader_stale = Duration::from_millis(self.cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
-        let fastlane_available = self.cfg.cadence.fastlane.enabled
-            && self.leader.is_fastlane_enabled(target_block, leader_stale) == Some(true);
-        let min_pga_tip = compute_priority_fee(
-            head.base_fee_wei,
-            self.cfg.gas.priority_fee_pct_of_base_fee,
-            self.cfg.gas.min_priority_fee_gwei,
-        );
 
         let can_bundle_prices = self.cfg.taker.bundle_fresh_prices && {
             let trk = self.tracker.lock().expect("tracker lock");
             !trk.is_backed_off(LANE_PRICES) && trk.next_admissible_price_sequence(snap.price_sequence).is_some()
         };
+        let compromised_cats = compute_compromised_categories(&self.cfg, snap, &self.valuations, &self.shorts);
 
         let Some(sub) = plan_best_taker_submission(
             &self.cfg,
             &self.rpc,
             moose,
+            &self.leader,
+            &self.latest_head,
             &self.taker_state,
             head,
             snap,
@@ -1085,8 +1121,7 @@ impl SharedRuntime {
             self.wmon,
             &self.valuations,
             &self.market_rates,
-            fastlane_available,
-            min_pga_tip,
+            &compromised_cats,
             can_bundle_prices,
         )
         .await
@@ -1095,7 +1130,8 @@ impl SharedRuntime {
         };
 
         let tokens_touched = [sub.addr_in, sub.addr_out];
-        let valid_until_block = head
+        let valid_until_block = sub
+            .fresh_head
             .block_number
             .saturating_add(u64::from(self.cfg.cadence.max_price_tx_age_blocks.max(1)));
 
@@ -1133,13 +1169,13 @@ impl SharedRuntime {
 
         let (to, data, value_wei, tip_wei, route_name, is_fastlane) = match sub.decision.payment {
             TakerPayment::FastLane { bid_wei } => {
-                let fl_expiry_block = valid_until_block.max(target_block);
+                let fl_expiry_block = valid_until_block.max(sub.target_block);
                 let fl_data = encode_fastlane_flash_bid(bid_wei, fl_expiry_block, self.prop_amm, &prop_amm_calldata);
                 (
                     self.fastlane_auction,
                     fl_data,
                     bid_wei,
-                    min_pga_tip,
+                    sub.min_pga_tip_wei,
                     "taker_fastlane",
                     true,
                 )
@@ -1157,8 +1193,8 @@ impl SharedRuntime {
         let pub_lane = bundled_price_info.as_ref().map(|_| LANE_PRICES);
         match self
             .submit_updater_tx(
-                head,
-                target_block,
+                &sub.fresh_head,
+                sub.target_block,
                 to,
                 data,
                 value_wei,
@@ -1167,6 +1203,7 @@ impl SharedRuntime {
                 Vec::new(),
                 pub_lane,
                 is_fastlane,
+                Some((sub.addr_in, sub.addr_out)),
             )
             .await
         {
@@ -1178,12 +1215,13 @@ impl SharedRuntime {
                         sequence: seq,
                         registry_generation: snap.registry_generation,
                         valid_until_block,
-                        submitted_block: head.block_number,
+                        submitted_block: sub.fresh_head.block_number,
                         sides_mask,
                         prices_usd,
                     });
                 }
-                self.taker_state.record_success((sub.addr_in, sub.addr_out));
+                // Only set pair cooldown on broadcast; backoff reset waits for confirmed receipt!
+                self.taker_state.mark_cooldown((sub.addr_in, sub.addr_out));
                 info!(
                     route = route_name,
                     pair = %sub.pair_label,
@@ -1338,6 +1376,7 @@ impl SharedRuntime {
                 Vec::new(),
                 Some(LANE_RISK),
                 false,
+                None,
             )
             .await?;
         {
@@ -1399,6 +1438,7 @@ impl SharedRuntime {
                 Vec::new(),
                 Some(LANE_WRAPPERS),
                 false,
+                None,
             )
             .await?;
         {
@@ -1487,6 +1527,7 @@ impl SharedRuntime {
                 Vec::new(),
                 None,
                 false,
+                None,
             )
             .await?;
         info!(
@@ -1929,6 +1970,7 @@ impl SharedRuntime {
         access_list: Vec<AccessListEntry>,
         publication_lane: Option<u8>,
         is_fastlane: bool,
+        taker_pair: Option<([u8; 20], [u8; 20])>,
     ) -> Result<[u8; 32]> {
         let base_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks);
         let desired_fee_cap = base_cap.saturating_add(tip_wei).max(tip_wei);
@@ -2000,10 +2042,12 @@ impl SharedRuntime {
             let mut pool = self.sender_pool.lock().expect("sender pool lock");
             pool.mark_submitted(&assignment, tx_hash, target_block, final_fee_cap, final_tip);
         }
-        // Lightweight receipt watcher releases EOA nonce AND verifies `MakerPageUpdated` logs!
+        // Lightweight receipt watcher releases EOA nonce, verifies `MakerPageUpdated` logs,
+        // and drives taker backoff strictly from actual onchain `TakerExecutionCompleted` logs!
         let rpc = self.rpc.clone();
         let pool_ref = self.sender_pool.clone();
         let tracker_ref = self.tracker.clone();
+        let taker_state_ref = self.taker_state.clone();
         let prop_amm = self.prop_amm;
         let addr = assignment.address;
         let nonce = assignment.nonce;
@@ -2022,16 +2066,43 @@ impl SharedRuntime {
                         }
                     }
                     if let Some(lane) = publication_lane {
+                        // A composite `executeTakerWithPrices` revert is a taker failure — clear pending
+                        // sequence cleanly WITHOUT putting Maker's `LANE_PRICES` into backoff!
+                        let apply_lane_backoff = taker_pair.is_none();
                         let applied = {
                             let mut trk = tracker_ref.lock().expect("tracker lock");
-                            trk.on_tx_receipt(lane, tx_hash, &prop_amm, &rcpt)
+                            trk.on_tx_receipt_with_backoff(lane, tx_hash, &prop_amm, &rcpt, apply_lane_backoff)
                         };
                         if !applied {
                             warn!(
                                 lane,
                                 status = rcpt.status,
+                                is_taker_composite = taker_pair.is_some(),
                                 tx = %format!("0x{}", hex::encode(tx_hash)),
-                                "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed); cleared from pending state with backoff"
+                                "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed)"
+                            );
+                        }
+                    }
+                    if let Some(pair) = taker_pair {
+                        let taker_ok = rcpt.status
+                            && !rcpt.has_fastlane_call_failed(&prop_amm)
+                            && rcpt.has_taker_execution_completed(&prop_amm);
+                        if taker_ok {
+                            taker_state_ref.record_success(pair);
+                            info!(
+                                block = rcpt.block_number,
+                                gas_used = rcpt.gas_used,
+                                tx = %format!("0x{}", hex::encode(tx_hash)),
+                                "confirmed Moose taker swap execution onchain"
+                            );
+                        } else {
+                            taker_state_ref.record_failure();
+                            warn!(
+                                status = rcpt.status,
+                                fastlane_failed = rcpt.has_fastlane_call_failed(&prop_amm),
+                                gas_used = rcpt.gas_used,
+                                tx = %format!("0x{}", hex::encode(tx_hash)),
+                                "Moose taker swap did not execute onchain; applying taker exponential backoff"
                             );
                         }
                     }
@@ -2041,6 +2112,13 @@ impl SharedRuntime {
             if let Some(lane) = publication_lane {
                 let mut trk = tracker_ref.lock().expect("tracker lock");
                 trk.on_tx_timeout(lane, tx_hash);
+            }
+            if taker_pair.is_some() {
+                taker_state_ref.record_failure();
+                warn!(
+                    tx = %format!("0x{}", hex::encode(tx_hash)),
+                    "Moose taker receipt timed out; applying taker exponential backoff"
+                );
             }
         });
         Ok(tx_hash)
@@ -2081,6 +2159,69 @@ fn resolve_explicit_valuation(
     (px.is_finite() && px > 0.0).then_some(px)
 }
 
+/// Computes which categories have compromised valuation or offchain-hedge dependencies
+/// (propagated across nonzero Kelly covariance entries when `lambda > 0`).
+/// Shared by both Maker `build_price_plan` and the optional Moose taker so neither trades
+/// on stale hedge offsets or unpriced inventory-bearing category siblings.
+pub fn compute_compromised_categories(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    valuations: &ValuationStore,
+    shorts: &OffchainShortStore,
+) -> Vec<bool> {
+    let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
+    let check_offchain_hedges = (snap.lambda_q > 0 || cfg.risk.lambda > 0.0)
+        && matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both);
+    let cats = snap.category_count;
+    let mut compromised = vec![false; cats];
+
+    for tok in &snap.tokens {
+        let c = usize::from(tok.category);
+        if c >= cats {
+            continue;
+        }
+        let cfg_tok = resolve_token_config(cfg, &tok.address);
+        let fresh_px = cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, valuations, max_age));
+
+        if check_offchain_hedges
+            && let Some(ct) = cfg_tok
+            && let Some(inst) = ct.monte_position_instrument.as_deref()
+            && shorts
+                .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
+                .is_none()
+        {
+            compromised[c] = true;
+        }
+
+        if fresh_px.is_none() {
+            let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
+            let is_offset_anchor = snap
+                .categories
+                .get(c)
+                .is_some_and(|cat| cat.anchor_token_index == tok.index && cat.external_offset_micro != 0);
+            if has_inventory || is_offset_anchor {
+                compromised[c] = true;
+            }
+        }
+    }
+
+    if snap.lambda_q > 0 && snap.covariance_ticks.len() == cats {
+        let initial = compromised.clone();
+        for (c, &comp) in initial.iter().enumerate() {
+            if !comp {
+                continue;
+            }
+            for (other, other_flag) in compromised.iter_mut().enumerate() {
+                if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
+                    *other_flag = true;
+                }
+            }
+        }
+    }
+    compromised
+}
+
 /// Builds a safe price update plan with explicit valuation & offchain-hedge dependency propagation:
 /// - NEVER fabricates `$1` for an unpriced token (preserves existing valid onchain mark if present).
 /// - If an unpriced token has nonzero inventory (or anchors a nonzero external offset), disables
@@ -2095,38 +2236,21 @@ pub fn build_price_plan(
     shorts: &OffchainShortStore,
 ) -> Result<PricePlan> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
-    let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
-    let check_offchain_hedges = (snap.lambda_q > 0 || cfg.risk.lambda > 0.0)
-        && matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both);
     let n = snap.token_count;
     let cats = snap.category_count;
     if n == 0 {
         bail!("no active tokens in registry");
     }
 
+    let compromised_cats = compute_compromised_categories(cfg, snap, valuations, shorts);
     let mut packed_prices = Vec::with_capacity(n);
     let mut prices_usd = Vec::with_capacity(n);
     let mut is_fresh = vec![false; n];
     let mut eff_spreads = Vec::with_capacity(n);
-    let mut compromised_cats = vec![false; cats];
 
     for (i, tok) in snap.tokens.iter().enumerate() {
         let cfg_tok = resolve_token_config(cfg, &tok.address);
         let fresh_px = cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, valuations, max_age));
-
-        // When Kelly risk is active with offchain hedges, a vanished/stale hedge position compromises the category!
-        if check_offchain_hedges {
-            let c = usize::from(tok.category);
-            if c < cats
-                && let Some(ct) = cfg_tok
-                    && let Some(inst) = ct.monte_position_instrument.as_deref()
-                        && shorts
-                            .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
-                            .is_none()
-                        {
-                            compromised_cats[c] = true;
-                        }
-        }
 
         match fresh_px {
             Some(px) => {
@@ -2146,20 +2270,6 @@ pub fn build_price_plan(
                 } else {
                     bail!("token index {i} ({}) has no fresh valuation and no onchain mark", format_address(&tok.address));
                 }
-
-                // If this unpriced token contributes to category caps/inventory or anchors an external offset,
-                // mark its category compromised so dependent pairs cannot trade on an unverified portfolio valuation!
-                let c = usize::from(tok.category);
-                if c < cats {
-                    let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
-                    let is_offset_anchor = snap
-                        .categories
-                        .get(c)
-                        .is_some_and(|cat| cat.anchor_token_index == tok.index && cat.external_offset_micro != 0);
-                    if has_inventory || is_offset_anchor {
-                        compromised_cats[c] = true;
-                    }
-                }
             }
         }
 
@@ -2170,21 +2280,6 @@ pub fn build_price_plan(
             .map(|c| c.ask_spread_bps)
             .unwrap_or_else(|| f64::from(tok.ask_spread_units) / 100.0);
         eff_spreads.push((bid_bps + ask_bps).max(1.0));
-    }
-
-    // When Kelly risk (lambda > 0) is active, propagate compromised categories across nonzero covariance entries!
-    if snap.lambda_q > 0 && snap.covariance_ticks.len() == cats {
-        let initial_compromised = compromised_cats.clone();
-        for (c, &comp) in initial_compromised.iter().enumerate() {
-            if !comp {
-                continue;
-            }
-            for (other, other_flag) in compromised_cats.iter_mut().enumerate() {
-                if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
-                    *other_flag = true;
-                }
-            }
-        }
     }
 
     let mut sides_mask = 0u64;
@@ -2808,7 +2903,7 @@ mod tests {
                 prices_usd: vec![1.0],
             });
             let reverted = TxReceipt { status: false, block_number: 1001, gas_used: 50_000, effective_gas_price: 50, logs: vec![] };
-            assert!(!trk.on_tx_receipt(LANE_PRICES, h, &prop_amm, &reverted));
+            assert!(!trk.on_tx_receipt_with_backoff(LANE_PRICES, h, &prop_amm, &reverted, true));
         }
         assert_eq!(trk.next_admissible_price_sequence(snap.price_sequence), Some(2));
         // Repeated reverts activate backoff; registry generation bump clears it immediately.
@@ -2908,13 +3003,44 @@ mod tests {
         vals.update("weth_fv", 2000.0, true, "test");
         let shorts = OffchainShortStore::new();
 
-        // Hedge position vanished/missing -> WETH sides MUST be pulled (only USDC bits 0..1 = 0x03 live)!
+        // Hedge position vanished/missing -> WETH sides MUST be pulled AND category 1 flagged compromised for taker!
+        let comp_missing = compute_compromised_categories(&cfg, &snap, &vals, &shorts);
+        assert_eq!(comp_missing, vec![false, true]);
         let plan_missing = build_price_plan(&cfg, &snap, &vals, &shorts).unwrap();
         assert_eq!(plan_missing.sides_mask, 0x03);
 
-        // Once fresh hedge position arrives -> BOTH USDC and WETH sides become live (0x0f)!
+        // Once fresh hedge position arrives -> BOTH USDC and WETH sides become live (0x0f) & uncompromised!
         shorts.update("HL.ETHUSDCP", -50.0, "test");
+        let comp_fresh = compute_compromised_categories(&cfg, &snap, &vals, &shorts);
+        assert_eq!(comp_fresh, vec![false, false]);
         let plan_fresh = build_price_plan(&cfg, &snap, &vals, &shorts).unwrap();
         assert_eq!(plan_fresh.sides_mask, 0x0f);
+    }
+
+    #[test]
+    fn failed_taker_composite_clears_pending_price_without_backing_off_maker_lane() {
+        let prop_amm = [0xaa; 20];
+        let mut trk = PublicationTracker::default();
+        let tx_hash = [0x42; 32];
+        trk.pending_prices.push(PendingPriceTx {
+            tx_hash,
+            sequence: 2,
+            registry_generation: 3,
+            valid_until_block: 1010,
+            submitted_block: 1000,
+            sides_mask: 0x0f,
+            prices_usd: vec![1.0, 2000.0],
+        });
+        let reverted = TxReceipt {
+            status: false,
+            block_number: 1001,
+            gas_used: 300_000,
+            effective_gas_price: 50_000_000_000,
+            logs: vec![],
+        };
+        // Composite executeTakerWithPrices failure passes `apply_backoff_on_fail = false`
+        assert!(!trk.on_tx_receipt_with_backoff(LANE_PRICES, tx_hash, &prop_amm, &reverted, false));
+        assert!(trk.pending_prices.is_empty(), "pending price must be cleared so sequence window never strands");
+        assert!(!trk.is_backed_off(LANE_PRICES), "taker composite revert must NOT back off Maker price lane");
     }
 }

@@ -18,6 +18,7 @@ import {MockERC20, MockWMON, MockXStock, MockFastLaneAuction} from "./Mocks.sol"
 ///         fixed `trade.amountIn`, `trade.minAmountOut`, and live configurable onchain execution rate.
 contract MockMooseAggregator is IMooseAggregator {
     uint256 private constant WAD = 1e18;
+    error InsufficientGas();
 
     /// @notice Live onchain execution rate (`outputHuman / inputHuman` in WAD) and linear slope per human input.
     mapping(bytes32 => uint256) public liveRateWad;
@@ -43,6 +44,11 @@ contract MockMooseAggregator is IMooseAggregator {
         require(expectedSigHash == bytes32(0) || keccak256(signature) == expectedSigHash, "moose: invalid sig");
         require(trade.amountIn >= 20 && trade.minAmountOut > 0, "moose: invalid trade");
         require(block.timestamp <= trade.deadline, "moose: expired");
+        // Mirror live MooseAggregator.sol line 253 hard gasleft() requirement!
+        {
+            uint256 budget = trade.executionGas;
+            if (gasleft() < budget + budget / 63 + 300_000) revert InsufficientGas();
+        }
 
         SafeTransferLib.safeTransferFrom(ERC20(trade.tokenIn), msg.sender, address(this), trade.amountIn);
 
@@ -311,30 +317,49 @@ contract PropAMMMooseTakerTest is Test {
         // Pool holds 100,000 USDC and 10 WETH, zero lambda, zero volRate -> fair rate = 0.0005 WETH/USDC (5e14 WAD)
         _bootstrapUsdcWeth(100_000e6, 10e18, 0, 0, 0);
 
-        // Moose liquidity depth ONLY (no stale r0Wad!): 1 lane with max $50k and linear slope 1e-6 per $1
-        // (i.e. 10 bps marginal impact per $1,000 -> 100 bps at $10,000).
-        PropAMMMooseTaker.MooseLaneDepth[] memory lanes = new PropAMMMooseTaker.MooseLaneDepth[](1);
+        // Moose liquidity depth ONLY (no stale absolute r0Wad!):
+        // Lane 0: top-of-book (startOffset = 0), max $50k, linear slope 1e-6 per $1 (10 bps per $1,000)
+        // Lane 1: deep 60bp-worse fee-tier pool (startOffset = 0.006e18), max $500k, flat slope
+        // Lane 1 MUST NOT inflate sizing when our edge is only 50 bps (< 60 bps offset)!
+        PropAMMMooseTaker.MooseLaneDepth[] memory lanes = new PropAMMMooseTaker.MooseLaneDepth[](2);
         lanes[0] = PropAMMMooseTaker.MooseLaneDepth({
             maxInput: 50_000e6,
+            startOffsetWad: 0,
             slopeWadPerInput: 1e12, // 1e-6 WAD per 1 USDC
+            quadWadPerInput2: 0
+        });
+        lanes[1] = PropAMMMooseTaker.MooseLaneDepth({
+            maxInput: 500_000e6,
+            startOffsetWad: 6e15, // 60 bps worse than top lane
+            slopeWadPerInput: 0,
             quadWadPerInput2: 0
         });
 
         // Backend's Monte onchain market rate is 50 bps BETTER than fair (0.0005 * 1.005 = 5.025e14 WAD)!
         // Analytical optimum: marginal Moose rate = fair when k1 * x = 0.005 / 1.005 => x* ≈ $4,975 USDC!
+        // Because Lane 1 starts 60 bps worse, it contributes ZERO depth to this 50 bps arb!
         uint256 marketRateWad = 5.025e14;
         PropAMMMooseTaker.SizingResult memory unbuffered =
-            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 0, 0);
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 0, 0, 0);
         PropAMMMooseTaker.SizingResult memory buf25 =
-            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 2500, 0);
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 2500, 0, 0);
         PropAMMMooseTaker.SizingResult memory buf50 =
-            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 5000, 0);
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 5000, 0, 0);
+        // Passing extraSpreadUnits = 4000 (40 bps) shrinks ideal volume from ~$4,975 to ~$1,000 and guarantees expOut > minOut!
+        PropAMMMooseTaker.SizingResult memory withExtraEdge =
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), marketRateWad, lanes, 2500, 0, 4000);
 
         assertApproxEqAbs(unbuffered.idealAmountIn, 4_975e6, 200e6);
         assertEq(unbuffered.bufferedAmountIn, unbuffered.idealAmountIn);
         assertApproxEqAbs(buf25.bufferedAmountIn, (unbuffered.idealAmountIn * 75) / 100, 5);
         assertApproxEqAbs(buf50.bufferedAmountIn, unbuffered.idealAmountIn / 2, 5);
         assertGt(buf25.expectedSurplusUsdWad, 0);
+        assertGt(withExtraEdge.bufferedAmountIn, 0);
+        assertLt(withExtraEdge.idealAmountIn, unbuffered.idealAmountIn / 3);
+        (uint256 exactMinWithEdge,,) =
+            mooseTaker.computeMinAmountOut(address(usdc), address(weth), withExtraEdge.bufferedAmountIn, 4000);
+        assertEq(withExtraEdge.minAmountOut, exactMinWithEdge);
+        assertGt(withExtraEdge.expectedOutput, withExtraEdge.minAmountOut);
 
         // Demonstrate WHY the volume buffer matters:
         // If actual onchain rate slips 20 bps worse before execution (0.0005 * 1.003 = 5.015e14),
@@ -509,9 +534,10 @@ contract PropAMMMooseTakerTest is Test {
         amm.pushPrices(_wordsToBytes(pWords));
         vm.stopPrank();
 
-        // Execute SPYx -> USDC taker trade (selling rebasing xStock at $505/SPYx vs $500 fair!)
+        // Execute 10 consecutive SPYx -> USDC taker trades (selling rebasing xStock at $505/SPYx vs $500 fair!)
+        // to prove sub-share xStock dust NEVER accumulates in PropAMMMooseTaker!
         moose.setLiveMarket(address(spyx), address(usdc), 505e18, 0);
-        IMooseAggregator.Trade memory xTrade = _dummyTrade(address(spyx), address(usdc), 10e18, 1);
+        IMooseAggregator.Trade memory xTrade = _dummyTrade(address(spyx), address(usdc), 5e18, 1);
         bytes memory xCall = abi.encodeCall(
             PropAMMMooseTaker.executeMooseSwapCalldata,
             (abi.encodeCall(IMooseAggregator.swapDirect, (xTrade, hex"aa")), 0)
@@ -521,9 +547,50 @@ contract PropAMMMooseTakerTest is Test {
         touched[1] = address(usdc);
 
         uint256 usdcBefore = usdc.balanceOf(address(amm));
+        for (uint256 k; k < 10; ++k) {
+            vm.prank(updater);
+            amm.executeTaker(touched, xCall);
+        }
+        assertEq(usdc.balanceOf(address(amm)), usdcBefore + 25_250e6);
+        assertLe(spyx.balanceOf(address(mooseTaker)), 1, "sub-share dust must stay bounded <= 1 wei across repeated swaps");
+        assertEq(spyx.sharesOf(address(mooseTaker)), 0, "zero full shares may remain in taker contract");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Real Nested-Frame Gas Budget Verification (Direct & FastLane)
+    // -------------------------------------------------------------------------
+
+    function testNestedCallDepthGasCheckPassesDirectAndFastLaneWith10MExecutionGas() public {
+        _bootstrapUsdcWeth(100_000e6, 50e18, 0, 0, 0);
+        vm.deal(address(amm), 10 ether);
+        moose.setLiveMarket(address(usdc), address(weth), 5.05e14, 0);
+
+        IMooseAggregator.Trade memory bigGasTrade = _dummyTrade(address(usdc), address(weth), 1_000e6, 1);
+        bigGasTrade.executionGas = 10_000_000;
+        bytes memory mooseData = abi.encodeCall(IMooseAggregator.swapDirect, (bigGasTrade, hex"cc"));
+        bytes memory takerCall = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0));
+        address[] memory touched = new address[](2);
+        touched[0] = address(usdc);
+        touched[1] = address(weth);
+
+        // Under-provisioned FastLane gas (~12M) MUST fail Moose's InsufficientGas() check!
+        bytes memory fresh1 = _packPrices(1e18, 2000e18);
+        bytes memory comp1 = abi.encodeCall(PropAMM.executeTakerWithPrices, (touched, takerCall, fresh1, 0));
+        (bool okShort,) = auction.relay{gas: 11_800_000}(address(amm), updater, 1 ether, comp1);
+        assertFalse(okShort, "under-provisioned FastLane call must fail Moose gasleft() check");
+        assertEq(address(amm).balance, 10 ether, "failed FastLane call must pay 0 bid");
+
+        // Properly scaled FastLane gas (10 frames of 64/63 + pre-check + pushPrices) MUST succeed!
+        bytes memory fresh2 = _packPrices(1e18, 2000e18);
+        bytes memory comp2 = abi.encodeCall(PropAMM.executeTakerWithPrices, (touched, takerCall, fresh2, 0));
+        (bool okFull,) = auction.relay{gas: 13_600_000}(address(amm), updater, 1 ether, comp2);
+        assertTrue(okFull, "properly provisioned FastLane call must clear Moose gasleft() check");
+        assertEq(address(amm).balance, 9 ether);
+
+        // Properly scaled Direct executeTakerWithPrices gas (~12.4M) MUST succeed!
+        bytes memory fresh3 = _packPrices(1e18, 2000e18);
         vm.prank(updater);
-        amm.executeTaker(touched, xCall);
-        assertEq(usdc.balanceOf(address(amm)), usdcBefore + 5_050e6);
-        assertLe(spyx.balanceOf(address(mooseTaker)), 2, "at most sub-share xStock rounding dust may remain");
+        (bool pOk, bool tOk,) = amm.executeTakerWithPrices{gas: 12_400_000}(touched, takerCall, fresh3, 0);
+        assertTrue(pOk && tOk, "properly provisioned direct composite must clear Moose gasleft() check");
     }
 }
