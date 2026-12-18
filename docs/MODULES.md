@@ -50,8 +50,8 @@ edition = "2024"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-prop-amm-bot = { git = "https://github.com/thogard785/monte-prop-amm.git", branch = "main" }
-prop-amm-core = { git = "https://github.com/thogard785/monte-prop-amm.git", branch = "main" }
+prop-amm-bot = { git = "https://github.com/FastLane-Labs/monte-prop-amm.git", branch = "main" }
+prop-amm-core = { git = "https://github.com/FastLane-Labs/monte-prop-amm.git", branch = "main" }
 ```
 
 ### `src/main.rs`

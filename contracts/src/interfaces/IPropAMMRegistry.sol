@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
 /// @notice Self-describing PropAMM registry interface (maximum 20 active tokens in one MIP-8 page).

@@ -1,3 +1,7 @@
+# THIS IS AN UNAUDITED, UNTESTED CODEBASE THAT IS ONLY BEING MADE PUBLIC FOR THE SOLICITATION OF FEATURE REQUESTS AND INTEGRATION FEEDBACK. UNDER NO CIRCUMSTANCES SHOULD YOU DEPLOY OR RUN THIS AT THIS TIME.
+
+---
+
 # Monte PropAMM
 
 A clean, configurable, open-source starter stack for launching and operating your own **Proprietary AMM (Maker)** and **Moose Adaptive Taker** on **Monad**, powered by **[Monte](https://monte.trade)** valuations, onchain market-rate signals, and risk inputs.
@@ -189,7 +193,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 
 ```sh
 # Smart contracts (Solc 0.8.28)
-git clone --recursive https://github.com/thogard785/monte-prop-amm.git
+git clone --recursive https://github.com/FastLane-Labs/monte-prop-amm.git
 cd monte-prop-amm/contracts
 forge test -vv
 forge test --network monad
@@ -231,4 +235,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
