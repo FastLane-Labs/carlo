@@ -1069,6 +1069,7 @@ mod tests {
             lending_sequence: 0,
             admin: [1u8; 20],
             taker_contract: [2u8; 20],
+            shadow_mode: false,
             token_enabled_mask: 0b11,
             token_risk_ready_mask: 0b11,
             token_wrapper_ready_mask: 0b11,

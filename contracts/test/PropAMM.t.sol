@@ -11,6 +11,7 @@ import {IERC_LiquidityInterface} from "../src/interfaces/IERC7815.sol";
 import {PropAMMStorage as S} from "../src/libraries/PropAMMStorage.sol";
 import {PropAMMPoolData as P} from "../src/libraries/PropAMMPoolData.sol";
 import {PropAMMRoutingMath as M} from "../src/libraries/PropAMMRoutingMath.sol";
+import {PropAMMQuoteCache} from "../src/libraries/PropAMMQuoteCache.sol";
 import {
     MockERC20,
     MockWMON,
@@ -1756,5 +1757,99 @@ contract PropAMMTest is Test {
         vm.prank(updater2);
         (address p2,) = factory.deployPropAMMWithConfig(updater2, address(wmon), address(auction), salt);
         assertTrue(p1 != p2 && p1 != address(0) && p2 != address(0));
+    }
+
+    // -------------------------------------------------------------------------
+    // 23. Onchain Shadow Mode (Live Price Updates + Simulated Swaps, Zero Real Trades)
+    // -------------------------------------------------------------------------
+
+    function testOnchainShadowModeAllowsValuationUpdatesAndSimulatedSwapsWhileBlockingAllTrades() public {
+        _bootstrapTwoTokenPool();
+
+        // Even BEFORE tokens/pairs are enabled, shadowSimulateSwap works and reports pairEnabled == false!
+        PropAMMQuoteCache.ShadowSwapResult memory preEnable =
+            amm.shadowSimulateSwap(address(usdc), address(weth), 1_000e6);
+        assertGt(preEnable.amountOut, 0);
+        assertFalse(preEnable.pairEnabled);
+
+        vm.startPrank(admin);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+        vm.stopPrank();
+
+        // Capture baseline live quote BEFORE shadow mode
+        (uint256 liveOutBefore,) = amm.makerQuoteExactInput(address(usdc), address(weth), 1_000e6);
+        assertGt(liveOutBefore, 0);
+        assertEq(preEnable.amountOut, liveOutBefore);
+
+        // Register mock taker contract so we also verify taker execution is locked in shadow mode
+        MockUserTaker userTaker = new MockUserTaker(admin, address(amm));
+        vm.startPrank(admin);
+        amm.setTakerContract(address(userTaker));
+        amm.setShadowMode(true);
+        vm.stopPrank();
+        assertTrue(amm.shadowMode());
+
+        // 1. ALL external swaps and aggregator quote entrypoints MUST revert cleanly in shadow mode!
+        usdc.mint(trader, 5_000e6);
+        vm.startPrank(trader);
+        usdc.approve(address(amm), type(uint256).max);
+        vm.expectRevert("propamm: shadow mode");
+        amm.makerQuoteExactInput(address(usdc), address(weth), 1_000e6);
+        vm.expectRevert("propamm: shadow mode");
+        amm.makerSwapExactInput(address(usdc), address(weth), 1_000e6, 0, trader, block.number + 60);
+        vm.expectRevert("propamm: shadow mode");
+        amm.swapWithExtraFees(address(usdc), address(weth), 1_000e6, 0, block.timestamp + 60, 0, address(0));
+        bytes32 poolId = amm.PROP_AMM_POOL_ID();
+        vm.expectRevert(abi.encodeWithSelector(IERC_LiquidityInterface.Unavailable.selector, "shadow mode"));
+        amm.swap(poolId, address(usdc), address(weth), IERC_LiquidityInterface.OrderSide.Sell, 1_000e6);
+        uint256[] memory probeAmts = new uint256[](1);
+        probeAmts[0] = 1_000e6;
+        vm.expectRevert(abi.encodeWithSelector(IERC_LiquidityInterface.Unavailable.selector, "shadow mode"));
+        amm.price(poolId, address(usdc), address(weth), probeAmts);
+        vm.stopPrank();
+
+        // 2. Taker execution & taker borrow callbacks MUST revert in shadow mode!
+        address[] memory touched = new address[](2);
+        touched[0] = address(usdc);
+        touched[1] = address(weth);
+        bytes memory arbCall = abi.encodeCall(MockUserTaker.executeMockArb, (address(usdc), 1_000e6, address(weth), 1e18));
+        vm.prank(updater1);
+        vm.expectRevert("propamm: shadow mode");
+        amm.executeTaker(touched, arbCall);
+
+        // 3. Valuation updates (pushPrices) MUST keep working normally onchain in shadow mode!
+        uint64[] memory newPrices = new uint64[](2);
+        newPrices[0] = P.encodePrice(1e18);
+        newPrices[1] = P.encodePrice(2_500e18);
+        bytes memory updatedPrices = _packPrices(2, true, 0x0f, newPrices);
+        vm.prank(updater1);
+        amm.pushPrices(updatedPrices);
+
+        // 4. Onchain simulated swaps (`shadowQuoteExactInput` & `shadowSimulateSwap`) AND `takerPricingContext`
+        //    MUST work live against the newly posted $2,500 WETH valuation!
+        (uint256 shadowOut, uint256 shadowBlk) = amm.shadowQuoteExactInput(address(usdc), address(weth), 1_000e6);
+        assertEq(shadowBlk, block.number);
+        assertLt(shadowOut, liveOutBefore, "shadow quote must reflect updated $2,500 WETH valuation");
+        assertApproxEqRel(shadowOut, 0.4e18, 0.02e18);
+
+        PropAMMQuoteCache.ShadowSwapResult memory sim = amm.shadowSimulateSwap(address(usdc), address(weth), 1_000e6);
+        assertEq(sim.amountOut, shadowOut);
+        assertTrue(sim.shadowModeActive);
+        assertTrue(sim.pairEnabled);
+        assertTrue(sim.passesQuoteCaps);
+        assertTrue(sim.passesSettleCaps);
+
+        // `takerPricingContext` stays callable as view so PropAMMMooseTaker.estimateIdealVolume works in shadow mode!
+        PropAMMQuoteCache.TakerPricingContext memory tctx = amm.takerPricingContext(address(usdc), address(weth));
+        assertEq(tctx.postedBlock, block.number);
+
+        // 5. Turning shadow mode OFF immediately restores live quoting & swapping matching shadowOut exactly!
+        vm.prank(admin);
+        amm.setShadowMode(false);
+        assertFalse(amm.shadowMode());
+        (uint256 liveOutAfter,) = amm.makerQuoteExactInput(address(usdc), address(weth), 1_000e6);
+        assertEq(liveOutAfter, shadowOut, "live quote must match shadowSimulateSwap bit-for-bit");
     }
 }

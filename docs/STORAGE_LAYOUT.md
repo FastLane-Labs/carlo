@@ -29,7 +29,7 @@ To avoid cold `0 -> nonzero` `SSTORE` penalties on Monad:
 | `3` | `DEFENSE_CONFIG` | 1 | `enabled:1` (0), `fastlaneEnabled:1` (1), `priorityFeeEnabled:1` (2), `sameBlockDiscountEnabled:1` (3), `fastlaneFrictionUnits:16` (4..19), `tier1RatioBps:16` (20..35), `tier1FrictionUnits:16` (36..51), `tier2RatioBps:16` (52..67), `tier2FrictionUnits:16` (68..83), `tier3RatioBps:16` (84..99), `tier3FrictionUnits:16` (100..115), `sameBlockDivisor:8` (116..123), `sameBlockSubtractUnits:16` (124..139), `zeroBaseFeeFrictionUnits:16` (140..155) |
 | `4` | `METADATA` | 1 | `layoutVersion:8` (0..7 = 9), `wireVersion:8` (8..15 = 9), `modelVersion:8` (16..23 = 4), `registryGeneration:32` (24..55), `maxTokens:8` (56..63 = 20), `riskSequence:32` (64..95), `wrapperSequence:32` (96..127) |
 | `5` | `ADMIN` | 1 | `admin:160` (0..159) |
-| `6` | `TAKER_AND_FLAGS` | 1 | `takerContract:160` (0..159), `tokenEnabledMask:20` (160..179), `tokenRiskReadyMask:20` (180..199), `tokenWrapperReadyMask:20` (200..219) |
+| `6` | `TAKER_AND_FLAGS` | 1 | `takerContract:160` (0..159), `tokenEnabledMask:20` (160..179), `tokenRiskReadyMask:20` (180..199), `tokenWrapperReadyMask:20` (200..219), `shadowMode:1` (220; `1` = onchain shadow mode blocking all external swaps, aggregator quote entrypoints, and taker trades while allowing valuation updates & `shadowSimulateSwap`) |
 | `7..8` | `PAIR_ENABLED` | 2 | 380 directed pair enable bits (default all `0` = OFF). Index `p = inIdx * 19 + (outIdx > inIdx ? outIdx - 1 : outIdx)`. Slot 7 holds bits `0..249` (`p = 0..249`); Slot 8 holds bits `0..129` (`p = 250..379`). |
 | `9..28` | `TOKEN` | 20 | 1 word per token: `tokenAddress:160` (0..159), `decimals:5` (160..164), `category:5` (165..169), `isRebasing:1` (170), `tokenBidSpread:16` (171..186), `tokenAskSpread:16` (187..202), `volumeRate:16` (203..218), `wrapperKind:2` (219..220), `wrapperRefund:10` (221..230) |
 | `29..33` | `PRICE` | 5 | 20 `uint64` prices, 4 per word (`mantissa:56 \| exponent:8`, `mantissa >= 2_000_000`, `exponent <= 18`) |
@@ -87,7 +87,7 @@ External systems (such as Takerbot and Moose) can discover and reconstruct every
    - `TokenEnabledSet(index, token, enabled, tokenEnabledMask)`
    - `PairEnabledSet(tokenIn, tokenOut, inIndex, outIndex, enabled, pairMask0, pairMask1)`
    - `DefenseConfigUpdated(packedConfig)` and `FastLaneAuctionSet(previousAuction, newAuction)`
-   - `TakerContractSet(previousTaker, newTaker)` and `Paused(paused)`
+   - `TakerContractSet(previousTaker, newTaker)`, `ShadowModeSet(enabled)`, and `Paused(paused)`
    - `GasRefillerSet(previousRefiller, newRefiller)`, `LendingManagerSet(previousManager, newManager)`, `UpdatersRefilled(...)`, `NativeReserveMaintained(...)`
 4. **Official Implementation Registry & Cold-Start Universe Validation (`PropAMMFactory`):**
    - `PropAMMFactory` (UUPS `ERC1967Proxy`) maintains an append-only `implementations` array and `implementationStatus` map (`Unknown`, `Supported`, `Deprecated` — one-way deprecation, cannot deprecate `latestImplementation`), plus `beaconOf[propAMM]` and `deployedImplementationOf[propAMM]` mappings (no unbounded onchain PropAMM array).

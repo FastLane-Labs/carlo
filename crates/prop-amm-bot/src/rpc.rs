@@ -10,8 +10,9 @@ use prop_amm_core::sender_pool::SenderAccountSnapshot;
 use prop_amm_core::signer::AccessListEntry;
 use prop_amm_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
 use prop_amm_core::wire::{
-    MAX_TOKENS, SLOT_NATIVE, Word, encode_get_pool_data_call, event_topic, format_address,
-    function_selector,
+    MAX_TOKENS, SLOT_NATIVE, ShadowSwapResult, Word, decode_address_return, decode_bool_return,
+    decode_shadow_simulate_swap_result, encode_address_arg_call, encode_get_pool_data_call,
+    encode_shadow_simulate_swap_call, event_topic, format_address, function_selector,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -133,6 +134,17 @@ pub struct EulerVaultPosition {
     pub debt_interest_accumulator: u128,
 }
 
+#[derive(Clone, Debug)]
+pub struct FactoryPoolStatus {
+    pub is_valid: bool,
+    pub beacon: [u8; 20],
+    pub deployed_impl: [u8; 20],
+    pub current_impl: [u8; 20],
+    pub latest_impl: [u8; 20],
+    pub is_current_supported: bool,
+    pub is_current_latest: bool,
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     urls: Vec<String>,
@@ -203,6 +215,11 @@ impl RpcClient {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("all RPC endpoints failed for {method}")))
+    }
+
+    pub async fn chain_id(&self) -> Result<u64> {
+        let res = self.call("eth_chainId", json!([])).await?;
+        parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad chainId result"))?)
     }
 
     pub async fn latest_block_head(&self) -> Result<BlockHead> {
@@ -800,6 +817,98 @@ impl RpcClient {
             bail!("short eulerVaultBorrowPaused response ({} bytes)", ret.len());
         }
         Ok(u128_from_word(&ret[0..32]) != 0)
+    }
+
+    /// Calls `PropAMM.shadowSimulateSwap(tokenIn, tokenOut, amountIn)` via read-only `eth_call`
+    /// pinned to `block_tag`. Works whether `shadowMode` is true or false.
+    pub async fn read_shadow_simulate_swap_at(
+        &self,
+        prop_amm: [u8; 20],
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in: u128,
+        block_tag: &str,
+    ) -> Result<ShadowSwapResult> {
+        let cd = encode_shadow_simulate_swap_call(token_in, token_out, amount_in);
+        let ret = self.eth_call_at(prop_amm, &cd, block_tag).await?;
+        decode_shadow_simulate_swap_result(&ret)
+    }
+
+    /// Reads `(gasRefiller, lendingManager)` from `PropAMM` at `block_tag`.
+    pub async fn read_prop_amm_roles_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<([u8; 20], [u8; 20])> {
+        let ref_sel = function_selector("gasRefiller()");
+        let lend_sel = function_selector("lendingManager()");
+        let (ref_ret, lend_ret) = tokio::try_join!(
+            self.eth_call_at(prop_amm, &ref_sel, block_tag),
+            self.eth_call_at(prop_amm, &lend_sel, block_tag),
+        )?;
+        Ok((decode_address_return(&ref_ret)?, decode_address_return(&lend_ret)?))
+    }
+
+    /// Reads `PropAMM.isApprovedUpdater(account)` at `block_tag`.
+    pub async fn read_is_approved_updater_at(
+        &self,
+        prop_amm: [u8; 20],
+        account: [u8; 20],
+        block_tag: &str,
+    ) -> Result<bool> {
+        let cd = encode_address_arg_call("isApprovedUpdater(address)", account);
+        let ret = self.eth_call_at(prop_amm, &cd, block_tag).await?;
+        decode_bool_return(&ret)
+    }
+
+    /// Reads canonical factory validation & beacon implementation status for `prop_amm`.
+    pub async fn read_factory_pool_status_at(
+        &self,
+        factory: [u8; 20],
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<FactoryPoolStatus> {
+        let valid_cd = encode_address_arg_call("isValidPropAMM(address)", prop_amm);
+        let beacon_cd = encode_address_arg_call("beaconOf(address)", prop_amm);
+        let deployed_cd = encode_address_arg_call("deployedImplementationOf(address)", prop_amm);
+        let latest_sel = function_selector("getLatestImpl()");
+        let (valid_ret, beacon_ret, deployed_ret, latest_ret) = tokio::try_join!(
+            self.eth_call_at(factory, &valid_cd, block_tag),
+            self.eth_call_at(factory, &beacon_cd, block_tag),
+            self.eth_call_at(factory, &deployed_cd, block_tag),
+            self.eth_call_at(factory, &latest_sel, block_tag),
+        )?;
+        let is_valid = decode_bool_return(&valid_ret)?;
+        let beacon = decode_address_return(&beacon_ret)?;
+        let deployed_impl = decode_address_return(&deployed_ret)?;
+        let latest_impl = decode_address_return(&latest_ret)?;
+        let current_impl = if beacon != [0u8; 20] {
+            let impl_sel = function_selector("implementation()");
+            let impl_ret = self.eth_call_at(beacon, &impl_sel, block_tag).await?;
+            decode_address_return(&impl_ret)?
+        } else {
+            [0u8; 20]
+        };
+        let (is_current_supported, is_current_latest) = if current_impl != [0u8; 20] {
+            let sup_cd = encode_address_arg_call("isSupportedImpl(address)", current_impl);
+            let lat_cd = encode_address_arg_call("isLatestImpl(address)", current_impl);
+            let (sup_ret, lat_ret) = tokio::try_join!(
+                self.eth_call_at(factory, &sup_cd, block_tag),
+                self.eth_call_at(factory, &lat_cd, block_tag),
+            )?;
+            (decode_bool_return(&sup_ret)?, decode_bool_return(&lat_ret)?)
+        } else {
+            (false, false)
+        };
+        Ok(FactoryPoolStatus {
+            is_valid,
+            beacon,
+            deployed_impl,
+            current_impl,
+            latest_impl,
+            is_current_supported,
+            is_current_latest,
+        })
     }
 }
 

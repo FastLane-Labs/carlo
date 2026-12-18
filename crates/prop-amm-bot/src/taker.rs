@@ -13,7 +13,7 @@ use crate::moose::{MooseClient, estimate_signed_baseline_human, extract_depth_la
 use crate::publisher::{PricePlan, build_price_plan, compute_compromised_categories};
 use crate::rpc::{BlockHead, RpcClient};
 use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
-use prop_amm_core::config::{BotConfig, TakerPairConfig};
+use prop_amm_core::config::{BotConfig, ShadowMode, TakerPairConfig};
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::taker::{
     MooseLaneDepth, TakerFireDecision, TakerFireInputs, TakerPayment, TakerSizingParams,
@@ -127,6 +127,9 @@ pub struct TakerSubmission {
     pub addr_out: [u8; 20],
     pub amount_in_raw: u128,
     pub planned_min_amount_out_raw: u128,
+    pub expected_gross_out_human: f64,
+    pub expected_net_out_human: f64,
+    pub est_moose_fee_usd: f64,
     pub expected_surplus_usd: f64,
     pub decision: TakerFireDecision,
     pub outer_gas_limit: u64,
@@ -227,7 +230,12 @@ fn lookup_signal_value(
 
 /// Resolves Monte's live onchain market rate (human `token_out` per 1 human `token_in`).
 /// Never uses Moose quotes as a price signal!
-fn resolve_pair_market_rate(
+/// Supports:
+/// - `monte_market_rate_key` (optionally inverted via `invert_rate = true`)
+/// - `monte_onchain_price_in_key` / `monte_onchain_price_out_key`, falling back to `fixed_price_usd`
+///   from `[[monte.tokens]]` when either side's key is omitted (e.g. USDC = $1.0).
+pub fn resolve_pair_market_rate(
+    cfg: &BotConfig,
     pair: &TakerPairConfig,
     valuations: &ValuationStore,
     market_rates: &MarketRateStore,
@@ -235,12 +243,31 @@ fn resolve_pair_market_rate(
 ) -> Option<f64> {
     let sid = pair.monte_strategy_id.as_deref();
     if let Some(rate_key) = pair.monte_market_rate_key.as_deref().filter(|s| !s.trim().is_empty()) {
-        return lookup_signal_value(valuations, market_rates, sid, rate_key, max_age);
+        let raw = lookup_signal_value(valuations, market_rates, sid, rate_key, max_age)?;
+        if !raw.is_finite() || raw <= 0.0 {
+            return None;
+        }
+        let rate = if pair.invert_rate { 1.0 / raw } else { raw };
+        return (rate.is_finite() && rate > 0.0).then_some(rate);
     }
-    let k_in = pair.monte_onchain_price_in_key.as_deref()?;
-    let k_out = pair.monte_onchain_price_out_key.as_deref()?;
-    let px_in = lookup_signal_value(valuations, market_rates, sid, k_in, max_age)?;
-    let px_out = lookup_signal_value(valuations, market_rates, sid, k_out, max_age)?;
+    let px_in = if let Some(k_in) = pair
+        .monte_onchain_price_in_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        lookup_signal_value(valuations, market_rates, sid, k_in, max_age)?
+    } else {
+        cfg.find_token_config(&pair.token_in)?.fixed_price_usd?
+    };
+    let px_out = if let Some(k_out) = pair
+        .monte_onchain_price_out_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        lookup_signal_value(valuations, market_rates, sid, k_out, max_age)?
+    } else {
+        cfg.find_token_config(&pair.token_out)?.fixed_price_usd?
+    };
     let rate = px_in / px_out;
     (rate.is_finite() && rate > 0.0).then_some(rate)
 }
@@ -360,11 +387,13 @@ pub async fn plan_best_taker_submission(
     market_rates: &MarketRateStore,
     shorts: &OffchainShortStore,
     will_bundle_prices: bool,
+    shadow_mode: ShadowMode,
 ) -> Option<TakerSubmission> {
+    let require_taker_contract = shadow_mode == ShadowMode::Off;
     if !cfg.taker.enabled
         || snap.paused
         || snap.token_count == 0
-        || snap.taker_contract == [0u8; 20]
+        || (require_taker_contract && snap.taker_contract == [0u8; 20])
         || !snap.all_tokens_policy_ready()
         || state.is_backed_off()
     {
@@ -422,7 +451,7 @@ pub async fn plan_best_taker_submission(
         if state.is_in_cooldown((addr_in, addr_out), cooldown) {
             continue;
         }
-        let Some(market_rate) = resolve_pair_market_rate(pair, valuations, market_rates, rate_max_age) else {
+        let Some(market_rate) = resolve_pair_market_rate(cfg, pair, valuations, market_rates, rate_max_age) else {
             continue;
         };
         let Some(depth) = state.get_fresh_depth((addr_in, addr_out), depth_max_age) else {
@@ -516,7 +545,11 @@ pub async fn plan_best_taker_submission(
     let mut chosen_amount_in = cand.local.buffered_amount_in_raw;
     let mut used_onchain_sizing = false;
 
-    if cfg.taker.use_onchain_sizing_call && (!will_bundle_prices || prices_match_onchain) {
+    if cfg.taker.use_onchain_sizing_call
+        && shadow_mode != ShadowMode::Local
+        && snap.taker_contract != [0u8; 20]
+        && (!will_bundle_prices || prices_match_onchain)
+    {
         let lane_tuples: Vec<(u128, u128, u128, u128)> =
             cand.depth.lanes.iter().map(MooseLaneDepth::to_abi_tuple).collect();
         let buffer_bps = ((cand.volume_buffer * 10_000.0).round() as u16).min(9_500);
@@ -639,7 +672,7 @@ pub async fn plan_best_taker_submission(
     let fresh_price_in_usd = fresh_live_prices[cand.in_idx]?;
     let fresh_price_out_usd = fresh_live_prices[cand.out_idx]?;
     let fresh_mon_usd = resolve_mon_usd(cfg, snap, valuations, market_rates, wmon)?;
-    let fresh_market_rate = resolve_pair_market_rate(cand.pair, valuations, market_rates, rate_max_age)?;
+    let fresh_market_rate = resolve_pair_market_rate(cfg, cand.pair, valuations, market_rates, rate_max_age)?;
     let fresh_compromised = compute_compromised_categories(cfg, snap, valuations, shorts);
     let in_cat = usize::from(tok_in.category);
     let out_cat = usize::from(tok_out.category);
@@ -716,7 +749,9 @@ pub async fn plan_best_taker_submission(
             .price_usd
             .is_some_and(|p| ((p - fresh_price_out_usd).abs() / fresh_price_out_usd) < 5e-5);
     let requires_bundled_prices = !prices_match_onchain_now;
-    let bundled_price_plan = if will_bundle_prices {
+    let bundled_price_plan = if shadow_mode != ShadowMode::Off {
+        None
+    } else if will_bundle_prices {
         match build_price_plan(cfg, snap, valuations, shorts) {
             Ok(plan) => {
                 // Ensure the built price plan actually carries the exact same fresh valuations for both endpoints!
@@ -821,6 +856,9 @@ pub async fn plan_best_taker_submission(
         addr_out: cand.addr_out,
         amount_in_raw: chosen_amount_in,
         planned_min_amount_out_raw: fresh_req.min_amount_out_raw,
+        expected_gross_out_human: fresh_exp_gross_out_human,
+        expected_net_out_human: fresh_exp_net_out_human,
+        est_moose_fee_usd: est_moose_fee_human * fresh_price_out_usd,
         expected_surplus_usd: chosen_surplus_usd,
         decision: final_decision,
         outer_gas_limit: final_outer_gas,
@@ -837,4 +875,142 @@ pub async fn plan_best_taker_submission(
 /// Helper exposing payment classification cleanly for telemetry / callers.
 pub fn is_fastlane_payment(p: &TakerPayment) -> bool {
     matches!(p, TakerPayment::FastLane { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prop_amm_core::config::{
+        CadenceConfig, ChainConfig, ContractConfig, GasConfig, LendingConfig, MonteConfig,
+        RiskConfig, SendersConfig, ShadowConfig, TakerConfig, TokenConfig,
+    };
+
+    #[test]
+    fn resolve_pair_market_rate_supports_fixed_price_fallback_and_invert_rate() {
+        let cfg = BotConfig {
+            chain: ChainConfig {
+                chain_id: 143,
+                rpc_urls: vec!["http://127.0.0.1:8545".into()],
+                block_time_ms: 300,
+                head_poll_ms: 100,
+            },
+            contract: ContractConfig {
+                prop_amm_address: "0x1111111111111111111111111111111111111111".into(),
+                factory_address: None,
+                wmon_address: "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A".into(),
+                fastlane_auction_address: "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58".into(),
+            },
+            monte: MonteConfig {
+                nats_addr: "127.0.0.1:4222".into(),
+                strategy_status_subjects: vec![],
+                valuation_subjects: vec![],
+                offchain_short_subjects: vec![],
+                allowed_strategy_ids: vec![],
+                monte_strategy_json: None,
+                tokens: vec![
+                    TokenConfig {
+                        symbol: "USDC".into(),
+                        address: "0x754704Bc059F8C67012fEd69BC8A327a5aafb603".into(),
+                        decimals: 6,
+                        category: 0,
+                        is_rebasing: false,
+                        fixed_price_usd: Some(1.0),
+                        monte_valuation_key: None,
+                        monte_position_instrument: None,
+                        monte_position_unit_scale: 1.0,
+                        monte_strategy_id: None,
+                        bid_spread_bps: 1.0,
+                        ask_spread_bps: 1.0,
+                        volume_rate_bps_per_1000_usd: 0.0,
+                        wrapper_kind: 0,
+                        wrapper_coeff: 0.0,
+                        wrapper_refund_permille: 0,
+                    },
+                    TokenConfig {
+                        symbol: "WMON".into(),
+                        address: "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A".into(),
+                        decimals: 18,
+                        category: 1,
+                        is_rebasing: false,
+                        fixed_price_usd: None,
+                        monte_valuation_key: Some("mon_fair_usd".into()),
+                        monte_position_instrument: None,
+                        monte_position_unit_scale: 1.0,
+                        monte_strategy_id: None,
+                        bid_spread_bps: 2.0,
+                        ask_spread_bps: 2.0,
+                        volume_rate_bps_per_1000_usd: 0.1,
+                        wrapper_kind: 0,
+                        wrapper_coeff: 0.0,
+                        wrapper_refund_permille: 0,
+                    },
+                ],
+                categories: vec![],
+                pair_spreads_bps: Default::default(),
+            },
+            risk: RiskConfig::default(),
+            cadence: CadenceConfig::default(),
+            gas: GasConfig::default(),
+            senders: SendersConfig::default(),
+            lending: LendingConfig::default(),
+            taker: TakerConfig::default(),
+            shadow: ShadowConfig::default(),
+        };
+
+        let vals = ValuationStore::new();
+        let rates = MarketRateStore::new();
+        vals.update("wmon_dex_ask_usd", 0.05, true, "test");
+        vals.update("wmon_dex_bid_usd", 0.049, true, "test");
+
+        // USDC -> WMON omitting in_key (uses USDC fixed_price_usd = 1.0) => 1.0 / 0.05 = 20.0 WMON/USDC
+        let buy_wmon = TakerPairConfig {
+            token_in: "USDC".into(),
+            token_out: "WMON".into(),
+            monte_market_rate_key: None,
+            monte_onchain_price_in_key: None,
+            monte_onchain_price_out_key: Some("wmon_dex_ask_usd".into()),
+            invert_rate: false,
+            monte_strategy_id: None,
+            taker_volume_buffer: None,
+            min_trade_usd: None,
+            max_trade_usd: None,
+            depth_probe_usd: None,
+        };
+        let r_buy = resolve_pair_market_rate(&cfg, &buy_wmon, &vals, &rates, Duration::from_secs(5)).unwrap();
+        assert!((r_buy - 20.0).abs() < 1e-9);
+
+        // WMON -> USDC omitting out_key (uses USDC fixed_price_usd = 1.0) => 0.049 / 1.0 = 0.049 USDC/WMON
+        let sell_wmon = TakerPairConfig {
+            token_in: "WMON".into(),
+            token_out: "USDC".into(),
+            monte_market_rate_key: None,
+            monte_onchain_price_in_key: Some("wmon_dex_bid_usd".into()),
+            monte_onchain_price_out_key: None,
+            invert_rate: false,
+            monte_strategy_id: None,
+            taker_volume_buffer: None,
+            min_trade_usd: None,
+            max_trade_usd: None,
+            depth_probe_usd: None,
+        };
+        let r_sell = resolve_pair_market_rate(&cfg, &sell_wmon, &vals, &rates, Duration::from_secs(5)).unwrap();
+        assert!((r_sell - 0.049).abs() < 1e-9);
+
+        // Single direct key with invert_rate = true => 1 / 0.05 = 20.0
+        let inv_pair = TakerPairConfig {
+            token_in: "USDC".into(),
+            token_out: "WMON".into(),
+            monte_market_rate_key: Some("wmon_dex_ask_usd".into()),
+            monte_onchain_price_in_key: None,
+            monte_onchain_price_out_key: None,
+            invert_rate: true,
+            monte_strategy_id: None,
+            taker_volume_buffer: None,
+            min_trade_usd: None,
+            max_trade_usd: None,
+            depth_probe_usd: None,
+        };
+        let r_inv = resolve_pair_market_rate(&cfg, &inv_pair, &vals, &rates, Duration::from_secs(5)).unwrap();
+        assert!((r_inv - 20.0).abs() < 1e-9);
+    }
 }

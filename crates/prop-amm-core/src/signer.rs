@@ -69,6 +69,23 @@ impl LocalSigner {
         format!("0x{}", hex::encode(self.address))
     }
 
+    /// Generates a cryptographically random secp256k1 private key using the OS CSPRNG.
+    /// Returns `(0x-prefixed hex private key, 20-byte EVM address)`.
+    pub fn generate_random() -> Result<(String, [u8; 20])> {
+        for _ in 0..32 {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("OS RNG failed: {e}"))?;
+            if let Ok(secret_key) = SecretKey::from_byte_array(bytes) {
+                let pubkey = PublicKey::from_secret_key(SECP256K1, &secret_key).serialize_uncompressed();
+                let digest = Keccak256::digest(&pubkey[1..]);
+                let mut address = [0u8; 20];
+                address.copy_from_slice(&digest[12..]);
+                return Ok((format!("0x{}", hex::encode(bytes)), address));
+            }
+        }
+        bail!("failed to sample valid secp256k1 private key")
+    }
+
     pub fn sign_eip1559(&self, tx: &Eip1559Tx) -> Result<SignedTx> {
         if tx.max_priority_fee_per_gas > tx.max_fee_per_gas {
             bail!("max_priority_fee_per_gas exceeds max_fee_per_gas");

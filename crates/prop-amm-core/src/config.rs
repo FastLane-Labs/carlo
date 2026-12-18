@@ -29,6 +29,70 @@ pub struct BotConfig {
     /// Optional Moose-based taker execution component (default: disabled).
     #[serde(default)]
     pub taker: TakerConfig,
+    /// Optional shadow-mode configuration (`off`, `local`, or `onchain`).
+    #[serde(default)]
+    pub shadow: ShadowConfig,
+}
+
+/// Operating mode for dry-run / staging validation.
+/// - `off`: normal live trading (Maker + optional Taker).
+/// - `local`: fully local shadow mode; zero onchain transactions of any kind, no funded keys needed.
+/// - `onchain`: submits real onchain Maker valuation/risk/wrapper/xStock updates against a `PropAMM`
+///   with `shadowMode() == true`, running live `PropAMM.shadowSimulateSwap` and Moose taker
+///   simulations while ALL real swaps and taker executions are disabled onchain and in the bot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowMode {
+    #[default]
+    Off,
+    Local,
+    Onchain,
+}
+
+impl std::fmt::Display for ShadowMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Local => f.write_str("local"),
+            Self::Onchain => f.write_str("onchain"),
+        }
+    }
+}
+
+impl std::str::FromStr for ShadowMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "live" => Ok(Self::Off),
+            "local" => Ok(Self::Local),
+            "onchain" | "on-chain" | "on_chain" => Ok(Self::Onchain),
+            other => bail!("invalid shadow mode '{other}' (expected: off, local, or onchain)"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShadowConfig {
+    /// Default shadow mode (CLI `--shadow-mode` overrides this value).
+    #[serde(default)]
+    pub mode: ShadowMode,
+    /// Periodic simulated Maker swap probe notional in USD (used in `local` and `onchain` shadow modes).
+    #[serde(default = "default_shadow_probe_usd")]
+    pub probe_usd: f64,
+    /// Interval in seconds between periodic simulated Maker swap probes.
+    #[serde(default = "default_shadow_probe_interval_secs")]
+    pub probe_interval_secs: u64,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            mode: ShadowMode::Off,
+            probe_usd: default_shadow_probe_usd(),
+            probe_interval_secs: default_shadow_probe_interval_secs(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -651,11 +715,17 @@ pub struct TakerPairConfig {
     #[serde(default)]
     pub monte_market_rate_key: Option<String>,
     /// Alternative to `monte_market_rate_key`: derive the directed onchain rate as
-    /// `onchain_price_in_usd / onchain_price_out_usd` from two Monte onchain price keys.
+    /// `onchain_price_in_usd / onchain_price_out_usd` from Monte onchain price keys.
+    /// Either side may be omitted if that token has `fixed_price_usd` set in `[[monte.tokens]]`
+    /// (for example, omitting `USDC` while setting `monte_onchain_price_out_key = "wmon_dex_ask_usd"`).
     #[serde(default)]
     pub monte_onchain_price_in_key: Option<String>,
     #[serde(default)]
     pub monte_onchain_price_out_key: Option<String>,
+    /// If true, invert `monte_market_rate_key` (`1.0 / rate`) before sizing — handy when a Monte
+    /// DEX signal reports `USD / token` and the taker pair is `USDC -> token`.
+    #[serde(default)]
+    pub invert_rate: bool,
     /// Optional Monte strategy ID scope for rate/price lookups.
     #[serde(default)]
     pub monte_strategy_id: Option<String>,
@@ -687,6 +757,17 @@ impl BotConfig {
         };
         cfg.validate_with_options(allow_zero_prop_amm)?;
         Ok(cfg)
+    }
+
+    pub fn find_token_config(&self, symbol_or_addr: &str) -> Option<&TokenConfig> {
+        let needle = symbol_or_addr.trim();
+        let needle_addr = crate::wire::parse_address(needle).ok();
+        self.monte.tokens.iter().find(|t| {
+            t.symbol.eq_ignore_ascii_case(needle)
+                || needle_addr
+                    .and_then(|na| crate::wire::parse_address(&t.address).ok().map(|ta| ta == na))
+                    .unwrap_or(false)
+        })
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -873,6 +954,12 @@ impl BotConfig {
         if self.senders.refill.enabled && self.senders.refill.trigger_mon > self.senders.refill.target_mon {
             bail!("senders.refill.trigger_mon cannot exceed target_mon");
         }
+        if !self.shadow.probe_usd.is_finite() || self.shadow.probe_usd <= 0.0 {
+            bail!("shadow.probe_usd must be finite and > 0");
+        }
+        if self.shadow.probe_interval_secs == 0 {
+            bail!("shadow.probe_interval_secs must be >= 1");
+        }
         self.validate_lending()?;
         self.validate_taker()?;
         Ok(())
@@ -939,17 +1026,27 @@ impl BotConfig {
                 .monte_market_rate_key
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
-            let has_price_pair = pair
+            let has_in_key = pair
                 .monte_onchain_price_in_key
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && pair
-                    .monte_onchain_price_out_key
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_out_key = pair
+                .monte_onchain_price_out_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let in_has_fixed = self
+                .find_token_config(&pair.token_in)
+                .and_then(|tok| tok.fixed_price_usd)
+                .is_some();
+            let out_has_fixed = self
+                .find_token_config(&pair.token_out)
+                .and_then(|tok| tok.fixed_price_usd)
+                .is_some();
+            let has_price_pair =
+                (has_in_key || has_out_key) && (has_in_key || in_has_fixed) && (has_out_key || out_has_fixed);
             if !has_direct_rate && !has_price_pair {
                 bail!(
-                    "taker pair {}->{} must set monte_market_rate_key or both monte_onchain_price_in_key & monte_onchain_price_out_key",
+                    "taker pair {}->{} must set monte_market_rate_key, or monte_onchain_price_in_key & monte_onchain_price_out_key (one side may be omitted if that token sets fixed_price_usd in [[monte.tokens]])",
                     pair.token_in,
                     pair.token_out
                 );
@@ -1254,6 +1351,12 @@ fn default_reuse_after_blocks() -> u64 {
 fn default_sender_poll_ms() -> u64 {
     300
 }
+fn default_shadow_probe_usd() -> f64 {
+    1_000.0
+}
+fn default_shadow_probe_interval_secs() -> u64 {
+    5
+}
 
 #[cfg(test)]
 mod tests {
@@ -1322,6 +1425,7 @@ mod tests {
             monte_market_rate_key: Some("usdc_wmon_dex_rate".to_owned()),
             monte_onchain_price_in_key: None,
             monte_onchain_price_out_key: None,
+            invert_rate: false,
             monte_strategy_id: None,
             taker_volume_buffer: Some(0.25),
             min_trade_usd: None,
@@ -1330,7 +1434,39 @@ mod tests {
         });
         assert!(bad_taker.validate().is_ok());
 
+        // Single-sided price key is valid when the omitted side (USDC) has fixed_price_usd configured!
+        let mut single_side_taker = cfg.clone();
+        single_side_taker.taker.enabled = true;
+        single_side_taker.taker.pairs.push(TakerPairConfig {
+            token_in: "USDC".to_owned(),
+            token_out: "WMON".to_owned(),
+            monte_market_rate_key: None,
+            monte_onchain_price_in_key: None,
+            monte_onchain_price_out_key: Some("wmon_dex_ask_usd".to_owned()),
+            invert_rate: false,
+            monte_strategy_id: None,
+            taker_volume_buffer: None,
+            min_trade_usd: None,
+            max_trade_usd: None,
+            depth_probe_usd: None,
+        });
+        assert!(single_side_taker.validate().is_ok());
+
+        // Omitting WMON (which has NO fixed_price_usd) is still rejected
+        single_side_taker.taker.pairs[0].monte_onchain_price_in_key = Some("usdc_dex_usd".to_owned());
+        single_side_taker.taker.pairs[0].monte_onchain_price_out_key = None;
+        assert!(single_side_taker.validate().is_err());
+
         bad_taker.taker.taker_volume_buffer = 0.99; // exceeds 0.95 cap
         assert!(bad_taker.validate().is_err());
+
+        // Verify config/quickstart.toml parses and validates cleanly (using fixed_price_usd taker fallback!)
+        let quickstart_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        assert!(BotConfig::load(&quickstart_path).is_err());
+        let mut qs = BotConfig::load_with_options(&quickstart_path, true).unwrap();
+        assert!(qs.taker.enabled);
+        assert_eq!(qs.taker.pairs.len(), 2);
+        qs.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+        assert!(qs.validate().is_ok());
     }
 }

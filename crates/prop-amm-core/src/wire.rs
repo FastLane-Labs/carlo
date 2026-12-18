@@ -343,7 +343,7 @@ pub fn encode_psd_covariance(matrix: &[Vec<f64>]) -> Result<Vec<i16>> {
     Ok(triangle)
 }
 
-fn bps_to_u16_units(bps: f64) -> Result<u16> {
+pub fn bps_to_u16_units(bps: f64) -> Result<u16> {
     if !bps.is_finite() || bps < 0.0 {
         bail!("invalid bps {bps}");
     }
@@ -879,6 +879,116 @@ pub fn encode_get_pool_data_call(start: u8, stop: u8) -> Vec<u8> {
     out
 }
 
+/// ABI-encode `PropAMM.setShadowMode(bool)`.
+pub fn encode_set_shadow_mode_call(enabled: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&function_selector("setShadowMode(bool)"));
+    out.extend_from_slice(&Word::from_u64(u64::from(enabled)).0);
+    out
+}
+
+/// ABI-encode `PropAMM.shadowSimulateSwap(address,address,uint256)`.
+pub fn encode_shadow_simulate_swap_call(token_in: [u8; 20], token_out: [u8; 20], amount_in: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 96);
+    out.extend_from_slice(&function_selector("shadowSimulateSwap(address,address,uint256)"));
+    let mut a_in = [0u8; 32];
+    a_in[12..32].copy_from_slice(&token_in);
+    let mut a_out = [0u8; 32];
+    a_out[12..32].copy_from_slice(&token_out);
+    out.extend_from_slice(&a_in);
+    out.extend_from_slice(&a_out);
+    out.extend_from_slice(&Word::from_u128(amount_in).0);
+    out
+}
+
+/// Decoded `PropAMMQuoteCache.ShadowSwapResult` returned by `PropAMM.shadowSimulateSwap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowSwapResult {
+    pub amount_out: u128,
+    pub last_posted_block: u64,
+    pub notional_usd_wad: u128,
+    pub penalty_usd_wad: u128,
+    pub wrapper_cost_usd_wad: i128,
+    pub spread_units: u64,
+    pub friction_units: u64,
+    pub shadow_mode_active: bool,
+    pub pair_enabled: bool,
+    pub passes_quote_caps: bool,
+    pub passes_settle_caps: bool,
+}
+
+/// Decode ABI-encoded `PropAMMQuoteCache.ShadowSwapResult` (11 static 32-byte words).
+pub fn decode_shadow_simulate_swap_result(ret: &[u8]) -> Result<ShadowSwapResult> {
+    if ret.len() < 11 * 32 {
+        bail!("short shadowSimulateSwap response ({} bytes)", ret.len());
+    }
+    let read_u128 = |idx: usize| -> u128 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&ret[idx * 32 + 16..idx * 32 + 32]);
+        u128::from_be_bytes(b)
+    };
+    let read_i128 = |idx: usize| -> i128 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&ret[idx * 32 + 16..idx * 32 + 32]);
+        i128::from_be_bytes(b)
+    };
+    let read_u64 = |idx: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&ret[idx * 32 + 24..idx * 32 + 32]);
+        u64::from_be_bytes(b)
+    };
+    let read_bool = |idx: usize| -> bool { read_u64(idx) != 0 };
+    Ok(ShadowSwapResult {
+        amount_out: read_u128(0),
+        last_posted_block: read_u64(1),
+        notional_usd_wad: read_u128(2),
+        penalty_usd_wad: read_u128(3),
+        wrapper_cost_usd_wad: read_i128(4),
+        spread_units: read_u64(5),
+        friction_units: read_u64(6),
+        shadow_mode_active: read_bool(7),
+        pair_enabled: read_bool(8),
+        passes_quote_caps: read_bool(9),
+        passes_settle_caps: read_bool(10),
+    })
+}
+
+/// ABI-encode a single-address view/admin call (e.g. `isValidPropAMM(address)`, `beaconOf(address)`,
+/// `isApprovedUpdater(address)`).
+pub fn encode_address_arg_call(signature: &str, addr: [u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&function_selector(signature));
+    let mut w = [0u8; 32];
+    w[12..32].copy_from_slice(&addr);
+    out.extend_from_slice(&w);
+    out
+}
+
+pub fn decode_address_return(ret: &[u8]) -> Result<[u8; 20]> {
+    if ret.len() < 32 {
+        bail!("short ABI address return ({} bytes)", ret.len());
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&ret[12..32]);
+    Ok(out)
+}
+
+pub fn decode_bool_return(ret: &[u8]) -> Result<bool> {
+    if ret.len() < 32 {
+        bail!("short ABI bool return ({} bytes)", ret.len());
+    }
+    Ok(ret[31] != 0)
+}
+
+pub fn decode_u64_return(ret: &[u8]) -> Result<u64> {
+    if ret.len() < 32 {
+        bail!("short ABI uint return ({} bytes)", ret.len());
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&ret[24..32]);
+    Ok(u64::from_be_bytes(b))
+}
+
 /// ABI-encode FastLane AuctionHandler `flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)`.
 /// Matches Monad's live FastLane AuctionHandler (`0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58`).
 pub fn encode_fastlane_flash_bid(
@@ -1194,5 +1304,36 @@ mod tests {
         assert_eq!(decoded.ideal_amount_in, 1000);
         assert_eq!(decoded.buffered_amount_in, 750);
         assert_eq!(decoded.expected_surplus_usd_wad, 5_000_000_000_000_000_000);
+
+        // Verify shadowSimulateSwap codec roundtrip
+        let shadow_cd = encode_shadow_simulate_swap_call([0x11; 20], [0x22; 20], 1_000_000_000);
+        assert_eq!(
+            &shadow_cd[0..4],
+            &function_selector("shadowSimulateSwap(address,address,uint256)")
+        );
+        let mut fake_shadow = Vec::with_capacity(11 * 32);
+        fake_shadow.extend_from_slice(&Word::from_u128(400_000_000_000_000_000).0);
+        fake_shadow.extend_from_slice(&Word::from_u64(12345).0);
+        fake_shadow.extend_from_slice(&Word::from_u128(1_000_000_000_000_000_000_000).0);
+        fake_shadow.extend_from_slice(&Word::from_u128(50_000_000_000_000_000).0);
+        // -25e15 in two's complement int256
+        let neg_wrapper: i128 = -25_000_000_000_000_000;
+        let mut neg_word = [0xffu8; 32];
+        neg_word[16..32].copy_from_slice(&neg_wrapper.to_be_bytes());
+        fake_shadow.extend_from_slice(&neg_word);
+        fake_shadow.extend_from_slice(&Word::from_u64(500).0);
+        fake_shadow.extend_from_slice(&Word::from_u64(0).0);
+        fake_shadow.extend_from_slice(&Word::from_u64(1).0);
+        fake_shadow.extend_from_slice(&Word::from_u64(0).0);
+        fake_shadow.extend_from_slice(&Word::from_u64(1).0);
+        fake_shadow.extend_from_slice(&Word::from_u64(1).0);
+        let decoded_shadow = decode_shadow_simulate_swap_result(&fake_shadow).unwrap();
+        assert_eq!(decoded_shadow.amount_out, 400_000_000_000_000_000);
+        assert_eq!(decoded_shadow.last_posted_block, 12345);
+        assert_eq!(decoded_shadow.wrapper_cost_usd_wad, -25_000_000_000_000_000);
+        assert!(decoded_shadow.shadow_mode_active);
+        assert!(!decoded_shadow.pair_enabled);
+        assert!(decoded_shadow.passes_quote_caps);
+        assert!(decoded_shadow.passes_settle_caps);
     }
 }

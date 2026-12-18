@@ -54,6 +54,22 @@ library PropAMMQuoteCache {
         uint32 registryGeneration;
     }
 
+    /// @notice Full breakdown returned by `PropAMM.shadowSimulateSwap` for onchain shadow testing
+    ///         against live updated valuations while real external & taker swaps are disabled.
+    struct ShadowSwapResult {
+        uint256 amountOut;
+        uint256 lastPostedBlock;
+        uint256 notionalUsdWad;
+        uint256 penaltyUsdWad;
+        int256 wrapperCostUsdWad;
+        uint256 spreadUnits;
+        uint256 frictionUnits;
+        bool shadowModeActive;
+        bool pairEnabled;
+        bool passesQuoteCaps;
+        bool passesSettleCaps;
+    }
+
     struct EndpointState {
         bool havePhysical;
         uint256 inputUnits;
@@ -266,6 +282,57 @@ library PropAMMQuoteCache {
         out.availableTokenIn = ctx.outputBalance;
         out.availableTokenOut = ctx.inputBalance;
         out.registryGeneration = S.registryGeneration();
+    }
+
+    /// @notice Read-only simulated swap evaluation used by onchain shadow mode (`shadowSimulateSwap` /
+    ///         `shadowQuoteExactInput`). Uses the exact live Page 0 valuations, spreads, block-age
+    ///         widening, Kelly covariance risk, wrappers, defenses, and caps, without executing any
+    ///         token transfers — works both while `shadowMode == true` and during live trading.
+    function shadowSimulateSwapView(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 frictionUnits
+    ) internal view returns (ShadowSwapResult memory res) {
+        require(amountIn > 0, "maker: zero fill");
+        LoadedContext memory ctx;
+        EndpointState memory ep;
+        (uint256 control, uint256 inWord, uint256 outWord) =
+            _loadBaseFieldsInternal(tokenIn, tokenOut, false, true, ctx, ep);
+
+        uint8 tokens = uint8(control >> S.TOKEN_COUNT_SHIFT) & 63;
+        uint8 categories = uint8(control >> S.CATEGORY_COUNT_SHIFT) & 63;
+        uint256 otherUsd = _computeRiskAndOtherUsdCold(tokens, categories, true, ctx);
+        _loadWrapperCurve(ctx.curve, ctx.inputBalance, ctx.tokenIn, ctx.priceInWad, inWord, true);
+        _loadWrapperCurve(ctx.curve, ctx.outputBalance, ctx.tokenOut, ep.priceOutLowerWad, outWord, false);
+        _finalizeCaps(otherUsd, ep.priceOutLowerWad, true, true, ctx);
+
+        if (amountIn > ctx.curve.inputLimit) revert MakerAmountTooLarge(ctx.curve.inputLimit);
+        M.Quote memory q = M.quote(ctx.curve, amountIn, frictionUnits);
+        uint256 outAmt = q.amountOut;
+
+        res.amountOut = outAmt;
+        res.lastPostedBlock = ctx.postedBlock;
+        res.notionalUsdWad = q.notionalUsdWad;
+        res.penaltyUsdWad = q.penaltyUsdWad;
+        res.wrapperCostUsdWad = q.wrapperCostUsdWad;
+        res.spreadUnits = ctx.curve.spreadUnits;
+        res.frictionUnits = frictionUnits;
+        res.shadowModeActive = S.isShadowMode();
+        res.pairEnabled = S.isTokenEnabled(ctx.tokenIn.index) && S.isTokenEnabled(ctx.tokenOut.index)
+            && S.isDirectedPairEnabled(ctx.tokenIn.index, ctx.tokenOut.index);
+        if (outAmt != 0) {
+            uint256 outWithDust = outAmt + ctx.curve.outputDust;
+            res.passesQuoteCaps = _fitsCaps(ctx.quoteCaps, amountIn, outWithDust);
+            res.passesSettleCaps = _fitsCaps(ctx.settleCaps, amountIn, outWithDust);
+        }
+    }
+
+    function _fitsCaps(Caps.Snapshot memory s, uint256 amountIn, uint256 amountOut) private pure returns (bool) {
+        if (amountOut > s.outputBalance || s.inputBalance > s.tokenLimit || amountIn > s.tokenLimit - s.inputBalance) {
+            return false;
+        }
+        return Caps.categoryAfter(s, amountIn, amountOut) <= s.categoryLimit;
     }
 
     function _evaluateQuote(LoadedContext memory ctx, uint256 amountIn)
@@ -574,6 +641,17 @@ library PropAMMQuoteCache {
         LoadedContext memory ctx,
         EndpointState memory ep
     ) private view returns (uint256 control, uint256 inWord, uint256 outWord) {
+        return _loadBaseFieldsInternal(tokenIn, tokenOut, routing, false, ctx, ep);
+    }
+
+    function _loadBaseFieldsInternal(
+        address tokenIn,
+        address tokenOut,
+        bool routing,
+        bool allowShadow,
+        LoadedContext memory ctx,
+        EndpointState memory ep
+    ) private view returns (uint256 control, uint256 inWord, uint256 outWord) {
         ctx.nativeBalance = address(this).balance;
         control = S.read(S.CONTROL);
         require(uint8(control) == S.LAYOUT_VERSION, "propamm: not initialized");
@@ -585,12 +663,15 @@ library PropAMMQuoteCache {
         (ctx.tokenOut, outOk) = P.resolve(tokenOut);
         if (!inOk || !outOk) _unavailable(routing, 6);
 
-        // Enforce explicit admin-level token enablement and directed pair enablement (both default OFF).
-        if (!S.isTokenEnabled(ctx.tokenIn.index) || !S.isTokenEnabled(ctx.tokenOut.index)) {
-            _unavailable(routing, 8);
-        }
-        if (!S.isDirectedPairEnabled(ctx.tokenIn.index, ctx.tokenOut.index)) {
-            _unavailable(routing, 9);
+        if (!allowShadow) {
+            if (S.isShadowMode()) _unavailable(routing, 10);
+            // Enforce explicit admin-level token enablement and directed pair enablement (both default OFF).
+            if (!S.isTokenEnabled(ctx.tokenIn.index) || !S.isTokenEnabled(ctx.tokenOut.index)) {
+                _unavailable(routing, 8);
+            }
+            if (!S.isDirectedPairEnabled(ctx.tokenIn.index, ctx.tokenOut.index)) {
+                _unavailable(routing, 9);
+            }
         }
 
         ctx.inputUnits = ep.havePhysical ? ep.inputUnits : I.physicalUnits(tokenIn, ctx.tokenIn.isRebasing);
@@ -1123,7 +1204,9 @@ library PropAMMQuoteCache {
                                         ? "unknown token"
                                         : reason == 7
                                             ? "identical tokens"
-                                            : reason == 8 ? "token disabled" : "pair disabled";
+                                            : reason == 8
+                                                ? "token disabled"
+                                                : reason == 9 ? "pair disabled" : "shadow mode";
             revert IERC_LiquidityInterface.Unavailable(message);
         }
         revert(
@@ -1141,7 +1224,9 @@ library PropAMMQuoteCache {
                                     ? "maker: unknown token"
                                     : reason == 7
                                         ? "maker: identical tokens"
-                                        : reason == 8 ? "maker: token disabled" : "maker: pair disabled"
+                                        : reason == 8
+                                            ? "maker: token disabled"
+                                            : reason == 9 ? "maker: pair disabled" : "propamm: shadow mode"
         );
     }
 

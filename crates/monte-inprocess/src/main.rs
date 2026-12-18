@@ -20,7 +20,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
-use monte_config::{SignalConfig, StrategyConfig};
+use monte_config::{FeedConfig, OnchainBlocks, RuntimeConfig, SignalConfig, StrategyConfig};
 use monte_core::{InstrumentId, SignalId};
 use monte_engine::{
     ClockTick, EventLoopClockConfig, EventLoopHandler, MarketDataEngine, MarketDataPacket,
@@ -33,8 +33,9 @@ use monte_market_data::live_consume::{
 use monte_signals::SignalRegistry;
 use prop_amm_bot::load_dotenv_file;
 use prop_amm_bot::publisher::PublisherService;
-use prop_amm_bot::state::{OffchainShortStore, ValuationStore, scoped_key};
-use prop_amm_core::config::BotConfig;
+use prop_amm_bot::state::{MarketRateStore, OffchainShortStore, ValuationStore, scoped_key};
+use prop_amm_bot::taker::resolve_pair_market_rate;
+use prop_amm_core::config::{BotConfig, ShadowMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
@@ -58,21 +59,130 @@ const MAX_NATS_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 #[derive(Parser)]
 #[command(
     name = "monte-prop-amm-inprocess",
-    about = "Run Monte's MarketDataEngine + SignalGraph in-process to drive PropAMM price updates"
+    about = "Run Monte's MarketDataEngine + SignalGraph in-process to drive PropAMM Maker + Moose Taker"
 )]
 struct Cli {
     /// Path to PropAMM bot configuration (TOML or JSON).
     #[arg(short, long)]
     config: PathBuf,
-    /// Path to Monte strategy/valuation JSON defining feeds and valuation signals.
+    /// Path to Monte JSON file: accepts `runtime.json` (`RuntimeConfig`), `strategy.json`
+    /// (`StrategyConfig`), OR `valuation.json` (`monte.fitting.save_signal()` output).
     #[arg(short, long)]
     monte_strategy: Option<PathBuf>,
     /// Market-data NATS channel ("default" for finalized onchain blocks, or "proposed").
-    #[arg(long, default_value = "default")]
-    channel: String,
+    /// When omitted, auto-detected from `RuntimeConfig.onchain_blocks` (or defaults to "default").
+    #[arg(long)]
+    channel: Option<String>,
+    /// Override `[shadow].mode`: `off` (live), `local` (zero txs, no keys needed), or
+    /// `onchain` (real valuation/risk updates against a `shadowMode == true` PropAMM + simulated swaps,
+    /// with all real external & taker trades disabled).
+    #[arg(long)]
+    shadow_mode: Option<ShadowMode>,
+    /// Run a live in-process SignalGraph diagnostic check for `--listen-secs` seconds and exit
+    /// (verifies every feed seeds and every configured Maker & Taker signal emits valid prices).
+    #[arg(long)]
+    doctor: bool,
+    /// Seconds to listen to live Monte NATS feeds in `--doctor` mode (default: 5s).
+    #[arg(long, default_value_t = 5)]
+    listen_secs: u64,
     /// Seconds of feed silence or packet age before marking an off-chain feed stale (default 30s, matching Monte).
     #[arg(long, default_value_t = 30.0)]
     max_feed_silence_secs: f64,
+}
+
+#[derive(Clone, Debug)]
+struct LoadedMonteConfig {
+    strategy: StrategyConfig,
+    source_kind: &'static str,
+    onchain_blocks: Option<OnchainBlocks>,
+    max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+}
+
+/// Transparently loads any of Monte's three JSON config formats:
+/// 1. `RuntimeConfig` (`runtime.json`, containing `strategy` + `onchain_blocks`)
+/// 2. `StrategyConfig` (`strategy.json`, containing `feeds` and `signals`, with or without `pnl_monitor_params`)
+/// 3. `valuation.json` (saved by `monte.fitting.save_signal()`, containing `valuation_id` + `signals`
+///    with no `feeds` list — feeds are synthesized automatically from every signal's `instrument` param).
+fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
+    let mut val: Value = serde_json::from_str(raw).context("invalid JSON in Monte config file")?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Monte config JSON root must be an object"))?;
+
+    // 1. RuntimeConfig (`runtime.json`)
+    if obj.contains_key("strategy") {
+        // Default `pnl_monitor_params` inside embedded strategy if omitted in minimal configs.
+        if let Some(strat_obj) = obj.get_mut("strategy").and_then(Value::as_object_mut)
+            && !strat_obj.contains_key("pnl_monitor_params")
+        {
+            strat_obj.insert("pnl_monitor_params".to_owned(), Value::Object(serde_json::Map::new()));
+        }
+        let rt: RuntimeConfig =
+            serde_json::from_value(val).context("failed to parse Monte RuntimeConfig JSON")?;
+        return Ok(LoadedMonteConfig {
+            strategy: rt.strategy,
+            source_kind: "RuntimeConfig",
+            onchain_blocks: Some(rt.onchain_blocks),
+            max_feed_silence_seconds: rt.max_feed_silence_seconds,
+        });
+    }
+
+    // 2. valuation.json (`save_signal()` output: has `valuation_id` / `signals` and no `feeds`)
+    if (obj.contains_key("valuation_id") || obj.contains_key("valuation_signal_id"))
+        && !obj.contains_key("feeds")
+    {
+        let signals_val = obj
+            .get("signals")
+            .cloned()
+            .ok_or_else(|| anyhow!("valuation JSON is missing `signals` array"))?;
+        let signals: Vec<SignalConfig> =
+            serde_json::from_value(signals_val).context("failed to parse `signals` in valuation JSON")?;
+        let feeds = synthesize_feeds_from_signals(&signals);
+        let strategy: StrategyConfig = serde_json::from_value(serde_json::json!({
+            "pnl_monitor_params": {},
+            "feeds": feeds.iter().map(|f| Value::Object(f.params.clone())).collect::<Vec<_>>(),
+            "signals": obj.get("signals").cloned().unwrap_or(Value::Array(vec![])),
+        }))
+        .context("failed to build StrategyConfig from valuation JSON")?;
+        return Ok(LoadedMonteConfig {
+            strategy,
+            source_kind: "ValuationSignal",
+            onchain_blocks: None,
+            max_feed_silence_seconds: BTreeMap::new(),
+        });
+    }
+
+    // 3. Standard StrategyConfig (`strategy.json`, defaulting `pnl_monitor_params` if omitted)
+    if !obj.contains_key("pnl_monitor_params") {
+        obj.insert("pnl_monitor_params".to_owned(), Value::Object(serde_json::Map::new()));
+    }
+    let mut strategy: StrategyConfig =
+        serde_json::from_value(val).context("failed to parse Monte StrategyConfig JSON")?;
+    if strategy.feeds.is_empty() && !strategy.signals.is_empty() {
+        strategy.feeds = synthesize_feeds_from_signals(&strategy.signals);
+    }
+    Ok(LoadedMonteConfig {
+        strategy,
+        source_kind: "StrategyConfig",
+        onchain_blocks: None,
+        max_feed_silence_seconds: BTreeMap::new(),
+    })
+}
+
+fn synthesize_feeds_from_signals(signals: &[SignalConfig]) -> Vec<FeedConfig> {
+    let mut seen = BTreeSet::new();
+    let mut feeds = Vec::new();
+    for sig in signals {
+        if let Some(inst) = sig.params.get("instrument").and_then(|v| v.as_str())
+            && !inst.trim().is_empty()
+            && seen.insert(inst.to_owned())
+        {
+            let mut params = serde_json::Map::new();
+            params.insert("instrument".to_owned(), Value::String(inst.to_owned()));
+            feeds.push(FeedConfig { params });
+        }
+    }
+    feeds
 }
 
 fn now_unix_ns() -> u64 {
@@ -317,18 +427,29 @@ struct HeardFeed {
 
 struct FeedSilence {
     offchain_limit_ns: u64,
+    per_instrument_limits_ns: BTreeMap<InstrumentId, u64>,
     feeds: BTreeMap<InstrumentId, HeardFeed>,
 }
 
 impl FeedSilence {
-    fn new(offchain_limit_ns: u64) -> Self {
+    fn new(offchain_limit_ns: u64, per_instrument_secs: &BTreeMap<InstrumentId, f64>) -> Self {
+        let per_instrument_limits_ns = per_instrument_secs
+            .iter()
+            .filter_map(|(k, &secs)| {
+                (secs.is_finite() && secs > 0.0).then_some((k.clone(), (secs * 1e9) as u64))
+            })
+            .collect();
         Self {
             offchain_limit_ns,
+            per_instrument_limits_ns,
             feeds: BTreeMap::new(),
         }
     }
 
     fn limit_for(&self, inst: &InstrumentId) -> u64 {
+        if let Some(&override_ns) = self.per_instrument_limits_ns.get(inst) {
+            return override_ns;
+        }
         if SourceExchange::from_instrument(inst).is_onchain() {
             ONCHAIN_SNAPSHOT_INTERVAL_NS.saturating_add(self.offchain_limit_ns)
         } else {
@@ -584,7 +705,18 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = BotConfig::load(&cli.config)?;
+    let allow_zero = cli.doctor || cli.shadow_mode == Some(ShadowMode::Local);
+    let cfg = BotConfig::load_with_options(&cli.config, allow_zero).or_else(|e| {
+        if cli.shadow_mode.is_none() {
+            let tmp = BotConfig::load_with_options(&cli.config, true)?;
+            if tmp.shadow.mode == ShadowMode::Local {
+                return Ok(tmp);
+            }
+        }
+        Err(e)
+    })?;
+    let effective_shadow = cli.shadow_mode.unwrap_or(cfg.shadow.mode);
+
     let strategy_path = cli
         .monte_strategy
         .or_else(|| cfg.monte.monte_strategy_json.as_ref().map(PathBuf::from))
@@ -592,17 +724,35 @@ async fn async_main() -> Result<()> {
 
     let raw_strategy = std::fs::read_to_string(&strategy_path)
         .with_context(|| format!("failed to read Monte strategy file {}", strategy_path.display()))?;
-    let strategy_cfg: StrategyConfig =
-        serde_json::from_str(&raw_strategy).context("failed to parse Monte StrategyConfig JSON")?;
+    let loaded = load_monte_config(&raw_strategy)?;
+    let strategy_cfg = loaded.strategy;
+    let per_instrument_silence = loaded.max_feed_silence_seconds;
+
+    let channel = cli
+        .channel
+        .clone()
+        .or_else(|| loaded.onchain_blocks.map(|ob| ob.channel().to_owned()))
+        .unwrap_or_else(|| "default".to_owned());
 
     let feed_instruments = extract_feed_instruments(&strategy_cfg);
     if feed_instruments.is_empty() {
-        bail!("Monte strategy config defines zero market-data feeds (expected feeds[*].instrument)");
+        bail!("Monte config defines zero market-data feeds (expected feeds[*].instrument or signals[*].instrument)");
     }
     let subjects: Vec<String> = feed_instruments
         .iter()
-        .map(|inst| market_data_subject_for_instrument(inst, &cli.channel))
+        .map(|inst| market_data_subject_for_instrument(inst, &channel))
         .collect();
+
+    info!(
+        monte_file = %strategy_path.display(),
+        format = loaded.source_kind,
+        channel = %channel,
+        feeds = feed_instruments.len(),
+        signals = strategy_cfg.signals.len(),
+        shadow_mode = %effective_shadow,
+        doctor = cli.doctor,
+        "loaded Monte signal graph for in-process runner"
+    );
 
     // Map each watched SignalId -> deduplicated scoped/unscoped ValuationStore keys + transitive feed deps.
     let feed_deps_map = compute_signal_feed_dependencies(&strategy_cfg.signals, &feed_instruments);
@@ -671,14 +821,28 @@ async fn async_main() -> Result<()> {
 
     let valuations = ValuationStore::new();
     let shorts = OffchainShortStore::new();
-    // Disable NATS valuation ingestion in PublisherService so NATS and in-process SignalGraph never collide.
-    let service = PublisherService::new_with_nats_options(cfg.clone(), valuations.clone(), shorts, false)?;
+    // In `--doctor` mode we don't construct `PublisherService` (no keys or RPC required to verify live Monte feeds!).
+    let service = if cli.doctor {
+        None
+    } else {
+        // Disable NATS valuation ingestion in PublisherService so NATS and in-process SignalGraph never collide.
+        Some(PublisherService::new_with_options(
+            cfg.clone(),
+            valuations.clone(),
+            shorts,
+            false,
+            cli.shadow_mode,
+        )?)
+    };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop_flag.clone();
     let nats_addr = cfg.monte.nats_addr.clone();
     let valuations_for_thread = valuations.clone();
     let stale_feed_age_ns = (cli.max_feed_silence_secs.max(1.0) * 1e9) as u64;
+    let feed_health: Arc<std::sync::Mutex<BTreeMap<String, bool>>> =
+        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let feed_health_for_thread = feed_health.clone();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
 
     // Dedicated OS thread owns the non-Send `MarketDataEngine` + `SignalGraph` + `VenueEventLoop`.
@@ -708,7 +872,7 @@ async fn async_main() -> Result<()> {
 
             let mut event_loop = VenueEventLoop::live(clock_config);
             let mut sequences = FeedSequences::default();
-            let mut silence = FeedSilence::new(stale_feed_age_ns);
+            let mut silence = FeedSilence::new(stale_feed_age_ns, &per_instrument_silence);
             let mut last_heartbeat = Instant::now();
 
             while !stop_for_thread.load(Ordering::Relaxed) {
@@ -796,6 +960,11 @@ async fn async_main() -> Result<()> {
                                             &valuations_for_thread,
                                             rx_ns,
                                         );
+                                        if let Ok(mut fh) = feed_health_for_thread.lock() {
+                                            for inst in &feed_instruments {
+                                                fh.insert(inst.as_str().to_owned(), engine.feed_is_valid(inst));
+                                            }
+                                        }
                                         last_heartbeat = Instant::now();
                                     }
                                 }
@@ -811,7 +980,7 @@ async fn async_main() -> Result<()> {
                                         }
                                     }
                                     sequences = FeedSequences::default();
-                                    silence = FeedSilence::new(stale_feed_age_ns);
+                                    silence = FeedSilence::new(stale_feed_age_ns, &per_instrument_silence);
                                     break;
                                 }
                             }
@@ -830,6 +999,73 @@ async fn async_main() -> Result<()> {
         .await
         .context("Monte engine worker exited before reporting readiness")??;
 
+    if cli.doctor {
+        println!(
+            "=== Monte In-Process Signal Doctor ({}s on {}, channel={}) ===",
+            cli.listen_secs, cfg.monte.nats_addr, channel
+        );
+        tokio::time::sleep(Duration::from_secs(cli.listen_secs.max(1))).await;
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = engine_thread.join();
+
+        let fh = feed_health.lock().expect("feed_health lock").clone();
+        let mut failures = 0usize;
+        println!("\nFeeds:");
+        for (inst, ok) in &fh {
+            if *ok {
+                println!("  [PASS] {inst} seeded & valid");
+            } else {
+                failures += 1;
+                println!("  [FAIL] {inst} NOT valid (check Monte recorder & --channel {channel})");
+            }
+        }
+        if fh.is_empty() {
+            failures += 1;
+            println!(
+                "  [FAIL] Zero market-data packets received on {} (is `../monte/docker/docker-compose.yml` or your Monte recorder running?)",
+                cfg.monte.nats_addr
+            );
+        }
+
+        let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms.max(cli.listen_secs * 1000 + 2000));
+        let empty_rates = MarketRateStore::new();
+        println!("\nMaker Valuations:");
+        for tok in &cfg.monte.tokens {
+            if let Some(fixed) = tok.fixed_price_usd {
+                println!("  [PASS] {} fixed_price_usd = ${fixed:.4}", tok.symbol);
+            } else if let Some(key) = tok.monte_valuation_key.as_deref() {
+                if let Some(px) = valuations.get_fresh_scoped(tok.monte_strategy_id.as_deref(), key, max_age) {
+                    println!("  [PASS] {} valuation '{}' = ${px:.6}", tok.symbol, key);
+                } else {
+                    failures += 1;
+                    println!("  [FAIL] {} valuation '{}' missing/invalid", tok.symbol, key);
+                }
+            }
+        }
+        if cfg.taker.enabled {
+            println!("\nMoose Taker Onchain Rates:");
+            for pair in &cfg.taker.pairs {
+                if let Some(rate) = resolve_pair_market_rate(&cfg, pair, &valuations, &empty_rates, max_age) {
+                    println!(
+                        "  [PASS] {}->{} market_rate = {:.6} {}/{}",
+                        pair.token_in, pair.token_out, rate, pair.token_out, pair.token_in
+                    );
+                } else {
+                    failures += 1;
+                    println!(
+                        "  [FAIL] {}->{} market_rate missing/invalid",
+                        pair.token_in, pair.token_out
+                    );
+                }
+            }
+        }
+        if failures > 0 {
+            bail!("monte-inprocess --doctor found {failures} issue(s)");
+        }
+        println!("\nAll in-process Monte feeds & signals are LIVE and VALID!");
+        return Ok(());
+    }
+
     let (tx, rx) = watch::channel(false);
     let stop_for_sig = stop_flag.clone();
     tokio::spawn(async move {
@@ -838,8 +1074,85 @@ async fn async_main() -> Result<()> {
         let _ = tx.send(true);
     });
 
-    let res = service.run(rx).await;
+    let res = service.expect("service constructed in non-doctor mode").run(rx).await;
     stop_flag.store(true, Ordering::Relaxed);
     let _ = engine_thread.join();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_example_monte_signals_and_builds_real_market_data_engine() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/monte_signals.example.json");
+        let raw = std::fs::read_to_string(&path).expect("read config/monte_signals.example.json");
+        let loaded = load_monte_config(&raw).expect("parse monte_signals.example.json");
+        assert_eq!(loaded.source_kind, "StrategyConfig");
+        assert_eq!(loaded.strategy.feeds.len(), 3);
+        assert_eq!(loaded.strategy.signals.len(), 5);
+
+        let registry = SignalRegistry::with_builtins();
+        EventLoopClockConfig::from_signal_configs(&loaded.strategy.signals)
+            .expect("clock config must succeed");
+        let engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &registry,
+        )
+        .expect("MarketDataEngine must build cleanly against real Monte SignalRegistry");
+        assert!(engine.feeds.contains_key(&InstrumentId::from("COINBASE.MONUSD")));
+        assert!(engine.feeds.contains_key(&InstrumentId::from("HYPERLIQUID.MONUSDCP")));
+        assert!(engine.feeds.contains_key(&InstrumentId::from("KURU2.MONUSDC")));
+    }
+
+    #[test]
+    fn loads_save_signal_valuation_json_and_synthesizes_feeds() {
+        let valuation_json = r#"{
+            "valuation_id": "mon_mid",
+            "signals": [
+                { "id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD" }
+            ],
+            "metadata": { "fit": "unit_test" }
+        }"#;
+        let loaded = load_monte_config(valuation_json).expect("parse valuation.json");
+        assert_eq!(loaded.source_kind, "ValuationSignal");
+        assert_eq!(extract_feed_instruments(&loaded.strategy), vec![InstrumentId::from("COINBASE.MONUSD")]);
+
+        let registry = SignalRegistry::with_builtins();
+        MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &registry,
+        )
+        .expect("valuation.json must build real MarketDataEngine");
+    }
+
+    #[test]
+    fn loads_runtime_config_and_detects_proposed_onchain_channel() {
+        let runtime_json = r#"{
+            "strategy_id": "mon_mm_1",
+            "venue": { "type": "Kuru2", "instrument": "KURU2.MONUSDC" },
+            "onchain_blocks": "proposed",
+            "max_feed_silence_seconds": { "COINBASE.MONUSD": 45.0 },
+            "strategy": {
+                "feeds": [
+                    { "instrument": "COINBASE.MONUSD" },
+                    { "instrument": "KURU2.MONUSDC" }
+                ],
+                "signals": [
+                    { "id": "mon_fair_usd", "type": "Midpoint", "instrument": "COINBASE.MONUSD" }
+                ]
+            }
+        }"#;
+        let loaded = load_monte_config(runtime_json).expect("parse runtime.json");
+        assert_eq!(loaded.source_kind, "RuntimeConfig");
+        assert_eq!(loaded.onchain_blocks, Some(OnchainBlocks::Proposed));
+        assert_eq!(loaded.onchain_blocks.unwrap().channel(), "proposed");
+        assert_eq!(
+            loaded.max_feed_silence_seconds.get(&InstrumentId::from("COINBASE.MONUSD")),
+            Some(&45.0)
+        );
+    }
 }

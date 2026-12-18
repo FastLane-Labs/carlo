@@ -1,0 +1,133 @@
+# =============================================================================
+# Monte PropAMM + Moose Taker — Minimal 2-Token Quickstart (USDC / WMON)
+# =============================================================================
+# Designed to work out-of-the-box with:
+#   - `config/monte_signals.example.json`
+#   - `../monte/docker/docker-compose.yml` (local zero-API-key MON NATS sandbox!)
+#
+# Full parameter tuning reference & risk model warnings:
+#   -> config/prop_amm.example.toml
+#   -> docs/RISK_MODEL.md
+#
+# 5-minute LOCAL shadow sandbox (zero keys, zero MON, zero onchain deploy!):
+#   cargo run --release -p monte-prop-amm-inprocess -- \
+#     --config config/quickstart.toml --shadow-mode local
+#
+# Live pre-flight check (after deploying your PropAMM from PropAMMFactory):
+#   cargo run --release -p prop-amm-bot -- doctor --config config/quickstart.toml
+
+[chain]
+chain_id = 143
+rpc_urls = ["https://rpc.monad.xyz"]
+block_time_ms = 300
+head_poll_ms = 100
+
+[contract]
+# Leave as 0x000...000 for `--shadow-mode local`; paste your deployed PropAMM proxy
+# address here before running `plan-setup`, `doctor`, `--shadow-mode onchain`, or live mode.
+prop_amm_address = "0x0000000000000000000000000000000000000000"
+# Optional: paste the deployed PropAMMFactory address for `inspect`, `doctor`, & `plan-upgrade`.
+factory_address = "0x0000000000000000000000000000000000000000"
+wmon_address = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A"
+fastlane_auction_address = "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58"
+
+[shadow]
+# `off` (live), `local` (zero onchain txs), or `onchain` (real valuation updates + simulated swaps, trades disabled).
+# CLI `--shadow-mode <off|local|onchain>` overrides this setting.
+mode = "off"
+probe_usd = 1000.0
+probe_interval_secs = 5
+
+[monte]
+nats_addr = "127.0.0.1:4222"
+strategy_status_subjects = ["strategy.*.status"]
+valuation_subjects = ["prop_amm.valuation.*"]
+offchain_short_subjects = ["prop_amm.shorts.*"]
+# Points `monte-prop-amm-inprocess` at any Monte `runtime.json`, `strategy.json`, or `valuation.json`.
+monte_strategy_json = "config/monte_signals.example.json"
+
+[monte.pair_spreads_bps]
+"USDC/WMON" = 5.0
+
+[[monte.tokens]]
+symbol = "USDC"
+address = "0x754704Bc059F8C67012fEd69BC8A327a5aafb603"
+decimals = 6
+category = 0
+is_rebasing = false
+fixed_price_usd = 1.0
+bid_spread_bps = 1.0
+ask_spread_bps = 1.0
+volume_rate_bps_per_1000_usd = 0.0
+
+[[monte.tokens]]
+symbol = "WMON"
+address = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A"
+decimals = 18
+category = 1
+is_rebasing = false
+monte_valuation_key = "mon_fair_usd"
+# Uncomment ONLY if your Monte strategy actively holds an offchain hedge on this instrument:
+# monte_position_instrument = "HYPERLIQUID.MONUSDCP"
+bid_spread_bps = 2.0
+ask_spread_bps = 2.0
+volume_rate_bps_per_1000_usd = 0.10
+
+[[monte.categories]]
+category = 0
+anchor_symbol = "USDC"
+covariance_row = [0.0]
+
+[[monte.categories]]
+category = 1
+anchor_symbol = "WMON"
+covariance_row = [0.0, 0.0]
+
+[risk]
+borrows_mode = "offchain"
+lambda = 0.0
+max_age_blocks = 20
+widen_per_block_bps = 0.50
+
+[cadence.regular]
+max_blocks = 3
+price_move_bps = 6.0
+spread_move_pct = 30.0
+
+[cadence.fastlane]
+enabled = true
+bid_mon = 0.01
+
+[cadence.fastlane.triggers]
+price_move_bps = 10.0
+spread_move_pct = 50.0
+
+[senders.refill]
+enabled = true
+trigger_mon = 24.0
+target_mon = 44.0
+
+[taker]
+# Enabled for shadow simulation & live Moose taking once PropAMMMooseTaker is attached via `setTakerContract`.
+enabled = true
+moose_api_url = "https://api.moose.trade"
+moose_aggregator_address = "0xD1B844a2443704BCB2f737A7434513437438B65e"
+moose_slippage_bps = 1000
+taker_volume_buffer = 0.25
+required_surplus_gas_multiplier = 1.20
+max_fastlane_bid_mon = 10.0
+max_pga_tip_mon = 2.0
+min_trade_usd = 50.0
+max_trade_usd = 5000.0
+
+# Buy WMON with USDC when Monte fair value > onchain DEX ask (USDC uses fixed_price_usd = 1.0 automatically!).
+[[taker.pairs]]
+token_in = "USDC"
+token_out = "WMON"
+monte_onchain_price_out_key = "wmon_dex_ask_usd"
+
+# Sell WMON for USDC when onchain DEX bid > Monte fair value (USDC uses fixed_price_usd = 1.0 automatically!).
+[[taker.pairs]]
+token_in = "WMON"
+token_out = "USDC"
+monte_onchain_price_in_key = "wmon_dex_bid_usd"

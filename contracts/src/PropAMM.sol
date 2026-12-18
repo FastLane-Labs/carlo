@@ -163,6 +163,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         uint256 pairMask1
     );
     event DefenseConfigUpdated(uint256 packedConfig);
+    event ShadowModeSet(bool enabled);
     event TakerContractSet(address indexed previousTaker, address indexed newTaker);
     event TakerExecutionCompleted(address indexed taker, address indexed caller, uint256 touchedMask);
     event FastLaneAuctionSet(address indexed previousAuction, address indexed newAuction);
@@ -420,6 +421,25 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return known && S.isTokenEnabled(info.index);
     }
 
+    /// @notice Enables or disables onchain Shadow Mode.
+    /// @dev While `shadowMode == true`:
+    ///      - Live valuation/risk/wrapper/multiplier updates (`pushPrices`, `pushRiskParams`,
+    ///        `pushWrapperParams`, `syncMultipliers`) continue executing normally onchain.
+    ///      - ALL external swaps, aggregator quote entrypoints, and taker executions are blocked
+    ///        so no taker or aggregator can trade real inventory.
+    ///      - Read-only simulated swaps (`shadowSimulateSwap`, `shadowQuoteExactInput`, and
+    ///        `takerPricingContext` for `PropAMMMooseTaker.estimateIdealVolume`) work live against
+    ///        the updated onchain valuations, inventory, Kelly risk, wrappers, and caps.
+    function setShadowMode(bool enabled) external onlyAdmin {
+        S.requireInitialized();
+        S.setShadowMode(enabled);
+        emit ShadowModeSet(enabled);
+    }
+
+    function shadowMode() external view returns (bool) {
+        return S.isShadowMode();
+    }
+
     function isPairEnabled(address tokenIn, address tokenOut) external view returns (bool) {
         if (tokenIn == tokenOut) return false;
         (P.TokenInfo memory inInfo, bool inOk) = P.resolve(tokenIn);
@@ -621,6 +641,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
+        require(!S.isShadowMode(), "propamm: shadow mode");
         address taker = S.takerContract();
         require(taker != address(0), "propamm: taker not set");
 
@@ -668,6 +689,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     function takerBorrowInventory(address token, uint256 amount, address to) external onlyTaker {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
+        require(!S.isShadowMode(), "propamm: shadow mode");
         require(to != address(0), "propamm: zero recipient");
         (uint8 idx, bool known) = I.resolveIndex(token);
         if (known) {
@@ -686,6 +708,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     function takerBorrowNative(uint256 amount, address payable to) external onlyTaker {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
+        require(!S.isShadowMode(), "propamm: shadow mode");
         require(to != address(0), "propamm: zero recipient");
         require(address(this).balance >= bidReserved + amount, "propamm: insufficient native");
         _safeTransferEth(to, amount);
@@ -696,6 +719,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     function takerUnwrapWmon(uint256 amount) external onlyTaker {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
+        require(!S.isShadowMode(), "propamm: shadow mode");
         _unwrapWmonAndSync(amount);
     }
 
@@ -703,6 +727,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     function takerWrapNative(uint256 amount) external onlyTaker {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
+        require(!S.isShadowMode(), "propamm: shadow mode");
         require(address(this).balance >= bidReserved + amount, "propamm: insufficient native");
         _wrapNativeAndSync(amount);
     }
@@ -926,6 +951,33 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         returns (uint256 amountOut, uint256 lastPostedBlock)
     {
         return Cache.quoteExactInputView(tokenIn, tokenOut, amountIn);
+    }
+
+    /// @notice Onchain shadow-mode simulated exact-input quote (bypasses `shadowMode` and pair
+    ///         enablement locks while enforcing live valuations, spreads, risk, wrappers, and caps).
+    function shadowQuoteExactInput(address tokenIn, address tokenOut, uint256 amountIn)
+        external
+        view
+        returns (uint256 amountOut, uint256 lastPostedBlock)
+    {
+        Cache.ShadowSwapResult memory res = Cache.shadowSimulateSwapView(tokenIn, tokenOut, amountIn, 0);
+        require(res.amountOut > 0, "maker: zero fill");
+        require(res.passesQuoteCaps, "maker: balance");
+        return (res.amountOut, res.lastPostedBlock);
+    }
+
+    /// @notice Full read-only simulated swap breakdown against live onchain Page 0 valuations,
+    ///         inventory, Kelly risk, wrappers, defenses, and caps (works while `shadowMode == true`).
+    function shadowSimulateSwap(address tokenIn, address tokenOut, uint256 amountIn)
+        external
+        view
+        returns (Cache.ShadowSwapResult memory)
+    {
+        uint256 postedBlock = uint32(S.read(S.CONTROL) >> S.BLOCK_SHIFT);
+        S.DefenseConfig memory cfg = S.unpackDefenseConfig(S.read(S.DEFENSE_CONFIG));
+        uint256 friction =
+            cfg.enabled ? M.executionFriction(cfg, tx.gasprice, block.basefee, false, postedBlock == block.number) : 0;
+        return Cache.shadowSimulateSwapView(tokenIn, tokenOut, amountIn, friction);
     }
 
     function preheatMakerQuote(address tokenIn, address tokenOut) external override {

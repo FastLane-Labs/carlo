@@ -71,6 +71,7 @@ pub struct DecodedPoolSnapshot {
     pub lending_sequence: u32,
     pub admin: [u8; 20],
     pub taker_contract: [u8; 20],
+    pub shadow_mode: bool,
     pub token_enabled_mask: u64,
     pub token_risk_ready_mask: u64,
     pub token_wrapper_ready_mask: u64,
@@ -123,6 +124,17 @@ impl DecodedPoolSnapshot {
         }
         let expected = (1u64 << self.token_count) - 1;
         self.risk_ready && (self.token_risk_ready_mask & expected) == expected
+    }
+
+    /// Returns true if directed pair `(in_idx -> out_idx)` is enabled in Page 0 `PAIR_ENABLED`.
+    pub fn is_directed_pair_enabled(&self, in_idx: usize, out_idx: usize) -> bool {
+        if in_idx >= MAX_TOKENS || out_idx >= MAX_TOKENS || in_idx == out_idx {
+            return false;
+        }
+        let p = in_idx * (MAX_TOKENS - 1) + if out_idx > in_idx { out_idx - 1 } else { out_idx };
+        let word = if p < 250 { self.pair_mask_0 } else { self.pair_mask_1 };
+        let bit_offset = p % 250;
+        word.get_u64(bit_offset, 1) != 0
     }
 
     /// Decodes the raw onchain `TOKEN_CAP` (`PropAMMInventoryCaps.decode`, `u128::MAX` for infinity)
@@ -280,6 +292,7 @@ fn parse_page_words(
     let token_enabled_mask = taker_flags.get_u64(160, 20);
     let token_risk_ready_mask = taker_flags.get_u64(180, 20);
     let token_wrapper_ready_mask = taker_flags.get_u64(200, 20);
+    let shadow_mode = taker_flags.get_u64(220, 1) != 0;
 
     let mut tokens = Vec::with_capacity(token_count);
     for i in 0..token_count {
@@ -371,6 +384,7 @@ fn parse_page_words(
         lending_sequence: euler_word.get_u64(160, 32) as u32,
         admin: word_to_address(&page_words[usize::from(SLOT_ADMIN)]),
         taker_contract: word_to_address(&taker_flags),
+        shadow_mode,
         token_enabled_mask,
         token_risk_ready_mask,
         token_wrapper_ready_mask,
@@ -462,7 +476,12 @@ mod tests {
         tf.or_bits(160, 20, 0b11).unwrap(); // tokens 0,1 enabled
         tf.or_bits(180, 20, 0b11).unwrap(); // risk ready
         tf.or_bits(200, 20, 0b11).unwrap(); // wrapper ready
+        tf.or_bits(220, 1, 1).unwrap(); // shadow_mode = true
         page[usize::from(SLOT_TAKER_AND_FLAGS)] = tf;
+
+        let mut pair0 = Word::zero();
+        pair0.or_bits(0, 1, 1).unwrap(); // 0 -> 1 enabled
+        page[usize::from(SLOT_PAIR_ENABLED)] = pair0;
 
         let mut pw = Word::zero();
         pw.or_bits(0, 64, u128::from(encode_price_usd(1.0).unwrap())).unwrap();
@@ -518,6 +537,9 @@ mod tests {
         assert_eq!(snap.price_sequence, 42);
         assert_eq!(snap.sides_mask, 0x0f);
         assert!(snap.all_tokens_policy_ready());
+        assert!(snap.shadow_mode);
+        assert!(snap.is_directed_pair_enabled(0, 1));
+        assert!(!snap.is_directed_pair_enabled(1, 0));
         assert_eq!(snap.tokens.len(), 2);
         assert_eq!(snap.tokens[0].physical_balance, 500_000_000_000);
         assert!((snap.tokens[1].price_usd.unwrap() - 2500.0).abs() < 1e-3);

@@ -426,7 +426,9 @@ monte_valuation_key = "mon_fair_usd"
 #   Range: optional non-empty instrument string.
 #   WARNING: Configuring the wrong instrument or double-counting an onchain borrow that is also
 #   read via `borrows_mode = "both"` corrupts net exposure E_c and mis-skews Kelly quotes.
-monte_position_instrument = "HYPERLIQUID.MONUSDCP"
+#   Leave commented out unless your Monte strategy actively publishes positions for this instrument
+#   (otherwise enabling `risk.lambda > 0` will fail-closed and pull WMON quotes!).
+# monte_position_instrument = "HYPERLIQUID.MONUSDCP"
 
 # monte_position_unit_scale — Positive multiplier converting raw `monte_position_instrument`
 #   contract units from Monte into 1.0 whole token unit of this token (e.g. 1.0 for 1-coin
@@ -1683,13 +1685,16 @@ stale_market_rate_ms = 5000
 rate_subjects = ["prop_amm.taker_rate.*"]
 
 # --- Example directed taker pairs (uncomment when enabling `[taker]`) ---
-# Provide EITHER `monte_market_rate_key` (directed human token_out per 1 human token_in)
-# OR both `monte_onchain_price_in_key` and `monte_onchain_price_out_key` (ratio px_in / px_out).
+# Provide EITHER:
+#   - `monte_market_rate_key` (directed human token_out per 1 human token_in; set `invert_rate = true`
+#     if the signal reports `token_in / token_out` instead), OR
+#   - `monte_onchain_price_in_key` and/or `monte_onchain_price_out_key` (ratio px_in / px_out; either
+#     side may be omitted if that token has `fixed_price_usd` set in `[[monte.tokens]]`, e.g. USDC = 1.0!).
 #
 # [[taker.pairs]]
 # token_in = "USDC"
 # token_out = "WMON"
-# monte_market_rate_key = "usdc_wmon_onchain_rate"
+# monte_onchain_price_out_key = "wmon_dex_ask_usd"
 # # Optional per-pair overrides:
 # # taker_volume_buffer = 0.25
 # # min_trade_usd = 100.0
@@ -1698,5 +1703,19 @@ rate_subjects = ["prop_amm.taker_rate.*"]
 # [[taker.pairs]]
 # token_in = "WMON"
 # token_out = "USDC"
-# monte_onchain_price_in_key = "wmon_dex_usd"
-# monte_onchain_price_out_key = "usdc_dex_usd"
+# monte_onchain_price_in_key = "wmon_dex_bid_usd"
+#
+# =============================================================================
+# [shadow] — Dual Shadow-Mode Configuration (Default: OFF)
+# =============================================================================
+# Supports two separate dry-run modes (overridable via `--shadow-mode <off|local|onchain>`):
+#   - `local`:   Zero onchain transactions of any kind; requires NO updater/refiller keys and
+#                works even before deploying a PropAMM (`prop_amm_address = 0x000...000`).
+#   - `onchain`: Submits REAL valuation/risk/wrapper/xStock updates against a PropAMM with
+#                `PropAMM.shadowMode() == true`, runs periodic onchain `PropAMM.shadowSimulateSwap`
+#                probes and simulated Moose taker evaluations, while ALL real external swaps,
+#                aggregator quotes, taker trades, and lending mutations remain disabled!
+[shadow]
+mode = "off"
+probe_usd = 1000.0
+probe_interval_secs = 5

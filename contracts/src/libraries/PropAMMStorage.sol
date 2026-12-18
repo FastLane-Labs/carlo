@@ -72,6 +72,7 @@ library PropAMMStorage {
     uint8 internal constant TOKEN_ENABLED_SHIFT = 160;
     uint8 internal constant TOKEN_RISK_READY_SHIFT = 180;
     uint8 internal constant TOKEN_WRAPPER_READY_SHIFT = 200;
+    uint256 internal constant SHADOW_MODE_BIT = uint256(1) << 220;
     uint8 internal constant RISK_SEQUENCE_SHIFT = 64;
     uint8 internal constant WRAPPER_SEQUENCE_SHIFT = 96;
     uint8 internal constant BORROW_MASK_SHIFT = 160;
@@ -339,7 +340,7 @@ library PropAMMStorage {
         if (slot == DEFENSE_CONFIG) return (uint256(1) << 156) - 1;
         if (slot == METADATA) return (uint256(1) << 128) - 1;
         if (slot == ADMIN) return type(uint160).max;
-        if (slot == TAKER_AND_FLAGS) return (uint256(1) << 220) - 1;
+        if (slot == TAKER_AND_FLAGS) return (uint256(1) << 221) - 1;
         if (slot == PAIR_ENABLED) return (uint256(1) << 250) - 1;
         if (slot == PAIR_ENABLED + 1) return (uint256(1) << 130) - 1;
         if (slot >= TOKEN && slot < PRICE) return (uint256(1) << 231) - 1;
@@ -474,6 +475,14 @@ library PropAMMStorage {
         uint256 clearMask = (uint256(1) << (TOKEN_RISK_READY_SHIFT + index))
             | (uint256(1) << (TOKEN_WRAPPER_READY_SHIFT + index));
         writeMasked(TAKER_AND_FLAGS, clearMask, 0);
+    }
+
+    function isShadowMode() internal view returns (bool) {
+        return (read(TAKER_AND_FLAGS) & SHADOW_MODE_BIT) != 0;
+    }
+
+    function setShadowMode(bool enabled) internal {
+        writeMasked(TAKER_AND_FLAGS, SHADOW_MODE_BIT, enabled ? SHADOW_MODE_BIT : 0);
     }
 
     /// @dev Directed pair index in [0, 379] for MAX_TOKENS = 20.

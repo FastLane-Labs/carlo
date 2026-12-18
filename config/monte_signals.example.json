@@ -1,0 +1,42 @@
+{
+  "pnl_monitor_params": {},
+  "feeds": [
+    { "instrument": "COINBASE.MONUSD" },
+    { "instrument": "HYPERLIQUID.MONUSDCP" },
+    { "instrument": "KURU2.MONUSDC" }
+  ],
+  "signals": [
+    {
+      "id": "coinbase_mon_mid",
+      "type": "Midpoint",
+      "instrument": "COINBASE.MONUSD"
+    },
+    {
+      "id": "hl_mon_mid",
+      "type": "Midpoint",
+      "instrument": "HYPERLIQUID.MONUSDCP"
+    },
+    {
+      "id": "mon_fair_usd",
+      "type": "LinearCombination",
+      "signals": ["coinbase_mon_mid", "hl_mon_mid"],
+      "weights": [0.5, 0.5]
+    },
+    {
+      "id": "wmon_dex_bid_usd",
+      "type": "PriceForNotional",
+      "instrument": "KURU2.MONUSDC",
+      "target_notional": 250.0,
+      "metric": "bid",
+      "invalid_if_out_of_size": false
+    },
+    {
+      "id": "wmon_dex_ask_usd",
+      "type": "PriceForNotional",
+      "instrument": "KURU2.MONUSDC",
+      "target_notional": 250.0,
+      "metric": "ask",
+      "invalid_if_out_of_size": false
+    }
+  ]
+}

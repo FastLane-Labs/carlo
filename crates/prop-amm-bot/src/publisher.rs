@@ -17,20 +17,20 @@ use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
 use crate::taker::{TakerRuntimeState, plan_best_taker_submission, refresh_taker_depths};
 use anyhow::{Context, Result, anyhow, bail};
 use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute, evaluate_cadence};
-use prop_amm_core::config::{BorrowsMode, BotConfig, CategoryConfig, TokenConfig};
+use prop_amm_core::config::{BorrowsMode, BotConfig, CategoryConfig, ShadowMode, TokenConfig};
 use prop_amm_core::gas_scaler::GasScaler;
 use prop_amm_core::refill::{PendingRefillTx, RefillInputs, RefillPlan, build_refill_plan, mon_to_wei};
 use prop_amm_core::sender_pool::{RpcErrorAction, SenderPool};
 use prop_amm_core::signer::{AccessListEntry, Eip1559Tx, LocalSigner, base_fee_cap};
-use prop_amm_core::snapshot::DecodedPoolSnapshot;
+use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
 use prop_amm_core::taker::TakerPayment;
 use prop_amm_core::wire::{
-    EXPOSURE_SCALE, RiskParamsInput, WrapperParamsInput, encode_execute_taker_call,
-    encode_execute_taker_with_prices_call, encode_fastlane_flash_bid,
-    encode_maintain_native_reserve_call, encode_price_usd, encode_refill_updaters_call,
-    encode_single_bytes_call, encode_sync_multipliers_call, format_address, next_price_sequence,
-    pack_prices_payload, pack_risk_params_payload, pack_wrapper_params_payload, parse_address,
-    price_push_access_list_keys, sequence_advances,
+    EXPOSURE_SCALE, RiskParamsInput, SLOT_CATEGORY_CAP, SLOT_TOKEN_CAP, Word, WrapperParamsInput,
+    bps_to_u16_units, encode_execute_taker_call, encode_execute_taker_with_prices_call,
+    encode_fastlane_flash_bid, encode_maintain_native_reserve_call, encode_price_usd,
+    encode_refill_updaters_call, encode_single_bytes_call, encode_sync_multipliers_call,
+    format_address, next_price_sequence, pack_prices_payload, pack_risk_params_payload,
+    pack_wrapper_params_payload, parse_address, price_push_access_list_keys, sequence_advances,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -259,9 +259,23 @@ pub struct PricePlan {
     pub sides_mask: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct VirtualShadowState {
+    posted_block: Option<u64>,
+    prices_usd: Option<Vec<f64>>,
+    sides_mask: Option<u64>,
+    price_sequence: u16,
+    sim_price_pushes: u64,
+    sim_taker_fills: u64,
+    sim_gas_mon_spent: f64,
+    sim_fastlane_bids_mon: f64,
+    sim_taker_net_surplus_usd: f64,
+}
+
 #[derive(Clone)]
 struct SharedRuntime {
     cfg: BotConfig,
+    shadow_mode: ShadowMode,
     rpc: RpcClient,
     leader: FastLaneLeaderClient,
     moose: Option<MooseClient>,
@@ -270,11 +284,12 @@ struct SharedRuntime {
     market_rates: MarketRateStore,
     taker_state: TakerRuntimeState,
     latest_head: Arc<RwLock<BlockHead>>,
-    sender_pool: Arc<Mutex<SenderPool>>,
+    sender_pool: Option<Arc<Mutex<SenderPool>>>,
     gas_refiller_signer: Option<LocalSigner>,
     lending_manager_signer: Option<LocalSigner>,
     gas_scaler: Arc<Mutex<GasScaler>>,
     tracker: Arc<Mutex<PublicationTracker>>,
+    virtual_shadow: Arc<Mutex<VirtualShadowState>>,
     prop_amm: [u8; 20],
     wmon: [u8; 20],
     fastlane_auction: [u8; 20],
@@ -287,6 +302,7 @@ struct SharedRuntime {
     calibrate_busy: Arc<AtomicBool>,
     taker_busy: Arc<AtomicBool>,
     taker_depth_busy: Arc<AtomicBool>,
+    shadow_probe_busy: Arc<AtomicBool>,
     last_calibrated_gen: Arc<AtomicU32>,
     last_risk_calibrated_gen: Arc<AtomicU32>,
 }
@@ -301,7 +317,7 @@ impl PublisherService {
         valuations: ValuationStore,
         shorts: OffchainShortStore,
     ) -> Result<Self> {
-        Self::new_with_nats_options(cfg, valuations, shorts, true)
+        Self::new_with_options(cfg, valuations, shorts, true, None)
     }
 
     pub fn new_with_nats_options(
@@ -310,69 +326,88 @@ impl PublisherService {
         shorts: OffchainShortStore,
         accept_nats_valuations: bool,
     ) -> Result<Self> {
-        cfg.validate()?;
+        Self::new_with_options(cfg, valuations, shorts, accept_nats_valuations, None)
+    }
+
+    pub fn new_with_options(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+        accept_nats_valuations: bool,
+        shadow_mode_override: Option<ShadowMode>,
+    ) -> Result<Self> {
+        let shadow_mode = shadow_mode_override.unwrap_or(cfg.shadow.mode);
+        let allow_zero_prop_amm = shadow_mode == ShadowMode::Local;
+        cfg.validate_with_options(allow_zero_prop_amm)?;
         let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
         let wmon = parse_address(&cfg.contract.wmon_address)?;
         let fastlane_auction = parse_address(&cfg.contract.fastlane_auction_address)?;
 
-        let updater_keys_raw = std::env::var(&cfg.senders.updater_keys_env).with_context(|| {
-            format!(
-                "missing env var {} (comma-separated hex private keys for updater EOAs)",
-                cfg.senders.updater_keys_env
-            )
-        })?;
-        let mut signers = Vec::new();
-        for part in updater_keys_raw.split(',') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                signers.push(LocalSigner::from_hex(trimmed)?);
-            }
-        }
-        let sender_pool = SenderPool::new_with_idle_poll(
-            signers,
-            cfg.senders.reuse_after_blocks,
-            cfg.senders.idle_poll_interval_blocks,
-        )?;
-
-        // Only require/parse least-privilege `gasRefiller` key when auto-refill is enabled.
-        // The root `admin` / beacon-owner key should NEVER be placed on a hot bot server!
-        let gas_refiller_signer = if cfg.senders.refill.enabled {
-            let raw = std::env::var(&cfg.senders.gas_refiller_key_env).with_context(|| {
+        // In Local shadow mode we intentionally load ZERO signing keys so no onchain tx is possible!
+        let (sender_pool, gas_refiller_signer, lending_manager_signer) = if shadow_mode == ShadowMode::Local {
+            (None, None, None)
+        } else {
+            let updater_keys_raw = std::env::var(&cfg.senders.updater_keys_env).with_context(|| {
                 format!(
-                    "senders.refill.enabled=true requires env var {} (least-privilege gasRefiller EOA key)",
-                    cfg.senders.gas_refiller_key_env
+                    "missing env var {} (comma-separated hex private keys for updater EOAs)",
+                    cfg.senders.updater_keys_env
                 )
             })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                bail!(
-                    "senders.refill.enabled=true but {} is empty",
-                    cfg.senders.gas_refiller_key_env
-                );
+            let mut signers = Vec::new();
+            for part in updater_keys_raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    signers.push(LocalSigner::from_hex(trimmed)?);
+                }
             }
-            Some(LocalSigner::from_hex(trimmed)?)
-        } else {
-            None
-        };
+            let pool = SenderPool::new_with_idle_poll(
+                signers,
+                cfg.senders.reuse_after_blocks,
+                cfg.senders.idle_poll_interval_blocks,
+            )?;
 
-        // Only require/parse least-privilege `lendingManager` key when automated lending maintenance is enabled.
-        let lending_manager_signer = if cfg.lending.enabled {
-            let raw = std::env::var(&cfg.lending.lending_manager_key_env).with_context(|| {
-                format!(
-                    "lending.enabled=true requires env var {} (least-privilege lendingManager EOA key)",
-                    cfg.lending.lending_manager_key_env
-                )
-            })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                bail!(
-                    "lending.enabled=true but {} is empty",
-                    cfg.lending.lending_manager_key_env
-                );
-            }
-            Some(LocalSigner::from_hex(trimmed)?)
-        } else {
-            None
+            // Only require/parse least-privilege `gasRefiller` key when auto-refill is enabled.
+            // The root `admin` / beacon-owner key should NEVER be placed on a hot bot server!
+            let refiller = if cfg.senders.refill.enabled {
+                let raw = std::env::var(&cfg.senders.gas_refiller_key_env).with_context(|| {
+                    format!(
+                        "senders.refill.enabled=true requires env var {} (least-privilege gasRefiller EOA key)",
+                        cfg.senders.gas_refiller_key_env
+                    )
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!(
+                        "senders.refill.enabled=true but {} is empty",
+                        cfg.senders.gas_refiller_key_env
+                    );
+                }
+                Some(LocalSigner::from_hex(trimmed)?)
+            } else {
+                None
+            };
+
+            // Only load `lendingManager` key when live (`ShadowMode::Off`) AND `lending.enabled`.
+            let lending = if shadow_mode == ShadowMode::Off && cfg.lending.enabled {
+                let raw = std::env::var(&cfg.lending.lending_manager_key_env).with_context(|| {
+                    format!(
+                        "lending.enabled=true requires env var {} (least-privilege lendingManager EOA key)",
+                        cfg.lending.lending_manager_key_env
+                    )
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!(
+                        "lending.enabled=true but {} is empty",
+                        cfg.lending.lending_manager_key_env
+                    );
+                }
+                Some(LocalSigner::from_hex(trimmed)?)
+            } else {
+                None
+            };
+
+            (Some(Arc::new(Mutex::new(pool))), refiller, lending)
         };
 
         let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
@@ -392,6 +427,7 @@ impl PublisherService {
         Ok(Self {
             rt: SharedRuntime {
                 cfg,
+                shadow_mode,
                 rpc,
                 leader,
                 moose,
@@ -404,11 +440,12 @@ impl PublisherService {
                     block_hash: [0u8; 32],
                     base_fee_wei: 0,
                 })),
-                sender_pool: Arc::new(Mutex::new(sender_pool)),
+                sender_pool,
                 gas_refiller_signer,
                 lending_manager_signer,
                 gas_scaler: Arc::new(Mutex::new(gas_scaler)),
                 tracker: Arc::new(Mutex::new(PublicationTracker::default())),
+                virtual_shadow: Arc::new(Mutex::new(VirtualShadowState::default())),
                 prop_amm,
                 wmon,
                 fastlane_auction,
@@ -421,6 +458,7 @@ impl PublisherService {
                 calibrate_busy: Arc::new(AtomicBool::new(false)),
                 taker_busy: Arc::new(AtomicBool::new(false)),
                 taker_depth_busy: Arc::new(AtomicBool::new(false)),
+                shadow_probe_busy: Arc::new(AtomicBool::new(false)),
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
             },
@@ -459,20 +497,83 @@ impl PublisherService {
         );
 
         // 2. Initial atomic RPC bootstrap: head + single-call pinned Page 0 snapshot + EOA nonces/balances.
-        let mut head = rt.rpc.latest_block_head().await?;
+        let synthetic_local = rt.shadow_mode == ShadowMode::Local && rt.prop_amm == [0u8; 20];
+        let mut offline_clock = false;
+        let mut head = match rt.rpc.latest_block_head().await {
+            Ok(h) => h,
+            Err(err) if synthetic_local => {
+                offline_clock = true;
+                warn!(
+                    error = %err,
+                    "[SHADOW-LOCAL] RPC unavailable; using synthetic 300ms local block clock (50 gwei baseFee)"
+                );
+                BlockHead {
+                    block_number: 1,
+                    block_hash: [0u8; 32],
+                    base_fee_wei: 50_000_000_000,
+                }
+            }
+            Err(err) => return Err(err),
+        };
         *rt.latest_head.write().expect("latest_head lock") = head.clone();
-        let mut snap = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?;
-        info!(
-            prop_amm = %format_address(&rt.prop_amm),
-            block = head.block_number,
-            base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
-            tokens = snap.token_count,
-            categories = snap.category_count,
-            generation = snap.registry_generation,
-            paused = snap.paused,
-            "PropAMM publisher initialized (atomic 1-RPC Page 0 snapshot)"
-        );
-        let _ = rt.poll_senders_rpc(head.block_number, true).await;
+        let mut snap = if synthetic_local {
+            build_synthetic_local_snapshot(&rt.cfg, &head)?
+        } else {
+            rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?
+        };
+        validate_shadow_mode_snapshot(rt.shadow_mode, rt.prop_amm, &snap, &rt.cfg.chain.rpc_urls)?;
+
+        match rt.shadow_mode {
+            ShadowMode::Off => {
+                info!(
+                    prop_amm = %format_address(&rt.prop_amm),
+                    block = head.block_number,
+                    base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
+                    tokens = snap.token_count,
+                    categories = snap.category_count,
+                    generation = snap.registry_generation,
+                    paused = snap.paused,
+                    shadow_mode_onchain = snap.shadow_mode,
+                    "PropAMM publisher initialized (atomic 1-RPC Page 0 snapshot)"
+                );
+                if snap.shadow_mode {
+                    warn!(
+                        prop_amm = %format_address(&rt.prop_amm),
+                        "PropAMM has onchain shadowMode() == true while bot is running in LIVE mode (external swaps & taker trades will revert onchain until admin calls setShadowMode(false))"
+                    );
+                }
+            }
+            ShadowMode::Local => {
+                info!(
+                    mode = "local",
+                    prop_amm = %format_address(&rt.prop_amm),
+                    synthetic_pool = synthetic_local,
+                    block = head.block_number,
+                    base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
+                    tokens = snap.token_count,
+                    categories = snap.category_count,
+                    taker_enabled = rt.cfg.taker.enabled,
+                    "[SHADOW-LOCAL] initialized in FULLY LOCAL shadow mode (ZERO onchain transactions will be sent)"
+                );
+            }
+            ShadowMode::Onchain => {
+                info!(
+                    mode = "onchain",
+                    prop_amm = %format_address(&rt.prop_amm),
+                    block = head.block_number,
+                    base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
+                    tokens = snap.token_count,
+                    categories = snap.category_count,
+                    generation = snap.registry_generation,
+                    shadow_mode_onchain = snap.shadow_mode,
+                    taker_simulation_enabled = rt.cfg.taker.enabled,
+                    "[SHADOW-ONCHAIN] initialized in ONCHAIN shadow mode (real valuation/risk/wrapper updates ACTIVE; external swaps, live taker trades & lending mutations DISABLED)"
+                );
+            }
+        }
+        if rt.shadow_mode != ShadowMode::Local {
+            let _ = rt.poll_senders_rpc(head.block_number, true).await;
+        }
 
         // 2b. Optional Moose taker bootstrap: verify Moose `/v1/config` aggregator & warn if takerContract unset.
         if let Some(moose) = rt.moose.as_ref() {
@@ -496,8 +597,15 @@ impl PublisherService {
                 }
             }
             if snap.taker_contract == [0u8; 20] {
-                warn!("taker.enabled=true but PropAMM.takerContract is zero; deploy PropAMMMooseTaker and call setTakerContract");
-            } else {
+                if rt.shadow_mode == ShadowMode::Off {
+                    warn!("taker.enabled=true but PropAMM.takerContract is zero; deploy PropAMMMooseTaker and call setTakerContract");
+                } else {
+                    info!(
+                        mode = %rt.shadow_mode,
+                        "taker.enabled=true with no PropAMMMooseTaker deployed yet; shadow taker will use exact local sizing + live Moose quotes"
+                    );
+                }
+            } else if !synthetic_local {
                 match rt
                     .rpc
                     .read_moose_taker_risk_policy_at(snap.taker_contract, &head.block_tag())
@@ -553,6 +661,8 @@ impl PublisherService {
         let mut refill_tick = tokio::time::interval(Duration::from_secs(rt.cfg.senders.refill.check_interval_secs.max(5)));
         let mut lending_tick = tokio::time::interval(Duration::from_secs(rt.cfg.lending.check_interval_secs.max(5)));
         let mut taker_depth_tick = tokio::time::interval(Duration::from_secs(rt.cfg.taker.depth_refresh_secs.max(5)));
+        let mut shadow_probe_tick = tokio::time::interval(Duration::from_secs(rt.cfg.shadow.probe_interval_secs.max(1)));
+        let mut synthetic_clock_last = Instant::now();
 
         let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
 
@@ -563,12 +673,38 @@ impl PublisherService {
                     break;
                 }
                 _ = head_tick.tick() => {
+                    if synthetic_local {
+                        if offline_clock {
+                            if synthetic_clock_last.elapsed() >= Duration::from_millis(rt.cfg.chain.block_time_ms.max(100)) {
+                                synthetic_clock_last = Instant::now();
+                                head.block_number = head.block_number.saturating_add(1);
+                                snap.block_number = head.block_number;
+                                *rt.latest_head.write().expect("latest_head lock") = head.clone();
+                            }
+                        } else if let Ok(next_head) = rt.rpc.latest_block_head().await
+                            && next_head.block_number > head.block_number
+                        {
+                            *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
+                            head = next_head;
+                            snap.block_number = head.block_number;
+                            snap.base_fee_per_gas = head.base_fee_wei;
+                        }
+                        continue;
+                    }
                     match rt.rpc.latest_block_head().await {
                         Ok(next_head) => {
                             if next_head.block_number > head.block_number {
                                 // Only advance `head` together with a consistent atomic Page 0 snapshot at `next_head`!
                                 match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
                                     Ok(next_snap) => {
+                                        if rt.shadow_mode == ShadowMode::Onchain && !next_snap.shadow_mode {
+                                            error!(
+                                                prop_amm = %format_address(&rt.prop_amm),
+                                                block = next_head.block_number,
+                                                "PropAMM.shadowMode() was disabled onchain while running in --shadow-mode onchain; stopping cleanly"
+                                            );
+                                            break;
+                                        }
                                         if next_snap.registry_generation != snap.registry_generation {
                                             info!(
                                                 old_gen = snap.registry_generation,
@@ -595,12 +731,33 @@ impl PublisherService {
                     }
                 }
                 _ = sender_tick.tick() => {
-                    let _ = rt.poll_senders_rpc(head.block_number, false).await;
+                    if rt.shadow_mode != ShadowMode::Local {
+                        let _ = rt.poll_senders_rpc(head.block_number, false).await;
+                    }
                 }
                 _ = eval_tick.tick() => {
                     if snap.paused || snap.token_count == 0 {
                         continue;
                     }
+
+                    if rt.shadow_mode == ShadowMode::Local {
+                        rt.maybe_simulate_local_price_push(&head, &snap);
+                        if rt.moose.is_some()
+                            && snap.all_tokens_policy_ready()
+                            && !rt.taker_state.is_backed_off()
+                            && rt.taker_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                        {
+                            let rt_bg = rt.clone();
+                            let head_bg = head.clone();
+                            let snap_bg = snap.clone();
+                            tokio::spawn(async move {
+                                rt_bg.maybe_run_taker(&head_bg, &snap_bg).await;
+                                rt_bg.taker_busy.store(false, Ordering::Release);
+                            });
+                        }
+                        continue;
+                    }
+
                     {
                         let mut trk = rt.tracker.lock().expect("tracker lock");
                         trk.reconcile_canonical(&snap, head.block_number);
@@ -660,10 +817,13 @@ impl PublisherService {
                     rt.maybe_publish_prices(&head, &snap).await;
 
                     // Optional Moose taker evaluation (non-blocking single-flight background task).
-                    if rt.moose.is_some()
-                        && snap.taker_contract != [0u8; 20]
+                    // In Onchain shadow mode this simulates fills (including onchain `estimateIdealVolume`)
+                    // without ever broadcasting `executeTaker*`.
+                    let taker_allowed = rt.moose.is_some()
+                        && (rt.shadow_mode != ShadowMode::Off || snap.taker_contract != [0u8; 20])
                         && snap.all_tokens_policy_ready()
-                        && !rt.taker_state.is_backed_off()
+                        && !rt.taker_state.is_backed_off();
+                    if taker_allowed
                         && rt.taker_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         let rt_bg = rt.clone();
@@ -676,13 +836,15 @@ impl PublisherService {
                     }
                 }
                 _ = risk_tick.tick() => {
-                    if snap.token_count > 0 && !snap.paused {
+                    if rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused {
                         rt.spawn_risk_publish(&head, &snap, "periodic");
                     }
                 }
                 _ = xstock_tick.tick() => {
                     // Run xStock multiplier check & sync on a non-blocking background worker!
-                    if rt.xstock_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    if rt.shadow_mode != ShadowMode::Local
+                        && rt.xstock_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                    {
                         let rt_bg = rt.clone();
                         let head_bg = head.clone();
                         let snap_bg = snap.clone();
@@ -696,7 +858,8 @@ impl PublisherService {
                 }
                 _ = refill_tick.tick() => {
                     // Run write-ahead durable gasRefiller refill on a non-blocking background worker!
-                    if rt.cfg.senders.refill.enabled
+                    if rt.shadow_mode != ShadowMode::Local
+                        && rt.cfg.senders.refill.enabled
                         && rt.refill_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         let rt_bg = rt.clone();
@@ -711,8 +874,9 @@ impl PublisherService {
                     }
                 }
                 _ = lending_tick.tick() => {
-                    // Run automated Neverland / Euler borrow & collateral maintenance on a non-blocking background worker!
-                    if rt.cfg.lending.enabled
+                    // Automated Neverland / Euler lending mutations run ONLY in live (`ShadowMode::Off`) mode!
+                    if rt.shadow_mode == ShadowMode::Off
+                        && rt.cfg.lending.enabled
                         && snap.token_count > 0
                         && !snap.paused
                         && rt.lending_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
@@ -774,6 +938,21 @@ impl PublisherService {
                         });
                     }
                 }
+                _ = shadow_probe_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Off
+                        && snap.token_count >= 2
+                        && !snap.paused
+                        && rt.shadow_probe_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                    {
+                        let rt_bg = rt.clone();
+                        let head_bg = head.clone();
+                        let snap_bg = snap.clone();
+                        tokio::spawn(async move {
+                            rt_bg.run_shadow_probes(&head_bg, &snap_bg).await;
+                            rt_bg.shadow_probe_busy.store(false, Ordering::Release);
+                        });
+                    }
+                }
             }
         }
 
@@ -813,15 +992,18 @@ impl SharedRuntime {
 
     /// Polls senders needing RPC sync. Returns `true` only if EVERY requested sender snapshot succeeded.
     async fn poll_senders_rpc(&self, head_block: u64, force_all: bool) -> bool {
+        let Some(pool_arc) = self.sender_pool.as_ref() else {
+            return true;
+        };
         let addrs = {
-            let pool = self.sender_pool.lock().expect("sender pool lock");
+            let pool = pool_arc.lock().expect("sender pool lock");
             pool.addresses_needing_poll(head_block, force_all)
         };
         let mut all_ok = true;
         for addr in addrs {
             match self.rpc.get_account_snapshot(addr, head_block).await {
                 Ok(snap) => {
-                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                    let mut pool = pool_arc.lock().expect("sender pool lock");
                     pool.reconcile_rpc_snapshot(snap);
                 }
                 Err(err) => {
@@ -834,8 +1016,11 @@ impl SharedRuntime {
     }
 
     async fn calibrate_gas_limits(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> bool {
+        let Some(pool_arc) = self.sender_pool.as_ref() else {
+            return false;
+        };
         let sender = {
-            let pool = self.sender_pool.lock().expect("sender pool lock");
+            let pool = pool_arc.lock().expect("sender pool lock");
             pool.addresses().into_iter().next()
         };
         let Some(from) = sender else { return false };
@@ -1098,15 +1283,287 @@ impl SharedRuntime {
         }
     }
 
+    /// Fully local Maker cadence & gas simulation (ZERO onchain transactions sent).
+    fn maybe_simulate_local_price_push(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
+        let plan = match build_price_plan(&self.cfg, snap, &self.valuations, &self.shorts) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let (last_sent_block, last_sent_prices, last_sides_mask) = {
+            let vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
+            (vs.posted_block, vs.prices_usd.clone(), vs.sides_mask)
+        };
+        let target_block = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
+        let leader_stale = Duration::from_millis(self.cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
+        let target_fastlane = self.leader.is_fastlane_enabled(target_block, leader_stale);
+
+        let cadence_snap = CadenceSnapshot {
+            current_block: head.block_number,
+            last_sent_block,
+            current_prices_usd: plan.prices_usd.clone(),
+            last_sent_prices_usd: last_sent_prices,
+            effective_spreads_bps: plan.effective_spreads_bps,
+            token_active: plan.token_active,
+            current_sides_mask: plan.sides_mask,
+            last_sides_mask,
+            target_validator_fastlane: target_fastlane,
+        };
+        let route = evaluate_cadence(&self.cfg.cadence, &cadence_snap);
+        if route == UpdateRoute::Skip {
+            return;
+        }
+        let scaled = {
+            let scaler = self.gas_scaler.lock().expect("gas scaler lock");
+            scaler.compute(snap.registry_generation, snap.token_count, snap.category_count)
+        };
+        let (lane_name, gas_limit, tip_wei, bid_mon) = match &route {
+            UpdateRoute::UrgentFastLane { .. } => {
+                let tip = compute_priority_fee(
+                    head.base_fee_wei,
+                    self.cfg.gas.priority_fee_pct_of_base_fee,
+                    self.cfg.gas.min_priority_fee_gwei,
+                );
+                let gl = if self.cfg.gas.use_access_list {
+                    scaled.price_push_fastlane_access_list
+                } else {
+                    scaled.price_push_fastlane
+                };
+                ("fastlane", gl, tip, self.cfg.cadence.fastlane.bid_mon)
+            }
+            UpdateRoute::UrgentPgaFallback { .. } => {
+                let tip = compute_priority_fee(
+                    head.base_fee_wei,
+                    self.cfg.gas.pga_priority_fee_pct_of_base_fee,
+                    self.cfg.gas.min_pga_priority_fee_gwei,
+                );
+                let gl = if self.cfg.gas.use_access_list {
+                    scaled.price_push_access_list
+                } else {
+                    scaled.price_push_direct
+                };
+                ("pga_fallback", gl, tip, 0.0)
+            }
+            UpdateRoute::RegularDirect { .. } => {
+                let tip = compute_priority_fee(
+                    head.base_fee_wei,
+                    self.cfg.gas.priority_fee_pct_of_base_fee,
+                    self.cfg.gas.min_priority_fee_gwei,
+                );
+                let gl = if self.cfg.gas.use_access_list {
+                    scaled.price_push_access_list
+                } else {
+                    scaled.price_push_direct
+                };
+                ("regular", gl, tip, 0.0)
+            }
+            UpdateRoute::Skip => return,
+        };
+        let gas_cost_mon = ((gas_limit as f64) * ((head.base_fee_wei.saturating_add(tip_wei)) as f64)) / 1e18;
+        let (seq, total_pushes) = {
+            let mut vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
+            vs.price_sequence = next_price_sequence(vs.price_sequence);
+            vs.posted_block = Some(head.block_number);
+            vs.prices_usd = Some(plan.prices_usd.clone());
+            vs.sides_mask = Some(plan.sides_mask);
+            vs.sim_price_pushes = vs.sim_price_pushes.saturating_add(1);
+            vs.sim_gas_mon_spent += gas_cost_mon;
+            vs.sim_fastlane_bids_mon += bid_mon;
+            (vs.price_sequence, vs.sim_price_pushes)
+        };
+        let summary: Vec<String> = snap
+            .tokens
+            .iter()
+            .enumerate()
+            .map(|(i, tok)| {
+                let sym = token_symbol_for_addr(&self.cfg, tok.address);
+                format!("{sym}=${:.4}", plan.prices_usd[i])
+            })
+            .collect();
+        info!(
+            mode = "local",
+            lane = lane_name,
+            reason = ?route,
+            seq,
+            total_sim_pushes = total_pushes,
+            block = head.block_number,
+            sides = format!("0x{:x}", plan.sides_mask),
+            gas_limit,
+            est_gas_mon = format!("{:.5}", gas_cost_mon),
+            est_bid_mon = format!("{:.4}", bid_mon),
+            marks = %summary.join(", "),
+            "[SHADOW-LOCAL] simulated Maker price push (no tx sent)"
+        );
+    }
+
+    /// Periodic simulated Maker swaps for BOTH shadow modes:
+    /// - `ShadowMode::Onchain`: executes real onchain `PropAMM.shadowSimulateSwap` `eth_call`s
+    ///   against the live updated onchain valuations, inventory, risk, wrappers, and caps.
+    /// - `ShadowMode::Local`: computes local simulated two-way Maker quotes from virtual posted
+    ///   Monte valuations + configured spreads and prints cumulative virtual cost/PnL telemetry.
+    async fn run_shadow_probes(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
+        let probe_usd = self.cfg.shadow.probe_usd;
+        // Build up to 6 representative directed probe pairs (explicit taker pairs first, else anchor<->other).
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for tp in &self.cfg.taker.pairs {
+            let i_opt = self
+                .cfg
+                .find_token_config(&tp.token_in)
+                .and_then(|t| parse_address(&t.address).ok())
+                .and_then(|a| snap.tokens.iter().position(|st| st.address == a));
+            let o_opt = self
+                .cfg
+                .find_token_config(&tp.token_out)
+                .and_then(|t| parse_address(&t.address).ok())
+                .and_then(|a| snap.tokens.iter().position(|st| st.address == a));
+            if let (Some(i), Some(o)) = (i_opt, o_opt)
+                && i != o
+                && !pairs.contains(&(i, o))
+            {
+                pairs.push((i, o));
+            }
+        }
+        if pairs.is_empty() && snap.token_count >= 2 {
+            for j in 1..snap.token_count.min(4) {
+                pairs.push((0, j));
+                pairs.push((j, 0));
+            }
+        }
+        pairs.truncate(6);
+
+        match self.shadow_mode {
+            ShadowMode::Onchain => {
+                let block_tag = head.block_tag();
+                for (in_idx, out_idx) in pairs {
+                    let tok_in = &snap.tokens[in_idx];
+                    let tok_out = &snap.tokens[out_idx];
+                    let Some(px_in) = tok_in.price_usd.filter(|p| p.is_finite() && *p > 0.0) else {
+                        continue;
+                    };
+                    let Some(px_out) = tok_out.price_usd.filter(|p| p.is_finite() && *p > 0.0) else {
+                        continue;
+                    };
+                    let in_scale = 10f64.powi(i32::from(tok_in.decimals));
+                    let out_scale = 10f64.powi(i32::from(tok_out.decimals));
+                    let amount_in_raw = ((probe_usd / px_in) * in_scale)
+                        .floor()
+                        .clamp(1.0, u128::MAX as f64) as u128;
+                    let sym_in = token_symbol_for_addr(&self.cfg, tok_in.address);
+                    let sym_out = token_symbol_for_addr(&self.cfg, tok_out.address);
+                    match self
+                        .rpc
+                        .read_shadow_simulate_swap_at(
+                            self.prop_amm,
+                            tok_in.address,
+                            tok_out.address,
+                            amount_in_raw,
+                            &block_tag,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let amt_in_h = (amount_in_raw as f64) / in_scale;
+                            let amt_out_h = (res.amount_out as f64) / out_scale;
+                            let fair_out_h = amt_in_h * (px_in / px_out);
+                            let eff_spread_bps = if fair_out_h > 0.0 {
+                                ((fair_out_h - amt_out_h) / fair_out_h) * 10_000.0
+                            } else {
+                                0.0
+                            };
+                            let age_blocks = head.block_number.saturating_sub(res.last_posted_block);
+                            info!(
+                                mode = "onchain",
+                                pair = %format!("{sym_in}->{sym_out}"),
+                                block = head.block_number,
+                                amount_in = format!("{:.4}", amt_in_h),
+                                amount_out = format!("{:.6}", amt_out_h),
+                                notional_usd = format!("{:.2}", (res.notional_usd_wad as f64) / 1e18),
+                                eff_spread_bps = format!("{:.2}", eff_spread_bps),
+                                base_spread_bps = format!("{:.2}", (res.spread_units as f64) / 100.0),
+                                friction_bps = format!("{:.2}", (res.friction_units as f64) / 100.0),
+                                penalty_usd = format!("{:.4}", (res.penalty_usd_wad as f64) / 1e18),
+                                wrapper_usd = format!("{:.4}", (res.wrapper_cost_usd_wad as f64) / 1e18),
+                                age_blocks,
+                                pair_enabled = res.pair_enabled,
+                                quote_caps_ok = res.passes_quote_caps,
+                                settle_caps_ok = res.passes_settle_caps,
+                                "[SHADOW-ONCHAIN] simulated Maker swap (real onchain shadowSimulateSwap)"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                mode = "onchain",
+                                pair = %format!("{sym_in}->{sym_out}"),
+                                block = head.block_number,
+                                error = %err,
+                                "[SHADOW-ONCHAIN] shadowSimulateSwap unavailable (awaiting initial risk/wrapper/price push?)"
+                            );
+                        }
+                    }
+                }
+            }
+            ShadowMode::Local => {
+                let vs = self.virtual_shadow.lock().expect("virtual_shadow lock").clone();
+                let Some(prices) = vs.prices_usd.as_ref() else {
+                    info!(
+                        mode = "local",
+                        block = head.block_number,
+                        "[SHADOW-LOCAL] waiting for live Monte valuations before simulating Maker quotes"
+                    );
+                    return;
+                };
+                for (in_idx, out_idx) in pairs {
+                    let tok_in = &snap.tokens[in_idx];
+                    let tok_out = &snap.tokens[out_idx];
+                    let px_in = prices.get(in_idx).copied().unwrap_or(0.0);
+                    let px_out = prices.get(out_idx).copied().unwrap_or(0.0);
+                    if px_in <= 0.0 || px_out <= 0.0 {
+                        continue;
+                    }
+                    let sym_in = token_symbol_for_addr(&self.cfg, tok_in.address);
+                    let sym_out = token_symbol_for_addr(&self.cfg, tok_out.address);
+                    let bid_bps = (tok_in.bid_spread_units as f64) / 100.0;
+                    let ask_bps = (tok_out.ask_spread_units as f64) / 100.0;
+                    let vol_bps = ((tok_in.volume_rate_units as f64) / 100.0) * (probe_usd / 1_000.0);
+                    let age_blocks = vs
+                        .posted_block
+                        .map(|b| head.block_number.saturating_sub(b))
+                        .unwrap_or(0);
+                    let widen_bps = (age_blocks as f64) * self.cfg.risk.widen_per_block_bps;
+                    let total_bps = bid_bps + ask_bps + vol_bps + widen_bps;
+                    let amt_in_h = probe_usd / px_in;
+                    let sim_out_h = (probe_usd / px_out) * (1.0 - total_bps / 10_000.0).max(0.0);
+                    info!(
+                        mode = "local",
+                        pair = %format!("{sym_in}->{sym_out}"),
+                        amount_in = format!("{:.4}", amt_in_h),
+                        sim_amount_out = format!("{:.6}", sim_out_h),
+                        notional_usd = format!("{:.2}", probe_usd),
+                        est_spread_bps = format!("{:.2}", total_bps),
+                        age_blocks,
+                        total_sim_pushes = vs.sim_price_pushes,
+                        est_total_gas_mon = format!("{:.4}", vs.sim_gas_mon_spent),
+                        est_total_bids_mon = format!("{:.4}", vs.sim_fastlane_bids_mon),
+                        sim_taker_fills = vs.sim_taker_fills,
+                        sim_taker_net_usd = format!("{:.4}", vs.sim_taker_net_surplus_usd),
+                        "[SHADOW-LOCAL] simulated Maker quote"
+                    );
+                }
+            }
+            ShadowMode::Off => {}
+        }
+    }
+
     async fn maybe_run_taker(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
         let Some(moose) = self.moose.as_ref() else {
             return;
         };
 
-        let can_bundle_prices = self.cfg.taker.bundle_fresh_prices && {
-            let trk = self.tracker.lock().expect("tracker lock");
-            !trk.is_backed_off(LANE_PRICES) && trk.next_admissible_price_sequence(snap.price_sequence).is_some()
-        };
+        let can_bundle_prices = self.shadow_mode == ShadowMode::Off
+            && self.cfg.taker.bundle_fresh_prices
+            && {
+                let trk = self.tracker.lock().expect("tracker lock");
+                !trk.is_backed_off(LANE_PRICES) && trk.next_admissible_price_sequence(snap.price_sequence).is_some()
+            };
         let Some(sub) = plan_best_taker_submission(
             &self.cfg,
             &self.rpc,
@@ -1122,11 +1579,58 @@ impl SharedRuntime {
             &self.market_rates,
             &self.shorts,
             can_bundle_prices,
+            self.shadow_mode,
         )
         .await
         else {
             return;
         };
+
+        // In BOTH Local and Onchain shadow modes, NEVER submit any real taker transaction!
+        if self.shadow_mode != ShadowMode::Off {
+            self.taker_state.mark_cooldown((sub.addr_in, sub.addr_out));
+            let (sim_fills, sim_net_total) = {
+                let mut vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
+                vs.sim_taker_fills = vs.sim_taker_fills.saturating_add(1);
+                vs.sim_taker_net_surplus_usd += sub.decision.net_surplus_usd;
+                (vs.sim_taker_fills, vs.sim_taker_net_surplus_usd)
+            };
+            let tag = if self.shadow_mode == ShadowMode::Local {
+                "[SHADOW-LOCAL]"
+            } else {
+                "[SHADOW-ONCHAIN]"
+            };
+            let (route_name, payment_desc) = match sub.decision.payment {
+                TakerPayment::FastLane { bid_wei } => (
+                    "taker_fastlane",
+                    format!("fastlane_bid={:.5} MON", (bid_wei as f64) / 1e18),
+                ),
+                TakerPayment::DirectPga { priority_fee_wei } => (
+                    "taker_pga",
+                    format!("pga_tip={:.2} gwei", (priority_fee_wei as f64) / 1e9),
+                ),
+            };
+            info!(
+                mode = %self.shadow_mode,
+                route = route_name,
+                pair = %sub.pair_label,
+                amount_in_raw = sub.amount_in_raw,
+                expected_gross_out = format!("{:.6}", sub.expected_gross_out_human),
+                expected_net_out = format!("{:.6}", sub.expected_net_out_human),
+                planned_min_out_raw = sub.planned_min_amount_out_raw,
+                est_moose_fee_usd = format!("{:.4}", sub.est_moose_fee_usd),
+                expected_surplus_usd = format!("{:.4}", sub.expected_surplus_usd),
+                gas_hurdle_usd = format!("{:.4}", sub.decision.min_gas_hurdle_usd),
+                net_surplus_usd = format!("{:.4}", sub.decision.net_surplus_usd),
+                payment = %payment_desc,
+                outer_gas_limit = sub.outer_gas_limit,
+                onchain_sized = sub.used_onchain_sizing,
+                total_sim_fills = sim_fills,
+                cum_sim_net_usd = format!("{:.4}", sim_net_total),
+                "{tag} simulated Moose taker fill (trades disabled; no taker tx sent)"
+            );
+            return;
+        }
 
         let tokens_touched = [sub.addr_in, sub.addr_out];
         let valid_until_block = sub
@@ -1351,10 +1855,10 @@ impl SharedRuntime {
 
         // Calibrate risk gas ONCE per registry_generation instead of calling eth_estimateGas every 15s!
         if self.last_risk_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation {
-            let first_sender = {
-                let pool = self.sender_pool.lock().expect("sender pool lock");
+            let first_sender = self.sender_pool.as_ref().and_then(|pool_arc| {
+                let pool = pool_arc.lock().expect("sender pool lock");
                 pool.addresses().first().copied()
-            };
+            });
             if let Some(from) = first_sender
                 && let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
                     {
@@ -1419,10 +1923,10 @@ impl SharedRuntime {
         let payload = pack_wrapper_params_payload(&wrapper_input)?;
         let calldata = encode_single_bytes_call("pushWrapperParams(bytes)", &payload);
 
-        let first_sender = {
-            let pool = self.sender_pool.lock().expect("sender pool lock");
+        let first_sender = self.sender_pool.as_ref().and_then(|pool_arc| {
+            let pool = pool_arc.lock().expect("sender pool lock");
             pool.addresses().first().copied()
-        };
+        });
         if let Some(from) = first_sender
             && let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
                 let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
@@ -1501,10 +2005,10 @@ impl SharedRuntime {
             return Ok(());
         }
         let calldata = encode_sync_multipliers_call(&stale);
-        let first_sender = {
-            let pool = self.sender_pool.lock().expect("sender pool lock");
+        let first_sender = self.sender_pool.as_ref().and_then(|pool_arc| {
+            let pool = pool_arc.lock().expect("sender pool lock");
             pool.addresses().first().copied()
-        };
+        });
         let live_est = if let Some(from) = first_sender {
             match self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await {
                 Ok(est) => {
@@ -1607,8 +2111,11 @@ impl SharedRuntime {
                 if !self.poll_senders_rpc(head.block_number, true).await {
                     bail!("skipping refill planning: one or more updater EOA RPC snapshots failed");
                 }
+                let Some(pool_arc) = self.sender_pool.as_ref() else {
+                    return Ok(());
+                };
                 let statuses = {
-                    let pool = self.sender_pool.lock().expect("sender pool lock");
+                    let pool = pool_arc.lock().expect("sender pool lock");
                     pool.statuses()
                 };
                 let updaters: Vec<([u8; 20], u128)> = statuses.iter().map(|s| (s.address, s.balance_wei)).collect();
@@ -1696,13 +2203,15 @@ impl SharedRuntime {
         plan.save(&state_path)?;
 
         // Refresh every funded updater EOA in SenderPool so newly funded updaters become usable immediately!
-        for addr in &recipient_addrs {
-            if let Ok(acct) = self.rpc.get_account_snapshot(*addr, head.block_number).await {
-                let mut pool = self.sender_pool.lock().expect("sender pool lock");
-                pool.reconcile_rpc_snapshot(acct);
-            } else {
-                let mut pool = self.sender_pool.lock().expect("sender pool lock");
-                pool.mark_needs_balance_refresh(*addr);
+        if let Some(pool_arc) = self.sender_pool.as_ref() {
+            for addr in &recipient_addrs {
+                if let Ok(acct) = self.rpc.get_account_snapshot(*addr, head.block_number).await {
+                    let mut pool = pool_arc.lock().expect("sender pool lock");
+                    pool.reconcile_rpc_snapshot(acct);
+                } else {
+                    let mut pool = pool_arc.lock().expect("sender pool lock");
+                    pool.mark_needs_balance_refresh(*addr);
+                }
             }
         }
         info!(
@@ -1988,12 +2497,22 @@ impl SharedRuntime {
         is_fastlane: bool,
         taker_pair: Option<([u8; 20], [u8; 20])>,
     ) -> Result<[u8; 32]> {
+        if self.shadow_mode == ShadowMode::Local {
+            bail!("refusing to submit onchain transaction in local shadow mode");
+        }
+        if self.shadow_mode == ShadowMode::Onchain && taker_pair.is_some() {
+            bail!("refusing to submit live taker transaction in onchain shadow mode");
+        }
+        let pool_arc = self
+            .sender_pool
+            .as_ref()
+            .ok_or_else(|| anyhow!("no updater sender pool available"))?;
         let base_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks);
         let desired_fee_cap = base_cap.saturating_add(tip_wei).max(tip_wei);
 
         // Affordability & optional taker tip budget are checked AFTER per-sender >=15% replacement bumps!
         let assignment = {
-            let mut pool = self.sender_pool.lock().expect("sender pool lock");
+            let mut pool = pool_arc.lock().expect("sender pool lock");
             pool.acquire_for_tx_capped(gas_limit, desired_fee_cap, tip_wei, value_wei, max_effective_tip_cap)?
         };
 
@@ -2013,7 +2532,7 @@ impl SharedRuntime {
         }) {
             Ok(s) => s,
             Err(err) => {
-                let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                let mut pool = pool_arc.lock().expect("sender pool lock");
                 pool.cancel_assignment(&assignment);
                 return Err(err);
             }
@@ -2024,7 +2543,7 @@ impl SharedRuntime {
             Err(err) => {
                 let err_str = err.to_string();
                 let action = {
-                    let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                    let mut pool = pool_arc.lock().expect("sender pool lock");
                     pool.on_rpc_send_error(&assignment, &err_str, final_fee_cap, final_tip)
                 };
                 if action == RpcErrorAction::AlreadyKnown {
@@ -2045,7 +2564,7 @@ impl SharedRuntime {
                             "updater EOA nonce/balance desync detected; triggering immediate RPC resync"
                         );
                         if let Ok(snap) = self.rpc.get_account_snapshot(assignment.address, head.block_number).await {
-                            let mut pool = self.sender_pool.lock().expect("sender pool lock");
+                            let mut pool = pool_arc.lock().expect("sender pool lock");
                             pool.reconcile_rpc_snapshot(snap);
                         }
                     }
@@ -2055,13 +2574,13 @@ impl SharedRuntime {
         };
 
         {
-            let mut pool = self.sender_pool.lock().expect("sender pool lock");
+            let mut pool = pool_arc.lock().expect("sender pool lock");
             pool.mark_submitted(&assignment, tx_hash, target_block, final_fee_cap, final_tip);
         }
         // Lightweight receipt watcher releases EOA nonce, verifies `MakerPageUpdated` logs,
         // and drives taker backoff strictly from actual onchain `TakerExecutionCompleted` logs!
         let rpc = self.rpc.clone();
-        let pool_ref = self.sender_pool.clone();
+        let pool_ref = pool_arc.clone();
         let tracker_ref = self.tracker.clone();
         let taker_state_ref = self.taker_state.clone();
         let prop_amm = self.prop_amm;
@@ -2632,6 +3151,196 @@ pub fn build_wrapper_input(
     })
 }
 
+fn token_symbol_for_addr(cfg: &BotConfig, addr: [u8; 20]) -> String {
+    let hex_lower = format_address(&addr);
+    cfg.monte
+        .tokens
+        .iter()
+        .find(|t| t.address.eq_ignore_ascii_case(&hex_lower))
+        .map(|t| t.symbol.clone())
+        .unwrap_or(hex_lower)
+}
+
+/// Fail-closed gate for `ShadowMode::Onchain`: refuses to run against a pool whose onchain
+/// `shadowMode()` flag is false so live external swaps & taker trades can never be mixed with shadow mode.
+pub fn validate_shadow_mode_snapshot(
+    shadow_mode: ShadowMode,
+    prop_amm: [u8; 20],
+    snap: &DecodedPoolSnapshot,
+    rpc_urls: &[String],
+) -> Result<()> {
+    if shadow_mode == ShadowMode::Onchain && !snap.shadow_mode {
+        let addr_hex = format_address(&prop_amm);
+        let rpc = rpc_urls.first().map(|s| s.as_str()).unwrap_or("<RPC_URL>");
+        bail!(
+            "onchain shadow mode refused to start: PropAMM {addr_hex} has shadowMode() == false (live trading is enabled!). \
+             Enable onchain shadow mode first with:\n  cast send {addr_hex} \"setShadowMode(bool)\" true --rpc-url {rpc} --private-key $ADMIN_KEY"
+        );
+    }
+    Ok(())
+}
+
+/// Builds a synthetic virtual Page 0 snapshot from `BotConfig` so `--shadow-mode local` works
+/// out-of-the-box BEFORE deploying a `PropAMM` contract (`prop_amm_address = 0x000...000`).
+pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Result<DecodedPoolSnapshot> {
+    let n = cfg.monte.tokens.len();
+    let max_cat = cfg
+        .monte
+        .tokens
+        .iter()
+        .map(|t| usize::from(t.category))
+        .chain(cfg.monte.categories.iter().map(|c| usize::from(c.category)))
+        .max()
+        .unwrap_or(0);
+    let cat_count = if n == 0 { 0 } else { max_cat + 1 };
+
+    let mut page_words = [Word::zero(); 128];
+    // Give virtual tokens/categories INFINITY caps (0xffffff) so local simulation isn't artifically cap-blocked.
+    for i in 0..n {
+        page_words[usize::from(SLOT_TOKEN_CAP) + i / 10].or_bits((i % 10) * 24, 24, 0x00ff_ffff)?;
+    }
+    for c in 0..cat_count {
+        page_words[usize::from(SLOT_CATEGORY_CAP) + c / 10].or_bits((c % 10) * 24, 24, 0x00ff_ffff)?;
+    }
+
+    let mut tokens = Vec::with_capacity(n);
+    for (i, t) in cfg.monte.tokens.iter().enumerate() {
+        let addr = parse_address(&t.address)?;
+        let init_px = t.fixed_price_usd.unwrap_or(1.0);
+        let packed_price = encode_price_usd(init_px).unwrap_or(2_000_000);
+        let scale = 10f64.powi(i32::from(t.decimals));
+        let virtual_bal = ((100_000.0 / init_px) * scale).round().clamp(1.0, u128::MAX as f64) as u128;
+        let coeff_wad = (t.wrapper_coeff * 1e18).round().clamp(0.0, u64::MAX as f64) as u64;
+        tokens.push(DecodedTokenRecord {
+            index: i as u8,
+            address: addr,
+            decimals: t.decimals,
+            category: t.category,
+            is_rebasing: t.is_rebasing,
+            bid_spread_units: bps_to_u16_units(t.bid_spread_bps).unwrap_or(0),
+            ask_spread_units: bps_to_u16_units(t.ask_spread_bps).unwrap_or(0),
+            volume_rate_units: bps_to_u16_units(t.volume_rate_bps_per_1000_usd).unwrap_or(0),
+            wrapper_kind: t.wrapper_kind,
+            wrapper_refund_permille: t.wrapper_refund_permille,
+            wrapper_coeff_wad: coeff_wad,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            packed_price,
+            price_usd: Some(init_px),
+            accounted_units: virtual_bal,
+            physical_balance: virtual_bal,
+            stored_multiplier: if t.is_rebasing { 1_000_000_000_000_000_000 } else { 0 },
+        });
+    }
+
+    let mut categories = Vec::with_capacity(cat_count);
+    for c in 0..cat_count {
+        let cfg_cat = cfg.monte.categories.iter().find(|cc| usize::from(cc.category) == c);
+        let anchor_idx = cfg_cat
+            .and_then(|cc| {
+                cfg.monte
+                    .tokens
+                    .iter()
+                    .position(|t| t.symbol.eq_ignore_ascii_case(&cc.anchor_symbol))
+            })
+            .or_else(|| tokens.iter().position(|t| usize::from(t.category) == c))
+            .unwrap_or(0) as u8;
+        let spread_units = cfg_cat
+            .and_then(|cc| bps_to_u16_units(cc.category_spread_bps).ok())
+            .unwrap_or(0);
+        let wrapper_target_micro = cfg_cat
+            .map(|cc| (cc.wrapper_target_usd * EXPOSURE_SCALE).round().clamp(0.0, u64::MAX as f64) as u64)
+            .unwrap_or(0);
+        categories.push(DecodedCategoryRecord {
+            category: c as u8,
+            external_offset_micro: 0,
+            category_spread_units: spread_units,
+            anchor_token_index: anchor_idx,
+            wrapper_target_micro_usd: wrapper_target_micro,
+        });
+    }
+
+    let mask_n = if n == 0 { 0 } else { (1u64 << n) - 1 };
+    let sides_mask = if n == 0 { 0 } else { (1u64 << (2 * n)) - 1 };
+    let mut pair_mask_0 = Word::zero();
+    let mut pair_mask_1 = Word::zero();
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let p = i * 19 + if j > i { j - 1 } else { j };
+            if p < 250 {
+                pair_mask_0.or_bits(p, 1, 1)?;
+            } else {
+                pair_mask_1.or_bits(p - 250, 1, 1)?;
+            }
+        }
+    }
+
+    Ok(DecodedPoolSnapshot {
+        schema_version: prop_amm_core::wire::WIRE_VERSION as u16,
+        block_number: head.block_number,
+        base_fee_per_gas: head.base_fee_wei,
+        parent_block_hash: head.block_hash,
+        layout_version: prop_amm_core::wire::LAYOUT_VERSION,
+        token_count: n,
+        category_count: cat_count,
+        price_sequence: 0,
+        posted_block: 0,
+        sides_mask,
+        paused: false,
+        enabled: true,
+        risk_ready: true,
+        wrapper_ready: true,
+        max_age: cfg.risk.max_age_blocks,
+        widen_per_block_units: bps_to_u16_units(cfg.risk.widen_per_block_bps).unwrap_or(50),
+        lambda_q: (cfg.risk.lambda * prop_amm_core::wire::LAMBDA_SCALE).round().max(0.0) as u32,
+        registry_generation: 1,
+        risk_sequence: 1,
+        wrapper_sequence: 1,
+        lending_sequence: 0,
+        admin: [0u8; 20],
+        taker_contract: [0u8; 20],
+        shadow_mode: true,
+        token_enabled_mask: mask_n,
+        token_risk_ready_mask: mask_n,
+        token_wrapper_ready_mask: mask_n,
+        defense: prop_amm_core::wire::DefenseConfig {
+            enabled: true,
+            fastlane_enabled: true,
+            priority_fee_enabled: true,
+            same_block_discount_enabled: true,
+            fastlane_friction_units: 1200,
+            tier1_ratio_bps: 5000,
+            tier1_friction_units: 600,
+            tier2_ratio_bps: 10000,
+            tier2_friction_units: 800,
+            tier3_ratio_bps: 15000,
+            tier3_friction_units: 1200,
+            same_block_divisor: 4,
+            same_block_subtract_units: 100,
+            zero_base_fee_friction_units: 1200,
+        },
+        pair_mask_0,
+        pair_mask_1,
+        tokens,
+        categories,
+        covariance_ticks: vec![vec![0; cat_count]; cat_count],
+        native_balance_wei: 0,
+        neverland_pool: [0u8; 20],
+        neverland_borrow_mask: 0,
+        neverland_provider: [0u8; 20],
+        neverland_oracle: [0u8; 20],
+        neverland_collateral: [0u8; 20],
+        euler_evc: [0u8; 20],
+        wmon: parse_address(&cfg.contract.wmon_address)?,
+        fastlane_auction: parse_address(&cfg.contract.fastlane_auction_address)?,
+        page_words,
+    })
+}
+
 fn compute_priority_fee(base_fee_wei: u128, pct_of_base: f64, min_gwei: f64) -> u128 {
     let pct_wei = if pct_of_base.is_finite() && pct_of_base > 0.0 {
         ((base_fee_wei as f64) * (pct_of_base / 100.0)).round() as u128
@@ -2651,7 +3360,7 @@ mod tests {
     use super::*;
     use prop_amm_core::config::{
         CadenceConfig, ChainConfig, ContractConfig, GasConfig, LendingConfig, MonteConfig,
-        RiskConfig, SendersConfig, TakerConfig,
+        RiskConfig, SendersConfig, ShadowConfig, TakerConfig,
     };
     use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedTokenRecord};
     use prop_amm_core::wire::{DefenseConfig, Word};
@@ -2683,6 +3392,7 @@ mod tests {
             lending_sequence: 0,
             admin: [0x11; 20],
             taker_contract: [0u8; 20],
+            shadow_mode: false,
             token_enabled_mask: (1u64 << n) - 1,
             token_risk_ready_mask: (1u64 << n) - 1,
             token_wrapper_ready_mask: (1u64 << n) - 1,
@@ -2775,6 +3485,7 @@ mod tests {
             senders: SendersConfig::default(),
             lending: LendingConfig::default(),
             taker: TakerConfig::default(),
+            shadow: ShadowConfig::default(),
         }
     }
 
@@ -3244,7 +3955,7 @@ mod tests {
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s1 = plan_best_taker_submission(
             &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
-            &vals, &rates, &shorts, true,
+            &vals, &rates, &shorts, true, ShadowMode::Off,
         )
         .await;
         assert!(s1.is_none(), "in-flight Monte invalidation must abort taker submission");
@@ -3255,7 +3966,7 @@ mod tests {
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s2 = plan_best_taker_submission(
             &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
-            &vals, &rates, &shorts, true,
+            &vals, &rates, &shorts, true, ShadowMode::Off,
         )
         .await;
         assert!(s2.is_none(), "insufficient fresh external capacity must abort taker submission");
@@ -3266,11 +3977,97 @@ mod tests {
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s3 = plan_best_taker_submission(
             &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
-            &vals, &rates, &shorts, true,
+            &vals, &rates, &shorts, true, ShadowMode::Off,
         )
         .await;
         assert!(s3.is_none(), "Moose surplus fee wiping out expected surplus must abort taker submission");
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn dual_shadow_modes_enforce_zero_key_local_sandbox_and_onchain_safety_gate() {
+        // 1. Local shadow mode starts cleanly with ZERO env keys AND prop_amm_address = 0x000...000!
+        let mut cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "USDC".into(),
+                    address: format_address(&[0x01; 20]),
+                    decimals: 6,
+                    category: 0,
+                    is_rebasing: false,
+                    fixed_price_usd: Some(1.0),
+                    monte_valuation_key: None,
+                    monte_position_instrument: None,
+                    monte_position_unit_scale: 1.0,
+                    monte_strategy_id: None,
+                    bid_spread_bps: 1.0,
+                    ask_spread_bps: 1.0,
+                    volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0,
+                    wrapper_coeff: 0.0,
+                    wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "WMON".into(),
+                    address: format_address(&[0x02; 20]),
+                    decimals: 18,
+                    category: 1,
+                    is_rebasing: false,
+                    fixed_price_usd: None,
+                    monte_valuation_key: Some("mon_fair_usd".into()),
+                    monte_position_instrument: None,
+                    monte_position_unit_scale: 1.0,
+                    monte_strategy_id: None,
+                    bid_spread_bps: 2.0,
+                    ask_spread_bps: 2.0,
+                    volume_rate_bps_per_1000_usd: 0.1,
+                    wrapper_kind: 0,
+                    wrapper_coeff: 0.0,
+                    wrapper_refund_permille: 0,
+                },
+            ],
+            vec![],
+        );
+        cfg.contract.prop_amm_address = format_address(&[0u8; 20]);
+        cfg.senders.updater_keys_env = "NON_EXISTENT_TEST_UPDATER_KEYS_ENV".into();
+        cfg.senders.gas_refiller_key_env = "NON_EXISTENT_TEST_REFILLER_KEY_ENV".into();
+
+        let svc = PublisherService::new_with_options(
+            cfg.clone(),
+            ValuationStore::new(),
+            OffchainShortStore::new(),
+            true,
+            Some(ShadowMode::Local),
+        )
+        .expect("local shadow mode must start without keys or deployed PropAMM address");
+        assert!(svc.rt.sender_pool.is_none());
+        assert!(svc.rt.gas_refiller_signer.is_none());
+        assert!(svc.rt.lending_manager_signer.is_none());
+
+        // Synthetic local snapshot exposes both tokens & directed pairs ready for local simulation
+        let head = BlockHead {
+            block_number: 500,
+            block_hash: [0u8; 32],
+            base_fee_wei: 50_000_000_000,
+        };
+        let syn = build_synthetic_local_snapshot(&cfg, &head).unwrap();
+        assert_eq!(syn.token_count, 2);
+        assert!(syn.shadow_mode);
+        assert!(syn.is_directed_pair_enabled(0, 1));
+        assert!(syn.is_directed_pair_enabled(1, 0));
+
+        // 2. Onchain shadow mode MUST reject a pool with shadow_mode == false and accept shadow_mode == true!
+        let mut live_snap = dummy_snapshot(vec![make_tok(0, 0x01, 6, 0, 1.0, 1_000_000)], vec![]);
+        live_snap.shadow_mode = false;
+        assert!(
+            validate_shadow_mode_snapshot(ShadowMode::Onchain, [0xaa; 20], &live_snap, &cfg.chain.rpc_urls).is_err()
+        );
+        live_snap.shadow_mode = true;
+        assert!(
+            validate_shadow_mode_snapshot(ShadowMode::Onchain, [0xaa; 20], &live_snap, &cfg.chain.rpc_urls).is_ok()
+        );
+        // Live mode accepts either (warns if onchain shadow_mode == true)
+        assert!(validate_shadow_mode_snapshot(ShadowMode::Off, [0xaa; 20], &live_snap, &cfg.chain.rpc_urls).is_ok());
     }
 }
