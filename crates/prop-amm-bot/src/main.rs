@@ -4,7 +4,7 @@ use prop_amm_bot::cli_tools::{
     SetupPlanOptions, cmd_doctor, cmd_init_keys, cmd_inspect, cmd_plan_setup, cmd_plan_upgrade,
     cmd_shadow_swap,
 };
-use prop_amm_bot::load_dotenv_file;
+use prop_amm_bot::{load_config_for_run, load_dotenv_file};
 use prop_amm_bot::publisher::PublisherService;
 use prop_amm_bot::state::{OffchainShortStore, ValuationStore};
 use prop_amm_core::config::{BotConfig, ShadowMode};
@@ -190,14 +190,26 @@ async fn async_main() -> Result<()> {
                 cfg.lending.euler.enabled,
                 cfg.lending.euler.target_borrows_usd.len(),
             );
+            let taker_status = if !cfg.taker.enabled {
+                "disabled"
+            } else if cfg.taker.pairs.is_empty() {
+                "active-idle (default Moose module, 0 pairs configured)"
+            } else {
+                "active (default Moose module)"
+            };
             println!(
-                "  Moose taker:         enabled={} (pairs={}, buffer={:.0}%, gas_mult={:.2}x, slippage={}bp, api={})",
-                cfg.taker.enabled,
+                "  Taker module:        {} (pairs={}, buffer={:.0}%, gas_mult={:.2}x, slippage={}bp, api={})",
+                taker_status,
                 cfg.taker.pairs.len(),
                 cfg.taker.taker_volume_buffer * 100.0,
                 cfg.taker.required_surplus_gas_multiplier,
                 cfg.taker.moose_slippage_bps,
                 cfg.taker.moose_api_url,
+            );
+            println!(
+                "  Metrics exporter:    enabled={} (Prometheus/Grafana endpoint http://{}/metrics)",
+                cfg.metrics.enabled,
+                cfg.metrics.bind_addr,
             );
             Ok(())
         }
@@ -244,18 +256,7 @@ async fn async_main() -> Result<()> {
         }
         Command::PlanUpgrade { config, factory } => cmd_plan_upgrade(&config, factory.as_deref()).await,
         Command::Run { config, shadow_mode } => {
-            let allow_zero = shadow_mode == Some(ShadowMode::Local);
-            let cfg = BotConfig::load_with_options(&config, allow_zero)
-                .or_else(|e| {
-                    // Also allow zero prop_amm when `[shadow].mode = "local"` is set inside the TOML!
-                    if shadow_mode.is_none() {
-                        let tmp = BotConfig::load_with_options(&config, true)?;
-                        if tmp.shadow.mode == ShadowMode::Local {
-                            return Ok(tmp);
-                        }
-                    }
-                    Err(e)
-                })?;
+            let cfg = load_config_for_run(&config, shadow_mode)?;
             let valuations = ValuationStore::new();
             let shorts = OffchainShortStore::new();
             let service = PublisherService::new_with_options(cfg, valuations, shorts, true, shadow_mode)?;

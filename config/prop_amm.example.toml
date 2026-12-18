@@ -1573,8 +1573,13 @@ excess_withdraw_coverage = 1.85
 # "0xYOUR_EULER_LIABILITY_VAULT" = 25000.0
 
 # =============================================================================
-# [taker] — Optional Moose-Powered Taker Component (Default: OFF)
+# [taker] — Default Moose-Powered Taker Module (Swappable via `TakerModule`)
 # =============================================================================
+# Moose execution (`MooseTakerModule`) is the DEFAULT taker module (`enabled = true`).
+# When `[[taker.pairs]]` is empty, it idles cleanly with zero Moose API calls until
+# you add pairs (or set `enabled = false`, or swap in your own `TakerModule` via
+# `BotModules::with_taker_module(...)` — see `docs/MODULES.md`).
+#
 # Executes opportunistic / inventory-rebalancing taker trades from your PropAMM's
 # shared inventory through Moose's adaptive onchain router (`MooseAggregator.swapDirect`)
 # while computing ALL inventory leans, Kelly covariance risk, volume-rate costs,
@@ -1591,17 +1596,17 @@ excess_withdraw_coverage = 1.85
 #   3. Onchain `minAmountOut` intentionally excludes sunk inclusion gas (on Monad
 #      gas is paid even on revert, so once executing we accept any profitable fill),
 #      while the backend fire gate enforces `required_surplus_gas_multiplier`.
-#   4. Prerequisites before setting `enabled = true`:
+#   4. Prerequisites before adding live `[[taker.pairs]]`:
 #        a) Read `docs/TAKER_SECURITY.md`
 #        b) Deploy YOUR OWN `PropAMMMooseTaker` via `script/DeployMooseTaker.s.sol`
 #        c) Register it onchain with `PropAMM.setTakerContract(address(mooseTaker))`
 #        d) Configure at least one `[[taker.pairs]]` entry with a Monte rate signal
 [taker]
 
-# enabled — Master switch for the optional Moose taker component.
-#   Default: false (blank-slate maker-only operation).
+# enabled — Master switch for the default Moose taker module.
+#   Default: true (idles cleanly when `[[taker.pairs]]` is empty; set false to disable completely).
 #   Range: false | true.
-enabled = false
+enabled = true
 
 # moose_api_url — Moose Spot Trading API base URL (`GET /v1/config`, `POST /v1/quote`).
 #   Default: "https://api.moose.trade".
@@ -1734,3 +1739,20 @@ rate_subjects = ["prop_amm.taker_rate.*"]
 mode = "off"
 probe_usd = 1000.0
 probe_interval_secs = 5
+
+# =============================================================================
+# [metrics] — Built-In Data & Metrics Publishing (Prometheus / Grafana)
+# =============================================================================
+# Exposes lock-free Maker, Taker, Gas/MEV, EOA SenderPool, ChainFeed, Capital,
+# and Shadow-Mode telemetry in Prometheus 0.0.4 exposition format (`GET /metrics`)
+# plus a liveness check (`GET /healthz`). To export to Datadog, StatsD, ClickHouse,
+# or OpenTelemetry instead, swap `MetricsPublisherModule` via `BotModules::with_metrics_module`.
+[metrics]
+
+# enabled — Start the lightweight local HTTP scrape server alongside the bot.
+#   Default: true. Range: false | true.
+enabled = true
+
+# bind_addr — Host:port to listen on for Prometheus scraping (keep 127.0.0.1 unless firewalled).
+#   Default: "127.0.0.1:9108".
+bind_addr = "127.0.0.1:9108"

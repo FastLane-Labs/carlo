@@ -642,7 +642,11 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         rep.pass("FastLane disabled by config");
     }
 
-    if cfg.taker.enabled {
+    if cfg.taker.enabled && cfg.taker.pairs.is_empty() {
+        rep.pass(
+            "Moose taker module active (default) with 0 [[taker.pairs]] configured — idling cleanly until pairs are added",
+        );
+    } else if cfg.taker.enabled {
         let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
         let moose = MooseClient::new(cfg.taker.moose_api_url.clone(), agg, cfg.chain.chain_id)?;
         match moose.verify_config().await {

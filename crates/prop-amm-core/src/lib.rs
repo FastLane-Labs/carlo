@@ -3,6 +3,7 @@ pub mod chain_feed;
 pub mod config;
 pub mod gas_scaler;
 pub mod lending;
+pub mod modules;
 pub mod refill;
 pub mod sender_pool;
 pub mod signer;

@@ -26,12 +26,35 @@ pub struct BotConfig {
     /// Optional automated Neverland / Euler borrow & collateral maintenance (default: disabled).
     #[serde(default)]
     pub lending: LendingConfig,
-    /// Optional Moose-based taker execution component (default: disabled).
+    /// Moose-powered default taker component (default: enabled; stays idle until `[[taker.pairs]]`
+    /// are configured, or set `enabled = false` to disable completely).
     #[serde(default)]
     pub taker: TakerConfig,
     /// Optional shadow-mode configuration (`off`, `local`, or `onchain`).
     #[serde(default)]
     pub shadow: ShadowConfig,
+    /// Built-in metrics / Prometheus Grafana exporter configuration (default module: `PrometheusMetricsModule`).
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetricsConfig {
+    /// Serve a Prometheus `/metrics` + `/healthz` HTTP scrape endpoint for Grafana (default: true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Local bind address for the Prometheus scrape server (default: "127.0.0.1:9108").
+    #[serde(default = "default_metrics_bind_addr")]
+    pub bind_addr: String,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind_addr: default_metrics_bind_addr(),
+        }
+    }
 }
 
 /// Operating mode for dry-run / staging validation.
@@ -629,13 +652,15 @@ impl Default for EulerMaintenanceConfig {
     }
 }
 
-/// Optional Moose-powered taker component (default: disabled).
+/// Moose-powered default taker component (`enabled = true` by default; stays idle when
+/// `pairs` is empty, or set `enabled = false` to disable taking, or plug a custom `TakerModule`
+/// via `BotModules`).
 /// Uses Moose strictly for adaptive onchain routing/execution calldata and liquidity depth
 /// (never for price signals), Monte for valuations + onchain market rates, and `PropAMMMooseTaker`
 /// onchain for inventory risk / minAmountOut / sizing using the exact Maker formulae.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TakerConfig {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Moose Spot Trading API base URL (default: "https://api.moose.trade").
     #[serde(default = "default_moose_api_url")]
@@ -723,7 +748,7 @@ pub struct TakerConfig {
 impl Default for TakerConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             moose_api_url: default_moose_api_url(),
             moose_aggregator_address: default_moose_aggregator(),
             moose_slippage_bps: default_moose_slippage_bps(),
@@ -1066,9 +1091,6 @@ impl BotConfig {
         }
         if t.stale_market_rate_ms == 0 {
             bail!("taker.stale_market_rate_ms must be > 0");
-        }
-        if t.enabled && t.pairs.is_empty() {
-            bail!("taker.enabled=true requires at least one [[taker.pairs]] entry");
         }
         for pair in &t.pairs {
             if pair.token_in.trim().is_empty() || pair.token_out.trim().is_empty() {
@@ -1418,6 +1440,9 @@ fn default_shadow_probe_usd() -> f64 {
 fn default_shadow_probe_interval_secs() -> u64 {
     5
 }
+fn default_metrics_bind_addr() -> String {
+    "127.0.0.1:9108".to_owned()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1475,12 +1500,15 @@ mod tests {
             .insert("not-an-address".to_owned(), 1000.0);
         assert!(bad_euler.validate().is_err());
 
-        // Taker validation: enabled=true requires at least one pair with an explicit Monte market-rate source
-        let mut bad_taker = cfg.clone();
-        bad_taker.taker.enabled = true;
-        assert!(bad_taker.validate().is_err());
+        // Taker validation: Moose taker is enabled by default and stays cleanly idle when `pairs` is empty;
+        // invalid pair definitions or out-of-range buffer are still rejected!
+        assert!(TakerConfig::default().enabled);
+        let mut taker_cfg = cfg.clone();
+        taker_cfg.taker.enabled = true;
+        taker_cfg.taker.pairs.clear();
+        assert!(taker_cfg.validate().is_ok());
 
-        bad_taker.taker.pairs.push(TakerPairConfig {
+        taker_cfg.taker.pairs.push(TakerPairConfig {
             token_in: "USDC".to_owned(),
             token_out: "WMON".to_owned(),
             monte_market_rate_key: Some("usdc_wmon_dex_rate".to_owned()),
@@ -1493,7 +1521,7 @@ mod tests {
             max_trade_usd: None,
             depth_probe_usd: None,
         });
-        assert!(bad_taker.validate().is_ok());
+        assert!(taker_cfg.validate().is_ok());
 
         // Single-sided price key is valid when the omitted side (USDC) has fixed_price_usd configured!
         let mut single_side_taker = cfg.clone();
@@ -1518,8 +1546,8 @@ mod tests {
         single_side_taker.taker.pairs[0].monte_onchain_price_out_key = None;
         assert!(single_side_taker.validate().is_err());
 
-        bad_taker.taker.taker_volume_buffer = 0.99; // exceeds 0.95 cap
-        assert!(bad_taker.validate().is_err());
+        taker_cfg.taker.taker_volume_buffer = 0.99; // exceeds 0.95 cap
+        assert!(taker_cfg.validate().is_err());
 
         // Verify config/quickstart.toml parses and validates cleanly (using fixed_price_usd taker fallback!)
         let quickstart_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");

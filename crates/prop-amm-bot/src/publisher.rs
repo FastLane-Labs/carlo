@@ -10,32 +10,39 @@
 
 use crate::chain_feed::{ChainFeed, ChainFeedContext, NatsExecEventsFeed, RpcPollingChainFeed};
 use crate::leader::FastLaneLeaderClient;
-use crate::lending::run_lending_cycle;
+use crate::modules::{
+    BotModules, CapitalCycleContext, CapitalManagementModule, MetricsPublisherModule, TakerContext,
+    TakerModule, TakerPlanContext, TxExecutionContext, TxExecutionModule,
+    spawn_metrics_http_server,
+};
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
-use crate::moose::MooseClient;
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
 use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
-use crate::taker::{TakerRuntimeState, plan_best_taker_submission, refresh_taker_depths};
 use anyhow::{Context, Result, anyhow, bail};
-use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute, evaluate_cadence};
+use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute};
 use prop_amm_core::chain_feed::{
     ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion, PoolDeltaOutcome,
     apply_prop_amm_log,
 };
 use prop_amm_core::config::{BorrowsMode, BotConfig, CategoryConfig, ShadowMode, TokenConfig};
 use prop_amm_core::gas_scaler::GasScaler;
+use prop_amm_core::modules::{
+    DefaultExecutionPricingModule, ExecutionPricingModule, MaintenancePricingContext,
+    MaintenanceTxKind, MakerPricingContext, MakerTimingContext, SendTimingModule,
+    SenderStatusMetric, TxExecutionRequest, TxKind, TxRouteIntent, TxSubmissionReceipt,
+};
 use prop_amm_core::refill::{PendingRefillTx, RefillInputs, RefillPlan, build_refill_plan, mon_to_wei};
-use prop_amm_core::sender_pool::{RpcErrorAction, SenderPool};
+use prop_amm_core::sender_pool::SenderPool;
 use prop_amm_core::signer::{AccessListEntry, Eip1559Tx, LocalSigner, base_fee_cap};
 use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
 use prop_amm_core::taker::TakerPayment;
 use prop_amm_core::wire::{
     EXPOSURE_SCALE, RiskParamsInput, SLOT_CATEGORY_CAP, SLOT_TOKEN_CAP, Word, WrapperParamsInput,
     bps_to_u16_units, encode_execute_taker_call, encode_execute_taker_with_prices_call,
-    encode_fastlane_flash_bid, encode_maintain_native_reserve_call, encode_price_usd,
-    encode_refill_updaters_call, encode_single_bytes_call, encode_sync_multipliers_call,
-    format_address, next_price_sequence, pack_prices_payload, pack_risk_params_payload,
-    pack_wrapper_params_payload, parse_address, price_push_access_list_keys, sequence_advances,
+    encode_maintain_native_reserve_call, encode_price_usd, encode_refill_updaters_call,
+    encode_single_bytes_call, encode_sync_multipliers_call, format_address, next_price_sequence,
+    pack_prices_payload, pack_risk_params_payload, pack_wrapper_params_payload, parse_address,
+    price_push_access_list_keys, sequence_advances,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -291,12 +298,18 @@ struct VirtualShadowState {
 }
 
 #[derive(Clone, Debug)]
+struct TakerPairMeta {
+    key: ([u8; 20], [u8; 20]),
+    label: String,
+}
+
+#[derive(Clone, Debug)]
 struct InFlightTxMeta {
     sender: [u8; 20],
     nonce: u64,
     publication_lane: Option<u8>,
     is_fastlane: bool,
-    taker_pair: Option<([u8; 20], [u8; 20])>,
+    taker_pair: Option<TakerPairMeta>,
 }
 
 #[derive(Clone)]
@@ -305,15 +318,18 @@ struct SharedRuntime {
     shadow_mode: ShadowMode,
     rpc: RpcClient,
     leader: FastLaneLeaderClient,
-    moose: Option<MooseClient>,
     valuations: ValuationStore,
     shorts: OffchainShortStore,
     market_rates: MarketRateStore,
-    taker_state: TakerRuntimeState,
+    taker: Arc<dyn TakerModule>,
+    pricing: Arc<dyn ExecutionPricingModule>,
+    timing: Arc<dyn SendTimingModule>,
+    capital: Arc<dyn CapitalManagementModule>,
+    executor: Arc<dyn TxExecutionModule>,
+    metrics: Arc<dyn MetricsPublisherModule>,
     latest_head: Arc<RwLock<BlockHead>>,
     sender_pool: Option<Arc<Mutex<SenderPool>>>,
     gas_refiller_signer: Option<LocalSigner>,
-    lending_manager_signer: Option<LocalSigner>,
     gas_scaler: Arc<Mutex<GasScaler>>,
     tracker: Arc<Mutex<PublicationTracker>>,
     in_flight_txs: Arc<Mutex<HashMap<[u8; 32], InFlightTxMeta>>>,
@@ -326,7 +342,7 @@ struct SharedRuntime {
     fastlane_auction: [u8; 20],
     accept_nats_valuations: bool,
     refill_busy: Arc<AtomicBool>,
-    lending_busy: Arc<AtomicBool>,
+    capital_busy: Arc<AtomicBool>,
     xstock_busy: Arc<AtomicBool>,
     risk_busy: Arc<AtomicBool>,
     wrapper_busy: Arc<AtomicBool>,
@@ -369,6 +385,29 @@ impl PublisherService {
         shadow_mode_override: Option<ShadowMode>,
     ) -> Result<Self> {
         let shadow_mode = shadow_mode_override.unwrap_or(cfg.shadow.mode);
+        let modules = BotModules::defaults(&cfg, shadow_mode)?;
+        Self::new_with_modules(
+            cfg,
+            valuations,
+            shorts,
+            accept_nats_valuations,
+            shadow_mode_override,
+            modules,
+        )
+    }
+
+    /// Constructs `PublisherService` with a complete custom [`BotModules`] assembly.
+    /// Downstream crates can start from `BotModules::defaults(&cfg, shadow_mode)?`, swap any subset
+    /// of modules via `.with_*()`, and pass the result here without forking this repository.
+    pub fn new_with_modules(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+        accept_nats_valuations: bool,
+        shadow_mode_override: Option<ShadowMode>,
+        modules: BotModules,
+    ) -> Result<Self> {
+        let shadow_mode = shadow_mode_override.unwrap_or(cfg.shadow.mode);
         let allow_zero_prop_amm = shadow_mode == ShadowMode::Local;
         cfg.validate_with_options(allow_zero_prop_amm)?;
         let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
@@ -376,8 +415,8 @@ impl PublisherService {
         let fastlane_auction = parse_address(&cfg.contract.fastlane_auction_address)?;
 
         // In Local shadow mode we intentionally load ZERO signing keys so no onchain tx is possible!
-        let (sender_pool, gas_refiller_signer, lending_manager_signer) = if shadow_mode == ShadowMode::Local {
-            (None, None, None)
+        let (sender_pool, gas_refiller_signer) = if shadow_mode == ShadowMode::Local {
+            (None, None)
         } else {
             let updater_keys_raw = std::env::var(&cfg.senders.updater_keys_env).with_context(|| {
                 format!(
@@ -419,41 +458,11 @@ impl PublisherService {
                 None
             };
 
-            // Only load `lendingManager` key when live (`ShadowMode::Off`) AND `lending.enabled`.
-            let lending = if shadow_mode == ShadowMode::Off && cfg.lending.enabled {
-                let raw = std::env::var(&cfg.lending.lending_manager_key_env).with_context(|| {
-                    format!(
-                        "lending.enabled=true requires env var {} (least-privilege lendingManager EOA key)",
-                        cfg.lending.lending_manager_key_env
-                    )
-                })?;
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    bail!(
-                        "lending.enabled=true but {} is empty",
-                        cfg.lending.lending_manager_key_env
-                    );
-                }
-                Some(LocalSigner::from_hex(trimmed)?)
-            } else {
-                None
-            };
-
-            (Some(Arc::new(Mutex::new(pool))), refiller, lending)
+            (Some(Arc::new(Mutex::new(pool))), refiller)
         };
 
         let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
         let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
-        let moose = if cfg.taker.enabled {
-            let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
-            Some(MooseClient::new(
-                cfg.taker.moose_api_url.clone(),
-                agg,
-                cfg.chain.chain_id,
-            )?)
-        } else {
-            None
-        };
         let gas_scaler = GasScaler::new(cfg.gas.auto_gas_headroom_pct, cfg.cadence.fastlane.gas_overhead);
 
         Ok(Self {
@@ -462,11 +471,15 @@ impl PublisherService {
                 shadow_mode,
                 rpc,
                 leader,
-                moose,
                 valuations,
                 shorts,
                 market_rates: MarketRateStore::new(),
-                taker_state: TakerRuntimeState::new(),
+                taker: modules.taker,
+                pricing: modules.pricing,
+                timing: modules.timing,
+                capital: modules.capital,
+                executor: modules.executor,
+                metrics: modules.metrics,
                 latest_head: Arc::new(RwLock::new(BlockHead {
                     block_number: 0,
                     block_hash: [0u8; 32],
@@ -474,7 +487,6 @@ impl PublisherService {
                 })),
                 sender_pool,
                 gas_refiller_signer,
-                lending_manager_signer,
                 gas_scaler: Arc::new(Mutex::new(gas_scaler)),
                 tracker: Arc::new(Mutex::new(PublicationTracker::default())),
                 in_flight_txs: Arc::new(Mutex::new(HashMap::new())),
@@ -485,7 +497,7 @@ impl PublisherService {
                 fastlane_auction,
                 accept_nats_valuations,
                 refill_busy: Arc::new(AtomicBool::new(false)),
-                lending_busy: Arc::new(AtomicBool::new(false)),
+                capital_busy: Arc::new(AtomicBool::new(false)),
                 xstock_busy: Arc::new(AtomicBool::new(false)),
                 risk_busy: Arc::new(AtomicBool::new(false)),
                 wrapper_busy: Arc::new(AtomicBool::new(false)),
@@ -496,8 +508,20 @@ impl PublisherService {
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
             },
-            chain_feed: None,
+            chain_feed: modules.chain_feed,
         })
+    }
+
+    /// Replaces the complete module bundle on an already-constructed `PublisherService`.
+    pub fn with_modules(mut self, modules: BotModules) -> Self {
+        self.chain_feed = modules.chain_feed;
+        self.rt.taker = modules.taker;
+        self.rt.pricing = modules.pricing;
+        self.rt.timing = modules.timing;
+        self.rt.capital = modules.capital;
+        self.rt.executor = modules.executor;
+        self.rt.metrics = modules.metrics;
+        self
     }
 
     /// Plug in any custom Rust [`ChainFeed`] (e.g. an in-process Monad execution-events listener
@@ -509,12 +533,52 @@ impl PublisherService {
         self
     }
 
+    /// Replace the default [`crate::modules::MooseTakerModule`] with your own [`TakerModule`].
+    pub fn with_taker_module(mut self, taker: Arc<dyn TakerModule>) -> Self {
+        self.rt.taker = taker;
+        self
+    }
+
+    /// Replace the default basic MEV/PGA pricing module with your own [`ExecutionPricingModule`].
+    pub fn with_pricing_module(mut self, pricing: Arc<dyn ExecutionPricingModule>) -> Self {
+        self.rt.pricing = pricing;
+        self
+    }
+
+    /// Replace the default block/bps/spread send-timing scheduler with your own [`SendTimingModule`].
+    pub fn with_timing_module(mut self, timing: Arc<dyn SendTimingModule>) -> Self {
+        self.rt.timing = timing;
+        self
+    }
+
+    /// Replace the default Neverland/Euler lending module with your own [`CapitalManagementModule`].
+    pub fn with_capital_module(mut self, capital: Arc<dyn CapitalManagementModule>) -> Self {
+        self.rt.capital = capital;
+        self
+    }
+
+    /// Replace the default FastLane/PGA RPC executor with your own [`TxExecutionModule`].
+    pub fn with_execution_module(mut self, executor: Arc<dyn TxExecutionModule>) -> Self {
+        self.rt.executor = executor;
+        self
+    }
+
+    /// Replace the default Prometheus/Grafana exporter with your own [`MetricsPublisherModule`].
+    pub fn with_metrics_module(mut self, metrics: Arc<dyn MetricsPublisherModule>) -> Self {
+        self.rt.metrics = metrics;
+        self
+    }
+
     pub fn valuations(&self) -> ValuationStore {
         self.rt.valuations.clone()
     }
 
     pub fn shorts(&self) -> OffchainShortStore {
         self.rt.shorts.clone()
+    }
+
+    pub fn market_rates(&self) -> MarketRateStore {
+        self.rt.market_rates.clone()
     }
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
@@ -528,7 +592,7 @@ impl PublisherService {
                 strategy_status_subjects: rt.cfg.monte.strategy_status_subjects.clone(),
                 valuation_subjects: rt.cfg.monte.valuation_subjects.clone(),
                 offchain_short_subjects: rt.cfg.monte.offchain_short_subjects.clone(),
-                taker_rate_subjects: if rt.cfg.taker.enabled {
+                taker_rate_subjects: if rt.cfg.taker.enabled || rt.taker.is_enabled() {
                     rt.cfg.taker.rate_subjects.clone()
                 } else {
                     Vec::new()
@@ -540,6 +604,15 @@ impl PublisherService {
             rt.shorts.clone(),
             rt.market_rates.clone(),
         );
+
+        // 1b. Optional built-in Prometheus /metrics + /healthz HTTP scrape server (for Grafana).
+        if rt.cfg.metrics.enabled {
+            spawn_metrics_http_server(
+                rt.cfg.metrics.bind_addr.clone(),
+                rt.metrics.clone(),
+                shutdown.clone(),
+            );
+        }
 
         // 2. Initial atomic RPC bootstrap: head + single-call pinned Page 0 snapshot + EOA nonces/balances.
         let synthetic_local = rt.shadow_mode == ShadowMode::Local && rt.prop_amm == [0u8; 20];
@@ -619,63 +692,33 @@ impl PublisherService {
         if rt.shadow_mode != ShadowMode::Local {
             let _ = rt.poll_senders_rpc(head.block_number, true).await;
         }
+        rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, false);
 
-        // 2b. Optional Moose taker bootstrap: verify Moose `/v1/config` aggregator & warn if takerContract unset.
-        if let Some(moose) = rt.moose.as_ref() {
-            match moose.verify_config().await {
-                Ok(mcfg) => {
-                    info!(
-                        aggregator = %mcfg.aggregator.address,
-                        chain_id = mcfg.chain_id,
-                        pairs = rt.cfg.taker.pairs.len(),
-                        buffer = rt.cfg.taker.taker_volume_buffer,
-                        gas_mult = rt.cfg.taker.required_surplus_gas_multiplier,
-                        "Moose taker API verified"
-                    );
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    if msg.contains("mismatch") || msg.contains("!=") {
-                        return Err(err);
-                    }
-                    warn!(error = %err, "Moose /v1/config check failed at startup; will retry on depth refresh");
-                }
-            }
-            if snap.taker_contract == [0u8; 20] {
-                if rt.shadow_mode == ShadowMode::Off {
-                    warn!("taker.enabled=true but PropAMM.takerContract is zero; deploy PropAMMMooseTaker and call setTakerContract");
-                } else {
-                    info!(
-                        mode = %rt.shadow_mode,
-                        "taker.enabled=true with no PropAMMMooseTaker deployed yet; shadow taker will use exact local sizing + live Moose quotes"
-                    );
-                }
-            } else if !synthetic_local {
-                match rt
-                    .rpc
-                    .read_moose_taker_risk_policy_at(snap.taker_contract, &head.block_tag())
-                    .await
-                {
-                    Ok((onchain_allow, onchain_cap_bps, onchain_default_spread)) => {
-                        if onchain_allow != rt.cfg.taker.allow_risk_credit
-                            || onchain_cap_bps != rt.cfg.taker.max_risk_credit_bps
-                        {
-                            warn!(
-                                onchain_allow_risk_credit = onchain_allow,
-                                config_allow_risk_credit = rt.cfg.taker.allow_risk_credit,
-                                onchain_max_risk_credit_bps = onchain_cap_bps,
-                                config_max_risk_credit_bps = rt.cfg.taker.max_risk_credit_bps,
-                                onchain_default_extra_spread_units = onchain_default_spread,
-                                "PropAMMMooseTaker onchain risk policy differs from [taker] config; align them so local pre-filtering matches onchain minAmountOut"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "could not cross-check PropAMMMooseTaker risk policy at startup");
-                    }
-                }
-            }
-        }
+        info!(
+            taker = rt.taker.name(),
+            taker_active = rt.taker.is_enabled(),
+            pricing = rt.pricing.name(),
+            timing = rt.timing.name(),
+            capital = rt.capital.name(),
+            capital_active = rt.capital.is_enabled(),
+            executor = rt.executor.name(),
+            metrics = rt.metrics.name(),
+            metrics_http = rt.cfg.metrics.enabled,
+            "loaded modular PropAMM runtime stack"
+        );
+
+        // 2b. Pluggable TakerModule startup hook (default: MooseTakerModule verifies `/v1/config` & policy).
+        rt.taker
+            .on_startup(&TakerContext {
+                cfg: &rt.cfg,
+                rpc: &rt.rpc,
+                head: &head,
+                snap: &snap,
+                prop_amm: rt.prop_amm,
+                valuations: &rt.valuations,
+                shadow_mode: rt.shadow_mode,
+            })
+            .await?;
 
         // 3. Background FastLane leader schedule poller (NO validator timing/latency tracking!).
         if rt.cfg.cadence.fastlane.enabled {
@@ -778,8 +821,8 @@ impl PublisherService {
         let mut risk_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.risk_push_interval_secs.max(2)));
         let mut xstock_tick = tokio::time::interval(Duration::from_secs(rt.cfg.risk.xstock_sync_interval_secs.max(2)));
         let mut refill_tick = tokio::time::interval(Duration::from_secs(rt.cfg.senders.refill.check_interval_secs.max(5)));
-        let mut lending_tick = tokio::time::interval(Duration::from_secs(rt.cfg.lending.check_interval_secs.max(5)));
-        let mut taker_depth_tick = tokio::time::interval(Duration::from_secs(rt.cfg.taker.depth_refresh_secs.max(5)));
+        let mut capital_tick = tokio::time::interval(rt.capital.check_interval().max(Duration::from_secs(1)));
+        let mut taker_depth_tick = tokio::time::interval(rt.taker.refresh_interval().max(Duration::from_secs(1)));
         let mut shadow_probe_tick = tokio::time::interval(Duration::from_secs(rt.cfg.shadow.probe_interval_secs.max(1)));
 
         let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
@@ -828,6 +871,7 @@ impl PublisherService {
                                 head = next_head;
                                 snap.block_number = head.block_number;
                                 snap.base_fee_per_gas = head.base_fee_wei;
+                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
                                 continue;
                             }
 
@@ -910,6 +954,7 @@ impl PublisherService {
                                 *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
                                 head = next_head;
                                 snap = next_snap;
+                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
                             }
                         }
                         ChainEvent::TxIncluded(inc) => {
@@ -935,6 +980,7 @@ impl PublisherService {
                                 *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
                                 head = next_head;
                                 snap = next_snap;
+                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
                                 if rt.shadow_mode != ShadowMode::Local {
                                     let _ = rt.poll_senders_rpc(head.block_number, true).await;
                                 }
@@ -985,6 +1031,7 @@ impl PublisherService {
                         *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
                         head = next_head;
                         snap = next_snap;
+                        rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
                     }
                 }
                 _ = sender_tick.tick() => {
@@ -999,9 +1046,9 @@ impl PublisherService {
 
                     if rt.shadow_mode == ShadowMode::Local {
                         rt.maybe_simulate_local_price_push(&head, &snap);
-                        if rt.moose.is_some()
+                        if rt.taker.is_enabled()
                             && snap.all_tokens_policy_ready()
-                            && !rt.taker_state.is_backed_off()
+                            && !rt.taker.is_backed_off()
                             && rt.taker_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                         {
                             let rt_bg = rt.clone();
@@ -1073,13 +1120,12 @@ impl PublisherService {
 
                     rt.maybe_publish_prices(&head, &snap).await;
 
-                    // Optional Moose taker evaluation (non-blocking single-flight background task).
-                    // In Onchain shadow mode this simulates fills (including onchain `estimateIdealVolume`)
-                    // without ever broadcasting `executeTaker*`.
-                    let taker_allowed = rt.moose.is_some()
+                    // Pluggable TakerModule evaluation (default: MooseTakerModule, non-blocking single-flight task).
+                    // In Onchain shadow mode this simulates fills without ever broadcasting `executeTaker*`.
+                    let taker_allowed = rt.taker.is_enabled()
                         && (rt.shadow_mode != ShadowMode::Off || snap.taker_contract != [0u8; 20])
                         && snap.all_tokens_policy_ready()
-                        && !rt.taker_state.is_backed_off();
+                        && !rt.taker.is_backed_off();
                     if taker_allowed
                         && rt.taker_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
@@ -1130,67 +1176,75 @@ impl PublisherService {
                         });
                     }
                 }
-                _ = lending_tick.tick() => {
-                    // Automated Neverland / Euler lending mutations run ONLY in live (`ShadowMode::Off`) mode!
+                _ = capital_tick.tick() => {
+                    // Pluggable CapitalManagementModule (default: Neverland/Euler lending) runs ONLY in live mode!
                     if rt.shadow_mode == ShadowMode::Off
-                        && rt.cfg.lending.enabled
+                        && rt.capital.is_enabled()
                         && snap.token_count > 0
                         && !snap.paused
-                        && rt.lending_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                        && rt.capital_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         let rt_bg = rt.clone();
                         let head_bg = head.clone();
                         let snap_bg = snap.clone();
                         tokio::spawn(async move {
-                            if let Some(mgr) = rt_bg.lending_manager_signer.as_ref() {
-                                match run_lending_cycle(
-                                    &rt_bg.cfg,
-                                    &rt_bg.rpc,
-                                    mgr,
-                                    rt_bg.prop_amm,
-                                    &rt_bg.valuations,
-                                    &head_bg,
-                                    &snap_bg,
-                                )
+                            let mod_name = rt_bg.capital.name();
+                            match rt_bg
+                                .capital
+                                .run_cycle(&CapitalCycleContext {
+                                    cfg: &rt_bg.cfg,
+                                    rpc: &rt_bg.rpc,
+                                    prop_amm: rt_bg.prop_amm,
+                                    valuations: &rt_bg.valuations,
+                                    shorts: &rt_bg.shorts,
+                                    head: &head_bg,
+                                    snap: &snap_bg,
+                                    shadow_mode: rt_bg.shadow_mode,
+                                    metrics: rt_bg.metrics.as_ref(),
+                                })
                                 .await
-                                {
-                                    Ok(outcome) => {
-                                        if outcome.executed_any {
-                                            // Propagate new lendingSequence & updated debt immediately!
-                                            rt_bg.spawn_risk_publish(
-                                                &outcome.latest_head,
-                                                &outcome.latest_snapshot,
-                                                "post_lending",
-                                            );
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "automated lending maintenance cycle failed");
+                            {
+                                Ok(outcome) => {
+                                    rt_bg.metrics.on_capital_cycle(mod_name, outcome.executed_actions, true);
+                                    if outcome.trigger_risk_republish {
+                                        rt_bg.spawn_risk_publish(
+                                            &outcome.latest_head,
+                                            &outcome.latest_snapshot,
+                                            "post_capital",
+                                        );
                                     }
                                 }
+                                Err(err) => {
+                                    rt_bg.metrics.on_capital_cycle(mod_name, 0, false);
+                                    warn!(module = mod_name, error = %err, "capital management cycle failed");
+                                }
                             }
-                            rt_bg.lending_busy.store(false, Ordering::Release);
+                            rt_bg.capital_busy.store(false, Ordering::Release);
                         });
                     }
                 }
                 _ = taker_depth_tick.tick() => {
-                    if let Some(moose) = rt.moose.clone()
+                    if rt.taker.is_enabled()
                         && snap.token_count > 0
                         && !snap.paused
                         && rt.taker_depth_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         let rt_bg = rt.clone();
+                        let head_bg = head.clone();
                         let snap_bg = snap.clone();
                         tokio::spawn(async move {
-                            refresh_taker_depths(
-                                &rt_bg.cfg,
-                                &snap_bg,
-                                rt_bg.prop_amm,
-                                &rt_bg.valuations,
-                                &moose,
-                                &rt_bg.taker_state,
-                            )
-                            .await;
+                            rt_bg
+                                .taker
+                                .refresh_liquidity(&TakerContext {
+                                    cfg: &rt_bg.cfg,
+                                    rpc: &rt_bg.rpc,
+                                    head: &head_bg,
+                                    snap: &snap_bg,
+                                    prop_amm: rt_bg.prop_amm,
+                                    valuations: &rt_bg.valuations,
+                                    shadow_mode: rt_bg.shadow_mode,
+                                })
+                                .await;
                             rt_bg.taker_depth_busy.store(false, Ordering::Release);
                         });
                     }
@@ -1269,6 +1323,19 @@ impl SharedRuntime {
                 }
             }
         }
+        let metrics_statuses: Vec<SenderStatusMetric> = {
+            let pool = pool_arc.lock().expect("sender pool lock");
+            pool.statuses()
+                .into_iter()
+                .map(|s| SenderStatusMetric {
+                    address: s.address,
+                    balance_wei: s.balance_wei,
+                    in_flight: s.in_use,
+                    next_nonce: s.pending_nonce,
+                })
+                .collect()
+        };
+        self.metrics.on_sender_balances(&metrics_statuses);
         all_ok
     }
 
@@ -1356,9 +1423,9 @@ impl SharedRuntime {
             (blk, px, sides, seq)
         };
 
-        let target_block = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
+        let lookahead_target = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
         let leader_stale = Duration::from_millis(self.cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
-        let target_fastlane = self.leader.is_fastlane_enabled(target_block, leader_stale);
+        let target_fastlane = self.leader.is_fastlane_enabled(lookahead_target, leader_stale);
 
         let cadence_snap = CadenceSnapshot {
             current_block: head.block_number,
@@ -1372,10 +1439,16 @@ impl SharedRuntime {
             target_validator_fastlane: target_fastlane,
         };
 
-        let route = evaluate_cadence(&self.cfg.cadence, &cadence_snap);
+        let timing_decision = self.timing.decide_maker_send(&MakerTimingContext {
+            cadence: &cadence_snap,
+            is_shadow_local: false,
+        });
+        let route = timing_decision.route;
         if route == UpdateRoute::Skip {
             return;
         }
+        let target_block = timing_decision.target_block;
+        let valid_until_block = timing_decision.valid_until_block;
 
         let Some(seq) = next_seq else {
             warn!(
@@ -1385,9 +1458,6 @@ impl SharedRuntime {
             return;
         };
 
-        let valid_until_block = head
-            .block_number
-            .saturating_add(u64::from(self.cfg.cadence.max_price_tx_age_blocks.max(1)));
         let Ok(valid_until_u32) = u32::try_from(valid_until_block) else {
             return;
         };
@@ -1411,105 +1481,101 @@ impl SharedRuntime {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
             scaler.compute(snap.registry_generation, snap.token_count, snap.category_count)
         };
-
-        let (to, data, value_wei, gas_limit, tip_wei, access_list, lane_name, is_fastlane) = match &route {
+        let initial_gas_limit = match &route {
             UpdateRoute::UrgentFastLane { .. } => {
-                let bid_wei = mon_to_wei(self.cfg.cadence.fastlane.bid_mon);
-                // FastLane's auction treats `targetBlockNumber` as an expiry block (`block.number <= targetBlockNumber`);
-                // align it with `valid_until_block` so a 1-block propagation delay never reverts urgent updates!
-                let fl_expiry_block = valid_until_block.max(target_block);
-                let fl_data = encode_fastlane_flash_bid(bid_wei, fl_expiry_block, self.prop_amm, &push_calldata);
-                let tip = compute_priority_fee(
-                    head.base_fee_wei,
-                    self.cfg.gas.priority_fee_pct_of_base_fee,
-                    self.cfg.gas.min_priority_fee_gwei,
-                );
-                // Warm PropAMM Page 0 via 1-key EIP-2930 access list on FastLane updates too (matching takerbot).
-                let (al, gl) = if self.cfg.gas.use_access_list {
-                    (
-                        vec![AccessListEntry {
-                            address: self.prop_amm,
-                            storage_keys: price_push_access_list_keys(snap.token_count),
-                        }],
-                        scaled.price_push_fastlane_access_list,
-                    )
+                if self.cfg.gas.use_access_list {
+                    scaled.price_push_fastlane_access_list
                 } else {
-                    (Vec::new(), scaled.price_push_fastlane)
-                };
-                (
-                    self.fastlane_auction,
-                    fl_data,
-                    bid_wei,
-                    gl,
-                    tip,
-                    al,
-                    "fastlane",
-                    true,
-                )
+                    scaled.price_push_fastlane
+                }
             }
-            UpdateRoute::UrgentPgaFallback { .. } => {
-                let tip = compute_priority_fee(
-                    head.base_fee_wei,
-                    self.cfg.gas.pga_priority_fee_pct_of_base_fee,
-                    self.cfg.gas.min_pga_priority_fee_gwei,
-                );
-                let (al, gl) = if self.cfg.gas.use_access_list {
-                    (
-                        vec![AccessListEntry {
-                            address: self.prop_amm,
-                            storage_keys: price_push_access_list_keys(snap.token_count),
-                        }],
-                        scaled.price_push_access_list,
-                    )
+            UpdateRoute::UrgentPgaFallback { .. } | UpdateRoute::RegularDirect { .. } => {
+                if self.cfg.gas.use_access_list {
+                    scaled.price_push_access_list
                 } else {
-                    (Vec::new(), scaled.price_push_direct)
-                };
-                (self.prop_amm, push_calldata, 0, gl, tip, al, "pga_fallback", false)
-            }
-            UpdateRoute::RegularDirect { .. } => {
-                let tip = compute_priority_fee(
-                    head.base_fee_wei,
-                    self.cfg.gas.priority_fee_pct_of_base_fee,
-                    self.cfg.gas.min_priority_fee_gwei,
-                );
-                let (al, gl) = if self.cfg.gas.use_access_list {
-                    (
-                        vec![AccessListEntry {
-                            address: self.prop_amm,
-                            storage_keys: price_push_access_list_keys(snap.token_count),
-                        }],
-                        scaled.price_push_access_list,
-                    )
-                } else {
-                    (Vec::new(), scaled.price_push_direct)
-                };
-                (self.prop_amm, push_calldata, 0, gl, tip, al, "regular", false)
+                    scaled.price_push_direct
+                }
             }
             UpdateRoute::Skip => return,
         };
 
-        match self
-            .submit_updater_tx(
-                head,
-                target_block,
-                to,
-                data,
-                value_wei,
-                gas_limit,
-                tip_wei,
-                None,
-                access_list,
-                Some(LANE_PRICES),
-                is_fastlane,
-                None,
+        let priced = self.pricing.price_maker_update(&MakerPricingContext {
+            route: &route,
+            base_fee_wei: head.base_fee_wei,
+            block_number: head.block_number,
+            target_block,
+            valid_until_block,
+            gas_limit: initial_gas_limit,
+            fastlane_available: target_fastlane,
+        });
+
+        // Respect custom ExecutionPricingModule route overrides (FastLane vs Direct PGA) when selecting gas & route.
+        let (access_list, gas_limit, tx_route, lane_name, bid_wei) = if priced.use_fastlane {
+            let (al, gl) = if self.cfg.gas.use_access_list {
+                (
+                    vec![AccessListEntry {
+                        address: self.prop_amm,
+                        storage_keys: price_push_access_list_keys(snap.token_count),
+                    }],
+                    scaled.price_push_fastlane_access_list,
+                )
+            } else {
+                (Vec::new(), scaled.price_push_fastlane)
+            };
+            // FastLane's auction treats `targetBlockNumber` as an expiry block (`block.number <= targetBlockNumber`);
+            // align it with `valid_until_block` so a 1-block propagation delay never reverts urgent updates!
+            let fl_expiry_block = valid_until_block.max(target_block);
+            (
+                al,
+                gl,
+                TxRouteIntent::FastLaneBid {
+                    auction_address: self.fastlane_auction,
+                    bid_wei: priced.fastlane_bid_wei,
+                    expiry_block: fl_expiry_block,
+                },
+                "fastlane",
+                priced.fastlane_bid_wei,
             )
-            .await
-        {
-            Ok(tx_hash) => {
+        } else {
+            let (al, gl) = if self.cfg.gas.use_access_list {
+                (
+                    vec![AccessListEntry {
+                        address: self.prop_amm,
+                        storage_keys: price_push_access_list_keys(snap.token_count),
+                    }],
+                    scaled.price_push_access_list,
+                )
+            } else {
+                (Vec::new(), scaled.price_push_direct)
+            };
+            let name = match &route {
+                UpdateRoute::UrgentPgaFallback { .. } | UpdateRoute::UrgentFastLane { .. } => "pga_fallback",
+                _ => "regular",
+            };
+            (al, gl, TxRouteIntent::DirectPga, name, 0)
+        };
+
+        let exec_req = TxExecutionRequest {
+            kind: TxKind::MakerPrices,
+            route: tx_route,
+            target_contract: self.prop_amm,
+            calldata: push_calldata,
+            value_wei: 0,
+            gas_limit,
+            priority_fee_wei: priced.priority_fee_wei,
+            max_fee_per_gas_wei: priced.max_fee_per_gas_wei,
+            max_effective_tip_cap: priced.max_effective_tip_cap,
+            access_list,
+            head_block: head.block_number,
+            target_block,
+        };
+
+        match self.submit_updater_tx(exec_req, Some(LANE_PRICES), None).await {
+            Ok(rcpt) => {
                 {
                     let mut trk = self.tracker.lock().expect("tracker lock");
                     trk.pending_prices.push(PendingPriceTx {
-                        tx_hash,
+                        tx_hash: rcpt.tx_hash,
                         sequence: seq,
                         registry_generation: snap.registry_generation,
                         valid_until_block,
@@ -1518,6 +1584,14 @@ impl SharedRuntime {
                         prices_usd: plan.prices_usd,
                     });
                 }
+                self.metrics.on_maker_price_push(
+                    lane_name,
+                    gas_limit,
+                    bid_wei,
+                    rcpt.effective_priority_fee_wei,
+                    plan.sides_mask,
+                    false,
+                );
                 info!(
                     lane = lane_name,
                     reason = ?route,
@@ -1526,7 +1600,7 @@ impl SharedRuntime {
                     sides = format!("0x{:x}", plan.sides_mask),
                     block = head.block_number,
                     gas_limit,
-                    tx = %format!("0x{}", hex::encode(tx_hash)),
+                    tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
                     "submitted PropAMM price update"
                 );
             }
@@ -1550,9 +1624,9 @@ impl SharedRuntime {
             let vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
             (vs.posted_block, vs.prices_usd.clone(), vs.sides_mask)
         };
-        let target_block = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
+        let lookahead_target = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
         let leader_stale = Duration::from_millis(self.cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
-        let target_fastlane = self.leader.is_fastlane_enabled(target_block, leader_stale);
+        let target_fastlane = self.leader.is_fastlane_enabled(lookahead_target, leader_stale);
 
         let cadence_snap = CadenceSnapshot {
             current_block: head.block_number,
@@ -1565,7 +1639,11 @@ impl SharedRuntime {
             last_sides_mask,
             target_validator_fastlane: target_fastlane,
         };
-        let route = evaluate_cadence(&self.cfg.cadence, &cadence_snap);
+        let timing_decision = self.timing.decide_maker_send(&MakerTimingContext {
+            cadence: &cadence_snap,
+            is_shadow_local: true,
+        });
+        let route = timing_decision.route;
         if route == UpdateRoute::Skip {
             return;
         }
@@ -1573,48 +1651,52 @@ impl SharedRuntime {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
             scaler.compute(snap.registry_generation, snap.token_count, snap.category_count)
         };
-        let (lane_name, gas_limit, tip_wei, bid_mon) = match &route {
+        let initial_gas_limit = match &route {
             UpdateRoute::UrgentFastLane { .. } => {
-                let tip = compute_priority_fee(
-                    head.base_fee_wei,
-                    self.cfg.gas.priority_fee_pct_of_base_fee,
-                    self.cfg.gas.min_priority_fee_gwei,
-                );
-                let gl = if self.cfg.gas.use_access_list {
+                if self.cfg.gas.use_access_list {
                     scaled.price_push_fastlane_access_list
                 } else {
                     scaled.price_push_fastlane
-                };
-                ("fastlane", gl, tip, self.cfg.cadence.fastlane.bid_mon)
+                }
             }
-            UpdateRoute::UrgentPgaFallback { .. } => {
-                let tip = compute_priority_fee(
-                    head.base_fee_wei,
-                    self.cfg.gas.pga_priority_fee_pct_of_base_fee,
-                    self.cfg.gas.min_pga_priority_fee_gwei,
-                );
-                let gl = if self.cfg.gas.use_access_list {
+            UpdateRoute::UrgentPgaFallback { .. } | UpdateRoute::RegularDirect { .. } => {
+                if self.cfg.gas.use_access_list {
                     scaled.price_push_access_list
                 } else {
                     scaled.price_push_direct
-                };
-                ("pga_fallback", gl, tip, 0.0)
-            }
-            UpdateRoute::RegularDirect { .. } => {
-                let tip = compute_priority_fee(
-                    head.base_fee_wei,
-                    self.cfg.gas.priority_fee_pct_of_base_fee,
-                    self.cfg.gas.min_priority_fee_gwei,
-                );
-                let gl = if self.cfg.gas.use_access_list {
-                    scaled.price_push_access_list
-                } else {
-                    scaled.price_push_direct
-                };
-                ("regular", gl, tip, 0.0)
+                }
             }
             UpdateRoute::Skip => return,
         };
+        let priced = self.pricing.price_maker_update(&MakerPricingContext {
+            route: &route,
+            base_fee_wei: head.base_fee_wei,
+            block_number: head.block_number,
+            target_block: timing_decision.target_block,
+            valid_until_block: timing_decision.valid_until_block,
+            gas_limit: initial_gas_limit,
+            fastlane_available: target_fastlane,
+        });
+        let (lane_name, gas_limit, tip_wei, bid_wei) = if priced.use_fastlane {
+            let gl = if self.cfg.gas.use_access_list {
+                scaled.price_push_fastlane_access_list
+            } else {
+                scaled.price_push_fastlane
+            };
+            ("fastlane", gl, priced.priority_fee_wei, priced.fastlane_bid_wei)
+        } else {
+            let gl = if self.cfg.gas.use_access_list {
+                scaled.price_push_access_list
+            } else {
+                scaled.price_push_direct
+            };
+            let name = match &route {
+                UpdateRoute::UrgentPgaFallback { .. } | UpdateRoute::UrgentFastLane { .. } => "pga_fallback",
+                _ => "regular",
+            };
+            (name, gl, priced.priority_fee_wei, 0)
+        };
+        let bid_mon = (bid_wei as f64) / 1e18;
         let gas_cost_mon = ((gas_limit as f64) * ((head.base_fee_wei.saturating_add(tip_wei)) as f64)) / 1e18;
         let (seq, total_pushes) = {
             let mut vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
@@ -1627,6 +1709,14 @@ impl SharedRuntime {
             vs.sim_fastlane_bids_mon += bid_mon;
             (vs.price_sequence, vs.sim_price_pushes)
         };
+        self.metrics.on_maker_price_push(
+            lane_name,
+            gas_limit,
+            bid_wei,
+            tip_wei,
+            plan.sides_mask,
+            true,
+        );
         let summary: Vec<String> = snap
             .tokens
             .iter()
@@ -1727,9 +1817,16 @@ impl SharedRuntime {
                                 0.0
                             };
                             let age_blocks = head.block_number.saturating_sub(res.last_posted_block);
+                            let pair_label = format!("{sym_in}->{sym_out}");
+                            self.metrics.on_shadow_swap_probe(
+                                &pair_label,
+                                (res.notional_usd_wad as f64) / 1e18,
+                                eff_spread_bps,
+                                res.passes_quote_caps && res.passes_settle_caps,
+                            );
                             info!(
                                 mode = "onchain",
-                                pair = %format!("{sym_in}->{sym_out}"),
+                                pair = %pair_label,
                                 block = head.block_number,
                                 amount_in = format!("{:.4}", amt_in_h),
                                 amount_out = format!("{:.6}", amt_out_h),
@@ -1789,9 +1886,12 @@ impl SharedRuntime {
                     let total_bps = bid_bps + ask_bps + vol_bps + widen_bps;
                     let amt_in_h = probe_usd / px_in;
                     let sim_out_h = (probe_usd / px_out) * (1.0 - total_bps / 10_000.0).max(0.0);
+                    let pair_label = format!("{sym_in}->{sym_out}");
+                    self.metrics
+                        .on_shadow_swap_probe(&pair_label, probe_usd, total_bps, true);
                     info!(
                         mode = "local",
-                        pair = %format!("{sym_in}->{sym_out}"),
+                        pair = %pair_label,
                         amount_in = format!("{:.4}", amt_in_h),
                         sim_amount_out = format!("{:.6}", sim_out_h),
                         notional_usd = format!("{:.2}", probe_usd),
@@ -1811,9 +1911,9 @@ impl SharedRuntime {
     }
 
     async fn maybe_run_taker(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
-        let Some(moose) = self.moose.as_ref() else {
+        if !self.taker.is_enabled() {
             return;
-        };
+        }
 
         let can_bundle_prices = self.shadow_mode == ShadowMode::Off
             && self.cfg.taker.bundle_fresh_prices
@@ -1821,35 +1921,37 @@ impl SharedRuntime {
                 let trk = self.tracker.lock().expect("tracker lock");
                 !trk.is_backed_off(LANE_PRICES) && trk.next_admissible_price_sequence(snap.price_sequence).is_some()
             };
-        let Some(sub) = plan_best_taker_submission(
-            &self.cfg,
-            &self.rpc,
-            moose,
-            &self.leader,
-            &self.latest_head,
-            &self.taker_state,
-            head,
-            snap,
-            self.prop_amm,
-            self.wmon,
-            &self.valuations,
-            &self.market_rates,
-            &self.shorts,
-            can_bundle_prices,
-            self.shadow_mode,
-        )
-        .await
+        let Some(plan) = self
+            .taker
+            .plan_execution(&TakerPlanContext {
+                cfg: &self.cfg,
+                rpc: &self.rpc,
+                leader: &self.leader,
+                latest_head: &self.latest_head,
+                head,
+                snap,
+                prop_amm: self.prop_amm,
+                wmon: self.wmon,
+                valuations: &self.valuations,
+                market_rates: &self.market_rates,
+                shorts: &self.shorts,
+                can_bundle_prices,
+                shadow_mode: self.shadow_mode,
+                pricing: self.pricing.as_ref(),
+                timing: self.timing.as_ref(),
+            })
+            .await
         else {
             return;
         };
 
         // In BOTH Local and Onchain shadow modes, NEVER submit any real taker transaction!
         if self.shadow_mode != ShadowMode::Off {
-            self.taker_state.mark_cooldown((sub.addr_in, sub.addr_out));
+            self.taker.on_attempt_dispatched(plan.pair_key);
             let (sim_fills, sim_net_total) = {
                 let mut vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
                 vs.sim_taker_fills = vs.sim_taker_fills.saturating_add(1);
-                vs.sim_taker_net_surplus_usd += sub.decision.net_surplus_usd;
+                vs.sim_taker_net_surplus_usd += plan.decision.net_surplus_usd;
                 (vs.sim_taker_fills, vs.sim_taker_net_surplus_usd)
             };
             let tag = if self.shadow_mode == ShadowMode::Local {
@@ -1857,48 +1959,55 @@ impl SharedRuntime {
             } else {
                 "[SHADOW-ONCHAIN]"
             };
-            let (route_name, payment_desc) = match sub.decision.payment {
+            let (route_name, payment_desc, bid_or_tip_mon) = match plan.decision.payment {
                 TakerPayment::FastLane { bid_wei } => (
                     "taker_fastlane",
                     format!("fastlane_bid={:.5} MON", (bid_wei as f64) / 1e18),
+                    (bid_wei as f64) / 1e18,
                 ),
                 TakerPayment::DirectPga { priority_fee_wei } => (
                     "taker_pga",
                     format!("pga_tip={:.2} gwei", (priority_fee_wei as f64) / 1e9),
+                    ((u128::from(plan.outer_gas_limit).saturating_mul(priority_fee_wei)) as f64) / 1e18,
                 ),
             };
+            self.metrics.on_taker_attempt(
+                &plan.pair_label,
+                route_name,
+                plan.expected_surplus_usd,
+                plan.decision.net_surplus_usd,
+                bid_or_tip_mon,
+                true,
+            );
             info!(
+                module = self.taker.name(),
                 mode = %self.shadow_mode,
                 route = route_name,
-                pair = %sub.pair_label,
-                amount_in_raw = sub.amount_in_raw,
-                expected_gross_out = format!("{:.6}", sub.expected_gross_out_human),
-                expected_net_out = format!("{:.6}", sub.expected_net_out_human),
-                planned_min_out_raw = sub.planned_min_amount_out_raw,
-                est_moose_fee_usd = format!("{:.4}", sub.est_moose_fee_usd),
-                expected_surplus_usd = format!("{:.4}", sub.expected_surplus_usd),
-                gas_hurdle_usd = format!("{:.4}", sub.decision.min_gas_hurdle_usd),
-                net_surplus_usd = format!("{:.4}", sub.decision.net_surplus_usd),
+                pair = %plan.pair_label,
+                amount_in_raw = plan.amount_in_raw,
+                expected_gross_out = format!("{:.6}", plan.expected_gross_out_human),
+                expected_net_out = format!("{:.6}", plan.expected_net_out_human),
+                planned_min_out_raw = plan.planned_min_amount_out_raw,
+                protocol_fee_usd = format!("{:.4}", plan.protocol_fee_usd),
+                expected_surplus_usd = format!("{:.4}", plan.expected_surplus_usd),
+                gas_hurdle_usd = format!("{:.4}", plan.decision.min_gas_hurdle_usd),
+                net_surplus_usd = format!("{:.4}", plan.decision.net_surplus_usd),
                 payment = %payment_desc,
-                outer_gas_limit = sub.outer_gas_limit,
-                onchain_sized = sub.used_onchain_sizing,
+                outer_gas_limit = plan.outer_gas_limit,
+                onchain_sized = plan.used_onchain_sizing,
                 total_sim_fills = sim_fills,
                 cum_sim_net_usd = format!("{:.4}", sim_net_total),
-                "{tag} simulated Moose taker fill (trades disabled; no taker tx sent)"
+                "{tag} simulated taker fill (trades disabled; no taker tx sent)"
             );
             return;
         }
 
-        let tokens_touched = [sub.addr_in, sub.addr_out];
-        let valid_until_block = sub
-            .fresh_head
-            .block_number
-            .saturating_add(u64::from(self.cfg.cadence.max_price_tx_age_blocks.max(1)));
+        let valid_until_block = plan.valid_until_block;
 
         // Optionally bundle the exact coherent post-HTTP PricePlan via `PropAMM.executeTakerWithPrices`.
         // NEVER silently downgrade a price-dependent taker trade to plain `executeTaker`!
         let mut bundled_price_info: Option<(u16, u64, Vec<f64>)> = None;
-        let prop_amm_calldata = if let Some(plan) = sub.bundled_price_plan {
+        let prop_amm_calldata = if let Some(price_plan) = plan.bundled_price_plan {
             let next_seq = {
                 let trk = self.tracker.lock().expect("tracker lock");
                 if trk.is_backed_off(LANE_PRICES) {
@@ -1912,109 +2021,138 @@ impl SharedRuntime {
                 && let Ok(packed_prices) = pack_prices_payload(
                     seq,
                     true,
-                    plan.sides_mask,
+                    price_plan.sides_mask,
                     snap.registry_generation,
                     valid_until_u32,
-                    &plan.packed_prices,
+                    &price_plan.packed_prices,
                 )
             {
-                bundled_price_info = Some((seq, plan.sides_mask, plan.prices_usd));
-                encode_execute_taker_with_prices_call(&tokens_touched, &sub.taker_calldata, &packed_prices, 0)
-            } else if sub.requires_bundled_prices {
+                bundled_price_info = Some((seq, price_plan.sides_mask, price_plan.prices_usd));
+                encode_execute_taker_with_prices_call(
+                    &plan.tokens_touched,
+                    &plan.taker_calldata,
+                    &packed_prices,
+                    0,
+                )
+            } else if plan.requires_bundled_prices {
                 warn!(
-                    pair = %sub.pair_label,
-                    "aborting price-dependent Moose taker tx: bundled price sequence unavailable"
+                    module = self.taker.name(),
+                    pair = %plan.pair_label,
+                    "aborting price-dependent taker tx: bundled price sequence unavailable"
                 );
                 return;
             } else {
-                encode_execute_taker_call(&tokens_touched, &sub.taker_calldata)
+                encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
             }
-        } else if sub.requires_bundled_prices {
+        } else if plan.requires_bundled_prices {
             warn!(
-                pair = %sub.pair_label,
-                "aborting price-dependent Moose taker tx: no bundled price plan"
+                module = self.taker.name(),
+                pair = %plan.pair_label,
+                "aborting price-dependent taker tx: no bundled price plan"
             );
             return;
         } else {
-            encode_execute_taker_call(&tokens_touched, &sub.taker_calldata)
+            encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
         };
 
-        let (to, data, value_wei, tip_wei, route_name, is_fastlane) = match sub.decision.payment {
+        let (tx_route, tip_wei, route_name, bid_or_tip_mon) = match plan.decision.payment {
             TakerPayment::FastLane { bid_wei } => {
-                let fl_expiry_block = valid_until_block.max(sub.target_block);
-                let fl_data = encode_fastlane_flash_bid(bid_wei, fl_expiry_block, self.prop_amm, &prop_amm_calldata);
+                let fl_expiry_block = valid_until_block.max(plan.target_block);
                 (
-                    self.fastlane_auction,
-                    fl_data,
-                    bid_wei,
-                    sub.min_pga_tip_wei,
+                    TxRouteIntent::FastLaneBid {
+                        auction_address: self.fastlane_auction,
+                        bid_wei,
+                        expiry_block: fl_expiry_block,
+                    },
+                    plan.min_pga_tip_wei,
                     "taker_fastlane",
-                    true,
+                    (bid_wei as f64) / 1e18,
                 )
             }
             TakerPayment::DirectPga { priority_fee_wei } => (
-                self.prop_amm,
-                prop_amm_calldata,
-                0,
+                TxRouteIntent::DirectPga,
                 priority_fee_wei,
                 "taker_pga",
-                false,
+                ((u128::from(plan.outer_gas_limit).saturating_mul(priority_fee_wei)) as f64) / 1e18,
             ),
         };
+        let fee_cap = base_fee_cap(
+            plan.fresh_head.base_fee_wei,
+            self.cfg.gas.base_fee_headroom_blocks,
+        )
+        .saturating_add(tip_wei)
+        .max(tip_wei);
 
         let pub_lane = bundled_price_info.as_ref().map(|_| LANE_PRICES);
+        let exec_req = TxExecutionRequest {
+            kind: TxKind::TakerSwap,
+            route: tx_route,
+            target_contract: self.prop_amm,
+            calldata: prop_amm_calldata,
+            value_wei: 0,
+            gas_limit: plan.outer_gas_limit,
+            priority_fee_wei: tip_wei,
+            max_fee_per_gas_wei: fee_cap,
+            max_effective_tip_cap: Some(plan.decision.max_allowed_tip_wei),
+            access_list: Vec::new(),
+            head_block: plan.fresh_head.block_number,
+            target_block: plan.target_block,
+        };
         match self
             .submit_updater_tx(
-                &sub.fresh_head,
-                sub.target_block,
-                to,
-                data,
-                value_wei,
-                sub.outer_gas_limit,
-                tip_wei,
-                Some(sub.decision.max_allowed_tip_wei),
-                Vec::new(),
+                exec_req,
                 pub_lane,
-                is_fastlane,
-                Some((sub.addr_in, sub.addr_out)),
+                Some(TakerPairMeta {
+                    key: plan.pair_key,
+                    label: plan.pair_label.clone(),
+                }),
             )
             .await
         {
-            Ok(tx_hash) => {
+            Ok(rcpt) => {
                 if let Some((seq, sides_mask, prices_usd)) = bundled_price_info {
                     let mut trk = self.tracker.lock().expect("tracker lock");
                     trk.pending_prices.push(PendingPriceTx {
-                        tx_hash,
+                        tx_hash: rcpt.tx_hash,
                         sequence: seq,
                         registry_generation: snap.registry_generation,
                         valid_until_block,
-                        submitted_block: sub.fresh_head.block_number,
+                        submitted_block: plan.fresh_head.block_number,
                         sides_mask,
                         prices_usd,
                     });
                 }
                 // Only set pair cooldown on broadcast; backoff reset waits for confirmed receipt!
-                self.taker_state.mark_cooldown((sub.addr_in, sub.addr_out));
+                self.taker.on_attempt_dispatched(plan.pair_key);
+                self.metrics.on_taker_attempt(
+                    &plan.pair_label,
+                    route_name,
+                    plan.expected_surplus_usd,
+                    plan.decision.net_surplus_usd,
+                    bid_or_tip_mon,
+                    false,
+                );
                 info!(
+                    module = self.taker.name(),
                     route = route_name,
-                    pair = %sub.pair_label,
-                    amount_in = sub.amount_in_raw,
-                    expected_surplus_usd = format!("{:.4}", sub.expected_surplus_usd),
-                    net_surplus_usd = format!("{:.4}", sub.decision.net_surplus_usd),
-                    gas_limit = sub.outer_gas_limit,
-                    onchain_sized = sub.used_onchain_sizing,
-                    tx = %format!("0x{}", hex::encode(tx_hash)),
-                    "submitted Moose taker transaction"
+                    pair = %plan.pair_label,
+                    amount_in = plan.amount_in_raw,
+                    expected_surplus_usd = format!("{:.4}", plan.expected_surplus_usd),
+                    net_surplus_usd = format!("{:.4}", plan.decision.net_surplus_usd),
+                    gas_limit = plan.outer_gas_limit,
+                    onchain_sized = plan.used_onchain_sizing,
+                    tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
+                    "submitted taker transaction"
                 );
             }
             Err(err) => {
-                self.taker_state.record_failure();
-                self.taker_state.mark_cooldown((sub.addr_in, sub.addr_out));
+                self.taker.on_dispatch_error(plan.pair_key);
                 warn!(
+                    module = self.taker.name(),
                     route = route_name,
-                    pair = %sub.pair_label,
+                    pair = %plan.pair_label,
                     error = %err,
-                    "Moose taker submission failed"
+                    "taker submission failed"
                 );
             }
         }
@@ -2132,31 +2270,36 @@ impl SharedRuntime {
                 .compute(snap.registry_generation, snap.token_count, snap.category_count)
                 .risk_push
         };
-        let tip = compute_priority_fee(
-            head.base_fee_wei,
-            self.cfg.gas.priority_fee_pct_of_base_fee,
-            self.cfg.gas.min_priority_fee_gwei,
-        );
-        let tx_hash = self
+        let fee = self.pricing.price_maintenance_tx(&MaintenancePricingContext {
+            kind: MaintenanceTxKind::RiskParams,
+            base_fee_wei: head.base_fee_wei,
+            block_number: head.block_number,
+            gas_limit,
+        });
+        let rcpt = self
             .submit_updater_tx(
-                head,
-                head.block_number + 1,
-                self.prop_amm,
-                calldata,
-                0,
-                gas_limit,
-                tip,
-                None,
-                Vec::new(),
+                TxExecutionRequest {
+                    kind: TxKind::MakerRisk,
+                    route: TxRouteIntent::DirectPga,
+                    target_contract: self.prop_amm,
+                    calldata,
+                    value_wei: 0,
+                    gas_limit,
+                    priority_fee_wei: fee.priority_fee_wei,
+                    max_fee_per_gas_wei: fee.max_fee_per_gas_wei,
+                    max_effective_tip_cap: None,
+                    access_list: Vec::new(),
+                    head_block: head.block_number,
+                    target_block: head.block_number + 1,
+                },
                 Some(LANE_RISK),
-                false,
                 None,
             )
             .await?;
         {
             let mut trk = self.tracker.lock().expect("tracker lock");
             trk.pending_risk = Some(PendingLaneTx {
-                tx_hash,
+                tx_hash: rcpt.tx_hash,
                 sequence: risk_seq,
                 registry_generation: snap.registry_generation,
                 submitted_at: Instant::now(),
@@ -2168,7 +2311,7 @@ impl SharedRuntime {
             risk_seq,
             lending_seq = snap.lending_sequence,
             gas_limit,
-            tx = %format!("0x{}", hex::encode(tx_hash)),
+            tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
             "submitted PropAMM risk params"
         );
         Ok(())
@@ -2195,31 +2338,36 @@ impl SharedRuntime {
                 .compute(snap.registry_generation, snap.token_count, snap.category_count)
                 .wrapper_push
         };
-        let tip = compute_priority_fee(
-            head.base_fee_wei,
-            self.cfg.gas.priority_fee_pct_of_base_fee,
-            self.cfg.gas.min_priority_fee_gwei,
-        );
-        let tx_hash = self
+        let fee = self.pricing.price_maintenance_tx(&MaintenancePricingContext {
+            kind: MaintenanceTxKind::WrapperParams,
+            base_fee_wei: head.base_fee_wei,
+            block_number: head.block_number,
+            gas_limit,
+        });
+        let rcpt = self
             .submit_updater_tx(
-                head,
-                head.block_number + 1,
-                self.prop_amm,
-                calldata,
-                0,
-                gas_limit,
-                tip,
-                None,
-                Vec::new(),
+                TxExecutionRequest {
+                    kind: TxKind::MakerWrappers,
+                    route: TxRouteIntent::DirectPga,
+                    target_contract: self.prop_amm,
+                    calldata,
+                    value_wei: 0,
+                    gas_limit,
+                    priority_fee_wei: fee.priority_fee_wei,
+                    max_fee_per_gas_wei: fee.max_fee_per_gas_wei,
+                    max_effective_tip_cap: None,
+                    access_list: Vec::new(),
+                    head_block: head.block_number,
+                    target_block: head.block_number + 1,
+                },
                 Some(LANE_WRAPPERS),
-                false,
                 None,
             )
             .await?;
         {
             let mut trk = self.tracker.lock().expect("tracker lock");
             trk.pending_wrapper = Some(PendingLaneTx {
-                tx_hash,
+                tx_hash: rcpt.tx_hash,
                 sequence: wrapper_seq,
                 registry_generation: snap.registry_generation,
                 submitted_at: Instant::now(),
@@ -2229,7 +2377,7 @@ impl SharedRuntime {
             tokens = snap.token_count,
             wrapper_seq,
             gas_limit,
-            tx = %format!("0x{}", hex::encode(tx_hash)),
+            tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
             "submitted PropAMM wrapper params"
         );
         Ok(())
@@ -2285,31 +2433,36 @@ impl SharedRuntime {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
             scaler.compute_xstock_sync_limit(snap.registry_generation, stale.len(), live_est)
         };
-        let tip = compute_priority_fee(
-            head.base_fee_wei,
-            self.cfg.gas.priority_fee_pct_of_base_fee,
-            self.cfg.gas.min_priority_fee_gwei,
-        );
-        let tx_hash = self
+        let fee = self.pricing.price_maintenance_tx(&MaintenancePricingContext {
+            kind: MaintenanceTxKind::XStockMultiplierSync,
+            base_fee_wei: head.base_fee_wei,
+            block_number: head.block_number,
+            gas_limit,
+        });
+        let rcpt = self
             .submit_updater_tx(
-                head,
-                head.block_number + 1,
-                self.prop_amm,
-                calldata,
-                0,
-                gas_limit,
-                tip,
+                TxExecutionRequest {
+                    kind: TxKind::XStockMultiplierSync,
+                    route: TxRouteIntent::DirectPga,
+                    target_contract: self.prop_amm,
+                    calldata,
+                    value_wei: 0,
+                    gas_limit,
+                    priority_fee_wei: fee.priority_fee_wei,
+                    max_fee_per_gas_wei: fee.max_fee_per_gas_wei,
+                    max_effective_tip_cap: None,
+                    access_list: Vec::new(),
+                    head_block: head.block_number,
+                    target_block: head.block_number + 1,
+                },
                 None,
-                Vec::new(),
-                None,
-                false,
                 None,
             )
             .await?;
         info!(
             count = stale.len(),
             gas_limit,
-            tx = %format!("0x{}", hex::encode(tx_hash)),
+            tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
             "submitted xStock syncMultipliers"
         );
         Ok(())
@@ -2498,7 +2651,11 @@ impl SharedRuntime {
         };
         let gas_limit = (((est as f64) * 1.25).ceil() as u64).max(100_000);
         let nonce = self.rpc.get_nonce(refiller.address(), "latest").await?;
-        let tip = compute_priority_fee(head.base_fee_wei, self.cfg.gas.priority_fee_pct_of_base_fee, 1.0);
+        let tip = DefaultExecutionPricingModule::compute_priority_fee(
+            head.base_fee_wei,
+            self.cfg.gas.priority_fee_pct_of_base_fee,
+            1.0,
+        );
         let fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks)
             .saturating_add(tip)
             .max(tip);
@@ -2546,7 +2703,11 @@ impl SharedRuntime {
         gas_limit: u64,
     ) -> Result<[u8; 32]> {
         let now_unix = chrono::Utc::now().timestamp();
-        let desired_tip = compute_priority_fee(head.base_fee_wei, self.cfg.gas.priority_fee_pct_of_base_fee, 1.0);
+        let desired_tip = DefaultExecutionPricingModule::compute_priority_fee(
+            head.base_fee_wei,
+            self.cfg.gas.priority_fee_pct_of_base_fee,
+            1.0,
+        );
         let desired_fee_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks)
             .saturating_add(desired_tip)
             .max(desired_tip);
@@ -2738,22 +2899,12 @@ impl SharedRuntime {
         Ok(RefillReceiptOutcome::TimedOut)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn submit_updater_tx(
         &self,
-        head: &BlockHead,
-        target_block: u64,
-        to: [u8; 20],
-        data: Vec<u8>,
-        value_wei: u128,
-        gas_limit: u64,
-        tip_wei: u128,
-        max_effective_tip_cap: Option<u128>,
-        access_list: Vec<AccessListEntry>,
+        req: TxExecutionRequest,
         publication_lane: Option<u8>,
-        is_fastlane: bool,
-        taker_pair: Option<([u8; 20], [u8; 20])>,
-    ) -> Result<[u8; 32]> {
+        taker_pair: Option<TakerPairMeta>,
+    ) -> Result<TxSubmissionReceipt> {
         if self.shadow_mode == ShadowMode::Local {
             bail!("refusing to submit onchain transaction in local shadow mode");
         }
@@ -2764,85 +2915,23 @@ impl SharedRuntime {
             .sender_pool
             .as_ref()
             .ok_or_else(|| anyhow!("no updater sender pool available"))?;
-        let base_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks);
-        let desired_fee_cap = base_cap.saturating_add(tip_wei).max(tip_wei);
 
-        // Affordability & optional taker tip budget are checked AFTER per-sender >=15% replacement bumps!
-        let assignment = {
-            let mut pool = pool_arc.lock().expect("sender pool lock");
-            pool.acquire_for_tx_capped(gas_limit, desired_fee_cap, tip_wei, value_wei, max_effective_tip_cap)?
-        };
-
-        let final_tip = assignment.effective_tip_cap;
-        let final_fee_cap = assignment.effective_fee_cap;
-
-        let signed = match assignment.signer.sign_eip1559(&Eip1559Tx {
+        let exec_ctx = TxExecutionContext {
             chain_id: self.cfg.chain.chain_id,
-            nonce: assignment.nonce,
-            max_priority_fee_per_gas: final_tip,
-            max_fee_per_gas: final_fee_cap,
-            gas_limit,
-            to,
-            value: value_wei,
-            data,
-            access_list,
-        }) {
-            Ok(s) => s,
-            Err(err) => {
-                let mut pool = pool_arc.lock().expect("sender pool lock");
-                pool.cancel_assignment(&assignment);
-                return Err(err);
-            }
+            rpc: self.rpc.clone(),
+            sender_pool: pool_arc.clone(),
         };
+        let receipt = self.executor.execute(&exec_ctx, req).await?;
 
-        let tx_hash = match self.rpc.send_raw_transaction(&signed.raw_tx).await {
-            Ok(h) => h,
-            Err(err) => {
-                let err_str = err.to_string();
-                let action = {
-                    let mut pool = pool_arc.lock().expect("sender pool lock");
-                    pool.on_rpc_send_error(&assignment, &err_str, final_fee_cap, final_tip)
-                };
-                if action == RpcErrorAction::AlreadyKnown {
-                    info!(
-                        sender = %format_address(&assignment.address),
-                        nonce = assignment.nonce,
-                        tx = %format!("0x{}", hex::encode(signed.tx_hash)),
-                        "sendRawTransaction reported already known; tracking live in-flight tx"
-                    );
-                    signed.tx_hash
-                } else {
-                    if action == RpcErrorAction::NeedsNonceResync || action == RpcErrorAction::InsufficientFunds {
-                        error!(
-                            sender = %format_address(&assignment.address),
-                            nonce = assignment.nonce,
-                            action = ?action,
-                            error = %err_str,
-                            "updater EOA nonce/balance desync detected; triggering immediate RPC resync"
-                        );
-                        if let Ok(snap) = self.rpc.get_account_snapshot(assignment.address, head.block_number).await {
-                            let mut pool = pool_arc.lock().expect("sender pool lock");
-                            pool.reconcile_rpc_snapshot(snap);
-                        }
-                    }
-                    return Err(anyhow!("sendRawTransaction failed ({action:?}): {err_str}"));
-                }
-            }
-        };
-
-        {
-            let mut pool = pool_arc.lock().expect("sender pool lock");
-            pool.mark_submitted(&assignment, tx_hash, target_block, final_fee_cap, final_tip);
-        }
         {
             let mut inflight = self.in_flight_txs.lock().expect("in_flight_txs lock");
             inflight.insert(
-                tx_hash,
+                receipt.tx_hash,
                 InFlightTxMeta {
-                    sender: assignment.address,
-                    nonce: assignment.nonce,
+                    sender: receipt.sender,
+                    nonce: receipt.nonce,
                     publication_lane,
-                    is_fastlane,
+                    is_fastlane: receipt.used_fastlane,
                     taker_pair,
                 },
             );
@@ -2851,8 +2940,9 @@ impl SharedRuntime {
         // Receipt watcher settles via RPC (or defers 1.5s while a healthy execution-events feed
         // is delivering `ChainEvent::TxIncluded` confirmations in sub-ms, acting purely as a safety net).
         let rt_watch = self.clone();
-        let addr = assignment.address;
-        let nonce = assignment.nonce;
+        let tx_hash = receipt.tx_hash;
+        let addr = receipt.sender;
+        let nonce = receipt.nonce;
         tokio::spawn(async move {
             let started = Instant::now();
             let deadline = started + Duration::from_secs(6);
@@ -2888,16 +2978,18 @@ impl SharedRuntime {
                     let mut trk = rt_watch.tracker.lock().expect("tracker lock");
                     trk.on_tx_timeout(lane, tx_hash);
                 }
-                if meta.taker_pair.is_some() {
-                    rt_watch.taker_state.record_failure();
+                if let Some(tp) = meta.taker_pair {
+                    rt_watch.taker.on_tx_confirmed(tp.key, false);
+                    rt_watch.metrics.on_taker_outcome(&tp.label, false, 0, 0);
                     warn!(
+                        pair = %tp.label,
                         tx = %format!("0x{}", hex::encode(tx_hash)),
-                        "Moose taker receipt timed out; applying taker exponential backoff"
+                        "taker receipt timed out; applying taker exponential backoff"
                     );
                 }
             }
         });
-        Ok(tx_hash)
+        Ok(receipt)
     }
 
     /// Unified once-only transaction settlement handler shared by BOTH execution events
@@ -2935,6 +3027,8 @@ impl SharedRuntime {
                 let mut trk = self.tracker.lock().expect("tracker lock");
                 trk.on_tx_inclusion_with_backoff(lane, inc.tx_hash, &self.prop_amm, inc, apply_lane_backoff)
             };
+            self.metrics
+                .on_maker_tx_outcome(lane, applied, inc.gas_used, inc.effective_gas_price);
             if !applied {
                 warn!(
                     lane,
@@ -2946,28 +3040,31 @@ impl SharedRuntime {
                 );
             }
         }
-        if let Some(pair) = meta.taker_pair {
+        if let Some(tp) = meta.taker_pair {
             let taker_ok = inc.status
                 && !inc.has_fastlane_call_failed(&self.prop_amm)
                 && inc.has_taker_execution_completed(&self.prop_amm);
+            self.taker.on_tx_confirmed(tp.key, taker_ok);
+            self.metrics
+                .on_taker_outcome(&tp.label, taker_ok, inc.gas_used, inc.effective_gas_price);
             if taker_ok {
-                self.taker_state.record_success(pair);
                 info!(
+                    pair = %tp.label,
                     block = inc.block_number,
                     gas_used = inc.gas_used,
                     from_exec_events,
                     tx = %format!("0x{}", hex::encode(inc.tx_hash)),
-                    "confirmed Moose taker swap execution onchain"
+                    "confirmed taker swap execution onchain"
                 );
             } else {
-                self.taker_state.record_failure();
                 warn!(
+                    pair = %tp.label,
                     status = inc.status,
                     fastlane_failed = inc.has_fastlane_call_failed(&self.prop_amm),
                     gas_used = inc.gas_used,
                     from_exec_events,
                     tx = %format!("0x{}", hex::encode(inc.tx_hash)),
-                    "Moose taker swap did not execute onchain; applying taker exponential backoff"
+                    "taker swap did not execute onchain; applying taker exponential backoff"
                 );
             }
         }
@@ -3682,27 +3779,16 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
     })
 }
 
-fn compute_priority_fee(base_fee_wei: u128, pct_of_base: f64, min_gwei: f64) -> u128 {
-    let pct_wei = if pct_of_base.is_finite() && pct_of_base > 0.0 {
-        ((base_fee_wei as f64) * (pct_of_base / 100.0)).round() as u128
-    } else {
-        0
-    };
-    let floor_wei = if min_gwei.is_finite() && min_gwei > 0.0 {
-        (min_gwei * 1e9).round() as u128
-    } else {
-        0
-    };
-    pct_wei.max(floor_wei)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moose::MooseClient;
+    use crate::taker::{TakerRuntimeState, plan_best_taker_submission, refresh_taker_depths};
     use prop_amm_core::config::{
-        CadenceConfig, ChainConfig, ContractConfig, GasConfig, LendingConfig, MonteConfig,
-        RiskConfig, SendersConfig, ShadowConfig, TakerConfig,
+        CadenceConfig, ChainConfig, ContractConfig, GasConfig, LendingConfig, MetricsConfig,
+        MonteConfig, RiskConfig, SendersConfig, ShadowConfig, TakerConfig,
     };
+    use prop_amm_core::modules::DefaultSendTimingModule;
     use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedTokenRecord};
     use prop_amm_core::wire::{DefenseConfig, Word};
 
@@ -3828,6 +3914,7 @@ mod tests {
             lending: LendingConfig::default(),
             taker: TakerConfig::default(),
             shadow: ShadowConfig::default(),
+            metrics: MetricsConfig::default(),
         }
     }
 
@@ -4289,6 +4376,8 @@ mod tests {
         });
 
         let state = TakerRuntimeState::new();
+        let pricing = DefaultExecutionPricingModule::new(cfg.gas.clone(), cfg.cadence.fastlane.bid_mon);
+        let timing = DefaultSendTimingModule::new(cfg.cadence.clone());
 
         // Scenario 1: In-flight Monte invalidation -> MUST return None!
         vals.update("weth_fv", 2200.0, true, "test");
@@ -4297,7 +4386,7 @@ mod tests {
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s1 = plan_best_taker_submission(
             &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
-            &vals, &rates, &shorts, true, ShadowMode::Off,
+            &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
         )
         .await;
         assert!(s1.is_none(), "in-flight Monte invalidation must abort taker submission");
@@ -4308,7 +4397,7 @@ mod tests {
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s2 = plan_best_taker_submission(
             &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
-            &vals, &rates, &shorts, true, ShadowMode::Off,
+            &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
         )
         .await;
         assert!(s2.is_none(), "insufficient fresh external capacity must abort taker submission");
@@ -4319,7 +4408,7 @@ mod tests {
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s3 = plan_best_taker_submission(
             &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
-            &vals, &rates, &shorts, true, ShadowMode::Off,
+            &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
         )
         .await;
         assert!(s3.is_none(), "Moose surplus fee wiping out expected surplus must abort taker submission");
@@ -4385,7 +4474,7 @@ mod tests {
         .expect("local shadow mode must start without keys or deployed PropAMM address");
         assert!(svc.rt.sender_pool.is_none());
         assert!(svc.rt.gas_refiller_signer.is_none());
-        assert!(svc.rt.lending_manager_signer.is_none());
+        assert!(!svc.rt.capital.is_enabled());
 
         // Synthetic local snapshot exposes both tokens & directed pairs ready for local simulation
         let head = BlockHead {
@@ -4493,6 +4582,165 @@ mod tests {
         assert!(
             !svc.rt.handle_tx_inclusion(&inc, false),
             "second settlement from RPC fallback must be deduplicated cleanly"
+        );
+    }
+
+    #[test]
+    fn all_seven_pluggable_modules_wire_cleanly_through_bot_modules_and_record_metrics() {
+        use crate::chain_feed::ChannelChainFeed;
+        use crate::modules::{
+            NoopCapitalManagementModule, NoopTakerModule, PrometheusMetricsModule,
+        };
+        use prop_amm_core::modules::{
+            MakerExecutionPrice, MakerSendDecision, TakerPricingContext, TakerSendDecision,
+            TakerTimingContext, TxFeeQuote,
+        };
+        use prop_amm_core::taker::TakerFireDecision;
+
+        struct CustomPricing;
+        impl ExecutionPricingModule for CustomPricing {
+            fn name(&self) -> &'static str {
+                "custom-mev-pricer"
+            }
+            fn price_maker_update(&self, ctx: &MakerPricingContext<'_>) -> MakerExecutionPrice {
+                MakerExecutionPrice {
+                    use_fastlane: false,
+                    fastlane_bid_wei: 0,
+                    priority_fee_wei: 7_000_000_000,
+                    max_fee_per_gas_wei: ctx.base_fee_wei + 7_000_000_000,
+                    max_effective_tip_cap: None,
+                }
+            }
+            fn price_maintenance_tx(&self, ctx: &MaintenancePricingContext) -> TxFeeQuote {
+                TxFeeQuote {
+                    priority_fee_wei: 2_000_000_000,
+                    max_fee_per_gas_wei: ctx.base_fee_wei + 2_000_000_000,
+                }
+            }
+            fn price_taker_execution(&self, ctx: &TakerPricingContext<'_>) -> TakerFireDecision {
+                prop_amm_core::taker::evaluate_taker_fire(&ctx.inputs)
+            }
+        }
+
+        struct CustomTiming;
+        impl SendTimingModule for CustomTiming {
+            fn name(&self) -> &'static str {
+                "custom-slot-scheduler"
+            }
+            fn decide_maker_send(&self, ctx: &MakerTimingContext<'_>) -> MakerSendDecision {
+                MakerSendDecision {
+                    route: UpdateRoute::RegularDirect {
+                        reason: prop_amm_core::cadence::TriggerReason::InitialBootstrap,
+                    },
+                    target_block: ctx.cadence.current_block + 1,
+                    valid_until_block: ctx.cadence.current_block + 4,
+                }
+            }
+            fn decide_taker_send(&self, ctx: &TakerTimingContext<'_>) -> TakerSendDecision {
+                TakerSendDecision {
+                    allow_send: !ctx.is_backed_off && !ctx.in_cooldown,
+                    target_block: ctx.head_block + 1,
+                    valid_until_block: ctx.head_block + 4,
+                    reason: "custom_ok",
+                }
+            }
+        }
+
+        struct CustomRelayExecutor;
+        impl TxExecutionModule for CustomRelayExecutor {
+            fn name(&self) -> &'static str {
+                "custom-private-relay"
+            }
+            fn execute<'a>(
+                &'a self,
+                _ctx: &'a TxExecutionContext,
+                _req: TxExecutionRequest,
+            ) -> crate::modules::BoxFuture<'a, Result<TxSubmissionReceipt>> {
+                Box::pin(async { Err(anyhow!("dry test relay")) })
+            }
+        }
+
+        let mut cfg = base_cfg(
+            vec![TokenConfig {
+                symbol: "USDC".into(),
+                address: format_address(&[0x01; 20]),
+                decimals: 6,
+                category: 0,
+                is_rebasing: false,
+                fixed_price_usd: Some(1.0),
+                monte_valuation_key: None,
+                monte_position_instrument: None,
+                monte_position_unit_scale: 1.0,
+                monte_strategy_id: None,
+                bid_spread_bps: 1.0,
+                ask_spread_bps: 1.0,
+                volume_rate_bps_per_1000_usd: 0.0,
+                wrapper_kind: 0,
+                wrapper_coeff: 0.0,
+                wrapper_refund_permille: 0,
+            }],
+            vec![],
+        );
+        cfg.contract.prop_amm_address = format_address(&[0u8; 20]);
+
+        // Verify defaults have MooseTakerModule as the default taker module (enabled by default in config!)
+        let default_mods = BotModules::defaults(&cfg, ShadowMode::Local).unwrap();
+        assert_eq!(default_mods.taker.name(), "default-moose-taker");
+        assert!(!default_mods.taker.is_enabled(), "empty pairs should idle cleanly");
+        assert_eq!(default_mods.pricing.name(), "default-basic-pricing");
+        assert_eq!(default_mods.timing.name(), "default-cadence-timing");
+        assert_eq!(default_mods.capital.name(), "default-neverland-euler-lending");
+        assert_eq!(default_mods.executor.name(), "default-fastlane-or-pga-rpc");
+        assert_eq!(default_mods.metrics.name(), "prometheus-grafana");
+
+        // Now override every module through BotModules builder and run local simulated Maker push!
+        let (_tx, feed) = ChannelChainFeed::new(
+            "custom-exec-feed",
+            ChainFeedCapabilities::full_exec_events(),
+            16,
+        );
+        let prom = Arc::new(PrometheusMetricsModule::new());
+        let custom_mods = default_mods
+            .with_chain_feed(Box::new(feed))
+            .with_taker_module(Arc::new(NoopTakerModule))
+            .with_pricing_module(Arc::new(CustomPricing))
+            .with_timing_module(Arc::new(CustomTiming))
+            .with_capital_module(Arc::new(NoopCapitalManagementModule))
+            .with_execution_module(Arc::new(CustomRelayExecutor))
+            .with_metrics_module(prom.clone());
+
+        let svc = PublisherService::new_with_modules(
+            cfg.clone(),
+            ValuationStore::new(),
+            OffchainShortStore::new(),
+            true,
+            Some(ShadowMode::Local),
+            custom_mods,
+        )
+        .unwrap();
+
+        assert_eq!(svc.chain_feed.as_ref().unwrap().name(), "custom-exec-feed");
+        assert_eq!(svc.rt.taker.name(), "noop-taker");
+        assert_eq!(svc.rt.pricing.name(), "custom-mev-pricer");
+        assert_eq!(svc.rt.timing.name(), "custom-slot-scheduler");
+        assert_eq!(svc.rt.capital.name(), "noop-capital");
+        assert_eq!(svc.rt.executor.name(), "custom-private-relay");
+        assert_eq!(svc.rt.metrics.name(), "prometheus-grafana");
+
+        let head = BlockHead {
+            block_number: 4242,
+            block_hash: [0u8; 32],
+            base_fee_wei: 50_000_000_000,
+        };
+        let snap = build_synthetic_local_snapshot(&cfg, &head).unwrap();
+        svc.rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, false);
+        svc.rt.maybe_simulate_local_price_push(&head, &snap);
+
+        let rendered = prom.render_snapshot();
+        assert!(rendered.contains("prop_amm_block_number 4242"));
+        assert!(
+            rendered.contains("prop_amm_maker_price_pushes_total{lane=\"regular\",simulated=\"true\"} 1"),
+            "expected simulated regular push metric, got:\n{rendered}"
         );
     }
 }

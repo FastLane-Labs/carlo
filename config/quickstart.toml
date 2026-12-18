@@ -131,3 +131,8 @@ monte_onchain_price_out_key = "wmon_dex_ask_usd"
 token_in = "WMON"
 token_out = "USDC"
 monte_onchain_price_in_key = "wmon_dex_bid_usd"
+
+[metrics]
+# Built-in Prometheus/Grafana scrape endpoint (`GET /metrics` and `GET /healthz`).
+enabled = true
+bind_addr = "127.0.0.1:9108"

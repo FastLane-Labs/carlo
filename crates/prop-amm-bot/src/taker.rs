@@ -14,12 +14,14 @@ use crate::publisher::{PricePlan, build_price_plan, compute_compromised_categori
 use crate::rpc::{BlockHead, RpcClient};
 use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
 use prop_amm_core::config::{BotConfig, ShadowMode, TakerPairConfig};
+use prop_amm_core::modules::{
+    ExecutionPricingModule, SendTimingModule, TakerPricingContext, TakerTimingContext,
+};
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::taker::{
     MooseLaneDepth, TakerFireDecision, TakerFireInputs, TakerPayment, TakerSizingParams,
-    compute_taker_outer_gas_limit, estimate_moose_surplus_fee_human, evaluate_taker_fire,
-    evaluate_taker_required_out, moose_modeled_output_human, quantize_xstock_representable_amount,
-    size_taker_swap_local,
+    compute_taker_outer_gas_limit, estimate_moose_surplus_fee_human, evaluate_taker_required_out,
+    moose_modeled_output_human, quantize_xstock_representable_amount, size_taker_swap_local,
 };
 use prop_amm_core::wire::{
     decode_moose_taker_sizing_result, encode_moose_taker_estimate_volume_call,
@@ -138,6 +140,7 @@ pub struct TakerSubmission {
     /// Fresh head observed AFTER the Moose HTTP quote round-trip (used for target_block & baseFee).
     pub fresh_head: BlockHead,
     pub target_block: u64,
+    pub valid_until_block: u64,
     pub min_pga_tip_wei: u128,
     /// Coherent post-HTTP Maker price plan built from the exact same validated Monte snapshot.
     pub bundled_price_plan: Option<PricePlan>,
@@ -388,6 +391,8 @@ pub async fn plan_best_taker_submission(
     shorts: &OffchainShortStore,
     will_bundle_prices: bool,
     shadow_mode: ShadowMode,
+    pricing: &dyn ExecutionPricingModule,
+    timing: &dyn SendTimingModule,
 ) -> Option<TakerSubmission> {
     let require_taker_contract = shadow_mode == ShadowMode::Off;
     if !cfg.taker.enabled
@@ -488,19 +493,25 @@ pub async fn plan_best_taker_submission(
             pre_fastlane,
             will_bundle_prices,
         );
-        let decision = evaluate_taker_fire(&TakerFireInputs {
-            expected_surplus_usd: local.expected_surplus_usd,
-            outer_gas_limit: est_outer_gas,
-            base_fee_wei: head.base_fee_wei,
-            mon_usd,
-            required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
-            min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
-            fastlane_available: pre_fastlane,
-            fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
-            pga_tip_pct: cfg.taker.pga_tip_pct,
-            max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
-            max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
-            min_pga_priority_fee_wei: pre_min_tip,
+        let pair_label = format!("{}->{}", pair.token_in, pair.token_out);
+        let decision = pricing.price_taker_execution(&TakerPricingContext {
+            pair_label: &pair_label,
+            block_number: head.block_number,
+            target_block: head.block_number + lookahead,
+            inputs: TakerFireInputs {
+                expected_surplus_usd: local.expected_surplus_usd,
+                outer_gas_limit: est_outer_gas,
+                base_fee_wei: head.base_fee_wei,
+                mon_usd,
+                required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
+                min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
+                fastlane_available: pre_fastlane,
+                fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
+                pga_tip_pct: cfg.taker.pga_tip_pct,
+                max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
+                max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
+                min_pga_priority_fee_wei: pre_min_tip,
+            },
         });
         if !decision.should_fire {
             continue;
@@ -795,7 +806,7 @@ pub async fn plan_best_taker_submission(
 
     // Re-read latest block head & re-evaluate FastLane leader AFTER the Moose HTTP round-trip!
     let fresh_head = latest_head.read().expect("latest_head lock").clone();
-    let target_block = fresh_head.block_number + lookahead;
+    let pair_label = format!("{}->{}", cand.pair.token_in, cand.pair.token_out);
     let fastlane_now = check_fastlane(fresh_head.block_number);
     let min_pga_tip_now = compute_min_tip(fresh_head.base_fee_wei);
     let actual_bundles_prices = bundled_price_plan.is_some();
@@ -807,19 +818,24 @@ pub async fn plan_best_taker_submission(
         fastlane_now,
         actual_bundles_prices,
     );
-    let final_decision = evaluate_taker_fire(&TakerFireInputs {
-        expected_surplus_usd: chosen_surplus_usd,
-        outer_gas_limit: final_outer_gas,
-        base_fee_wei: fresh_head.base_fee_wei,
-        mon_usd: fresh_mon_usd,
-        required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
-        min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
-        fastlane_available: fastlane_now,
-        fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
-        pga_tip_pct: cfg.taker.pga_tip_pct,
-        max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
-        max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
-        min_pga_priority_fee_wei: min_pga_tip_now,
+    let final_decision = pricing.price_taker_execution(&TakerPricingContext {
+        pair_label: &pair_label,
+        block_number: fresh_head.block_number,
+        target_block: fresh_head.block_number + lookahead,
+        inputs: TakerFireInputs {
+            expected_surplus_usd: chosen_surplus_usd,
+            outer_gas_limit: final_outer_gas,
+            base_fee_wei: fresh_head.base_fee_wei,
+            mon_usd: fresh_mon_usd,
+            required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
+            min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
+            fastlane_available: fastlane_now,
+            fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
+            pga_tip_pct: cfg.taker.pga_tip_pct,
+            max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
+            max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
+            min_pga_priority_fee_wei: min_pga_tip_now,
+        },
     });
     if !final_decision.should_fire {
         debug!(
@@ -832,6 +848,26 @@ pub async fn plan_best_taker_submission(
         );
         return None;
     }
+
+    let timing_dec = timing.decide_taker_send(&TakerTimingContext {
+        pair_label: &pair_label,
+        head_block: fresh_head.block_number,
+        fastlane_available: fastlane_now,
+        expected_surplus_usd: chosen_surplus_usd,
+        net_surplus_usd: final_decision.net_surplus_usd,
+        in_cooldown: state.is_in_cooldown((cand.addr_in, cand.addr_out), cooldown),
+        is_backed_off: state.is_backed_off(),
+    });
+    if !timing_dec.allow_send {
+        debug!(
+            pair = %pair_label,
+            reason = timing_dec.reason,
+            "taker candidate deferred by SendTimingModule"
+        );
+        return None;
+    }
+    let target_block = timing_dec.target_block;
+    let valid_until_block = timing_dec.valid_until_block;
 
     let taker_calldata =
         encode_moose_taker_swap_calldata(&quote.tx_data, extra_spread_units, fresh_req.min_amount_out_raw);
@@ -866,6 +902,7 @@ pub async fn plan_best_taker_submission(
         used_onchain_sizing,
         fresh_head,
         target_block,
+        valid_until_block,
         min_pga_tip_wei: min_pga_tip_now,
         bundled_price_plan,
         requires_bundled_prices,
@@ -956,6 +993,7 @@ mod tests {
             lending: LendingConfig::default(),
             taker: TakerConfig::default(),
             shadow: ShadowConfig::default(),
+            metrics: Default::default(),
         };
 
         let vals = ValuationStore::new();
