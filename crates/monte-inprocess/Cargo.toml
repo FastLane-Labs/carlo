@@ -23,3 +23,7 @@ monte-core = { path = "../../../monte/crates/core" }
 monte-engine = { path = "../../../monte/crates/engine" }
 monte-market-data = { path = "../../../monte/crates/market_data" }
 monte-signals = { path = "../../../monte/crates/signals" }
+
+[[example]]
+name = "custom_signal"
+test = true

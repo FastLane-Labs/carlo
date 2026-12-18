@@ -1,9 +1,13 @@
-//! In-process Monte MarketDataEngine + SignalGraph + PropAMM publisher binary.
+//! In-process Monte MarketDataEngine + SignalGraph + PropAMM publisher.
+//!
+//! This crate is both the `monte-prop-amm-inprocess` binary and a library. A downstream crate
+//! with its own Monte signals or its own [`BotModules`] calls [`run_cli_with_extension`] from a
+//! small `main` of its own instead of forking this one (see `examples/custom_signal.rs`).
 //!
 //! Runs Monte's exact `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` directly inside the
 //! PropAMM publisher process on a dedicated market-data OS thread, enforcing Monte's live feed
 //! validity and clock rules:
-//! - Constructs `SignalRegistry`, `MarketDataEngine`, and `EventLoopClockConfig` inside its owning
+//! - Constructs `MarketDataEngine` and `EventLoopClockConfig` inside their owning
 //!   thread (`Box<dyn Signal>` is `!Send`), propagating startup errors back.
 //! - Subscribes to Monte's live NATS market-data subjects for all feeds in `StrategyConfig.feeds`.
 //! - Enforces Monte's live feed-validity checks on every envelope:
@@ -31,6 +35,7 @@ use monte_market_data::live_consume::{
     parse_market_data_envelope,
 };
 use monte_signals::SignalRegistry;
+use prop_amm_bot::BotModules;
 use prop_amm_bot::load_dotenv_file;
 use prop_amm_bot::publisher::PublisherService;
 use prop_amm_bot::state::{MarketRateStore, OffchainShortStore, ValuationStore, scoped_key};
@@ -39,6 +44,7 @@ use prop_amm_core::config::{BotConfig, ShadowMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -684,9 +690,37 @@ fn sync_watched_valuations(
     }
 }
 
-fn main() -> Result<()> {
+/// Runs the in-process CLI with Monte's built-in signals and the default [`BotModules`].
+///
+/// This is all the `monte-prop-amm-inprocess` binary does.
+pub fn run_cli() -> Result<()> {
+    run_cli_with_extension(std::env::args_os(), SignalRegistry::with_builtins(), BotModules::defaults)
+}
+
+/// Runs the in-process CLI with the caller's signal registry and module assembly.
+///
+/// The counterpart of Monte's `run_cli_with_extension` entrypoints, for downstream crates that
+/// register their own Rust signals, replace [`BotModules`], or both:
+///
+/// - `args` is the full argument list including the program name (`std::env::args_os()`).
+/// - `registry` builds the `SignalGraph`. Start from `SignalRegistry::with_builtins()` and
+///   `register` your own signal types on top.
+/// - `build_modules` receives the loaded config and the effective shadow mode. Return
+///   `BotModules::defaults(cfg, shadow_mode)` with any `.with_*()` overrides. It is not called
+///   in `--doctor` mode, which builds no publisher.
+///
+/// Call it from `main` before any thread exists: it loads `.env` into the process environment,
+/// installs the global `tracing` subscriber, and builds its own Tokio runtime.
+pub fn run_cli_with_extension<I, T, M>(args: I, registry: SignalRegistry, build_modules: M) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    M: FnOnce(&BotConfig, ShadowMode) -> Result<BotModules>,
+{
+    let cli = Cli::parse_from(args);
+
     // Load `.env` BEFORE building Tokio runtime so `set_var` executes single-threaded.
-    // SAFETY: No threads have been spawned yet.
+    // SAFETY: Callers invoke this from `main` before spawning threads.
     unsafe {
         load_dotenv_file(Path::new(".env"));
     }
@@ -700,11 +734,13 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async_main())
+    rt.block_on(run(cli, registry, build_modules))
 }
 
-async fn async_main() -> Result<()> {
-    let cli = Cli::parse();
+async fn run<M>(cli: Cli, registry: SignalRegistry, build_modules: M) -> Result<()>
+where
+    M: FnOnce(&BotConfig, ShadowMode) -> Result<BotModules>,
+{
     let allow_zero = cli.doctor || cli.shadow_mode == Some(ShadowMode::Local);
     let cfg = BotConfig::load_with_options(&cli.config, allow_zero).or_else(|e| {
         if cli.shadow_mode.is_none() {
@@ -826,12 +862,14 @@ async fn async_main() -> Result<()> {
         None
     } else {
         // Disable NATS valuation ingestion in PublisherService so NATS and in-process SignalGraph never collide.
-        Some(PublisherService::new_with_options(
+        let modules = build_modules(&cfg, effective_shadow)?;
+        Some(PublisherService::new_with_modules(
             cfg.clone(),
             valuations.clone(),
             shorts,
             false,
             cli.shadow_mode,
+            modules,
         )?)
     };
 
@@ -849,7 +887,6 @@ async fn async_main() -> Result<()> {
     let engine_thread = std::thread::Builder::new()
         .name("monte-signal-graph".to_owned())
         .spawn(move || {
-            let registry = SignalRegistry::with_builtins();
             let clock_config = match EventLoopClockConfig::from_signal_configs(&strategy_cfg.signals) {
                 Ok(c) => c,
                 Err(err) => {

@@ -220,7 +220,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ├── crates/
 │   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill, lending & taker sizing/fire gate
 │   ├── prop-amm-bot/            # Async Tokio daemon + CLI: run, doctor, inspect, shadow-swap, init-keys, plan-setup, plan-upgrade, check-config
-│   └── monte-inprocess/         # Unified workspace member: in-process Monte SignalGraph runner (`../monte`, Rust 1.95+)
+│   └── monte-inprocess/         # In-process Monte SignalGraph runner: binary + library for custom signals/modules (`../monte`, Rust 1.95+)
 ├── config/
 │   ├── quickstart.toml          # Minimal 2-token USDC/WMON Maker + Moose Taker starter config
 │   ├── monte_signals.example.json # Ready-to-run Monte SignalGraph (Coinbase, Hyperliquid, Kuru2 MON)
