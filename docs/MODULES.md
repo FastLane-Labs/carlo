@@ -2,6 +2,8 @@
 
 `monte-prop-amm` is designed so operators can start running immediately with simple, battle-tested defaults and later drop in proprietary strategies — custom MEV bidding, slot-aware send timing, non-Moose taker venues, CEX/DeFi capital hedgers, future Monad private relays, execution-events feeds, or custom Grafana/Datadog telemetry — **without forking the repository, without extra microservices, and without sacrificing latency**.
 
+> **Looking for the step-by-step cookbook?** See **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** for full trait signatures, end-to-end architecture call order, invariants, companion Solidity `takerContract` templates, direct in-process signal injection, and copy-paste replacement recipes for **all 7 modules**.
+
 ## Why Crate-Level `BotModules` (Zero Fork, Zero IPC Overhead)?
 
 Hot-path decisions like MEV bid sizing (`ExecutionPricingModule`), send-timing (`SendTimingModule`), and telemetry recording (`MetricsPublisherModule`) sit directly between Monte valuations and transaction submission. Putting them behind HTTP/gRPC/NATS sidecars would add milliseconds of serialization latency and DevOps overhead.
@@ -119,7 +121,7 @@ fn main() -> Result<()> {
 }
 ```
 
-See the full compile-verified example replacing all modules in [`crates/prop-amm-bot/examples/custom_modules.rs`](../crates/prop-amm-bot/examples/custom_modules.rs):
+See the full step-by-step cookbook in **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** and the compile-verified example replacing all modules in [`crates/prop-amm-bot/examples/custom_modules.rs`](../crates/prop-amm-bot/examples/custom_modules.rs):
 
 ```sh
 cargo run -p prop-amm-bot --example custom_modules -- config/quickstart.toml

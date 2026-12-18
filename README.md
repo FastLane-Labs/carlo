@@ -6,7 +6,7 @@
 
 A clean, configurable, open-source starter stack for launching and operating your own **Proprietary AMM (Maker)** and **Moose Adaptive Taker** on **Monad**, powered by **[Monte](https://monte.trade)** valuations, onchain market-rate signals, and risk inputs.
 
-Every Prop AMM is deployed from a single permissionless, **UUPS-upgradeable** factory (`PropAMMFactory` behind `ERC1967Proxy`) as a self-owned **OpenZeppelin `BeaconProxy`** with its own **`UpgradeableBeacon`** owned directly by your `admin` key — the factory retains **zero authority or upgrade privileges** over any deployed Prop AMM after deployment.
+Every Prop AMM is deployed from a single permissionless, **UUPS-upgradeable** factory (`PropAMMFactory` behind `ERC1967Proxy`) as a self-owned **OpenZeppelin `BeaconProxy`** with its own **`PropAMMBeacon`** (2-step `Ownable2Step` `UpgradeableBeacon` with `renounceOwnership()` disabled) owned directly by your `admin` key — the factory retains **zero authority or upgrade privileges** over any deployed Prop AMM after deployment.
 
 ---
 
@@ -180,7 +180,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 - **Standard Crypto Tokens + Rebasing xStocks:** Supports ordinary ERC-20s and rebasing xStocks (`addNewTokenWithRebasing`), including share accounting, `transferDust`, stale-multiplier checks, and automated permissionless `syncMultipliers`.
 - **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults (plus optional automated maintenance via `lendingManager`), offchain shorts from Monte, or both.
 - **Configurable Taker Contract & Default Moose Taker Module (`TakerModule`):** Hold shared inventory that your own deployed taker contract can trade with, atomically reconciling onchain inventory and updating maker quotes. **`MooseTakerModule` is the default taker module** (idles cleanly when `[[taker.pairs]]` is empty; disables via `enabled = false`, or swaps cleanly for your own venue/router via `BotModules::with_taker_module(...)`). Includes `PropAMMMooseTaker.sol` computing inventory leans, Kelly risk, volume-rate, wrapper curves, and `minAmountOut` onchain using the exact Maker formulae, sizing from Monte's onchain market rate + Moose liquidity depth + `taker_volume_buffer`, and firing via `required_surplus_gas_multiplier`. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
-- **7 Pluggable Modules (Zero-Fork, Zero-IPC-Latency Customization):** Every trading subsystem is wired behind a clean Rust trait in `BotModules` with the repo's existing logic active as the default: **`ChainFeed`** (HTTP RPC or custom execution events), **`TakerModule`** (default: Moose), **`ExecutionPricingModule`** (MEV bids & priority gas fees), **`SendTimingModule`** (block/bps/spread cadence with zero validator-specific timing logic), **`CapitalManagementModule`** (Neverland/Euler lending or custom CEX hedgers), **`TxExecutionModule`** (FastLane `flashExecutionBid` vs. direct all-pay PGA; placeholder for future Monad private relays), and **`MetricsPublisherModule`** (lock-free Prometheus `/metrics` & `/healthz` exporter for Grafana on `127.0.0.1:9108` by default). Downstream teams can swap any module from a tiny private crate depending on `prop-amm-bot` without forking. See [docs/MODULES.md](docs/MODULES.md) and [`crates/prop-amm-bot/examples/custom_modules.rs`](crates/prop-amm-bot/examples/custom_modules.rs).
+- **7 Pluggable Modules (Zero-Fork, Zero-IPC-Latency Customization):** Every trading subsystem is wired behind a clean Rust trait in `BotModules` with the repo's existing logic active as the default: **`ChainFeed`** (HTTP RPC or custom execution events), **`TakerModule`** (default: Moose), **`ExecutionPricingModule`** (MEV bids & priority gas fees), **`SendTimingModule`** (block/bps/spread cadence with zero validator-specific timing logic), **`CapitalManagementModule`** (Neverland/Euler lending or custom CEX hedgers), **`TxExecutionModule`** (FastLane `flashExecutionBid` vs. direct all-pay PGA; placeholder for future Monad private relays), and **`MetricsPublisherModule`** (lock-free Prometheus `/metrics` & `/healthz` exporter for Grafana on `127.0.0.1:9108` by default). Downstream teams can swap any module from a tiny private crate depending on `prop-amm-bot` without forking. See [docs/MODULES.md](docs/MODULES.md), the step-by-step cookbook in [docs/CUSTOM_MODULES_GUIDE.md](docs/CUSTOM_MODULES_GUIDE.md), and [`crates/prop-amm-bot/examples/custom_modules.rs`](crates/prop-amm-bot/examples/custom_modules.rs).
 - **Simple, Configurable Cadence + FastLane / PGA Fallback:** Default **3 blocks** (300ms each), **6 bps**, or **30% of spread** — with **zero validator-specific timing or latency tracking**. Uses separate FastLane trigger thresholds, polls the FastLane leader schedule API, and falls back to PGA automatically on non-FastLane leaders.
 - **Pluggable Chain Ingestion (Execution Events OR RPC Polling):** Works out of the box on hosted HTTP JSON-RPC (`RpcPollingChainFeed`), OR plugs directly into any user-operated Monad execution-events feed — either in-process in Rust (`ChainFeed` / `ChannelChainFeed` via `PublisherService::with_chain_feed`) or out-of-process over NATS JSON (`[chain.exec_events]`) — with O(1) incremental Page 0 log updates, instant `TxnEnd` nonce release, and automatic HTTP RPC failover on disconnects/reorgs. See [docs/CHAIN_FEED.md](docs/CHAIN_FEED.md).
 - **Auto-Scaling Gas Limits, EOA Rotation & Least-Privilege Refills:** Automatically scales gas limits as tokens are added/retired, recovers from EOA nonce desyncs under hosted RPC polling, and executes atomic single-tx refills (`PropAMM.refillUpdaters`) via `gasRefiller`.
@@ -189,7 +189,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 
 ## Building & Testing (Contributors / Factory Operators)
 
-> **Monad Foundry requirement (factory operators / contract contributors only):** `PropAMM` is ~102 KB (within Monad's 128 KiB limit, above Ethereum's 24 KiB EIP-170 limit). Install Monad's Foundry build (`foundryup-monad`) when compiling/testing `PropAMM` locally or deploying the singleton `PropAMMFactory` (`script/DeployFactory.s.sol --network monad`). Users deploying pools from an already-deployed factory do **not** need `foundryup-monad`.
+> **Monad Foundry requirement (factory operators / contract contributors only):** `PropAMM` is ~105 KB (within Monad's 128 KiB limit, above Ethereum's 24 KiB EIP-170 limit). Install Monad's Foundry build (`foundryup-monad`) when compiling/testing `PropAMM` locally or deploying the singleton `PropAMMFactory` (`script/DeployFactory.s.sol --network monad`). Users deploying pools from an already-deployed factory do **not** need `foundryup-monad`.
 
 ```sh
 # Smart contracts (Solc 0.8.28)
@@ -205,29 +205,46 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+## Documentation Map
+
+| Guide | What It Covers |
+| --- | --- |
+| **[`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md)** | **Hands-on cookbook for replacing any of the 7 modules** (`Taker`, `Pricing`, `Timing`, `Capital`, `Execution`, `Metrics`, `ChainFeed`), direct in-process signal injection, bespoke Solidity `takerContract` templates, invariants, and testing/rollout ladder |
+| **[`docs/MODULES.md`](docs/MODULES.md)** | High-level 7-module architecture overview and complete Prometheus / Grafana metric reference |
+| **[`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md)** | Solidity topology (`PropAMMFactory` / `PropAMMBeacon` / `PropAMM` / `PropAMMMooseTaker`), role matrix, transient reentrancy model, official implementation lifecycle, and aggregator validation |
+| **[`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md)** | Every CLI subcommand & flag, day-2 token/inventory/refill/lending runbooks, Grafana alerts, and emergency incident playbook |
+| **[`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)** | Complete swap quote waterfall, Categories vs. Wrappers, Kelly covariance math, caps, execution defenses, and Neverland/Euler health ladders |
+| **[`docs/STORAGE_LAYOUT.md`](docs/STORAGE_LAYOUT.md)** | Exact MIP-8 Page 0 (`slots 0..127`) + Page 1+ cold storage layout, Wire v9 headers, and event-driven indexing specification |
+| **[`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md)** | Plugging in custom Rust execution-events listeners (`ChannelChainFeed` / `ChainFeed`), NATS JSON sidecars, and HTTP RPC failover |
+| **[`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md)** | Mandatory security rules, execution patterns, and custody boundaries for `PropAMM.takerContract` and `PropAMMMooseTaker` |
+| **[`config/prop_amm.example.toml`](config/prop_amm.example.toml)** | Inline reference of every TOML key with defaults, hard bounds, dependencies, and misconfiguration warnings |
+
 ## Repository Layout
 
 ```text
 ├── contracts/                   # Foundry Solidity workspace (Solc 0.8.28)
 │   ├── src/
-│   │   ├── PropAMMFactory.sol   # UUPS-upgradeable singleton factory & official implementation registry
+│   │   ├── PropAMMFactory.sol   # UUPS-upgradeable singleton factory, PropAMMBeacon & official impl registry
 │   │   ├── PropAMM.sol          # MIP-8 single-page PropAMM implementation (incl. onchain Shadow Mode)
 │   │   ├── PropAMMMooseTaker.sol # Optional Moose swapDirect taker using exact Maker risk formulae onchain
 │   │   ├── interfaces/          # IPropAMM, IERC7815, IPropAMMRegistry, IPropAMMTaker, IMooseAggregator, Neverland, Euler
 │   │   └── libraries/           # Storage, PoolData, Inventory, RoutingMath, Caps, QuoteCache, RiskPublication, Lending
 │   ├── script/                  # DeployFactory.s.sol, DeployPropAMM.s.sol, DeployMooseTaker.s.sol, check_monad_size.sh
-│   └── test/                    # Foundry tests: MIP-8 page access, Factory, Shadow Mode, PropAMMMooseTaker
+│   └── test/                    # Foundry tests: MIP-8 page access, Factory, Shadow Mode, MooseTaker, Security regressions
 ├── crates/
 │   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill, lending & taker sizing/fire gate
-│   ├── prop-amm-bot/            # Async Tokio daemon + CLI: run, doctor, inspect, shadow-swap, init-keys, plan-setup, plan-upgrade, check-config
-│   └── monte-inprocess/         # In-process Monte SignalGraph runner: binary + library for custom signals/modules (`../monte`, Rust 1.95+)
+│   ├── prop-amm-bot/            # Async Tokio daemon + library (`BotModules`) + CLI + `examples/custom_modules.rs`
+│   └── monte-inprocess/         # In-process Monte SignalGraph runner: binary + library (`run_cli_with_extension`) + `examples/custom_signal.rs` (`../monte`, Rust 1.95+)
 ├── config/
 │   ├── quickstart.toml          # Minimal 2-token USDC/WMON Maker + Moose Taker starter config
 │   ├── monte_signals.example.json # Ready-to-run Monte SignalGraph (Coinbase, Hyperliquid, Kuru2 MON)
 │   └── prop_amm.example.toml    # Full blank-slate template with complete parameter & tuning reference
 └── docs/
     ├── CHAIN_FEED.md            # Plugging in custom execution-events listeners vs. HTTP RPC polling
-    ├── MODULES.md               # Zero-fork 7-module architecture (Taker, Pricing, Timing, Capital, Execution, Metrics)
+    ├── CLI_AND_OPERATIONS.md    # Complete CLI reference, day-2 runbooks, alerts & emergency playbook
+    ├── CONTRACT_ARCHITECTURE.md # Contract topology, role matrix, reentrancy model & upgrade registry
+    ├── CUSTOM_MODULES_GUIDE.md  # Step-by-step cookbook for replacing all 7 modules + custom takerContract
+    ├── MODULES.md               # Zero-fork 7-module architecture overview & Prometheus/Grafana metrics
     ├── RISK_MODEL.md            # Complete quoting, Category vs. Wrapper, Kelly, caps, defense & lending risk model
     ├── STORAGE_LAYOUT.md        # Exact MIP-8 Page 0 slot & bit specification (Layout v9 / Wire v9)
     └── TAKER_SECURITY.md        # Critical security guide for configurable takerContract

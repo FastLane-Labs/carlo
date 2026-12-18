@@ -21,8 +21,7 @@ inventory and maker quotes atomically just like ThogAMM — `PropAMM` exposes pr
 - `takerReconcileInventory(address[] calldata tokens)`
 - `takerPushPrices(bytes calldata packedPrices)`
 
-Any caller who can trigger your `takerContract` to invoke `takerBorrowInventory` or
-`takerBorrowNative` can **drain 100% of your PropAMM's inventory in a single transaction**.
+All 6 `onlyTaker` hooks are protected by `nonReentrantTakerHook` (blocking nested hook re-entry inside an active `executeTaker` session and acquiring the global `ReentrancyGuardTransient` lock on direct calls) and revert whenever `shadowMode == true`. Still, any caller who can trigger your `takerContract` to invoke `takerBorrowInventory` or `takerBorrowNative` can **drain 100% of your PropAMM's inventory in a single transaction**.
 
 ## Mandatory Rules Before Calling `setTakerContract`
 
@@ -75,19 +74,25 @@ This repo includes an optional, maximally simple reference taker contract —
 for Pattern A (`PropAMM.executeTaker` / `PropAMM.executeTakerWithPrices`) using Moose's adaptive
 onchain router (`MooseAggregator.swapDirect`):
 
-- **Dedicated per-pool deployment:** Deploy **your own** instance via
+- **Dedicated per-pool deployment & 2-step admin:** Deploy **your own** instance via
   `contracts/script/DeployMooseTaker.s.sol` with immutable `PROP_AMM` (your proxy), immutable
-  `MOOSE_AGGREGATOR` (verified against `GET https://api.moose.trade/v1/config`), and your `admin`.
+  `MOOSE_AGGREGATOR` (verified against `GET https://api.moose.trade/v1/config`), and your `admin`
+  (2-step `transferAdmin` / `cancelAdminTransfer` / `acceptAdmin`, `nonReentrant` on swaps and rescue).
   **Never share a `PropAMMMooseTaker` instance across different pools or users.**
 - **Strict `onlyPropAMM` execution:** `executeMooseSwapCalldata` and `executeMooseSwap` revert
   unless `msg.sender == PROP_AMM`, so execution is strictly gated by your PropAMM's approved
   `updaters` (or FastLane callback originating from an approved updater).
-- **Exact Maker risk & cap math onchain:** Reads `PropAMM.takerPricingContext(tokenIn, tokenOut)`
-  to compute live Kelly covariance leans, volume-rate costs, wrapper entry/exit curves, and
-  `TOKEN_CAP` / `CATEGORY_CAP` limits before borrowing inventory, executes verbatim EIP-191 signed
-  `MooseAggregator.swapDirect` calldata, resets ERC-20 approval to `0`, enforces `received >= minAmountOut`,
-  and sweeps all output tokens and residual input dust strictly back to `PROP_AMM`.
+- **Exact Maker risk & cap math onchain + automatic Page 0 reconciliation:** Reads
+  `PropAMM.takerPricingContext(tokenIn, tokenOut)` to compute live Kelly covariance leans,
+  volume-rate costs, wrapper entry/exit curves, and `TOKEN_CAP` / `CATEGORY_CAP` limits before
+  borrowing inventory, executes verbatim EIP-191 signed `MooseAggregator.swapDirect` calldata, resets
+  ERC-20 approval to `0`, sweeps all output tokens and residual input dust strictly back to
+  `PROP_AMM`, enforces `received >= max(liveMinAmountOut, plannedMinAmountOut)`, and automatically
+  calls `takerReconcileInventory([tokenOut])` so Page 0 inventory stays exact even if `tokensTouched`
+  omitted `tokenOut`.
 - **Onchain `minAmountOut` vs. offchain fire gate:** Because Monad charges gas regardless of revert,
   onchain `minAmountOut` excludes sunk inclusion gas so any economically profitable fill succeeds,
   while the Rust backend's `[taker]` loop enforces `required_surplus_gas_multiplier` and applies
   `taker_volume_buffer` before broadcasting.
+
+If you are building your own custom `TakerModule` and bespoke Solidity `takerContract` (for non-Moose venues or direct CLOB/AMM routing), see [`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md#3-replacing-module-1-takermodule--bespoke-onchain-takercontract).
