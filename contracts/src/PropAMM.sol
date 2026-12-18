@@ -39,6 +39,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     uint256 internal constant NATIVE_CONFIG_AMOUNT_BITS = 120;
     uint256 internal constant NATIVE_CONFIG_AMOUNT_MASK = (uint256(1) << NATIVE_CONFIG_AMOUNT_BITS) - 1;
     uint256 internal constant NATIVE_CONFIG_INITIALIZED = uint256(1) << 248;
+    uint256 internal constant DEFAULT_MAX_UPDATER_REFILL_BALANCE = 250 ether;
 
     bytes32 private constant FAST_LANE_HOT_CACHE_SLOT = keccak256("montePropAMM.fastLaneHotCache");
     bytes32 private constant POOL_ID_DOMAIN = keccak256("MONTE_PROP_AMM_V1");
@@ -72,7 +73,12 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     ///         admin-configured Neverland and Euler vaults (funds never leave PropAMM <-> lending venues).
     address public lendingManager;
 
-    uint256[37] private __adminGap;
+    /// @notice Maximum post-refill native MON balance allowed per updater EOA when refilled by
+    ///         the delegated `gasRefiller` role (default 250 MON; set to 0 to disable delegated refills).
+    ///         Bounds hot-server blast radius so `gasRefiller` can never drain WMON inventory.
+    uint256 public maxUpdaterRefillBalance;
+
+    uint256[36] private __adminGap;
 
     // -------------------------------------------------------------------------
     // Transient State (EIP-1153 — zero persistent slots)
@@ -80,6 +86,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     uint256 internal transient bidReserved;
     uint32 internal transient takerTouchedMask;
     bool internal transient takerSessionActive;
+    bool internal transient takerHookLocked;
 
     // -------------------------------------------------------------------------
     // Errors & Events (ThogAMM parity + configurable extensions)
@@ -149,6 +156,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
     event GasRefillerSet(address indexed previousRefiller, address indexed newRefiller);
     event LendingManagerSet(address indexed previousManager, address indexed newManager);
+    event MaxUpdaterRefillBalanceSet(uint256 previousMax, uint256 newMax);
     event UpdatersRefilled(address indexed caller, address[] recipients, uint256[] amounts, uint256 unwrappedWmon);
     event NativeReserveMaintained(address indexed caller, uint256 unwrappedWmon, uint256 nativeBalance);
     event UpdaterSet(address indexed updater, bool approved);
@@ -231,6 +239,32 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         _;
     }
 
+    /// @dev Prevents nested re-entry into `taker*` hooks during a taker session, AND acquires
+    ///      the global `ReentrancyGuardTransient` lock whenever a custom `takerContract` invokes
+    ///      a `taker*` hook directly outside `PropAMM.executeTaker*`.
+    modifier nonReentrantTakerHook() {
+        require(!takerHookLocked, "propamm: taker hook reentrant");
+        takerHookLocked = true;
+        bool ownGlobalLock = !takerSessionActive;
+        if (ownGlobalLock) {
+            require(!_reentrancyGuardEntered(), "propamm: reentrant");
+            bytes32 slot = _reentrancyGuardStorageSlot();
+            assembly ("memory-safe") {
+                tstore(slot, 1)
+            }
+        } else {
+            require(_reentrancyGuardEntered(), "propamm: taker lock");
+        }
+        _;
+        if (ownGlobalLock) {
+            bytes32 slot = _reentrancyGuardStorageSlot();
+            assembly ("memory-safe") {
+                tstore(slot, 0)
+            }
+        }
+        takerHookLocked = false;
+    }
+
     modifier onlyRelayer() {
         address auction = S.fastlaneAuction();
         require(auction != address(0) && msg.sender == auction, "InvalidPermissions");
@@ -250,10 +284,13 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         require(S.read(S.CONTROL) == 0, "propamm: already initialized");
         require(initialAdmin != address(0), "propamm: zero admin");
         if (wmonAddress != address(0)) {
-            require(wmonAddress.code.length > 0, "propamm: invalid wmon");
+            require(wmonAddress.code.length > 0 && wmonAddress != address(this), "propamm: invalid wmon");
         }
         if (fastlaneAuctionAddress != address(0)) {
-            require(fastlaneAuctionAddress.code.length > 0, "propamm: invalid auction");
+            require(
+                fastlaneAuctionAddress.code.length > 0 && fastlaneAuctionAddress != address(this),
+                "propamm: invalid auction"
+            );
         }
 
         S.initializePage();
@@ -262,9 +299,11 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         S.setAddress(S.ADMIN, initialAdmin);
         S.setAddress(S.NATIVE_WRAPPER, wmonAddress);
         S.setAddress(S.FASTLANE_AUCTION, fastlaneAuctionAddress);
+        maxUpdaterRefillBalance = DEFAULT_MAX_UPDATER_REFILL_BALANCE;
 
         emit PropAMMInitialized(initialAdmin, wmonAddress, fastlaneAuctionAddress);
         emit DefenseConfigUpdated(S.read(S.DEFENSE_CONFIG));
+        emit MaxUpdaterRefillBalanceSet(0, DEFAULT_MAX_UPDATER_REFILL_BALANCE);
     }
 
     /// @dev Keep receive() free of storage reads and external calls: WMON.withdraw
@@ -287,12 +326,26 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         emit AdminTransferStarted(S.admin(), newAdmin);
     }
 
+    function cancelAdminTransfer() external onlyAdmin {
+        pendingAdmin = address(0);
+        emit AdminTransferStarted(S.admin(), address(0));
+    }
+
     function acceptAdmin() external {
         require(msg.sender == pendingAdmin && pendingAdmin != address(0), "propamm: not pending admin");
         address previous = S.admin();
         pendingAdmin = address(0);
         S.setAddress(S.ADMIN, msg.sender);
         emit AdminTransferred(previous, msg.sender);
+    }
+
+    /// @notice Sets the per-updater post-refill native MON ceiling enforced on the delegated
+    ///         `gasRefiller` role (set to 0 to disable delegated refills).
+    function setMaxUpdaterRefillBalance(uint256 newMax) external onlyAdmin {
+        S.requireInitialized();
+        uint256 previous = maxUpdaterRefillBalance;
+        maxUpdaterRefillBalance = newMax;
+        emit MaxUpdaterRefillBalanceSet(previous, newMax);
     }
 
     /// @notice Configures the least-privilege `gasRefiller` EOA (keeps root `admin` key off hot bot servers).
@@ -449,10 +502,11 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     /// @notice Returns true if `(tokenIn, tokenOut)` is currently enabled, funded, and fresh for quoting.
-    function isPairReady(address tokenIn, address tokenOut) external view returns (bool) {
+    function isPairReady(address tokenIn, address tokenOut) external view nonReentrantView returns (bool) {
         if (tokenIn == tokenOut) return false;
         uint256 control = S.read(S.CONTROL);
         if (uint8(control) != S.LAYOUT_VERSION) return false;
+        if (S.isShadowMode()) return false;
         if ((control & S.PAUSED) != 0 || (control & S.ENABLED) == 0) return false;
         if ((control & (S.RISK_READY | S.WRAPPER_READY)) != (S.RISK_READY | S.WRAPPER_READY)) return false;
 
@@ -531,6 +585,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         view
         returns (Cache.TakerPricingContext memory)
     {
+        require(!_reentrancyGuardEntered() || (takerSessionActive && !takerHookLocked), "propamm: reentrant");
         return Cache.loadTakerContextView(takerTokenIn, takerTokenOut, bidReserved);
     }
 
@@ -541,6 +596,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         returns (bytes memory result)
     {
         if (msg.sender == address(this)) {
+            require(_reentrancyGuardEntered(), "InvalidCaller");
             return _executeTakerInternal(tokensTouched, takerCalldata);
         }
         require(_isUpdater(msg.sender), "propamm: not updater");
@@ -564,6 +620,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         uint256 takerGasLimit
     ) external returns (bool priceUpdated, bool takerExecuted, bytes memory takerResult) {
         if (msg.sender == address(this)) {
+            require(_reentrancyGuardEntered(), "InvalidCaller");
             return _executeTakerWithPricesInternal(tokensTouched, takerCalldata, packedPrices, takerGasLimit);
         }
         require(_isUpdater(msg.sender), "propamm: not updater");
@@ -622,7 +679,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     /// @dev Self-call helper for composite try/catch isolation.
     function pushPricesInternal(bytes calldata packed) external {
-        require(msg.sender == address(this), "InvalidCaller");
+        require(msg.sender == address(this) && _reentrancyGuardEntered(), "InvalidCaller");
         Publication.pushPrices(packed);
     }
 
@@ -631,7 +688,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         external
         returns (bytes memory)
     {
-        require(msg.sender == address(this), "InvalidCaller");
+        require(msg.sender == address(this) && _reentrancyGuardEntered(), "InvalidCaller");
         return _executeTakerInternal(tokensTouched, takerCalldata);
     }
 
@@ -686,7 +743,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     /// @notice Transfers ERC-20 inventory out to the configured `takerContract` (or recipient)
     ///         and immediately updates the onchain maker inventory ledger.
-    function takerBorrowInventory(address token, uint256 amount, address to) external onlyTaker {
+    function takerBorrowInventory(address token, uint256 amount, address to) external onlyTaker nonReentrantTakerHook {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
         require(!S.isShadowMode(), "propamm: shadow mode");
@@ -705,7 +762,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     /// @notice Transfers native MON out to the configured `takerContract` (or recipient),
     ///         preserving `bidReserved`.
-    function takerBorrowNative(uint256 amount, address payable to) external onlyTaker {
+    function takerBorrowNative(uint256 amount, address payable to) external onlyTaker nonReentrantTakerHook {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
         require(!S.isShadowMode(), "propamm: shadow mode");
@@ -716,7 +773,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     /// @notice Unwraps WMON held by the PropAMM into native MON and updates inventory atomically.
-    function takerUnwrapWmon(uint256 amount) external onlyTaker {
+    function takerUnwrapWmon(uint256 amount) external onlyTaker nonReentrantTakerHook {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
         require(!S.isShadowMode(), "propamm: shadow mode");
@@ -724,7 +781,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     /// @notice Wraps native MON held by the PropAMM into WMON and updates inventory atomically.
-    function takerWrapNative(uint256 amount) external onlyTaker {
+    function takerWrapNative(uint256 amount) external onlyTaker nonReentrantTakerHook {
         S.requireInitialized();
         require(!paused(), "propamm: paused");
         require(!S.isShadowMode(), "propamm: shadow mode");
@@ -734,7 +791,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     /// @notice Reconciles physical token balances into the onchain maker inventory ledger.
     ///         Call after returning trade proceeds when invoking your taker contract directly.
-    function takerReconcileInventory(address[] calldata tokens) external onlyTaker {
+    function takerReconcileInventory(address[] calldata tokens) external onlyTaker nonReentrantTakerHook {
         S.requireInitialized();
         address wmonAddr = S.wmon();
         bool wmonSeen;
@@ -747,7 +804,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     /// @notice Allows the configured `takerContract` to update maker prices atomically in the same tx.
-    function takerPushPrices(bytes calldata packedPrices) external onlyTaker {
+    function takerPushPrices(bytes calldata packedPrices) external onlyTaker nonReentrantTakerHook {
         Publication.pushPrices(packedPrices);
     }
 
@@ -779,11 +836,11 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         (bool success, bytes memory returnedData) = address(this).call(_searcherCallData);
 
         if (!success) {
+            bidReserved = 0;
             emit FastLaneCallFailed(_sender, sel, returnedData);
             if (msg.value > 0) {
                 _safeTransferEth(_sender, msg.value);
             }
-            bidReserved = 0;
             emit NativeBalanceCheckpoint(address(this).balance);
             return (false, returnedData);
         }
@@ -791,6 +848,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         _ensureNativeBidFunds(_bidAmount);
 
         if (address(this).balance >= _bidAmount) {
+            bidReserved = 0;
             _safeTransferEth(S.fastlaneAuction(), _bidAmount);
         } else {
             revert(
@@ -805,7 +863,6 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
             );
         }
 
-        bidReserved = 0;
         emit NativeBalanceCheckpoint(address(this).balance);
         return (true, returnedData);
     }
@@ -948,6 +1005,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         external
         view
         override
+        nonReentrantView
         returns (uint256 amountOut, uint256 lastPostedBlock)
     {
         return Cache.quoteExactInputView(tokenIn, tokenOut, amountIn);
@@ -958,6 +1016,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     function shadowQuoteExactInput(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
+        nonReentrantView
         returns (uint256 amountOut, uint256 lastPostedBlock)
     {
         Cache.ShadowSwapResult memory res = Cache.shadowSimulateSwapView(tokenIn, tokenOut, amountIn, 0);
@@ -971,6 +1030,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     function shadowSimulateSwap(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
+        nonReentrantView
         returns (Cache.ShadowSwapResult memory)
     {
         uint256 postedBlock = uint32(S.read(S.CONTROL) >> S.BLOCK_SHIFT);
@@ -980,13 +1040,14 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return Cache.shadowSimulateSwapView(tokenIn, tokenOut, amountIn, friction);
     }
 
-    function preheatMakerQuote(address tokenIn, address tokenOut) external override {
+    function preheatMakerQuote(address tokenIn, address tokenOut) external override nonReentrant {
         Cache.preheatPair(tokenIn, tokenOut);
     }
 
     function makerQuoteExactInputCached(address tokenIn, address tokenOut, uint256 amountIn)
         external
         override
+        nonReentrant
         returns (uint256 amountOut, uint256 lastPostedBlock)
     {
         return Cache.quoteExactInputCached(tokenIn, tokenOut, amountIn);
@@ -1006,6 +1067,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         external
         view
         override
+        nonReentrantView
         returns (IERC_LiquidityInterface.Fraction[] memory)
     {
         _requirePropAMMPool(poolId);
@@ -1084,6 +1146,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         external
         view
         override
+        nonReentrantView
         returns (uint256[] memory limits)
     {
         _requirePropAMMPool(poolId);
@@ -1190,12 +1253,14 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         I.set(q.tokenOut.index, q.outputUnits);
         Caps.Snapshot memory caps = q.settleCaps;
         q.inputUnits += _makerTransfer(tokenIn, q.tokenIn.isRebasing, q.inputMultiplier, true, msg.sender, amountIn);
+        I.set(q.tokenIn.index, q.inputUnits);
         amountOut = q.amountOut - extraFeeAmount;
         require(amountOut >= minAmountOut, "maker: min out");
         if (amountOut != 0) {
             q.outputUnits -= _makerTransfer(
                 tokenOut, q.tokenOut.isRebasing, q.outputMultiplier, false, recipient, amountOut + I.transferDust(q.outputMultiplier)
             );
+            I.set(q.tokenOut.index, q.outputUnits);
         }
         if (extraFeeAmount != 0) {
             uint256 feeUsdValueWad = Math.mulDiv(extraFeeAmount, P.price(q.tokenOut.index, false), 10 ** q.tokenOut.decimals);
@@ -1203,10 +1268,9 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
             _makerConfirmFee(feeRecipient, tokenOut, extraFeeAmount, feeUsdValueWad);
             q.outputUnits -=
                 _makerTransfer(tokenOut, q.tokenOut.isRebasing, q.outputMultiplier, false, feeRecipient, extraFeeAmount);
+            I.set(q.tokenOut.index, q.outputUnits);
             emit MakerExtraFeePaid(tokenOut, feeRecipient, extraFeeAmount);
         }
-        I.set(q.tokenIn.index, q.inputUnits);
-        I.set(q.tokenOut.index, q.outputUnits);
         uint256 inputReceived = I.amountAtMultiplier(q.inputUnits, q.inputMultiplier) - q.inputBalance;
         uint256 outputSpent = q.outputBalance - I.amountAtMultiplier(q.outputUnits, q.outputMultiplier);
         Caps.requireSettled(caps, inputReceived, outputSpent);
@@ -1256,16 +1320,24 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     // -------------------------------------------------------------------------
 
     function pushPrices(bytes calldata packed) external {
-        if (msg.sender != address(this)) require(_isUpdater(msg.sender), "propamm: not updater");
+        if (msg.sender == address(this)) {
+            require(_reentrancyGuardEntered(), "InvalidCaller");
+            Publication.pushPrices(packed);
+            return;
+        }
+        require(_isUpdater(msg.sender), "propamm: not updater");
+        _pushPricesDirect(packed);
+    }
+
+    function _pushPricesDirect(bytes calldata packed) private nonReentrant {
         Publication.pushPrices(packed);
     }
 
-    function pushRiskParams(bytes calldata packed) external {
-        if (msg.sender != address(this)) require(_isUpdater(msg.sender), "propamm: not updater");
+    function pushRiskParams(bytes calldata packed) external onlyUpdater nonReentrant {
         Publication.pushRiskParams(packed);
     }
 
-    function pushWrapperParams(bytes calldata packed) external onlyUpdater {
+    function pushWrapperParams(bytes calldata packed) external onlyUpdater nonReentrant {
         Publication.pushWrapperParams(packed);
     }
 
@@ -1333,7 +1405,13 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     function retireToken(address token) external override onlyAdmin nonReentrant {
-        P.retire(token, _eulerLiabilityVaultList, eulerLiabilityVaults, eulerCollateralVaultOfLiability);
+        P.retire(
+            token,
+            _eulerLiabilityVaultList,
+            eulerLiabilityVaults,
+            eulerCollateralVaultOfLiability,
+            eulerVaultBorrowPaused
+        );
     }
 
     function replaceToken(address token, NewToken calldata replacement)
@@ -1343,7 +1421,13 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint8)
     {
-        P.retire(token, _eulerLiabilityVaultList, eulerLiabilityVaults, eulerCollateralVaultOfLiability);
+        P.retire(
+            token,
+            _eulerLiabilityVaultList,
+            eulerLiabilityVaults,
+            eulerCollateralVaultOfLiability,
+            eulerVaultBorrowPaused
+        );
         return P.add(replacement, false);
     }
 
@@ -1354,7 +1438,13 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint8)
     {
-        P.retire(token, _eulerLiabilityVaultList, eulerLiabilityVaults, eulerCollateralVaultOfLiability);
+        P.retire(
+            token,
+            _eulerLiabilityVaultList,
+            eulerLiabilityVaults,
+            eulerCollateralVaultOfLiability,
+            eulerVaultBorrowPaused
+        );
         return P.add(replacement, isRebasing);
     }
 
@@ -1426,7 +1516,9 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
 
     function setFastLaneAuction(address newAuction) external onlyAdmin {
         S.requireInitialized();
-        if (newAuction != address(0)) require(newAuction.code.length > 0, "propamm: invalid auction");
+        if (newAuction != address(0)) {
+            require(newAuction.code.length > 0 && newAuction != address(this), "propamm: invalid auction");
+        }
         address previous = S.fastlaneAuction();
         S.setAddress(S.FASTLANE_AUCTION, newAuction);
         emit FastLaneAuctionSet(previous, newAuction);
@@ -1501,24 +1593,42 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     {
         S.requireInitialized();
         require(recipients.length == amounts.length && recipients.length > 0, "propamm: refill args");
-        if (unwrapWmonAmount != 0) {
-            _unwrapWmonAndSync(unwrapWmonAmount);
-        }
+
         uint256 totalAmount;
         for (uint256 j; j < recipients.length; ++j) {
             require(approvedUpdaters[recipients[j]], "propamm: recipient not updater");
             totalAmount += amounts[j];
         }
+        require(totalAmount > 0, "propamm: zero refill");
+        require(unwrapWmonAmount <= totalAmount, "propamm: excess unwrap");
+
+        bool enforceCap = msg.sender != S.admin();
+        uint256 maxBal = maxUpdaterRefillBalance;
+        if (enforceCap) {
+            require(maxBal != 0, "propamm: refill cap unset");
+        }
+
         uint256 floor = nativeBidReserveFloor();
+        uint256 balBefore = address(this).balance;
+        uint256 needed = floor + totalAmount;
+        uint256 shortfall = needed > balBefore ? needed - balBefore : 0;
+        uint256 actualUnwrap = Math.min(unwrapWmonAmount, shortfall);
+        if (actualUnwrap != 0) {
+            _unwrapWmonAndSync(actualUnwrap);
+        }
+
         uint256 nativeBal = address(this).balance;
         require(nativeBal >= floor && totalAmount <= nativeBal - floor, "propamm: native floor");
 
         for (uint256 j; j < recipients.length; ++j) {
             if (amounts[j] != 0) {
                 _safeTransferEth(recipients[j], amounts[j]);
+                if (enforceCap) {
+                    require(recipients[j].balance <= maxBal, "propamm: refill balance cap");
+                }
             }
         }
-        emit UpdatersRefilled(msg.sender, recipients, amounts, unwrapWmonAmount);
+        emit UpdatersRefilled(msg.sender, recipients, amounts, actualUnwrap);
         emit NativeBalanceCheckpoint(address(this).balance);
     }
 
@@ -1626,6 +1736,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     function neverlandSupplyCollateral(uint256 amount, bool useAsCollateral) external onlyLendingManager nonReentrant {
+        require(!S.isShadowMode(), "propamm: shadow mode");
         Lending.supplyNeverlandCollateral(amount, useAsCollateral);
     }
 
@@ -1642,6 +1753,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         onlyLendingManager
         nonReentrant
     {
+        require(!S.isShadowMode(), "propamm: shadow mode");
         require(assets.length == amounts.length, "neverland length mismatch");
         for (uint256 j; j < assets.length; ++j) {
             if (amounts[j] != 0) Lending.borrowNeverlandAsset(assets[j], amounts[j]);
@@ -1680,7 +1792,11 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         return S.addressAt(S.EULER_EVC);
     }
 
-    function setEulerVault(address liabilityVault, address collateralVault, bool allowed) external onlyAdmin {
+    function setEulerVault(address liabilityVault, address collateralVault, bool allowed)
+        external
+        onlyAdmin
+        nonReentrant
+    {
         Lending.setEulerVault(
             liabilityVault,
             collateralVault,
@@ -1757,6 +1873,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint256 shares)
     {
+        require(!S.isShadowMode(), "propamm: shadow mode");
         return Lending.depositEulerCollateral(
             liabilityVault, amount, enableAccount, eulerLiabilityVaults, eulerCollateralVaultOfLiability
         );
@@ -1768,6 +1885,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint256 debtShares)
     {
+        require(!S.isShadowMode(), "propamm: shadow mode");
         return Lending.borrowEuler(
             liabilityVault, amount, eulerLiabilityVaults, eulerCollateralVaultOfLiability, eulerVaultBorrowPaused
         );

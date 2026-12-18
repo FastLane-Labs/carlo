@@ -57,6 +57,7 @@ library PropAMMLending {
     }
 
     function configureNeverland(address pool, address provider, address oracle, address collateral) internal {
+        S.requireInitialized();
         _requireContract(pool, "invalid neverland pool");
         _requireContract(provider, "invalid neverland data provider");
         _requireContract(oracle, "invalid neverland oracle");
@@ -69,6 +70,7 @@ library PropAMMLending {
     }
 
     function setNeverlandBorrowAssets(address[] calldata assets, bool[] calldata allowed) internal {
+        S.requireInitialized();
         require(assets.length == allowed.length, "neverland length mismatch");
         bool changed;
         for (uint256 i; i < assets.length; ++i) {
@@ -102,6 +104,7 @@ library PropAMMLending {
         Inventory.reconcile(asset);
         _resetAndApprove(asset, pool, amount);
         INeverlandPool(pool).supply(asset, amount, address(this), 0);
+        _clearApproval(asset, pool);
         Inventory.reconcile(asset);
         emit NeverlandCollateralSupplied(asset, amount, useAsCollateral);
         if (useAsCollateral) {
@@ -133,6 +136,7 @@ library PropAMMLending {
         Inventory.reconcile(asset);
         _resetAndApprove(asset, pool, amount);
         repaid = INeverlandPool(pool).repay(asset, amount, NEVERLAND_VARIABLE_RATE_MODE, address(this));
+        _clearApproval(asset, pool);
         Inventory.reconcile(asset);
         emit NeverlandRepaid(asset, repaid);
         (,, uint256 scaledATokenBalance, uint256 scaledVariableDebt,) = neverlandReservePosition(asset);
@@ -178,6 +182,7 @@ library PropAMMLending {
     // -------------------------------------------------------------------------
 
     function configureEuler(address evc) internal {
+        S.requireInitialized();
         _requireContract(evc, "invalid euler evc");
         S.setAddress(S.EULER_EVC, evc);
         emit EulerConfigured(evc);
@@ -193,6 +198,7 @@ library PropAMMLending {
         mapping(address => bool) storage vaultListed,
         address[] storage vaultList
     ) internal {
+        S.requireInitialized();
         _requireContract(liability, "invalid euler liability");
         address prevCollateral = collateralOf[liability];
         if (!allowed) {
@@ -230,6 +236,7 @@ library PropAMMLending {
         mapping(address => bool) storage vaultAllowed,
         mapping(address => bool) storage vaultBorrowPaused
     ) internal {
+        S.requireInitialized();
         require(vaultAllowed[liability], "euler liability vault not allowed");
         vaultBorrowPaused[liability] = paused;
         emit EulerVaultBorrowPausedSet(liability, paused);
@@ -270,6 +277,7 @@ library PropAMMLending {
         Inventory.reconcile(collateralAsset);
         _resetAndApprove(collateralAsset, collateralVault, amount);
         shares = IEVault(collateralVault).deposit(amount, address(this));
+        _clearApproval(collateralAsset, collateralVault);
         Inventory.reconcile(collateralAsset);
         if (enableAccount) ensureEulerAccess(liabilityVault, vaultAllowed, collateralOf);
         emit EulerCollateralSupplied(liabilityVault, collateralVault, amount);
@@ -309,6 +317,7 @@ library PropAMMLending {
         Inventory.reconcile(debtAsset);
         _resetAndApprove(debtAsset, liabilityVault, amount);
         repaid = IEVault(liabilityVault).repay(amount, address(this));
+        _clearApproval(debtAsset, liabilityVault);
         Inventory.reconcile(debtAsset);
         emit EulerRepaid(liabilityVault, debtAsset, repaid);
         emit EulerDebtInvariantCheckpoint(
@@ -382,8 +391,14 @@ library PropAMMLending {
         SafeTransferLib.safeApprove(ERC20(token), spender, amount);
     }
 
+    function _clearApproval(address token, address spender) private {
+        if (ERC20(token).allowance(address(this), spender) != 0) {
+            SafeTransferLib.safeApprove(ERC20(token), spender, 0);
+        }
+    }
+
     function _requireContract(address target, string memory message) private view {
-        require(target != address(0) && target.code.length > 0, message);
+        require(target != address(0) && target != address(this) && target.code.length > 0, message);
     }
 
     function _containsAddress(address[] memory haystack, address needle) private pure returns (bool) {

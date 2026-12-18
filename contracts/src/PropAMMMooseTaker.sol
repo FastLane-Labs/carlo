@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {ERC20} from "solmate/tokens/ERC20.sol";
 import {SafeTransferLib} from "solmate/utils/SafeTransferLib.sol";
 import {IPropAMMTakerHost} from "./interfaces/IPropAMMTaker.sol";
@@ -36,7 +37,7 @@ interface IPropAMMTakerPricing {
 ///   inventory when this contract returns).
 /// - All swap proceeds and residual dust return strictly to `PROP_AMM`.
 /// ============================================================================
-contract PropAMMMooseTaker {
+contract PropAMMMooseTaker is ReentrancyGuardTransient {
     uint256 private constant WAD = 1e18;
     uint256 private constant BPS_DENOM = 10_000;
     uint16 public constant MAX_VOLUME_BUFFER_BPS = 9_500;
@@ -69,6 +70,7 @@ contract PropAMMMooseTaker {
     address public immutable PROP_AMM;
     address public immutable MOOSE_AGGREGATOR;
     address public admin;
+    address public pendingAdmin;
 
     /// @notice When true, risk-reducing unwinds lower `minAmountOut` (up to `maxRiskCreditBps`);
     ///         when false, negative risk deltas are clamped to 0 (matching Maker's one-sided clamp).
@@ -80,6 +82,7 @@ contract PropAMMMooseTaker {
     ///         on Monad gas is sunk once executing, so onchain `minAmountOut` checks trade profitability only).
     uint256 public defaultExtraSpreadUnits;
 
+    event AdminTransferStarted(address indexed currentAdmin, address indexed pendingAdmin);
     event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
     event RiskPolicyUpdated(bool allowRiskCredit, uint16 maxRiskCreditBps, uint256 defaultExtraSpreadUnits);
     event MooseTakerSwapExecuted(
@@ -113,11 +116,26 @@ contract PropAMMMooseTaker {
         defaultExtraSpreadUnits = 0;
     }
 
-    function setAdmin(address newAdmin) external onlyAdmin {
+    /// @notice Initiates a safe 2-step admin transfer.
+    function transferAdmin(address newAdmin) external onlyAdmin {
         require(newAdmin != address(0), "taker: zero admin");
+        pendingAdmin = newAdmin;
+        emit AdminTransferStarted(admin, newAdmin);
+    }
+
+    /// @notice Cancels a pending 2-step admin transfer.
+    function cancelAdminTransfer() external onlyAdmin {
+        pendingAdmin = address(0);
+        emit AdminTransferStarted(admin, address(0));
+    }
+
+    /// @notice Completes a pending 2-step admin transfer.
+    function acceptAdmin() external {
+        require(pendingAdmin != address(0) && msg.sender == pendingAdmin, "taker: not pending admin");
         address prev = admin;
-        admin = newAdmin;
-        emit AdminTransferred(prev, newAdmin);
+        pendingAdmin = address(0);
+        admin = msg.sender;
+        emit AdminTransferred(prev, msg.sender);
     }
 
     function setRiskPolicy(bool allowRiskCredit_, uint16 maxRiskCreditBps_, uint256 defaultExtraSpreadUnits_)
@@ -133,7 +151,7 @@ contract PropAMMMooseTaker {
     }
 
     /// @notice Sweeps any accidentally sent ERC-20 tokens strictly back to `PROP_AMM`.
-    function rescueToPropAMM(address token) external onlyAdmin {
+    function rescueToPropAMM(address token) external onlyAdmin nonReentrant {
         uint256 bal = ERC20(token).balanceOf(address(this));
         if (bal != 0) SafeTransferLib.safeTransfer(ERC20(token), PROP_AMM, bal);
     }
@@ -259,7 +277,7 @@ contract PropAMMMooseTaker {
         bytes calldata mooseSwapDirectData,
         uint256 extraSpreadUnits,
         uint256 minAmountOutFloor
-    ) external onlyPropAMM returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
+    ) external onlyPropAMM nonReentrant returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
         (address tokenIn, address tokenOut, uint256 tradeAmountIn) = _readMooseTradeHeader(mooseSwapDirectData);
         return _executeVerifiedMooseCall(
             tokenIn, tokenOut, tradeAmountIn, mooseSwapDirectData, extraSpreadUnits, minAmountOutFloor
@@ -272,7 +290,7 @@ contract PropAMMMooseTaker {
         bytes calldata signature,
         uint256 extraSpreadUnits,
         uint256 minAmountOutFloor
-    ) external onlyPropAMM returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
+    ) external onlyPropAMM nonReentrant returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
         bytes memory callData = abi.encodeCall(IMooseAggregator.swapDirect, (trade, signature));
         return _executeVerifiedMooseCall(
             trade.tokenIn, trade.tokenOut, trade.amountIn, callData, extraSpreadUnits, minAmountOutFloor
@@ -399,6 +417,12 @@ contract PropAMMMooseTaker {
             uint256 inPost = ERC20(ex.tokenIn).balanceOf(address(this));
             returnedIn = inRem > inPost ? inRem - inPost : 0;
         }
+        // Always reconcile tokenOut on PropAMM directly so Page 0 inventory stays accurate even if
+        // the caller passed an incomplete `tokensTouched` list to `PropAMM.executeTaker*`.
+        address[] memory reconcileTokens = new address[](1);
+        reconcileTokens[0] = ex.tokenOut;
+        IPropAMMTakerHost(PROP_AMM).takerReconcileInventory(reconcileTokens);
+
         uint256 totalReturned = returnedBeforeSwap + returnedIn;
         netSpentIn = ex.borrowAmount > totalReturned ? ex.borrowAmount - totalReturned : 0;
     }

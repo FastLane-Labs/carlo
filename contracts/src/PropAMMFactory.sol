@@ -1,12 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 import {IBeacon} from "@openzeppelin/contracts/proxy/beacon/IBeacon.sol";
 import {UpgradeableBeacon} from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {PropAMM} from "./PropAMM.sol";
+
+/// @title PropAMMBeacon
+/// @notice Per-pool `UpgradeableBeacon` with safe 2-step ownership transfer (`Ownable2Step`)
+///         and disabled `renounceOwnership()` so a typo can never accidentally brick or hijack
+///         upgrade authority over a deployed PropAMM proxy.
+contract PropAMMBeacon is UpgradeableBeacon, Ownable2Step {
+    constructor(address implementation_, address initialOwner)
+        UpgradeableBeacon(implementation_, initialOwner)
+    {}
+
+    function transferOwnership(address newOwner) public override(Ownable, Ownable2Step) onlyOwner {
+        Ownable2Step.transferOwnership(newOwner);
+    }
+
+    function _transferOwnership(address newOwner) internal override(Ownable, Ownable2Step) {
+        Ownable2Step._transferOwnership(newOwner);
+    }
+
+    /// @dev Disabled so an admin cannot accidentally brick upgradeability of their PropAMM.
+    function renounceOwnership() public view override onlyOwner {
+        revert("beacon: renounce disabled");
+    }
+}
 
 /// @title PropAMMFactory
 /// @notice UUPS-upgradeable singleton factory that deploys isolated, self-owned PropAMM
@@ -26,11 +52,12 @@ import {PropAMM} from "./PropAMM.sol";
 ///         onchain PropAMM array). Offchain consumers index `PropAMMDeployed` events and validate
 ///         any pool on cold start via `isValidPropAMM` / `isValidPropAMMs`, and verify live beacon
 ///         `Upgraded` events via `isSupportedImpl` / `isLatestImpl`.
-///      4. **Note on ERC-1967 beacon slot:** For defense-in-depth on cold start against an admin
-///         who temporarily upgraded to a rogue impl that overwrote its own proxy's ERC-1967 beacon
-///         slot before restoring the original beacon, offchain indexers should also confirm
-///         `eth_getStorageAt(propAMM, ERC1967_BEACON_SLOT) == factory.beaconOf(propAMM)`.
-contract PropAMMFactory is Initializable, UUPSUpgradeable {
+///      4. **Immutable beacon binding:** OpenZeppelin v5 `BeaconProxy` stores its beacon address
+///         as an `immutable` in bytecode (in addition to writing the ERC-1967 beacon slot for
+///         explorer tooling), so no rogue implementation can detach a deployed proxy from its
+///         factory-recorded beacon. After any beacon `Upgraded` event, offchain consumers should
+///         still re-verify quote/swap invariants before re-enabling routing.
+contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransient {
     enum ImplementationStatus {
         Unknown,
         Supported,
@@ -109,9 +136,14 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
         initializer
     {
         require(factoryOwner != address(0), "factory: zero owner");
-        require(initialImplementation.code.length > 0, "factory: invalid implementation");
-        if (wmon != address(0)) require(wmon.code.length > 0, "factory: invalid wmon");
-        if (fastlaneAuction != address(0)) require(fastlaneAuction.code.length > 0, "factory: invalid auction");
+        require(
+            initialImplementation.code.length > 0 && initialImplementation != address(this),
+            "factory: invalid implementation"
+        );
+        if (wmon != address(0)) require(wmon.code.length > 0 && wmon != address(this), "factory: invalid wmon");
+        if (fastlaneAuction != address(0)) {
+            require(fastlaneAuction.code.length > 0 && fastlaneAuction != address(this), "factory: invalid auction");
+        }
 
         owner = factoryOwner;
         defaultWmon = wmon;
@@ -137,9 +169,15 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
         emit OwnershipTransferStarted(owner, newOwner);
     }
 
+    /// @notice Cancels a pending 2-step ownership transfer.
+    function cancelOwnershipTransfer() external onlyOwner {
+        pendingOwner = address(0);
+        emit OwnershipTransferStarted(owner, address(0));
+    }
+
     /// @notice Completes a pending 2-step ownership transfer.
     function acceptOwnership() external {
-        require(msg.sender == pendingOwner, "factory: not pending owner");
+        require(pendingOwner != address(0) && msg.sender == pendingOwner, "factory: not pending owner");
         address prev = owner;
         owner = msg.sender;
         pendingOwner = address(0);
@@ -147,7 +185,7 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
     }
 
     function _authorizeUpgrade(address newImplementation) internal view override onlyOwner {
-        require(newImplementation.code.length > 0, "factory: invalid factory impl");
+        require(newImplementation.code.length > 0 && newImplementation != address(this), "factory: invalid factory impl");
     }
 
     // -------------------------------------------------------------------------
@@ -158,7 +196,10 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
     ///         for all FUTURE `deployPropAMM*` calls.
     /// @dev Existing deployed PropAMMs are unaffected; their admins independently choose if/when to upgrade.
     function addImplementation(address newImplementation) external onlyOwner {
-        require(newImplementation.code.length > 0, "factory: invalid implementation");
+        require(
+            newImplementation.code.length > 0 && newImplementation != address(this),
+            "factory: invalid implementation"
+        );
         require(
             implementationStatus[newImplementation] == ImplementationStatus.Unknown,
             "factory: implementation already registered"
@@ -204,8 +245,10 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
 
     /// @notice Updates default WMON and FastLane AuctionHandler addresses used by FUTURE `deployPropAMM` calls.
     function setDefaultAddresses(address wmon, address fastlaneAuction) external onlyOwner {
-        if (wmon != address(0)) require(wmon.code.length > 0, "factory: invalid wmon");
-        if (fastlaneAuction != address(0)) require(fastlaneAuction.code.length > 0, "factory: invalid auction");
+        if (wmon != address(0)) require(wmon.code.length > 0 && wmon != address(this), "factory: invalid wmon");
+        if (fastlaneAuction != address(0)) {
+            require(fastlaneAuction.code.length > 0 && fastlaneAuction != address(this), "factory: invalid auction");
+        }
         defaultWmon = wmon;
         defaultFastlaneAuction = fastlaneAuction;
         emit DefaultAddressesUpdated(wmon, fastlaneAuction);
@@ -237,6 +280,7 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
 
     function _deploy(address admin, address implementation, address wmon, address fastlaneAuction, bytes32 salt)
         private
+        nonReentrant
         returns (address propAMM, address beacon)
     {
         require(admin != address(0), "factory: zero admin");
@@ -248,11 +292,11 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable {
         // Scope caller-supplied CREATE2 salt with msg.sender so salts cannot be front-run.
         bytes32 scopedSalt = salt == bytes32(0) ? bytes32(0) : keccak256(abi.encode(msg.sender, salt));
 
-        // Deploy a dedicated UpgradeableBeacon owned DIRECTLY by `admin`.
+        // Deploy a dedicated 2-step-ownable PropAMMBeacon owned DIRECTLY by `admin`.
         // The factory is never the owner, even transiently.
-        UpgradeableBeacon deployedBeacon = scopedSalt == bytes32(0)
-            ? new UpgradeableBeacon(implementation, admin)
-            : new UpgradeableBeacon{salt: scopedSalt}(implementation, admin);
+        PropAMMBeacon deployedBeacon = scopedSalt == bytes32(0)
+            ? new PropAMMBeacon(implementation, admin)
+            : new PropAMMBeacon{salt: scopedSalt}(implementation, admin);
         beacon = address(deployedBeacon);
 
         bytes memory initData = abi.encodeCall(PropAMM.initialize, (admin, wmon, fastlaneAuction));

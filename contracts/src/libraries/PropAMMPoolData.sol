@@ -286,7 +286,8 @@ library PropAMMPoolData {
         address token,
         address[] storage eulerVaultList,
         mapping(address => bool) storage eulerVaultAllowed,
-        mapping(address => address) storage eulerCollateralOf
+        mapping(address => address) storage eulerCollateralOf,
+        mapping(address => bool) storage eulerVaultBorrowPaused
     ) internal {
         (TokenInfo memory info, bool known) = resolve(token);
         require(known, "maker: unknown token");
@@ -299,7 +300,7 @@ library PropAMMPoolData {
         address retired = tokenAt(index);
         require(I.physicalUnits(retired, info.isRebasing) == 0, "maker: retirement balance");
 
-        _clearRetiredPermissions(retired, eulerVaultList, eulerVaultAllowed, eulerCollateralOf);
+        _clearRetiredPermissions(retired, eulerVaultList, eulerVaultAllowed, eulerCollateralOf, eulerVaultBorrowPaused);
 
         uint8 last = count - 1;
         _updateRetirementMetadata(index, last, retired);
@@ -442,7 +443,8 @@ library PropAMMPoolData {
         address retired,
         address[] storage eulerVaultList,
         mapping(address => bool) storage eulerVaultAllowed,
-        mapping(address => address) storage eulerCollateralOf
+        mapping(address => address) storage eulerCollateralOf,
+        mapping(address => bool) storage eulerVaultBorrowPaused
     ) private {
         address provider = S.addressAt(S.NEVERLAND_PROVIDER);
         require(S.addressAt(S.NEVERLAND_POOL) == address(0) || provider != address(0), "maker: retirement provider");
@@ -465,6 +467,7 @@ library PropAMMPoolData {
                 if (collateral != address(0)) _requireEmptyVault(collateral);
                 eulerVaultAllowed[liability] = false;
                 eulerCollateralOf[liability] = address(0);
+                eulerVaultBorrowPaused[liability] = false;
             }
         }
         address evc = S.addressAt(S.EULER_EVC);

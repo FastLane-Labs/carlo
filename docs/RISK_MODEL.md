@@ -224,10 +224,10 @@ Never put the root `admin` key on a hot bot server. Separate operational keys st
 
 | Role | Where Key Lives | Can Do | Cannot Do |
 | --- | --- | --- | --- |
-| **`admin`** | Cold wallet / multisig | Beacon upgrades, list/retire tokens, caps, defenses, enable tokens/pairs, set taker & roles, withdraw funds | N/A (full custody authority) |
+| **`admin`** | Cold wallet / multisig | 2-step beacon upgrades (`PropAMMBeacon`, renounce disabled), list/retire tokens, caps, defenses, enable tokens/pairs, set taker & roles, `setMaxUpdaterRefillBalance`, withdraw funds | N/A (full custody authority) |
 | **`updater`** | Hot bot (`PROP_AMM_UPDATER_KEYS`) | `pushPrices`, `pushRiskParams`, `pushWrapperParams`, `syncInventory`, `syncMultipliers`, FastLane bids | Withdraw funds, change caps/defenses/taker, borrow |
-| **`gasRefiller`** | Hot bot (`PROP_AMM_GAS_REFILLER_KEY`) | `refillUpdaters` (strictly to approved updaters only, respecting `nativeBidReserveFloor`), `maintainNativeReserve` | Send MON to arbitrary addresses, withdraw ERC-20s |
-| **`lendingManager`** | Hot bot (`PROP_AMM_LENDING_MANAGER_KEY`) | Neverland/Euler borrow, repay, collateral deposit/withdraw on whitelisted reserves/vaults | Withdraw tokens out of `PropAMM` to external addresses |
+| **`gasRefiller`** | Hot bot (`PROP_AMM_GAS_REFILLER_KEY`) | `refillUpdaters` (approved updaters only, bounded by `maxUpdaterRefillBalance` [default 250 MON], `unwrapWmonAmount <= totalAmount`, and `nativeBidReserveFloor`), `maintainNativeReserve` | Send MON to arbitrary addresses, over-unwrap WMON, drain WMON beyond per-updater cap, withdraw ERC-20s |
+| **`lendingManager`** | Hot bot (`PROP_AMM_LENDING_MANAGER_KEY`) | Neverland/Euler borrow, repay, collateral deposit/withdraw on whitelisted reserves/vaults (new collateral supplies and borrows are blocked in `shadowMode`; repays/withdrawals remain enabled for emergency unwinds) | Withdraw tokens out of `PropAMM` to external addresses |
 | **`takerContract`** | Operator-owned contract (blank by default) | Trade directly against `PropAMM` inventory (updating quotes/inventory atomically) | See [`TAKER_SECURITY.md`](./TAKER_SECURITY.md) — **full inventory custody risk if compromised or externally callable** |
 
 ---
