@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ERC20} from "solmate/tokens/ERC20.sol";
 import {SafeTransferLib} from "solmate/utils/SafeTransferLib.sol";
@@ -109,7 +110,12 @@ contract PropAMMMooseTakerTest is Test {
         moose = new MockMooseAggregator();
 
         impl = new PropAMM();
-        factory = new PropAMMFactory(address(impl), address(wmon), address(auction), factoryOwner);
+        PropAMMFactory factoryImpl = new PropAMMFactory();
+        ERC1967Proxy factoryProxy = new ERC1967Proxy(
+            address(factoryImpl),
+            abi.encodeCall(PropAMMFactory.initialize, (address(impl), address(wmon), address(auction), factoryOwner))
+        );
+        factory = PropAMMFactory(address(factoryProxy));
         (address proxyAddr,) = factory.deployPropAMM(admin);
         amm = PropAMM(payable(proxyAddr));
         mooseTaker = new PropAMMMooseTaker(address(amm), address(moose), admin);

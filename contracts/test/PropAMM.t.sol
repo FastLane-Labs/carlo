@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {UpgradeableBeacon} from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import {PropAMM} from "../src/PropAMM.sol";
 import {PropAMMFactory} from "../src/PropAMMFactory.sol";
@@ -81,7 +82,12 @@ contract PropAMMTest is Test {
         auction = new MockFastLaneAuction();
 
         impl = new PropAMM();
-        factory = new PropAMMFactory(address(impl), address(wmon), address(auction), factoryOwner);
+        PropAMMFactory factoryImpl = new PropAMMFactory();
+        ERC1967Proxy factoryProxy = new ERC1967Proxy(
+            address(factoryImpl),
+            abi.encodeCall(PropAMMFactory.initialize, (address(impl), address(wmon), address(auction), factoryOwner))
+        );
+        factory = PropAMMFactory(address(factoryProxy));
 
         (address proxyAddr, address beaconAddr) = factory.deployPropAMM(admin);
         amm = PropAMM(payable(proxyAddr));
@@ -364,10 +370,11 @@ contract PropAMMTest is Test {
         vm.expectRevert();
         beacon.upgradeTo(address(implV2));
 
-        // Factory owner updating defaultImplementation affects ONLY future deploys.
+        // Factory owner adding a new official implementation affects ONLY future deploys.
         vm.prank(factoryOwner);
-        factory.setDefaultImplementation(address(implV2));
+        factory.addImplementation(address(implV2));
         assertEq(beacon.implementation(), address(impl)); // Existing AMM untouched!
+        assertTrue(factory.isValidPropAMM(address(amm))); // v1 is still supported!
 
         (address secondProxy, address secondBeacon) = factory.deployPropAMMWithConfig(
             updater2, address(wmon), address(auction), keccak256("salt-1")

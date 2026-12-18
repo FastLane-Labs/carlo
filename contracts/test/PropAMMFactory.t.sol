@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {UpgradeableBeacon} from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
+import {PropAMM} from "../src/PropAMM.sol";
+import {PropAMMFactory} from "../src/PropAMMFactory.sol";
+import {MockWMON, MockFastLaneAuction} from "./Mocks.sol";
+
+contract PropAMMImplMock is PropAMM {
+    uint256 public immutable tag;
+
+    constructor(uint256 tag_) {
+        tag = tag_;
+    }
+}
+
+contract PropAMMFactoryV2Mock is PropAMMFactory {
+    function factoryVersion() external pure returns (uint256) {
+        return 2;
+    }
+}
+
+contract PropAMMFactoryTest is Test {
+    address internal factoryOwner = makeAddr("factoryOwner");
+    address internal newFactoryOwner = makeAddr("newFactoryOwner");
+    address internal admin1 = makeAddr("admin1");
+    address internal admin2 = makeAddr("admin2");
+    address internal attacker = makeAddr("attacker");
+
+    MockWMON internal wmon;
+    MockFastLaneAuction internal auction;
+    PropAMMImplMock internal implV1;
+    PropAMMImplMock internal implV2;
+    PropAMMImplMock internal implV3;
+    PropAMMImplMock internal rogueImpl;
+
+    PropAMMFactory internal factoryImpl;
+    PropAMMFactory internal factory;
+
+    function setUp() public {
+        wmon = new MockWMON();
+        auction = new MockFastLaneAuction();
+
+        implV1 = new PropAMMImplMock(1);
+        implV2 = new PropAMMImplMock(2);
+        implV3 = new PropAMMImplMock(3);
+        rogueImpl = new PropAMMImplMock(999);
+
+        factoryImpl = new PropAMMFactory();
+        ERC1967Proxy proxy = new ERC1967Proxy(
+            address(factoryImpl),
+            abi.encodeCall(PropAMMFactory.initialize, (address(implV1), address(wmon), address(auction), factoryOwner))
+        );
+        factory = PropAMMFactory(address(proxy));
+    }
+
+    function testInitializeLocksImplementationAndRegistersInitialVersion() public {
+        // Implementation contract itself is locked via _disableInitializers().
+        vm.expectRevert();
+        factoryImpl.initialize(address(implV1), address(wmon), address(auction), attacker);
+
+        // Proxy cannot be re-initialized.
+        vm.expectRevert();
+        factory.initialize(address(implV2), address(wmon), address(auction), attacker);
+
+        assertEq(factory.owner(), factoryOwner);
+        assertEq(factory.getLatestImpl(), address(implV1));
+        assertTrue(factory.isLatestImpl(address(implV1)));
+        assertFalse(factory.isLatestImpl(address(0)));
+        assertFalse(factory.isLatestImpl(address(implV2)));
+
+        assertTrue(factory.isSupportedImpl(address(implV1)));
+        assertTrue(factory.isHistoricalImpl(address(implV1)));
+        assertFalse(factory.isDeprecatedImpl(address(implV1)));
+        assertFalse(factory.isSupportedImpl(address(implV2)));
+        assertFalse(factory.isHistoricalImpl(address(implV2)));
+
+        assertEq(factory.implementationCount(), 1);
+        assertEq(factory.implementations(0), address(implV1));
+        address[] memory allImpls = factory.getImplementations();
+        assertEq(allImpls.length, 1);
+        assertEq(allImpls[0], address(implV1));
+        address[] memory supported = factory.getSupportedImplementations();
+        assertEq(supported.length, 1);
+        assertEq(supported[0], address(implV1));
+    }
+
+    function testOfficialImplementationLifecycleAndVoluntaryOwnerUpgrades() public {
+        // Deploy Pool 1 with v1.
+        (address pool1, address beacon1) = factory.deployPropAMM(admin1);
+        assertEq(factory.propAMMCount(), 1);
+        assertTrue(factory.isDeployedPropAMM(pool1));
+        assertEq(factory.beaconOf(pool1), beacon1);
+        assertEq(factory.deployedImplementationOf(pool1), address(implV1));
+        assertEq(factory.getCurrentImpl(pool1), address(implV1));
+        assertTrue(factory.isValidPropAMM(pool1));
+        assertEq(UpgradeableBeacon(beacon1).owner(), admin1);
+
+        // Non-owner cannot add implementations.
+        vm.prank(attacker);
+        vm.expectRevert("factory: not owner");
+        factory.addImplementation(address(implV2));
+
+        // Owner adds v2 -> becomes latest; v1 stays supported; Pool 1 stays untouched on v1!
+        vm.prank(factoryOwner);
+        factory.addImplementation(address(implV2));
+
+        assertEq(factory.getLatestImpl(), address(implV2));
+        assertTrue(factory.isLatestImpl(address(implV2)));
+        assertFalse(factory.isLatestImpl(address(implV1)));
+        assertTrue(factory.isSupportedImpl(address(implV1)));
+        assertTrue(factory.isSupportedImpl(address(implV2)));
+        assertEq(factory.implementationCount(), 2);
+
+        // Existing Pool 1 was NOT upgraded by factory and remains valid while v1 is supported.
+        assertEq(UpgradeableBeacon(beacon1).implementation(), address(implV1));
+        assertTrue(factory.isValidPropAMM(pool1));
+
+        // Duplicate registration of v1 or v2 reverts.
+        vm.prank(factoryOwner);
+        vm.expectRevert("factory: implementation already registered");
+        factory.addImplementation(address(implV1));
+
+        // New Pool 2 deploys automatically with latest (v2).
+        (address pool2, address beacon2) = factory.deployPropAMM(admin2);
+        assertEq(factory.propAMMCount(), 2);
+        assertEq(factory.deployedImplementationOf(pool2), address(implV2));
+        assertEq(factory.getCurrentImpl(pool2), address(implV2));
+        assertTrue(factory.isValidPropAMM(pool2));
+        assertEq(UpgradeableBeacon(beacon2).owner(), admin2);
+
+        // Cannot deprecate latestImplementation (v2) directly.
+        vm.prank(factoryOwner);
+        vm.expectRevert("factory: cannot deprecate latest");
+        factory.deprecateImplementation(address(implV2));
+
+        // Deprecate v1 (one-way): v1 remains historical, no longer supported.
+        vm.prank(factoryOwner);
+        factory.deprecateImplementation(address(implV1));
+
+        assertFalse(factory.isSupportedImpl(address(implV1)));
+        assertTrue(factory.isDeprecatedImpl(address(implV1)));
+        assertTrue(factory.isHistoricalImpl(address(implV1)));
+        assertTrue(factory.isSupportedImpl(address(implV2)));
+
+        // Implementations array preserves full history; getSupportedImplementations excludes v1.
+        assertEq(factory.getImplementations().length, 2);
+        address[] memory supported = factory.getSupportedImplementations();
+        assertEq(supported.length, 1);
+        assertEq(supported[0], address(implV2));
+
+        // Pool 1 is still on deprecated v1 -> isValidPropAMM becomes false until admin1 upgrades!
+        assertFalse(factory.isValidPropAMM(pool1));
+        assertTrue(factory.isValidPropAMM(pool2));
+
+        // Cannot re-add or switch latest back to deprecated v1 (strict one-way deprecation).
+        vm.startPrank(factoryOwner);
+        vm.expectRevert("factory: implementation already registered");
+        factory.addImplementation(address(implV1));
+        vm.expectRevert("factory: implementation not supported");
+        factory.setLatestImplementation(address(implV1));
+        vm.expectRevert("factory: implementation not supported");
+        factory.deprecateImplementation(address(implV1));
+        vm.stopPrank();
+
+        // Admin1 upgrades Pool 1 at their leisure from deprecated v1 -> supported v2.
+        // deployedImplementationOf[pool1] is still v1 (valid historical!) and currentImpl is v2 (supported!)
+        // -> isValidPropAMM(pool1) returns true!
+        vm.prank(admin1);
+        UpgradeableBeacon(beacon1).upgradeTo(address(implV2));
+        assertEq(factory.deployedImplementationOf(pool1), address(implV1));
+        assertEq(factory.getCurrentImpl(pool1), address(implV2));
+        assertTrue(factory.isValidPropAMM(pool1));
+        assertEq(PropAMMImplMock(payable(pool1)).tag(), 2);
+    }
+
+    function testRollbackLatestBeforeDeprecatingFaultyVersion() public {
+        vm.startPrank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        factory.addImplementation(address(implV3));
+        assertEq(factory.getLatestImpl(), address(implV3));
+
+        // Roll latest back to still-supported v2, then deprecate faulty v3.
+        factory.setLatestImplementation(address(implV2));
+        assertEq(factory.getLatestImpl(), address(implV2));
+        assertTrue(factory.isLatestImpl(address(implV2)));
+        assertFalse(factory.isLatestImpl(address(implV3)));
+
+        factory.deprecateImplementation(address(implV3));
+        vm.stopPrank();
+
+        assertTrue(factory.isDeprecatedImpl(address(implV3)));
+        assertFalse(factory.isSupportedImpl(address(implV3)));
+
+        // Subsequent deploys use v2.
+        (address pool,) = factory.deployPropAMM(admin1);
+        assertEq(factory.deployedImplementationOf(pool), address(implV2));
+        assertTrue(factory.isValidPropAMM(pool));
+    }
+
+    function testColdStartValidationRejectsRogueUpgradesAndNonFactoryProxies() public {
+        (address pool1, address beacon1) = factory.deployPropAMM(admin1);
+        (address pool2,) = factory.deployPropAMM(admin2);
+
+        // Admin1 upgrades beacon1 to an unofficial custom implementation -> invalid!
+        vm.prank(admin1);
+        UpgradeableBeacon(beacon1).upgradeTo(address(rogueImpl));
+        assertEq(factory.getCurrentImpl(pool1), address(rogueImpl));
+        assertFalse(factory.isSupportedImpl(address(rogueImpl)));
+        assertFalse(factory.isValidPropAMM(pool1));
+
+        // Someone deploys a fake BeaconProxy outside the factory pointing to a valid beacon/impl -> invalid!
+        bytes memory initData = abi.encodeCall(PropAMM.initialize, (attacker, address(wmon), address(auction)));
+        UpgradeableBeacon externalBeacon = new UpgradeableBeacon(address(implV1), attacker);
+        BeaconProxy fakeProxy = new BeaconProxy(address(externalBeacon), initData);
+        assertFalse(factory.isDeployedPropAMM(address(fakeProxy)));
+        assertEq(factory.getCurrentImpl(address(fakeProxy)), address(0));
+        assertFalse(factory.isValidPropAMM(address(fakeProxy)));
+        assertFalse(factory.isValidPropAMM(address(0)));
+
+        // Batch cold-start validation checks an entire offchain list in one eth_call!
+        address[] memory universe = new address[](3);
+        universe[0] = pool1;
+        universe[1] = pool2;
+        universe[2] = address(fakeProxy);
+        bool[] memory valid = factory.isValidPropAMMs(universe);
+        assertFalse(valid[0]);
+        assertTrue(valid[1]);
+        assertFalse(valid[2]);
+
+        // If admin1 upgrades back to official v1 -> becomes valid again.
+        vm.prank(admin1);
+        UpgradeableBeacon(beacon1).upgradeTo(address(implV1));
+        assertTrue(factory.isValidPropAMM(pool1));
+    }
+
+    function testUUPSFactoryUpgradeAndTwoStepOwnershipPreserveAllRegistryState() public {
+        (address pool1, address beacon1) = factory.deployPropAMM(admin1);
+        vm.prank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        (address pool2,) = factory.deployPropAMM(admin2);
+
+        // Unauthorized caller cannot upgrade factory.
+        PropAMMFactoryV2Mock factoryV2Impl = new PropAMMFactoryV2Mock();
+        vm.prank(attacker);
+        vm.expectRevert("factory: not owner");
+        factory.upgradeToAndCall(address(factoryV2Impl), "");
+
+        // 2-step ownership transfer to newFactoryOwner.
+        vm.prank(factoryOwner);
+        factory.transferOwnership(newFactoryOwner);
+        assertEq(factory.owner(), factoryOwner);
+        assertEq(factory.pendingOwner(), newFactoryOwner);
+
+        vm.prank(attacker);
+        vm.expectRevert("factory: not pending owner");
+        factory.acceptOwnership();
+
+        vm.prank(newFactoryOwner);
+        factory.acceptOwnership();
+        assertEq(factory.owner(), newFactoryOwner);
+        assertEq(factory.pendingOwner(), address(0));
+
+        // Previous owner can no longer upgrade or manage implementations.
+        vm.prank(factoryOwner);
+        vm.expectRevert("factory: not owner");
+        factory.upgradeToAndCall(address(factoryV2Impl), "");
+
+        // New owner upgrades the factory proxy via UUPS.
+        vm.prank(newFactoryOwner);
+        factory.upgradeToAndCall(address(factoryV2Impl), "");
+
+        PropAMMFactoryV2Mock upgraded = PropAMMFactoryV2Mock(address(factory));
+        assertEq(upgraded.factoryVersion(), 2);
+
+        // All registry state & PropAMM mappings are intact across the UUPS upgrade!
+        assertEq(upgraded.owner(), newFactoryOwner);
+        assertEq(upgraded.getLatestImpl(), address(implV2));
+        assertEq(upgraded.implementationCount(), 2);
+        assertTrue(upgraded.isSupportedImpl(address(implV1)));
+        assertTrue(upgraded.isSupportedImpl(address(implV2)));
+        assertEq(upgraded.propAMMCount(), 2);
+        assertEq(upgraded.beaconOf(pool1), beacon1);
+        assertEq(upgraded.deployedImplementationOf(pool1), address(implV1));
+        assertEq(upgraded.deployedImplementationOf(pool2), address(implV2));
+        assertTrue(upgraded.isValidPropAMM(pool1));
+        assertTrue(upgraded.isValidPropAMM(pool2));
+    }
+}

@@ -2,11 +2,11 @@
 
 A clean, configurable, open-source starter stack for launching and operating your own **Proprietary AMM (Prop AMM)** on **Monad**, powered by **[Monte](https://monte.trade)** valuations and risk inputs.
 
-Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory`) as a self-owned **OpenZeppelin `BeaconProxy`** with its own **`UpgradeableBeacon`** owned directly by the user's `admin` key — the factory retains **zero authority or privileges** after deployment.
+Every Prop AMM is deployed from a single permissionless, **UUPS-upgradeable** factory (`PropAMMFactory` behind `ERC1967Proxy`) as a self-owned **OpenZeppelin `BeaconProxy`** with its own **`UpgradeableBeacon`** owned directly by the user's `admin` key — the factory retains **zero authority or upgrade privileges** over any deployed Prop AMM after deployment.
 
 ## Key Properties
 
-- **Single Factory, Self-Owned Beacon Proxies:** `PropAMMFactory.deployPropAMM(admin)` deploys a dedicated `UpgradeableBeacon(implementation, admin)` + `BeaconProxy`, emitting `PropAMMDeployed(...)` so aggregators and bots (such as Takerbot and Moose) can discover and integrate new Prop AMMs purely via events without restarting.
+- **Upgradeable Factory, Official Implementation Registry & Self-Owned Beacon Proxies:** `PropAMMFactory` (UUPS `ERC1967Proxy`) tracks all official aggregator-supported `PropAMM` implementations in an append-only array + status map (`Supported` / `Deprecated`), deploys new pools with `latestImplementation` without ever touching existing pools, and exposes cold-start / live validation views (`isValidPropAMM`, `isValidPropAMMs`, `isSupportedImpl`, `isLatestImpl`, `getLatestImpl`, `getImplementations`, `getSupportedImplementations`) alongside `PropAMMDeployed(...)` events so aggregators and bots (such as Takerbot and Moose) can discover and validate Prop AMMs without restarts.
 - **MIP-8 Single-Page Storage (`slots 0..127`):** All hot quoting and swapping state — including up to **20 dynamically registered tokens**, token addresses, directed pair enablement flags, configurable execution defenses, inventory accounting, and xStock multipliers — resides strictly inside the first 128 storage slots (one Monad MIP-8 page). See [docs/STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md).
 - **Documented End-to-End Risk & Quoting Model:** Categories vs. token wrappers (`wrapper_kind = 0/1/2`), portfolio Kelly covariance penalties, quadratic size fees, block-age spread widening, gross inventory caps, execution defenses, and automated Neverland/Euler health ladders are fully explained in [docs/RISK_MODEL.md](docs/RISK_MODEL.md), with per-parameter tuning bounds, dependencies, and loss-of-funds warnings inline in [config/prop_amm.example.toml](config/prop_amm.example.toml).
 - **ThogAMM Interface & Event Parity:** Implements `IPropAMM` (`makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`), ERC-7815 (`price`, `swap`, `getLimits`, `getCapabilities`, `getTokens`, `getPoolIds`), and `IPropAMMRegistry` (`getPoolData`, `addNewToken`, `retireToken`, `replaceToken`), emitting the same event signatures as ThogAMM plus explicit events for token/pair enablement and defense config updates.
@@ -27,7 +27,7 @@ Every Prop AMM is deployed from a single permissionless factory (`PropAMMFactory
 ```text
 ├── contracts/                   # Foundry Solidity workspace (Solc 0.8.28)
 │   ├── src/
-│   │   ├── PropAMMFactory.sol   # Singleton factory (zero post-deploy authority)
+│   │   ├── PropAMMFactory.sol   # UUPS-upgradeable singleton factory & official implementation registry (zero post-deploy authority over pools)
 │   │   ├── PropAMM.sol          # MIP-8 single-page PropAMM implementation
 │   │   ├── PropAMMMooseTaker.sol # Optional Moose swapDirect taker using exact Maker risk formulae onchain
 │   │   ├── interfaces/          # IPropAMM, IERC7815, IPropAMMRegistry, IPropAMMTaker, IMooseAggregator, Neverland, Euler
