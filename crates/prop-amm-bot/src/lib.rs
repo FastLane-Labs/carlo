@@ -1,3 +1,4 @@
+pub mod chain_feed;
 pub mod cli_tools;
 pub mod leader;
 pub mod lending;

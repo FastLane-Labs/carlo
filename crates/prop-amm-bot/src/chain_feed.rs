@@ -1,0 +1,655 @@
+//! Pluggable chain-state ingestion layer (`ChainFeed`) supporting BOTH:
+//! 1. **Built-in HTTP JSON-RPC polling** (`RpcPollingChainFeed`, default — zero node required).
+//! 2. **Arbitrary in-process Rust execution-events listeners** via the `ChainFeed` trait or
+//!    `ChannelChainFeed` (plug in `monad-event-ring` / `monad-exec-events`, WebSocket `newHeads`,
+//!    or any custom listener in ~10 lines of Rust).
+//! 3. **Out-of-process execution-events relays over NATS** (`NatsExecEventsFeed`, configured under
+//!    `[chain.exec_events]`) using a simple tagged JSON envelope so any Go/Rust/C++ sidecar works.
+//!
+//! Any capability not supplied by a custom `ChainFeed` (or whenever an external feed disconnects
+//! or goes silent past `fallback_timeout_ms`) is fulfilled automatically by `PublisherService`'s
+//! built-in HTTP JSON-RPC client.
+
+use crate::rpc::RpcClient;
+use anyhow::{Context, Result, anyhow, bail};
+use prop_amm_core::chain_feed::{
+    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
+};
+use prop_amm_core::sender_pool::SenderAccountSnapshot;
+use prop_amm_core::wire::parse_address;
+use serde::Deserialize;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+
+/// Runtime context supplied when `PublisherService` spawns a `ChainFeed`.
+#[derive(Clone, Debug)]
+pub struct ChainFeedContext {
+    pub chain_id: u64,
+    pub prop_amm: [u8; 20],
+    /// Public addresses of our rotating updater EOAs (so an execution-events feed can filter
+    /// `TxnEnd` / `AccountUpdated` events to only our tracked senders).
+    pub tracked_senders: Vec<[u8; 20]>,
+    pub initial_head: ChainBlockHead,
+    /// True when running `--shadow-mode local` against a zero `prop_amm_address` (synthetic sandbox).
+    pub synthetic_local: bool,
+    pub offline_clock: bool,
+    pub block_time_ms: u64,
+}
+
+/// Pluggable chain-event source for `PublisherService`.
+///
+/// Implement this trait (or wrap a channel with [`ChannelChainFeed`]) to plug any execution-events
+/// listener into `prop-amm-bot` or `monte-prop-amm-inprocess`.
+pub trait ChainFeed: Send + 'static {
+    /// Human-readable backend name for startup telemetry.
+    fn name(&self) -> &'static str;
+
+    /// Declares which event classes this feed emits natively.
+    /// Any `false` field is automatically handled via HTTP JSON-RPC.
+    fn capabilities(&self) -> ChainFeedCapabilities;
+
+    /// Spawns the feed's background producer and returns an `mpsc::Receiver<ChainEvent>`.
+    fn spawn(
+        self: Box<Self>,
+        ctx: ChainFeedContext,
+        shutdown: watch::Receiver<bool>,
+    ) -> mpsc::Receiver<ChainEvent>;
+}
+
+// -----------------------------------------------------------------------------
+// 1. `ChannelChainFeed` — Zero-Boilerplate Adapter for Custom Rust Listeners
+// -----------------------------------------------------------------------------
+
+/// Ready-made `ChainFeed` backed by a `tokio::sync::mpsc` channel.
+///
+/// Ideal for embedding `PublisherService` alongside any custom in-process Rust execution-events
+/// listener (such as `monad-event-ring` / `monad-exec-events` or a custom WebSocket consumer):
+///
+/// ```ignore
+/// let (tx, feed) = ChannelChainFeed::new(
+///     "monad-exec-events",
+///     ChainFeedCapabilities::full_exec_events(),
+///     256,
+/// );
+/// // Spawn your listener pushing `ChainEvent::Block` / `ChainEvent::TxIncluded` into `tx`...
+/// let service = PublisherService::new(cfg, valuations, shorts)?
+///     .with_chain_feed(Box::new(feed));
+/// ```
+pub struct ChannelChainFeed {
+    name: &'static str,
+    capabilities: ChainFeedCapabilities,
+    rx: mpsc::Receiver<ChainEvent>,
+}
+
+impl ChannelChainFeed {
+    pub fn new(
+        name: &'static str,
+        capabilities: ChainFeedCapabilities,
+        capacity: usize,
+    ) -> (mpsc::Sender<ChainEvent>, Self) {
+        let (tx, rx) = mpsc::channel(capacity.max(16));
+        (
+            tx,
+            Self {
+                name,
+                capabilities,
+                rx,
+            },
+        )
+    }
+}
+
+impl ChainFeed for ChannelChainFeed {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn capabilities(&self) -> ChainFeedCapabilities {
+        self.capabilities
+    }
+
+    fn spawn(
+        self: Box<Self>,
+        _ctx: ChainFeedContext,
+        _shutdown: watch::Receiver<bool>,
+    ) -> mpsc::Receiver<ChainEvent> {
+        self.rx
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. `RpcPollingChainFeed` — Default Built-In HTTP JSON-RPC Polling Feed
+// -----------------------------------------------------------------------------
+
+/// Built-in HTTP JSON-RPC polling feed (default when no execution-events feed is configured).
+/// Polls `eth_getBlockByNumber("latest")` and performs one atomic pinned `getPoolData(0, 20)`
+/// call per new block.
+pub struct RpcPollingChainFeed {
+    rpc: RpcClient,
+    head_poll_ms: u64,
+}
+
+impl RpcPollingChainFeed {
+    pub fn new(rpc: RpcClient, head_poll_ms: u64) -> Self {
+        Self { rpc, head_poll_ms }
+    }
+}
+
+impl ChainFeed for RpcPollingChainFeed {
+    fn name(&self) -> &'static str {
+        "rpc-polling"
+    }
+
+    fn capabilities(&self) -> ChainFeedCapabilities {
+        ChainFeedCapabilities::rpc_polling()
+    }
+
+    fn spawn(
+        self: Box<Self>,
+        ctx: ChainFeedContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> mpsc::Receiver<ChainEvent> {
+        let (tx, rx) = mpsc::channel(64);
+        let rpc = self.rpc;
+        let poll_ms = self.head_poll_ms.max(25);
+
+        tokio::spawn(async move {
+            let mut last_block = ctx.initial_head.block_number;
+            let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
+            let mut synthetic_last = Instant::now();
+            let block_time = Duration::from_millis(ctx.block_time_ms.max(100));
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = ticker.tick() => {
+                        if ctx.synthetic_local && ctx.offline_clock {
+                            if synthetic_last.elapsed() >= block_time {
+                                synthetic_last = Instant::now();
+                                last_block = last_block.saturating_add(1);
+                                let head = ChainBlockHead {
+                                    block_number: last_block,
+                                    block_hash: [0u8; 32],
+                                    parent_hash: None,
+                                    base_fee_wei: ctx.initial_head.base_fee_wei,
+                                };
+                                if tx.send(ChainEvent::Block { head, logs: Vec::new(), snapshot: None }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
+                        match rpc.latest_block_head().await {
+                            Ok(next) => {
+                                if next.block_number <= last_block {
+                                    continue;
+                                }
+                                let head = ChainBlockHead {
+                                    block_number: next.block_number,
+                                    block_hash: next.block_hash,
+                                    parent_hash: None,
+                                    base_fee_wei: next.base_fee_wei,
+                                };
+                                if ctx.synthetic_local {
+                                    last_block = next.block_number;
+                                    if tx.send(ChainEvent::Block { head, logs: Vec::new(), snapshot: None }).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                match rpc.read_prop_amm_state_at(ctx.prop_amm, &next.block_tag()).await {
+                                    Ok(snap) => {
+                                        last_block = next.block_number;
+                                        if tx.send(ChainEvent::Block {
+                                            head,
+                                            logs: Vec::new(),
+                                            snapshot: Some(Box::new(snap)),
+                                        }).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            block = next.block_number,
+                                            error = %err,
+                                            "atomic getPoolData refresh failed in RpcPollingChainFeed"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => warn!(error = %err, "head poll failed in RpcPollingChainFeed"),
+                        }
+                    }
+                }
+            }
+        });
+
+        rx
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. `NatsExecEventsFeed` — Optional Out-of-Process Execution Events Relay (JSON/NATS)
+// -----------------------------------------------------------------------------
+
+/// Lightweight Core NATS subscriber that ingests tagged JSON execution-events envelopes from ANY
+/// external sidecar (Rust, Go, C++, Python) with zero extra dependencies.
+pub struct NatsExecEventsFeed {
+    nats_addr: String,
+    subjects: Vec<String>,
+    capabilities: ChainFeedCapabilities,
+}
+
+impl NatsExecEventsFeed {
+    pub fn new(nats_addr: String, subjects: Vec<String>, capabilities: ChainFeedCapabilities) -> Self {
+        Self {
+            nats_addr,
+            subjects,
+            capabilities,
+        }
+    }
+}
+
+impl ChainFeed for NatsExecEventsFeed {
+    fn name(&self) -> &'static str {
+        "nats-exec-events"
+    }
+
+    fn capabilities(&self) -> ChainFeedCapabilities {
+        self.capabilities
+    }
+
+    fn spawn(
+        self: Box<Self>,
+        _ctx: ChainFeedContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> mpsc::Receiver<ChainEvent> {
+        let (tx, rx) = mpsc::channel(256);
+        let addr = self.nats_addr;
+        let subjects = self.subjects;
+
+        tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                match run_nats_exec_session(&addr, &subjects, &tx, &mut shutdown).await {
+                    Ok(()) => break,
+                    Err(err) => {
+                        let reason = format!("exec-events NATS error: {err}");
+                        warn!(addr = %addr, error = %err, "exec-events NATS disconnected; triggering RPC fallback and reconnecting");
+                        if tx.send(ChainEvent::Disconnected { reason }).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        });
+
+        rx
+    }
+}
+
+/// Tagged JSON schema accepted by `NatsExecEventsFeed` (uses explicit `"type"` discriminator —
+/// never `#[serde(untagged)]` — so workspace `serde_json/arbitrary_precision` stays 100% safe).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireExecEvent {
+    Block {
+        block_number: u64,
+        #[serde(default)]
+        block_hash: Option<String>,
+        #[serde(default)]
+        parent_hash: Option<String>,
+        /// Decimal or `0x`-hex wei string (prevents JSON float/u64 precision loss).
+        base_fee_wei: String,
+        #[serde(default)]
+        logs: Vec<WireChainLog>,
+    },
+    Tx {
+        tx_hash: String,
+        sender: String,
+        nonce: u64,
+        status: bool,
+        block_number: u64,
+        gas_used: u64,
+        /// Decimal or `0x`-hex wei string.
+        effective_gas_price: String,
+        #[serde(default)]
+        logs: Vec<WireChainLog>,
+    },
+    Account {
+        address: String,
+        latest_nonce: u64,
+        #[serde(default)]
+        pending_nonce: Option<u64>,
+        /// Decimal or `0x`-hex wei string.
+        balance_wei: String,
+        block_number: u64,
+    },
+    Resync {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct WireChainLog {
+    address: String,
+    #[serde(default)]
+    topics: Vec<String>,
+    #[serde(default)]
+    data: String,
+}
+
+/// Parses a single JSON execution-events envelope into a [`ChainEvent`].
+pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
+    let wire: WireExecEvent =
+        serde_json::from_slice(payload).context("invalid exec-event JSON envelope")?;
+    match wire {
+        WireExecEvent::Block {
+            block_number,
+            block_hash,
+            parent_hash,
+            base_fee_wei,
+            logs,
+        } => {
+            let block_hash = match block_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => parse_hex_32(h)?,
+                _ => [0u8; 32],
+            };
+            let parent_hash = match parent_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            let base_fee_wei = parse_u128_str(&base_fee_wei)?;
+            let mut decoded_logs = Vec::with_capacity(logs.len());
+            for l in logs {
+                decoded_logs.push(decode_wire_log(l)?);
+            }
+            Ok(ChainEvent::Block {
+                head: ChainBlockHead {
+                    block_number,
+                    block_hash,
+                    parent_hash,
+                    base_fee_wei,
+                },
+                logs: decoded_logs,
+                snapshot: None,
+            })
+        }
+        WireExecEvent::Tx {
+            tx_hash,
+            sender,
+            nonce,
+            status,
+            block_number,
+            gas_used,
+            effective_gas_price,
+            logs,
+        } => {
+            let mut decoded_logs = Vec::with_capacity(logs.len());
+            for l in logs {
+                decoded_logs.push(decode_wire_log(l)?);
+            }
+            Ok(ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: parse_hex_32(&tx_hash)?,
+                sender: parse_address(&sender)?,
+                nonce,
+                status,
+                block_number,
+                gas_used,
+                effective_gas_price: parse_u128_str(&effective_gas_price)?,
+                logs: decoded_logs,
+            }))
+        }
+        WireExecEvent::Account {
+            address,
+            latest_nonce,
+            pending_nonce,
+            balance_wei,
+            block_number,
+        } => Ok(ChainEvent::AccountUpdated(SenderAccountSnapshot {
+            address: parse_address(&address)?,
+            latest_nonce,
+            pending_nonce: pending_nonce.unwrap_or(latest_nonce),
+            balance_wei: parse_u128_str(&balance_wei)?,
+            block_number,
+        })),
+        WireExecEvent::Resync { reason } => Ok(ChainEvent::ResyncRequired {
+            reason: if reason.is_empty() {
+                "external feed requested resync".to_owned()
+            } else {
+                reason
+            },
+        }),
+    }
+}
+
+fn decode_wire_log(w: WireChainLog) -> Result<ChainLog> {
+    let address = parse_address(&w.address)?;
+    let mut topics = Vec::with_capacity(w.topics.len());
+    for t in &w.topics {
+        topics.push(parse_hex_32(t)?);
+    }
+    let data = parse_hex_bytes(&w.data)?;
+    Ok(ChainLog {
+        address,
+        topics,
+        data,
+    })
+}
+
+fn parse_u128_str(s: &str) -> Result<u128> {
+    let t = s.trim();
+    if let Some(hex_s) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if hex_s.is_empty() {
+            return Ok(0);
+        }
+        u128::from_str_radix(hex_s, 16).with_context(|| format!("invalid hex u128: {s}"))
+    } else {
+        t.parse::<u128>()
+            .with_context(|| format!("invalid decimal u128: {s}"))
+    }
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
+    let t = s.trim();
+    let stripped = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    if stripped.is_empty() {
+        return Ok(Vec::new());
+    }
+    hex::decode(stripped).with_context(|| format!("invalid hex bytes: {s}"))
+}
+
+fn parse_hex_32(s: &str) -> Result<[u8; 32]> {
+    let raw = parse_hex_bytes(s)?;
+    if raw.len() != 32 {
+        bail!("expected 32-byte hex hash, got {} bytes ({s})", raw.len());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn split_nats_addr(addr: &str) -> (String, String) {
+    let clean = addr.strip_prefix("nats://").unwrap_or(addr);
+    if let Some((creds, host)) = clean.rsplit_once('@') {
+        if let Some((user, pass)) = creds.split_once(':') {
+            let connect = format!(
+                "{{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":\"prop-amm-exec-events\",\"user\":{},\"pass\":{}}}",
+                serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into()),
+                serde_json::to_string(pass).unwrap_or_else(|_| "\"\"".into()),
+            );
+            return (connect, host.to_owned());
+        }
+        let connect = format!(
+            "{{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":\"prop-amm-exec-events\",\"auth_token\":{}}}",
+            serde_json::to_string(creds).unwrap_or_else(|_| "\"\"".into()),
+        );
+        return (connect, host.to_owned());
+    }
+    (
+        "{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":\"prop-amm-exec-events\"}".to_owned(),
+        clean.to_owned(),
+    )
+}
+
+async fn run_nats_exec_session(
+    addr: &str,
+    subjects: &[String],
+    tx: &mpsc::Sender<ChainEvent>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let (connect_json, host) = split_nats_addr(addr);
+    let stream = TcpStream::connect(&host)
+        .await
+        .with_context(|| format!("failed to connect to exec-events NATS at {host}"))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    if !line.starts_with("INFO ") {
+        bail!("unexpected NATS greeting: {}", line.trim());
+    }
+    write_half
+        .write_all(format!("CONNECT {connect_json}\r\n").as_bytes())
+        .await?;
+    for (idx, subj) in subjects.iter().enumerate() {
+        write_half
+            .write_all(format!("SUB {subj} {}\r\n", idx + 1).as_bytes())
+            .await?;
+    }
+    write_half.flush().await?;
+    info!(
+        host = %host,
+        subjects = ?subjects,
+        "connected to external execution-events NATS feed"
+    );
+
+    loop {
+        line.clear();
+        let n = tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            res = reader.read_line(&mut line) => res?,
+        };
+        if n == 0 {
+            return Err(anyhow!("exec-events NATS server closed connection"));
+        }
+        if line.starts_with("PING") {
+            write_half.write_all(b"PONG\r\n").await?;
+            write_half.flush().await?;
+            continue;
+        }
+        if line.starts_with("MSG ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let byte_len: usize = parts
+                .last()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow!("malformed NATS MSG header: {}", line.trim()))?;
+            let mut payload = vec![0u8; byte_len];
+            reader.read_exact(&mut payload).await?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await?;
+
+            match parse_exec_event_json(&payload) {
+                Ok(ev) => {
+                    if tx.send(ev).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "ignoring malformed execution-events JSON payload");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_tagged_exec_event_json_envelopes() {
+        let blk_json = br#"{
+            "type": "block",
+            "block_number": 42000,
+            "block_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "parent_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "base_fee_wei": "50000000000",
+            "logs": [{
+                "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "topics": ["0x3333333333333333333333333333333333333333333333333333333333333333"],
+                "data": "0xdeadbeef"
+            }]
+        }"#;
+        match parse_exec_event_json(blk_json).unwrap() {
+            ChainEvent::Block { head, logs, snapshot } => {
+                assert_eq!(head.block_number, 42000);
+                assert_eq!(head.block_hash, [0x11; 32]);
+                assert_eq!(head.parent_hash, Some([0x22; 32]));
+                assert_eq!(head.base_fee_wei, 50_000_000_000);
+                assert!(snapshot.is_none());
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].address, [0xaa; 20]);
+                assert_eq!(logs[0].data, vec![0xde, 0xad, 0xbe, 0xef]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let tx_json = br#"{
+            "type": "tx",
+            "tx_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "sender": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "nonce": 19,
+            "status": true,
+            "block_number": 42001,
+            "gas_used": 91234,
+            "effective_gas_price": "0xba43b7400",
+            "logs": []
+        }"#;
+        match parse_exec_event_json(tx_json).unwrap() {
+            ChainEvent::TxIncluded(inc) => {
+                assert_eq!(inc.tx_hash, [0x44; 32]);
+                assert_eq!(inc.sender, [0xbb; 20]);
+                assert_eq!(inc.nonce, 19);
+                assert!(inc.status);
+                assert_eq!(inc.effective_gas_price, 50_000_000_000);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let acct_json = br#"{
+            "type": "account",
+            "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "latest_nonce": 5,
+            "balance_wei": "44000000000000000000",
+            "block_number": 42001
+        }"#;
+        match parse_exec_event_json(acct_json).unwrap() {
+            ChainEvent::AccountUpdated(a) => {
+                assert_eq!(a.address, [0xcc; 20]);
+                assert_eq!(a.latest_nonce, 5);
+                assert_eq!(a.pending_nonce, 5);
+                assert_eq!(a.balance_wei, 44_000_000_000_000_000_000);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let resync_json = br#"{"type":"resync","reason":"ring gap"}"#;
+        assert!(matches!(
+            parse_exec_event_json(resync_json).unwrap(),
+            ChainEvent::ResyncRequired { .. }
+        ));
+    }
+}

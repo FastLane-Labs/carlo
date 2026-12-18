@@ -87,6 +87,21 @@ block_time_ms = 300
 #   at the cost of higher RPC CU/QPS usage (can trigger provider rate limits on free tiers).
 head_poll_ms = 100
 
+# [chain.exec_events] — Optional pluggable external execution-events feed (default: disabled -> RPC polling).
+#   Leave `enabled = false` to use HTTP JSON-RPC polling (`rpc_urls`).
+#   If you run a Monad execution-events sidecar (publishing tagged JSON envelopes over NATS), set
+#   `enabled = true` to ingest sub-ms blocks, PropAMM logs, and tx confirmations with automatic
+#   failover back to `rpc_urls` whenever the feed disconnects or is silent past `fallback_timeout_ms`.
+#   In-process Rust listeners can also plug directly into `PublisherService::with_chain_feed(...)`.
+#   Full schema & Rust embedding example: -> docs/CHAIN_FEED.md
+[chain.exec_events]
+enabled = false
+# nats_addr = "127.0.0.1:4222" # Defaults to [monte].nats_addr when omitted
+subjects = ["prop_amm.chain_events.>"]
+provides_pool_events = true
+provides_tx_receipts = true
+fallback_timeout_ms = 3000
+
 # =============================================================================
 # [contract] — Onchain PropAMM & Infrastructure Addresses
 # =============================================================================

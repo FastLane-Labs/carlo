@@ -893,6 +893,7 @@ mod tests {
                 rpc_urls: vec!["http://127.0.0.1:8545".into()],
                 block_time_ms: 300,
                 head_poll_ms: 100,
+                exec_events: Default::default(),
             },
             contract: ContractConfig {
                 prop_amm_address: "0x1111111111111111111111111111111111111111".into(),

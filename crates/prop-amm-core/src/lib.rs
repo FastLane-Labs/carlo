@@ -1,4 +1,5 @@
 pub mod cadence;
+pub mod chain_feed;
 pub mod config;
 pub mod gas_scaler;
 pub mod lending;

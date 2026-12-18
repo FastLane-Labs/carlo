@@ -174,6 +174,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 - **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults (plus optional automated maintenance via `lendingManager`), offchain shorts from Monte, or both.
 - **Configurable Taker Contract & Optional Moose Taker (Starts Blank):** Hold shared inventory that your own deployed taker contract can trade with, atomically reconciling onchain inventory and updating maker quotes. Includes `PropAMMMooseTaker.sol` + `[taker]` bot loop computing inventory leans, Kelly risk, volume-rate, wrapper curves, and `minAmountOut` onchain using the exact Maker formulae, sizing from Monte's onchain market rate + Moose liquidity depth + `taker_volume_buffer`, and firing via `required_surplus_gas_multiplier`. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
 - **Simple, Configurable Cadence + FastLane / PGA Fallback:** Default **3 blocks** (300ms each), **6 bps**, or **30% of spread** — with **zero validator-specific timing or latency tracking**. Uses separate FastLane trigger thresholds, polls the FastLane leader schedule API, and falls back to PGA automatically on non-FastLane leaders.
+- **Pluggable Chain Ingestion (Execution Events OR RPC Polling):** Works out of the box on hosted HTTP JSON-RPC (`RpcPollingChainFeed`), OR plugs directly into any user-operated Monad execution-events feed — either in-process in Rust (`ChainFeed` / `ChannelChainFeed` via `PublisherService::with_chain_feed`) or out-of-process over NATS JSON (`[chain.exec_events]`) — with O(1) incremental Page 0 log updates, instant `TxnEnd` nonce release, and automatic HTTP RPC failover on disconnects/reorgs. See [docs/CHAIN_FEED.md](docs/CHAIN_FEED.md).
 - **Auto-Scaling Gas Limits, EOA Rotation & Least-Privilege Refills:** Automatically scales gas limits as tokens are added/retired, recovers from EOA nonce desyncs under hosted RPC polling, and executes atomic single-tx refills (`PropAMM.refillUpdaters`) via `gasRefiller`.
 
 ---
@@ -217,6 +218,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 │   ├── monte_signals.example.json # Ready-to-run Monte SignalGraph (Coinbase, Hyperliquid, Kuru2 MON)
 │   └── prop_amm.example.toml    # Full blank-slate template with complete parameter & tuning reference
 └── docs/
+    ├── CHAIN_FEED.md            # Plugging in custom execution-events listeners vs. HTTP RPC polling
     ├── RISK_MODEL.md            # Complete quoting, Category vs. Wrapper, Kelly, caps, defense & lending risk model
     ├── STORAGE_LAYOUT.md        # Exact MIP-8 Page 0 slot & bit specification (Layout v9 / Wire v9)
     └── TAKER_SECURITY.md        # Critical security guide for configurable takerContract

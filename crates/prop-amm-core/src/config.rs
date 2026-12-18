@@ -104,9 +104,58 @@ pub struct ChainConfig {
     /// Block time in milliseconds (Monad = 300ms).
     #[serde(default = "default_block_time_ms")]
     pub block_time_ms: u64,
-    /// Head polling cadence in milliseconds for RPC-polling users.
+    /// Head polling cadence in milliseconds for RPC-polling users (and RPC fallback when an
+    /// external execution-events feed is silent or disconnected).
     #[serde(default = "default_head_poll_ms")]
     pub head_poll_ms: u64,
+    /// Optional external execution-events feed configuration (default: disabled -> RPC polling).
+    /// Allows plugging in any user-operated execution-events relay (e.g. publishing JSON events
+    /// over NATS) while automatically falling back to `rpc_urls` if unavailable or silent.
+    #[serde(default)]
+    pub exec_events: ExecEventsConfig,
+}
+
+/// Optional configuration for plugging an external execution-events feed (e.g. a Monad
+/// `monad-exec-events` sidecar publishing JSON envelopes over NATS) into `prop-amm-bot`.
+/// Disabled by default (pure HTTP JSON-RPC polling). Rust embedders can also plug in any custom
+/// in-process `ChainFeed` directly via `PublisherService::with_chain_feed(...)`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecEventsConfig {
+    /// Enable the NATS execution-events subscriber (default: false = HTTP JSON-RPC polling).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Core NATS address carrying execution-events JSON messages (defaults to `monte.nats_addr`
+    /// when omitted or empty).
+    #[serde(default)]
+    pub nats_addr: Option<String>,
+    /// NATS subject(s) carrying `ExecEventEnvelope` JSON messages (e.g. `["monad.exec_events.>"]`).
+    #[serde(default = "default_exec_events_subjects")]
+    pub subjects: Vec<String>,
+    /// Whether this external feed supplies `PropAMM` logs inside block events (default: true).
+    /// When false, the bot uses the feed for low-latency block heads and fetches `getPoolData` via RPC.
+    #[serde(default = "default_true")]
+    pub provides_pool_events: bool,
+    /// Whether this external feed supplies `tx` confirmation events for our updater EOAs (default: true).
+    /// When false, the bot keeps the RPC receipt watcher active.
+    #[serde(default = "default_true")]
+    pub provides_tx_receipts: bool,
+    /// Milliseconds of silence from the execution-events feed before automatically falling back
+    /// to HTTP JSON-RPC head/state polling until events resume (default: 3000ms).
+    #[serde(default = "default_exec_events_fallback_timeout_ms")]
+    pub fallback_timeout_ms: u64,
+}
+
+impl Default for ExecEventsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nats_addr: None,
+            subjects: default_exec_events_subjects(),
+            provides_pool_events: true,
+            provides_tx_receipts: true,
+            fallback_timeout_ms: default_exec_events_fallback_timeout_ms(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -781,6 +830,12 @@ impl BotConfig {
         if self.chain.rpc_urls.is_empty() {
             bail!("chain.rpc_urls must contain at least one RPC endpoint");
         }
+        if self.chain.exec_events.enabled && self.chain.exec_events.subjects.is_empty() {
+            bail!("chain.exec_events.enabled=true requires at least one subject in chain.exec_events.subjects");
+        }
+        if self.chain.exec_events.fallback_timeout_ms == 0 {
+            bail!("chain.exec_events.fallback_timeout_ms must be > 0");
+        }
         let prop_amm = parse_address(&self.contract.prop_amm_address)
             .map_err(|e| anyhow::anyhow!("invalid contract.prop_amm_address: {e}"))?;
         if !allow_zero_prop_amm && prop_amm == [0u8; 20] {
@@ -1141,6 +1196,12 @@ fn default_block_time_ms() -> u64 {
 }
 fn default_head_poll_ms() -> u64 {
     100
+}
+fn default_exec_events_subjects() -> Vec<String> {
+    vec!["prop_amm.chain_events.>".to_owned()]
+}
+fn default_exec_events_fallback_timeout_ms() -> u64 {
+    3_000
 }
 fn default_wmon() -> String {
     MONAD_DEFAULT_WMON.to_owned()
