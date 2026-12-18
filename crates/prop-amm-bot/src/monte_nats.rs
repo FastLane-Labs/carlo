@@ -8,6 +8,8 @@
 //!    - Invalidates actors with `fair_value_number == null`, `!fair_value_is_valid`, or `!feeds_valid`.
 //!    - Writes positions with source timestamps and invalidates missing positions on disconnect/staleness.
 //! 2. Direct JSON valuation & offchain-short subjects (`prop_amm.valuation.*`, `prop_amm.shorts.*`).
+//! 3. Direct JSON side-control subjects (`prop_amm.sides.*`): per-token bid/ask restrictions from an
+//!    external risk process. Accepted even when `accept_valuations` is false (in-process Monte mode).
 
 use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore, scoped_key};
 use anyhow::{Context, Result, bail};
@@ -63,6 +65,21 @@ struct DirectValuationSingle {
     symbol: String,
     #[serde(default)]
     price_usd: Option<f64>,
+    #[serde(default = "default_true")]
+    valid: bool,
+    #[serde(default)]
+    timestamp_ns: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SideControl {
+    bid: bool,
+    ask: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectSideControlBatch {
+    sides: HashMap<String, Option<SideControl>>,
     #[serde(default = "default_true")]
     valid: bool,
     #[serde(default)]
@@ -218,6 +235,7 @@ pub struct MonteNatsConfig {
     pub valuation_subjects: Vec<String>,
     pub offchain_short_subjects: Vec<String>,
     pub taker_rate_subjects: Vec<String>,
+    pub side_control_subjects: Vec<String>,
     pub allowed_strategy_ids: Vec<String>,
     /// Set `false` in `monte-inprocess` mode so NATS does not overwrite in-process SignalGraph marks.
     pub accept_valuations: bool,
@@ -245,6 +263,9 @@ pub fn spawn_monte_nats_listener(
         for s in &cfg.taker_rate_subjects {
             subjects.push((s.clone(), SubjectKind::DirectTakerRate));
         }
+        for s in &cfg.side_control_subjects {
+            subjects.push((s.clone(), SubjectKind::DirectSideControl));
+        }
         if subjects.is_empty() {
             info!("no Monte NATS subjects configured; NATS listener idle");
             return;
@@ -267,6 +288,7 @@ pub enum SubjectKind {
     DirectValuation,
     DirectShort,
     DirectTakerRate,
+    DirectSideControl,
 }
 
 async fn run_nats_session(
@@ -377,6 +399,7 @@ pub fn apply_nats_payload_with_rates(
     market_rates: &MarketRateStore,
 ) {
     match kind {
+        SubjectKind::DirectSideControl => apply_side_control_payload(subject, payload, valuations),
         SubjectKind::StrategyStatus => {
             if let Ok(status) = serde_json::from_slice::<MonteStrategyStatus>(payload) {
                 let sid = status.strategy_id.trim();
@@ -541,6 +564,23 @@ pub fn apply_nats_payload_with_rates(
     }
 }
 
+fn apply_side_control_payload(subject: &str, payload: &[u8], valuations: &ValuationStore) {
+    let src = format!("nats:{subject}");
+    match serde_json::from_slice::<DirectSideControlBatch>(payload) {
+        Ok(DirectSideControlBatch { sides, valid, timestamp_ns }) => {
+            for (key, ctl) in sides {
+                match ctl {
+                    Some(c) => valuations.update_side_control(&key, c.bid, c.ask, valid, timestamp_ns, &src),
+                    // An invalid message never reopens a side, even for a key it names as `null`.
+                    None if !valid => valuations.update_side_control(&key, false, false, false, timestamp_ns, &src),
+                    None => valuations.clear_side_control(&key),
+                }
+            }
+        }
+        Err(err) => warn!(subject, error = %err, "ignoring malformed side-control payload"),
+    }
+}
+
 fn split_nats_addr(raw: &str) -> (String, &str) {
     let stripped = raw.strip_prefix("nats://").unwrap_or(raw);
     if let Some((creds, host)) = stripped.split_once('@') {
@@ -559,6 +599,33 @@ fn split_nats_addr(raw: &str) -> (String, &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn side_control_subject_restricts_clears_and_fails_closed() {
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        // Accepted even when NATS valuations are ignored (monte-inprocess mode).
+        let tracker = StrategyStreamTracker::new(&[], false);
+        let age = Duration::from_secs(5);
+        let apply = |p: &str| {
+            let subject = "prop_amm.sides.risk";
+            apply_nats_payload_tracked(SubjectKind::DirectSideControl, subject, p.as_bytes(), &tracker, &vals, &shorts)
+        };
+
+        apply(r#"{"sides":{"weth_fv":{"bid":false,"ask":true},"wmon_fv":{"bid":true,"ask":false}},"valid":true}"#);
+        assert_eq!(vals.allowed_sides_scoped(None, "weth_fv", age), crate::state::SIDE_ASK);
+        assert_eq!(vals.allowed_sides_scoped(None, "wmon_fv", age), crate::state::SIDE_BID);
+
+        apply(r#"{"sides":{"weth_fv":null}}"#);
+        assert_eq!(vals.allowed_sides_scoped(None, "weth_fv", age), crate::state::SIDES_BOTH);
+
+        apply(r#"{"sides":{"weth_fv":null,"wmon_fv":{"bid":true,"ask":true}},"valid":false}"#);
+        assert_eq!(vals.allowed_sides_scoped(None, "weth_fv", age), 0);
+        assert_eq!(vals.allowed_sides_scoped(None, "wmon_fv", age), 0);
+
+        apply("not json"); // ignored, state unchanged
+        assert_eq!(vals.allowed_sides_scoped(None, "wmon_fv", age), 0);
+    }
 
     #[test]
     fn parses_monte_strategy_status_valuations_and_offchain_shorts() {
