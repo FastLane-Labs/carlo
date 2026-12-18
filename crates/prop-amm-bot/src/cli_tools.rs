@@ -68,11 +68,7 @@ fn format_cap_usd(raw_wad: u128) -> String {
 }
 
 fn symbol_for_addr(cfg: &BotConfig, addr: [u8; 20]) -> String {
-    let hex_lower = format_address(&addr);
-    cfg.monte
-        .tokens
-        .iter()
-        .find(|t| t.address.eq_ignore_ascii_case(&hex_lower))
+    cfg.find_token_by_address(&addr)
         .map(|t| t.symbol.clone())
         .unwrap_or_else(|| "<UNCONFIGURED>".to_owned())
 }

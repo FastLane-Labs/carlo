@@ -13,6 +13,7 @@
 //!    BEFORE broadcast so crashes/restarts never double-fund updaters and baseFee spikes can
 //!    safely replace the exact same nonce with bumped fees.
 
+use crate::wire::addr_matches_hex;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -73,8 +74,8 @@ pub struct RefillPlan {
 impl RefillPlan {
     pub fn matches_scope(&self, chain_id: u64, prop_amm: &[u8; 20], refiller: &[u8; 20]) -> bool {
         self.chain_id == chain_id
-            && self.prop_amm_hex.eq_ignore_ascii_case(&format!("0x{}", hex::encode(prop_amm)))
-            && self.refiller_hex.eq_ignore_ascii_case(&format!("0x{}", hex::encode(refiller)))
+            && addr_matches_hex(prop_amm, &self.prop_amm_hex)
+            && addr_matches_hex(refiller, &self.refiller_hex)
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>> {

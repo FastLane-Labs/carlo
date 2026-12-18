@@ -16,8 +16,7 @@
 
 use crate::config::LendingConfig;
 use crate::wire::Word;
-use num_bigint::BigUint;
-use num_traits::ToPrimitive;
+use crate::wire::{mul_div_ceil_u128, mul_div_u128};
 
 pub const BASE_UNIT_8: u128 = 100_000_000; // 1e8 Neverland / Aave V3 oracle base currency
 pub const WAD_18: u128 = 1_000_000_000_000_000_000;
@@ -1087,20 +1086,11 @@ fn pow10_u128(decimals: u8) -> u128 {
 }
 
 fn mul_div_floor(a: u128, b: u128, denom: u128) -> u128 {
-    if a == 0 || b == 0 || denom == 0 {
-        return 0;
-    }
-    let num = BigUint::from(a) * BigUint::from(b);
-    (num / BigUint::from(denom)).to_u128().unwrap_or(u128::MAX)
+    mul_div_u128(a, b, denom)
 }
 
 fn mul_div_ceil(a: u128, b: u128, denom: u128) -> u128 {
-    if a == 0 || b == 0 || denom == 0 {
-        return 0;
-    }
-    let d = BigUint::from(denom);
-    let num = BigUint::from(a) * BigUint::from(b);
-    ((num + &d - BigUint::from(1u8)) / d).to_u128().unwrap_or(u128::MAX)
+    mul_div_ceil_u128(a, b, denom)
 }
 
 fn raw_to_base(raw: u128, decimals: u8, price_base: u128) -> u128 {

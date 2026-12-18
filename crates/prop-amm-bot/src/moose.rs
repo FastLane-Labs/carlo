@@ -575,9 +575,12 @@ pub fn estimate_signed_baseline_human(
 fn swap_direct_selector() -> [u8; 4] {
     // Exact canonical signature of `IMooseAggregator.swapDirect(Trade,bytes)` (verified via `forge inspect`):
     // = 0x6bfef1b7
-    function_selector(
-        "swapDirect((address,address,uint256,uint256,bytes32,uint64,uint64,bytes32,uint32,((address,address,(address,address,address,bytes32,bytes,(uint256,uint256,int256,int256,int256,uint256))[])[],(uint256,uint256,int256,int256,int256,uint256))[],address[]),bytes)",
-    )
+    static SEL: std::sync::LazyLock<[u8; 4]> = std::sync::LazyLock::new(|| {
+        function_selector(
+            "swapDirect((address,address,uint256,uint256,bytes32,uint64,uint64,bytes32,uint32,((address,address,(address,address,address,bytes32,bytes,(uint256,uint256,int256,int256,int256,uint256))[])[],(uint256,uint256,int256,int256,int256,uint256))[],address[]),bytes)",
+        )
+    });
+    *SEL
 }
 
 fn parse_curve(raw: &RawMooseCurve) -> Result<MooseCurveRaw> {

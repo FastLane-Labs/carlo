@@ -121,6 +121,10 @@ pub struct PrometheusMetricsModule {
     taker_gas_spent_mon_bits: AtomicU64,
     taker_expected_surplus_usd_bits: AtomicU64,
     taker_net_surplus_usd_bits: AtomicU64,
+    /// Lock-free hot-path counters for the 3 built-in Maker lanes (`regular`, `fastlane`, `pga_fallback`) × `{live, sim}`.
+    maker_push_fast: [[AtomicU64; 2]; 3],
+    /// Lock-free hot-path counters for Maker lanes (`1=prices`, `2=risk`, `4=wrappers`) × `{failed, applied}`.
+    maker_outcome_fast: [[AtomicU64; 2]; 3],
     labeled: RwLock<LabeledMetrics>,
 }
 
@@ -160,6 +164,8 @@ impl PrometheusMetricsModule {
             taker_gas_spent_mon_bits: AtomicU64::new(0f64.to_bits()),
             taker_expected_surplus_usd_bits: AtomicU64::new(0f64.to_bits()),
             taker_net_surplus_usd_bits: AtomicU64::new(0f64.to_bits()),
+            maker_push_fast: Default::default(),
+            maker_outcome_fast: Default::default(),
             labeled: RwLock::new(LabeledMetrics::default()),
         }
     }
@@ -221,10 +227,24 @@ impl MetricsPublisherModule for PrometheusMetricsModule {
         if bid_wei > 0 && !simulated {
             Self::atomic_add_f64(&self.maker_fastlane_bids_mon_bits, (bid_wei as f64) / 1e18);
         }
-        if let Ok(mut g) = self.labeled.write() {
-            *g.maker_pushes
-                .entry((lane.to_owned(), simulated))
-                .or_default() += 1;
+        let sim_idx = usize::from(simulated);
+        match lane {
+            "regular" => {
+                self.maker_push_fast[0][sim_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            "fastlane" => {
+                self.maker_push_fast[1][sim_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            "pga_fallback" => {
+                self.maker_push_fast[2][sim_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                if let Ok(mut g) = self.labeled.write() {
+                    *g.maker_pushes
+                        .entry((lane.to_owned(), simulated))
+                        .or_default() += 1;
+                }
+            }
         }
     }
 
@@ -237,8 +257,22 @@ impl MetricsPublisherModule for PrometheusMetricsModule {
     ) {
         let mon = (u128::from(gas_used).saturating_mul(effective_gas_price_wei) as f64) / 1e18;
         Self::atomic_add_f64(&self.maker_gas_spent_mon_bits, mon);
-        if let Ok(mut g) = self.labeled.write() {
-            *g.maker_outcomes.entry((lane, applied)).or_default() += 1;
+        let ok_idx = usize::from(applied);
+        match lane {
+            1 => {
+                self.maker_outcome_fast[0][ok_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            2 => {
+                self.maker_outcome_fast[1][ok_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            4 => {
+                self.maker_outcome_fast[2][ok_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                if let Ok(mut g) = self.labeled.write() {
+                    *g.maker_outcomes.entry((lane, applied)).or_default() += 1;
+                }
+            }
         }
     }
 
@@ -395,27 +429,65 @@ impl MetricsPublisherModule for PrometheusMetricsModule {
         );
 
         if let Ok(g) = self.labeled.read() {
-            if !g.maker_pushes.is_empty() {
-                let _ = writeln!(out, "# TYPE prop_amm_maker_price_pushes_total counter");
-                for ((lane, sim), cnt) in &g.maker_pushes {
-                    let _ = writeln!(
-                        out,
-                        "prop_amm_maker_price_pushes_total{{lane=\"{}\",simulated=\"{}\"}} {}",
-                        escape_label(lane),
-                        sim,
-                        cnt
-                    );
+            const PUSH_LANES: [&str; 3] = ["regular", "fastlane", "pga_fallback"];
+            let mut wrote_push_hdr = false;
+            for (i, lane_name) in PUSH_LANES.iter().enumerate() {
+                for sim in [false, true] {
+                    let cnt = self.maker_push_fast[i][usize::from(sim)].load(Ordering::Relaxed);
+                    if cnt > 0 {
+                        if !wrote_push_hdr {
+                            let _ = writeln!(out, "# TYPE prop_amm_maker_price_pushes_total counter");
+                            wrote_push_hdr = true;
+                        }
+                        let _ = writeln!(
+                            out,
+                            "prop_amm_maker_price_pushes_total{{lane=\"{lane_name}\",simulated=\"{sim}\"}} {cnt}"
+                        );
+                    }
                 }
             }
-            if !g.maker_outcomes.is_empty() {
-                let _ = writeln!(out, "# TYPE prop_amm_maker_tx_outcomes_total counter");
-                for ((lane, applied), cnt) in &g.maker_outcomes {
-                    let outcome = if *applied { "applied" } else { "failed" };
-                    let _ = writeln!(
-                        out,
-                        "prop_amm_maker_tx_outcomes_total{{lane=\"{lane}\",outcome=\"{outcome}\"}} {cnt}"
-                    );
+            for ((lane, sim), cnt) in &g.maker_pushes {
+                if !wrote_push_hdr {
+                    let _ = writeln!(out, "# TYPE prop_amm_maker_price_pushes_total counter");
+                    wrote_push_hdr = true;
                 }
+                let _ = writeln!(
+                    out,
+                    "prop_amm_maker_price_pushes_total{{lane=\"{}\",simulated=\"{}\"}} {}",
+                    escape_label(lane),
+                    sim,
+                    cnt
+                );
+            }
+
+            const OUTCOME_LANES: [u8; 3] = [1, 2, 4];
+            let mut wrote_out_hdr = false;
+            for (i, &lane_id) in OUTCOME_LANES.iter().enumerate() {
+                for applied in [false, true] {
+                    let cnt = self.maker_outcome_fast[i][usize::from(applied)].load(Ordering::Relaxed);
+                    if cnt > 0 {
+                        if !wrote_out_hdr {
+                            let _ = writeln!(out, "# TYPE prop_amm_maker_tx_outcomes_total counter");
+                            wrote_out_hdr = true;
+                        }
+                        let outcome = if applied { "applied" } else { "failed" };
+                        let _ = writeln!(
+                            out,
+                            "prop_amm_maker_tx_outcomes_total{{lane=\"{lane_id}\",outcome=\"{outcome}\"}} {cnt}"
+                        );
+                    }
+                }
+            }
+            for ((lane, applied), cnt) in &g.maker_outcomes {
+                if !wrote_out_hdr {
+                    let _ = writeln!(out, "# TYPE prop_amm_maker_tx_outcomes_total counter");
+                    wrote_out_hdr = true;
+                }
+                let outcome = if *applied { "applied" } else { "failed" };
+                let _ = writeln!(
+                    out,
+                    "prop_amm_maker_tx_outcomes_total{{lane=\"{lane}\",outcome=\"{outcome}\"}} {cnt}"
+                );
             }
             if !g.taker_attempts.is_empty() {
                 let _ = writeln!(out, "# TYPE prop_amm_taker_attempts_total counter");

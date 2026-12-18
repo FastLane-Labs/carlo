@@ -356,20 +356,15 @@ pub fn quantize_xstock_representable_amount(amount_raw: u128, is_rebasing: bool,
     }
     // Find largest integer share count `s` with `floor(s * m / 1e18) <= amount_raw`:
     // check `s_ceil = ceil(amount_raw * 1e18 / m)` first so already-representable values stay exact.
-    use num_bigint::BigUint;
-    let amt = BigUint::from(amount_raw);
-    let m = BigUint::from(stored_multiplier);
-    let wad = BigUint::from(WAD);
-    let s_ceil = (&amt * &wad + &m - BigUint::from(1u8)) / &m;
-    let repr_ceil = (&s_ceil * &m) / &wad;
-    let repr = if repr_ceil <= amt {
+    let s_ceil = crate::wire::mul_div_ceil_u128(amount_raw, WAD, stored_multiplier);
+    let repr_ceil = crate::wire::mul_div_u128(s_ceil, stored_multiplier, WAD);
+    if repr_ceil <= amount_raw {
         repr_ceil
-    } else if s_ceil > BigUint::from(0u8) {
-        ((&s_ceil - BigUint::from(1u8)) * &m) / &wad
+    } else if s_ceil > 0 {
+        crate::wire::mul_div_u128(s_ceil - 1, stored_multiplier, WAD)
     } else {
-        BigUint::from(0u8)
-    };
-    u128::try_from(&repr).unwrap_or(amount_raw)
+        0
+    }
 }
 
 /// Exact mirror of Moose's `SurplusFee.calculate(output, baseline, minimum, feeBps, capBps)`

@@ -838,10 +838,17 @@ impl BotConfig {
         let needle_addr = crate::wire::parse_address(needle).ok();
         self.monte.tokens.iter().find(|t| {
             t.symbol.eq_ignore_ascii_case(needle)
-                || needle_addr
-                    .and_then(|na| crate::wire::parse_address(&t.address).ok().map(|ta| ta == na))
-                    .unwrap_or(false)
+                || needle_addr.is_some_and(|na| crate::wire::addr_matches_hex(&na, &t.address))
         })
+    }
+
+    /// Zero-allocation lookup of a configured token by its 20-byte EVM address.
+    #[inline]
+    pub fn find_token_by_address(&self, addr: &[u8; 20]) -> Option<&TokenConfig> {
+        self.monte
+            .tokens
+            .iter()
+            .find(|t| crate::wire::addr_matches_hex(addr, &t.address))
     }
 
     pub fn validate(&self) -> Result<()> {

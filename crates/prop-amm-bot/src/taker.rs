@@ -25,7 +25,7 @@ use prop_amm_core::taker::{
 };
 use prop_amm_core::wire::{
     decode_moose_taker_sizing_result, encode_moose_taker_estimate_volume_call,
-    encode_moose_taker_swap_calldata, format_address, parse_address,
+    encode_moose_taker_swap_calldata, parse_address,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -175,12 +175,7 @@ pub fn resolve_live_prices(
     snap.tokens
         .iter()
         .map(|tok| {
-            let hex_lower = format_address(&tok.address);
-            let ct = cfg
-                .monte
-                .tokens
-                .iter()
-                .find(|t| t.address.eq_ignore_ascii_case(&hex_lower))?;
+            let ct = cfg.find_token_by_address(&tok.address)?;
             if let Some(fixed) = ct.fixed_price_usd {
                 return (fixed.is_finite() && fixed > 0.0).then_some(fixed);
             }
@@ -195,6 +190,7 @@ pub fn resolve_live_prices(
 fn resolve_mon_usd(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
+    live_prices: &[Option<f64>],
     valuations: &ValuationStore,
     market_rates: &MarketRateStore,
     wmon: [u8; 20],
@@ -205,13 +201,10 @@ fn resolve_mon_usd(
             .get_fresh(key, max_age)
             .or_else(|| market_rates.get_fresh(key, max_age));
     }
-    if let Some(idx) = snap.tokens.iter().position(|t| t.address == wmon) {
-        let live = resolve_live_prices(cfg, snap, valuations);
-        if let Some(px) = live.get(idx).copied().flatten() {
-            return Some(px);
-        }
-    }
-    None
+    snap.tokens
+        .iter()
+        .position(|t| t.address == wmon)
+        .and_then(|idx| live_prices.get(idx).copied().flatten())
 }
 
 fn lookup_signal_value(
@@ -428,9 +421,11 @@ pub async fn plan_best_taker_submission(
         cfg.cadence.fastlane.enabled && leader.is_fastlane_enabled(target_blk, leader_stale) == Some(true)
     };
     let compute_min_tip = |base_fee_wei: u128| -> u128 {
-        let pct_tip = ((base_fee_wei as f64) * (cfg.gas.priority_fee_pct_of_base_fee / 100.0)).round() as u128;
-        let floor_tip = (cfg.gas.min_priority_fee_gwei * 1e9).round() as u128;
-        pct_tip.max(floor_tip)
+        prop_amm_core::modules::DefaultExecutionPricingModule::compute_priority_fee(
+            base_fee_wei,
+            cfg.gas.priority_fee_pct_of_base_fee,
+            cfg.gas.min_priority_fee_gwei,
+        )
     };
 
     let pre_fastlane_leader = check_fastlane_target(head.block_number + lookahead);
@@ -438,8 +433,8 @@ pub async fn plan_best_taker_submission(
         pre_fastlane_leader && cfg.taker.fastlane_bid_pct > 0.0 && cfg.taker.max_fastlane_bid_mon > 0.0;
     let pre_min_tip = compute_min_tip(head.base_fee_wei);
 
-    let mon_usd = resolve_mon_usd(cfg, snap, valuations, market_rates, wmon)?;
     let live_prices = resolve_live_prices(cfg, snap, valuations);
+    let mon_usd = resolve_mon_usd(cfg, snap, &live_prices, valuations, market_rates, wmon)?;
     let rate_max_age = Duration::from_millis(cfg.taker.stale_market_rate_ms);
     let depth_max_age = Duration::from_secs(cfg.taker.depth_refresh_secs.saturating_mul(4).max(30));
     let cooldown = Duration::from_millis(cfg.taker.cooldown_ms);
@@ -723,7 +718,7 @@ pub async fn plan_best_taker_submission(
     let fresh_live_prices = resolve_live_prices(cfg, &fresh_snap, valuations);
     let fresh_price_in_usd = fresh_live_prices[cand.in_idx]?;
     let fresh_price_out_usd = fresh_live_prices[cand.out_idx]?;
-    let fresh_mon_usd = resolve_mon_usd(cfg, &fresh_snap, valuations, market_rates, wmon)?;
+    let fresh_mon_usd = resolve_mon_usd(cfg, &fresh_snap, &fresh_live_prices, valuations, market_rates, wmon)?;
     let fresh_market_rate = resolve_pair_market_rate(cfg, cand.pair, valuations, market_rates, rate_max_age)?;
     let fresh_compromised = compute_compromised_categories(cfg, &fresh_snap, valuations, shorts);
     let in_cat = usize::from(fresh_tok_in.category);

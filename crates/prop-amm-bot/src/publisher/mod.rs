@@ -1,0 +1,1327 @@
+//! Main PropAMM publisher service:
+//! - Reads PropAMM Page 0 state atomically in ONE pinned `getPoolData(0, 20)` RPC call
+//! - Consumes scoped, sequence-ordered valuations & offchain shorts from Monte
+//! - Propagates missing-mark dependencies across shared categories & nonzero covariance (never fabricates $1!)
+//! - Separates confirmed canonical onchain state from pending txs (verified via `MakerPageUpdated` logs)
+//! - Bounds price payloads with `validUntilBlock` and monotonic `riskSequence` / `wrapperSequence`
+//! - Remaps risk/wrapper/covariance policies cleanly across token/category retirement compaction
+//! - Converts multi-token onchain borrows & Monte shorts into category anchor units (failing closed on RPC/stale errors)
+//! - Runs write-ahead durable EOA refills and xStock multiplier syncs in non-blocking background workers
+
+mod lanes;
+mod planning;
+mod refill;
+mod shadow;
+mod tracker;
+
+#[cfg(test)]
+mod tests;
+
+pub use planning::{
+    PricePlan, build_price_plan, build_risk_input, build_synthetic_local_snapshot,
+    build_wrapper_input, compute_compromised_categories, map_onchain_to_config_categories,
+    validate_shadow_mode_snapshot, wrappers_need_publish,
+};
+
+use planning::empty_placeholder_snapshot;
+use shadow::VirtualShadowState;
+use tracker::{LANE_RISK, LANE_WRAPPERS, PublicationTracker};
+
+use crate::chain_feed::{ChainFeed, ChainFeedContext, NatsExecEventsFeed, RpcPollingChainFeed};
+use crate::leader::FastLaneLeaderClient;
+use crate::modules::{
+    BotModules, CapitalCycleContext, CapitalManagementModule, MetricsPublisherModule, TakerContext,
+    TakerModule, TxExecutionContext, TxExecutionModule, spawn_metrics_http_server,
+};
+use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
+use crate::rpc::{BlockHead, RpcClient, TxReceipt};
+use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
+use anyhow::{Context, Result, anyhow, bail};
+use prop_amm_core::chain_feed::{
+    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
+    PoolDeltaOutcome, apply_prop_amm_log,
+};
+use prop_amm_core::config::{BotConfig, ShadowMode};
+use prop_amm_core::gas_scaler::GasScaler;
+use prop_amm_core::modules::{
+    ExecutionPricingModule, SendTimingModule, SenderStatusMetric, TxExecutionRequest,
+    TxSubmissionReceipt,
+};
+use prop_amm_core::sender_pool::SenderPool;
+use prop_amm_core::signer::LocalSigner;
+use prop_amm_core::snapshot::DecodedPoolSnapshot;
+use prop_amm_core::wire::{format_address, parse_address};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+
+#[derive(Clone, Debug)]
+struct TakerPairMeta {
+    key: ([u8; 20], [u8; 20]),
+    label: String,
+}
+
+#[derive(Clone, Debug)]
+struct InFlightTxMeta {
+    sender: [u8; 20],
+    nonce: u64,
+    nonce_released: bool,
+    publication_lane: Option<u8>,
+    is_fastlane: bool,
+    taker_pair: Option<TakerPairMeta>,
+}
+
+
+#[derive(Clone)]
+struct SharedRuntime {
+    cfg: BotConfig,
+    shadow_mode: ShadowMode,
+    rpc: RpcClient,
+    leader: FastLaneLeaderClient,
+    valuations: ValuationStore,
+    shorts: OffchainShortStore,
+    market_rates: MarketRateStore,
+    taker: Arc<dyn TakerModule>,
+    pricing: Arc<dyn ExecutionPricingModule>,
+    timing: Arc<dyn SendTimingModule>,
+    capital: Arc<dyn CapitalManagementModule>,
+    executor: Arc<dyn TxExecutionModule>,
+    metrics: Arc<dyn MetricsPublisherModule>,
+    latest_head: Arc<RwLock<BlockHead>>,
+    latest_snap: Arc<RwLock<DecodedPoolSnapshot>>,
+    sender_pool: Option<Arc<Mutex<SenderPool>>>,
+    gas_refiller_signer: Option<LocalSigner>,
+    gas_scaler: Arc<Mutex<GasScaler>>,
+    tracker: Arc<Mutex<PublicationTracker>>,
+    in_flight_txs: Arc<Mutex<HashMap<[u8; 32], InFlightTxMeta>>>,
+    /// True while a healthy external execution-events feed is supplying `ChainEvent::TxIncluded`
+    /// confirmations; lets the RPC receipt watcher defer polling so zero redundant receipt RPCs run.
+    exec_events_receipts_active: Arc<AtomicBool>,
+    virtual_shadow: Arc<Mutex<VirtualShadowState>>,
+    prop_amm: [u8; 20],
+    wmon: [u8; 20],
+    fastlane_auction: [u8; 20],
+    accept_nats_valuations: bool,
+    refill_busy: Arc<AtomicBool>,
+    capital_busy: Arc<AtomicBool>,
+    pending_capital_risk_refresh: Arc<AtomicBool>,
+    xstock_busy: Arc<AtomicBool>,
+    price_busy: Arc<AtomicBool>,
+    risk_busy: Arc<AtomicBool>,
+    wrapper_busy: Arc<AtomicBool>,
+    calibrate_busy: Arc<AtomicBool>,
+    taker_busy: Arc<AtomicBool>,
+    taker_depth_busy: Arc<AtomicBool>,
+    shadow_probe_busy: Arc<AtomicBool>,
+    last_calibrated_gen: Arc<AtomicU32>,
+    last_risk_calibrated_gen: Arc<AtomicU32>,
+}
+
+pub struct PublisherService {
+    rt: SharedRuntime,
+    chain_feed: Option<Box<dyn ChainFeed>>,
+}
+
+impl PublisherService {
+    pub fn new(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+    ) -> Result<Self> {
+        Self::new_with_options(cfg, valuations, shorts, true, None)
+    }
+
+    pub fn new_with_nats_options(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+        accept_nats_valuations: bool,
+    ) -> Result<Self> {
+        Self::new_with_options(cfg, valuations, shorts, accept_nats_valuations, None)
+    }
+
+    pub fn new_with_options(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+        accept_nats_valuations: bool,
+        shadow_mode_override: Option<ShadowMode>,
+    ) -> Result<Self> {
+        let shadow_mode = shadow_mode_override.unwrap_or(cfg.shadow.mode);
+        let modules = BotModules::defaults(&cfg, shadow_mode)?;
+        Self::new_with_modules(
+            cfg,
+            valuations,
+            shorts,
+            accept_nats_valuations,
+            shadow_mode_override,
+            modules,
+        )
+    }
+
+    /// Constructs `PublisherService` with a complete custom [`BotModules`] assembly.
+    /// Downstream crates can start from `BotModules::defaults(&cfg, shadow_mode)?`, swap any subset
+    /// of modules via `.with_*()`, and pass the result here without forking this repository.
+    pub fn new_with_modules(
+        cfg: BotConfig,
+        valuations: ValuationStore,
+        shorts: OffchainShortStore,
+        accept_nats_valuations: bool,
+        shadow_mode_override: Option<ShadowMode>,
+        modules: BotModules,
+    ) -> Result<Self> {
+        let shadow_mode = shadow_mode_override.unwrap_or(cfg.shadow.mode);
+        let allow_zero_prop_amm = shadow_mode == ShadowMode::Local;
+        cfg.validate_with_options(allow_zero_prop_amm)?;
+        let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
+        let wmon = parse_address(&cfg.contract.wmon_address)?;
+        let fastlane_auction = parse_address(&cfg.contract.fastlane_auction_address)?;
+
+        // In Local shadow mode we intentionally load ZERO signing keys so no onchain tx is possible!
+        let (sender_pool, gas_refiller_signer) = if shadow_mode == ShadowMode::Local {
+            (None, None)
+        } else {
+            let updater_keys_raw = std::env::var(&cfg.senders.updater_keys_env).with_context(|| {
+                format!(
+                    "missing env var {} (comma-separated hex private keys for updater EOAs)",
+                    cfg.senders.updater_keys_env
+                )
+            })?;
+            let mut signers = Vec::new();
+            for part in updater_keys_raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    signers.push(LocalSigner::from_hex(trimmed)?);
+                }
+            }
+            let pool = SenderPool::new_with_idle_poll(
+                signers,
+                cfg.senders.reuse_after_blocks,
+                cfg.senders.idle_poll_interval_blocks,
+            )?;
+
+            // Only require/parse least-privilege `gasRefiller` key when auto-refill is enabled.
+            // The root `admin` / beacon-owner key should NEVER be placed on a hot bot server!
+            let refiller = if cfg.senders.refill.enabled {
+                let raw = std::env::var(&cfg.senders.gas_refiller_key_env).with_context(|| {
+                    format!(
+                        "senders.refill.enabled=true requires env var {} (least-privilege gasRefiller EOA key)",
+                        cfg.senders.gas_refiller_key_env
+                    )
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!(
+                        "senders.refill.enabled=true but {} is empty",
+                        cfg.senders.gas_refiller_key_env
+                    );
+                }
+                Some(LocalSigner::from_hex(trimmed)?)
+            } else {
+                None
+            };
+
+            (Some(Arc::new(Mutex::new(pool))), refiller)
+        };
+
+        let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
+        let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
+        let gas_scaler = GasScaler::new(cfg.gas.auto_gas_headroom_pct, cfg.cadence.fastlane.gas_overhead);
+
+        Ok(Self {
+            rt: SharedRuntime {
+                cfg,
+                shadow_mode,
+                rpc,
+                leader,
+                valuations,
+                shorts,
+                market_rates: MarketRateStore::new(),
+                taker: modules.taker,
+                pricing: modules.pricing,
+                timing: modules.timing,
+                capital: modules.capital,
+                executor: modules.executor,
+                metrics: modules.metrics,
+                latest_head: Arc::new(RwLock::new(BlockHead {
+                    block_number: 0,
+                    block_hash: [0u8; 32],
+                    base_fee_wei: 0,
+                })),
+                latest_snap: Arc::new(RwLock::new(empty_placeholder_snapshot())),
+                sender_pool,
+                gas_refiller_signer,
+                gas_scaler: Arc::new(Mutex::new(gas_scaler)),
+                tracker: Arc::new(Mutex::new(PublicationTracker::default())),
+                in_flight_txs: Arc::new(Mutex::new(HashMap::new())),
+                exec_events_receipts_active: Arc::new(AtomicBool::new(false)),
+                virtual_shadow: Arc::new(Mutex::new(VirtualShadowState::default())),
+                prop_amm,
+                wmon,
+                fastlane_auction,
+                accept_nats_valuations,
+                refill_busy: Arc::new(AtomicBool::new(false)),
+                capital_busy: Arc::new(AtomicBool::new(false)),
+                pending_capital_risk_refresh: Arc::new(AtomicBool::new(false)),
+                xstock_busy: Arc::new(AtomicBool::new(false)),
+                price_busy: Arc::new(AtomicBool::new(false)),
+                risk_busy: Arc::new(AtomicBool::new(false)),
+                wrapper_busy: Arc::new(AtomicBool::new(false)),
+                calibrate_busy: Arc::new(AtomicBool::new(false)),
+                taker_busy: Arc::new(AtomicBool::new(false)),
+                taker_depth_busy: Arc::new(AtomicBool::new(false)),
+                shadow_probe_busy: Arc::new(AtomicBool::new(false)),
+                last_calibrated_gen: Arc::new(AtomicU32::new(0)),
+                last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
+            },
+            chain_feed: modules.chain_feed,
+        })
+    }
+
+    /// Replaces the complete module bundle on an already-constructed `PublisherService`.
+    pub fn with_modules(mut self, modules: BotModules) -> Self {
+        self.chain_feed = modules.chain_feed;
+        self.rt.taker = modules.taker;
+        self.rt.pricing = modules.pricing;
+        self.rt.timing = modules.timing;
+        self.rt.capital = modules.capital;
+        self.rt.executor = modules.executor;
+        self.rt.metrics = modules.metrics;
+        self
+    }
+
+    /// Plug in any custom Rust [`ChainFeed`] (e.g. an in-process Monad execution-events listener
+    /// wrapped in [`crate::chain_feed::ChannelChainFeed`] or a custom trait implementation).
+    /// Any capability not declared by the feed — or any disconnect/silence — falls back seamlessly
+    /// to HTTP JSON-RPC polling.
+    pub fn with_chain_feed(mut self, feed: Box<dyn ChainFeed>) -> Self {
+        self.chain_feed = Some(feed);
+        self
+    }
+
+    /// Replace the default [`crate::modules::MooseTakerModule`] with your own [`TakerModule`].
+    pub fn with_taker_module(mut self, taker: Arc<dyn TakerModule>) -> Self {
+        self.rt.taker = taker;
+        self
+    }
+
+    /// Replace the default basic MEV/PGA pricing module with your own [`ExecutionPricingModule`].
+    pub fn with_pricing_module(mut self, pricing: Arc<dyn ExecutionPricingModule>) -> Self {
+        self.rt.pricing = pricing;
+        self
+    }
+
+    /// Replace the default block/bps/spread send-timing scheduler with your own [`SendTimingModule`].
+    pub fn with_timing_module(mut self, timing: Arc<dyn SendTimingModule>) -> Self {
+        self.rt.timing = timing;
+        self
+    }
+
+    /// Replace the default Neverland/Euler lending module with your own [`CapitalManagementModule`].
+    pub fn with_capital_module(mut self, capital: Arc<dyn CapitalManagementModule>) -> Self {
+        self.rt.capital = capital;
+        self
+    }
+
+    /// Replace the default FastLane/PGA RPC executor with your own [`TxExecutionModule`].
+    pub fn with_execution_module(mut self, executor: Arc<dyn TxExecutionModule>) -> Self {
+        self.rt.executor = executor;
+        self
+    }
+
+    /// Replace the default Prometheus/Grafana exporter with your own [`MetricsPublisherModule`].
+    pub fn with_metrics_module(mut self, metrics: Arc<dyn MetricsPublisherModule>) -> Self {
+        self.rt.metrics = metrics;
+        self
+    }
+
+    pub fn valuations(&self) -> ValuationStore {
+        self.rt.valuations.clone()
+    }
+
+    pub fn shorts(&self) -> OffchainShortStore {
+        self.rt.shorts.clone()
+    }
+
+    pub fn market_rates(&self) -> MarketRateStore {
+        self.rt.market_rates.clone()
+    }
+
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let rt = self.rt;
+        let custom_feed = self.chain_feed;
+
+        // 1. Spawn Monte NATS subscriber (consumes strategy.*.status & direct subjects).
+        let _nats_handle = spawn_monte_nats_listener(
+            MonteNatsConfig {
+                nats_addr: rt.cfg.monte.nats_addr.clone(),
+                strategy_status_subjects: rt.cfg.monte.strategy_status_subjects.clone(),
+                valuation_subjects: rt.cfg.monte.valuation_subjects.clone(),
+                offchain_short_subjects: rt.cfg.monte.offchain_short_subjects.clone(),
+                taker_rate_subjects: if rt.cfg.taker.enabled || rt.taker.is_enabled() {
+                    rt.cfg.taker.rate_subjects.clone()
+                } else {
+                    Vec::new()
+                },
+                allowed_strategy_ids: rt.cfg.monte.allowed_strategy_ids.clone(),
+                accept_valuations: rt.accept_nats_valuations,
+            },
+            rt.valuations.clone(),
+            rt.shorts.clone(),
+            rt.market_rates.clone(),
+        );
+
+        // 1b. Optional built-in Prometheus /metrics + /healthz HTTP scrape server (for Grafana).
+        if rt.cfg.metrics.enabled {
+            spawn_metrics_http_server(
+                rt.cfg.metrics.bind_addr.clone(),
+                rt.metrics.clone(),
+                shutdown.clone(),
+            );
+        }
+
+        // 2. Initial atomic RPC bootstrap: head + single-call pinned Page 0 snapshot + EOA nonces/balances.
+        let synthetic_local = rt.shadow_mode == ShadowMode::Local && rt.prop_amm == [0u8; 20];
+        let mut offline_clock = false;
+        let mut head = match rt.rpc.latest_block_head().await {
+            Ok(h) => h,
+            Err(err) if synthetic_local => {
+                offline_clock = true;
+                warn!(
+                    error = %err,
+                    "[SHADOW-LOCAL] RPC unavailable; using synthetic 300ms local block clock (50 gwei baseFee)"
+                );
+                BlockHead {
+                    block_number: 1,
+                    block_hash: [0u8; 32],
+                    base_fee_wei: 50_000_000_000,
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        *rt.latest_head.write().expect("latest_head lock") = head.clone();
+        let mut snap = if synthetic_local {
+            build_synthetic_local_snapshot(&rt.cfg, &head)?
+        } else {
+            rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?
+        };
+        validate_shadow_mode_snapshot(rt.shadow_mode, rt.prop_amm, &snap, &rt.cfg.chain.rpc_urls)?;
+        *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+
+        match rt.shadow_mode {
+            ShadowMode::Off => {
+                info!(
+                    prop_amm = %format_address(&rt.prop_amm),
+                    block = head.block_number,
+                    base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
+                    tokens = snap.token_count,
+                    categories = snap.category_count,
+                    generation = snap.registry_generation,
+                    paused = snap.paused,
+                    shadow_mode_onchain = snap.shadow_mode,
+                    "PropAMM publisher initialized (atomic 1-RPC Page 0 snapshot)"
+                );
+                if snap.shadow_mode {
+                    warn!(
+                        prop_amm = %format_address(&rt.prop_amm),
+                        "PropAMM has onchain shadowMode() == true while bot is running in LIVE mode (external swaps & taker trades will revert onchain until admin calls setShadowMode(false))"
+                    );
+                }
+            }
+            ShadowMode::Local => {
+                info!(
+                    mode = "local",
+                    prop_amm = %format_address(&rt.prop_amm),
+                    synthetic_pool = synthetic_local,
+                    block = head.block_number,
+                    base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
+                    tokens = snap.token_count,
+                    categories = snap.category_count,
+                    taker_enabled = rt.cfg.taker.enabled,
+                    "[SHADOW-LOCAL] initialized in FULLY LOCAL shadow mode (ZERO onchain transactions will be sent)"
+                );
+            }
+            ShadowMode::Onchain => {
+                info!(
+                    mode = "onchain",
+                    prop_amm = %format_address(&rt.prop_amm),
+                    block = head.block_number,
+                    base_fee_gwei = (head.base_fee_wei as f64) / 1e9,
+                    tokens = snap.token_count,
+                    categories = snap.category_count,
+                    generation = snap.registry_generation,
+                    shadow_mode_onchain = snap.shadow_mode,
+                    taker_simulation_enabled = rt.cfg.taker.enabled,
+                    "[SHADOW-ONCHAIN] initialized in ONCHAIN shadow mode (real valuation/risk/wrapper updates ACTIVE; external swaps, live taker trades & lending mutations DISABLED)"
+                );
+            }
+        }
+        if rt.shadow_mode != ShadowMode::Local {
+            let _ = rt.poll_senders_rpc(head.block_number, true).await;
+        }
+        rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, false);
+
+        info!(
+            taker = rt.taker.name(),
+            taker_active = rt.taker.is_enabled(),
+            pricing = rt.pricing.name(),
+            timing = rt.timing.name(),
+            capital = rt.capital.name(),
+            capital_active = rt.capital.is_enabled(),
+            executor = rt.executor.name(),
+            metrics = rt.metrics.name(),
+            metrics_http = rt.cfg.metrics.enabled,
+            "loaded modular PropAMM runtime stack"
+        );
+
+        // 2b. Pluggable TakerModule startup hook (default: MooseTakerModule verifies `/v1/config` & policy).
+        rt.taker
+            .on_startup(&TakerContext {
+                cfg: &rt.cfg,
+                rpc: &rt.rpc,
+                head: &head,
+                snap: &snap,
+                prop_amm: rt.prop_amm,
+                valuations: &rt.valuations,
+                shadow_mode: rt.shadow_mode,
+            })
+            .await?;
+
+        // 3. Background FastLane leader schedule poller (NO validator timing/latency tracking!).
+        if rt.cfg.cadence.fastlane.enabled {
+            let leader_client = rt.leader.clone();
+            let poll_ms = rt.cfg.cadence.fastlane.leader_poll_ms.max(50);
+            let mut leader_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if let Err(err) = leader_client.refresh().await {
+                                warn!(error = %err, "FastLane leader API refresh failed");
+                            }
+                        }
+                        _ = leader_shutdown.changed() => break,
+                    }
+                }
+            });
+        }
+
+        // 4. Select & spawn pluggable ChainFeed (custom Rust listener, NATS exec-events sidecar, or default RPC poller).
+        let tracked_senders = rt
+            .sender_pool
+            .as_ref()
+            .map(|p| p.lock().expect("sender pool lock").addresses())
+            .unwrap_or_default();
+        let active_feed: Box<dyn ChainFeed> = if let Some(feed) = custom_feed {
+            feed
+        } else if rt.cfg.chain.exec_events.enabled && !synthetic_local {
+            let nats_addr = rt
+                .cfg
+                .chain
+                .exec_events
+                .nats_addr
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| rt.cfg.monte.nats_addr.clone());
+            Box::new(NatsExecEventsFeed::new(
+                nats_addr,
+                rt.cfg.chain.exec_events.subjects.clone(),
+                ChainFeedCapabilities {
+                    provides_heads: true,
+                    provides_pool_events: rt.cfg.chain.exec_events.provides_pool_events,
+                    provides_tx_receipts: rt.cfg.chain.exec_events.provides_tx_receipts,
+                    provides_account_updates: false,
+                },
+            ))
+        } else {
+            Box::new(RpcPollingChainFeed::new(
+                rt.rpc.clone(),
+                rt.cfg.chain.head_poll_ms,
+            ))
+        };
+
+        let feed_name = active_feed.name();
+        let feed_caps = active_feed.capabilities();
+        let is_external_feed = feed_name != "rpc-polling";
+        rt.exec_events_receipts_active.store(
+            is_external_feed && feed_caps.provides_tx_receipts,
+            Ordering::Release,
+        );
+        info!(
+            chain_feed = feed_name,
+            provides_heads = feed_caps.provides_heads,
+            provides_pool_events = feed_caps.provides_pool_events,
+            provides_tx_receipts = feed_caps.provides_tx_receipts,
+            provides_account_updates = feed_caps.provides_account_updates,
+            rpc_fallback_timeout_ms = rt.cfg.chain.exec_events.fallback_timeout_ms,
+            "started pluggable PropAMM chain ingestion backend"
+        );
+        let mut chain_rx = active_feed.spawn(
+            ChainFeedContext {
+                chain_id: rt.cfg.chain.chain_id,
+                prop_amm: rt.prop_amm,
+                tracked_senders,
+                initial_head: ChainBlockHead {
+                    block_number: head.block_number,
+                    block_hash: head.block_hash,
+                    parent_hash: None,
+                    base_fee_wei: head.base_fee_wei,
+                },
+                synthetic_local,
+                offline_clock,
+                block_time_ms: rt.cfg.chain.block_time_ms,
+            },
+            shutdown.clone(),
+        );
+        let mut chain_rx_open = true;
+        // Track head freshness independently from TxIncluded/AccountUpdated traffic so a receipt-only
+        // feed (`provides_heads == false`) or stalled head stream immediately falls back to RPC heads!
+        let mut last_head_event = Instant::now();
+        let mut head_fallback_active = is_external_feed && !feed_caps.provides_heads;
+        let fallback_timeout =
+            Duration::from_millis(rt.cfg.chain.exec_events.fallback_timeout_ms.max(500));
+
+        // Unified state-acceptance gate shared by `ChainEvent::Block`, `ResyncRequired`, and fallback RPC poll:
+        // enforces monotonic block progression, Onchain shadow-mode fail-closed shutdown, tracker reconciliation,
+        // `latest_head`/`latest_snap` publication, and metrics recording.
+        let accept_snapshot = |rt: &SharedRuntime,
+                               head: &mut BlockHead,
+                               snap: &mut DecodedPoolSnapshot,
+                               next_head: BlockHead,
+                               next_snap: DecodedPoolSnapshot,
+                               using_fallback: bool|
+         -> bool {
+            if rt.shadow_mode == ShadowMode::Onchain && !next_snap.shadow_mode {
+                error!(
+                    prop_amm = %format_address(&rt.prop_amm),
+                    block = next_head.block_number,
+                    "PropAMM.shadowMode() was disabled onchain while running in --shadow-mode onchain; stopping cleanly"
+                );
+                return false;
+            }
+            if next_snap.registry_generation != snap.registry_generation {
+                info!(
+                    old_gen = snap.registry_generation,
+                    new_gen = next_snap.registry_generation,
+                    tokens = next_snap.token_count,
+                    "PropAMM registry generation changed; recalibrating gas & republishing policies"
+                );
+            }
+            {
+                let mut trk = rt.tracker.lock().expect("tracker lock");
+                trk.reconcile_canonical(&next_snap, next_head.block_number);
+            }
+            *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
+            *rt.latest_snap.write().expect("latest_snap lock") = next_snap.clone();
+            *head = next_head;
+            *snap = next_snap;
+            rt.metrics
+                .on_block(head.block_number, head.base_fee_wei, snap, using_fallback);
+            true
+        };
+
+        // 5. Main event loop (fast non-blocking ChainEvent / cadence loop; slow maintenance runs in background tasks!).
+        let mut fallback_poll_tick =
+            tokio::time::interval(Duration::from_millis(rt.cfg.chain.head_poll_ms.max(25)));
+        let mut eval_tick =
+            tokio::time::interval(Duration::from_millis(rt.cfg.cadence.eval_interval_ms.max(20)));
+        let mut sender_tick =
+            tokio::time::interval(Duration::from_millis(rt.cfg.senders.rpc_poll_interval_ms.max(100)));
+        let mut risk_tick =
+            tokio::time::interval(Duration::from_secs(rt.cfg.risk.risk_push_interval_secs.max(2)));
+        let mut xstock_tick =
+            tokio::time::interval(Duration::from_secs(rt.cfg.risk.xstock_sync_interval_secs.max(2)));
+        let mut refill_tick =
+            tokio::time::interval(Duration::from_secs(rt.cfg.senders.refill.check_interval_secs.max(5)));
+        let mut capital_tick = tokio::time::interval(rt.capital.check_interval().max(Duration::from_secs(1)));
+        let mut taker_depth_tick =
+            tokio::time::interval(rt.taker.refresh_interval().max(Duration::from_secs(1)));
+        let mut shadow_probe_tick =
+            tokio::time::interval(Duration::from_secs(rt.cfg.shadow.probe_interval_secs.max(1)));
+
+        let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    info!("shutdown signal received; stopping PropAMM publisher");
+                    break;
+                }
+                maybe_ev = chain_rx.recv(), if chain_rx_open => {
+                    let Some(ev) = maybe_ev else {
+                        chain_rx_open = false;
+                        if is_external_feed {
+                            warn!(
+                                chain_feed = feed_name,
+                                "external ChainFeed channel closed; switching permanently to HTTP JSON-RPC fallback polling"
+                            );
+                            head_fallback_active = true;
+                            rt.exec_events_receipts_active.store(false, Ordering::Release);
+                        }
+                        continue;
+                    };
+                    match ev {
+                        ChainEvent::Block { head: ev_head, logs, snapshot } => {
+                            // Never let a delayed/buffered feed message rewind the accepted head backwards!
+                            if ev_head.block_number < head.block_number
+                                || (ev_head.block_number == head.block_number
+                                    && ev_head.block_hash == head.block_hash
+                                    && head.block_hash != [0u8; 32])
+                            {
+                                continue;
+                            }
+
+                            last_head_event = Instant::now();
+                            let recovered_from_fallback = head_fallback_active;
+                            if head_fallback_active && feed_caps.provides_heads {
+                                info!(
+                                    chain_feed = feed_name,
+                                    block = ev_head.block_number,
+                                    "external ChainFeed resumed; leaving HTTP RPC head fallback mode"
+                                );
+                                head_fallback_active = false;
+                                rt.exec_events_receipts_active
+                                    .store(feed_caps.provides_tx_receipts, Ordering::Release);
+                            }
+
+                            let next_head = BlockHead {
+                                block_number: ev_head.block_number,
+                                block_hash: ev_head.block_hash,
+                                base_fee_wei: ev_head.base_fee_wei,
+                            };
+                            if synthetic_local {
+                                *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
+                                head = next_head;
+                                snap.block_number = head.block_number;
+                                snap.base_fee_per_gas = head.base_fee_wei;
+                                *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, head_fallback_active);
+                                continue;
+                            }
+
+                            let parent_mismatch = ev_head.block_number == head.block_number.saturating_add(1)
+                                && ev_head.parent_hash.is_some_and(|p| {
+                                    head.block_hash != [0u8; 32] && p != head.block_hash
+                                });
+                            let is_reorg_or_gap = ev_head.block_number != head.block_number.saturating_add(1)
+                                || parent_mismatch;
+
+                            // Adopt full snapshot if supplied, else apply incremental PropAMM logs in O(1),
+                            // falling back to one pinned `getPoolData(0, 20)` on gaps/reorgs/structural events.
+                            let next_snap_opt: Option<DecodedPoolSnapshot> = if let Some(s) = snapshot {
+                                Some(*s)
+                            } else if !feed_caps.provides_pool_events || recovered_from_fallback || is_reorg_or_gap {
+                                match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
+                                    Ok(s) => Some(s),
+                                    Err(err) => {
+                                        warn!(
+                                            block = next_head.block_number,
+                                            is_reorg_or_gap,
+                                            error = %err,
+                                            "atomic getPoolData resnapshot failed after ChainEvent::Block"
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                let mut candidate = snap.clone();
+                                candidate.block_number = next_head.block_number;
+                                candidate.base_fee_per_gas = next_head.base_fee_wei;
+                                let mut needs_resnap: Option<&'static str> = None;
+                                for log in &logs {
+                                    if let PoolDeltaOutcome::NeedsResnapshot(why) =
+                                        apply_prop_amm_log(&mut candidate, rt.prop_amm, log)
+                                    {
+                                        needs_resnap = Some(why);
+                                        break;
+                                    }
+                                }
+                                if let Some(why) = needs_resnap {
+                                    match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
+                                        Ok(s) => Some(s),
+                                        Err(err) => {
+                                            warn!(
+                                                block = next_head.block_number,
+                                                reason = why,
+                                                error = %err,
+                                                "atomic getPoolData resnapshot failed on structural event"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    Some(candidate)
+                                }
+                            };
+
+                            if let Some(next_snap) = next_snap_opt
+                                && !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active)
+                            {
+                                break;
+                            }
+                        }
+                        ChainEvent::TxIncluded(inc) => {
+                            // Deliberately do NOT reset `last_head_event` on receipt traffic!
+                            rt.handle_tx_inclusion(&inc, true);
+                        }
+                        ChainEvent::AccountUpdated(acct) => {
+                            if let Some(pool_arc) = rt.sender_pool.as_ref() {
+                                let mut pool = pool_arc.lock().expect("sender pool lock");
+                                pool.reconcile_rpc_snapshot(acct);
+                            }
+                        }
+                        ChainEvent::ResyncRequired { reason } => {
+                            warn!(chain_feed = feed_name, reason = %reason, "ChainFeed requested resync; fetching pinned RPC snapshot");
+                            if let Ok(next_head) = rt.rpc.latest_block_head().await
+                                && next_head.block_number >= head.block_number
+                                && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
+                            {
+                                if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active) {
+                                    break;
+                                }
+                                if rt.shadow_mode != ShadowMode::Local {
+                                    let _ = rt.poll_senders_rpc(head.block_number, true).await;
+                                }
+                            }
+                        }
+                        ChainEvent::Disconnected { reason } => {
+                            if is_external_feed {
+                                warn!(
+                                    chain_feed = feed_name,
+                                    reason = %reason,
+                                    "external ChainFeed disconnected; failing over immediately to HTTP JSON-RPC polling"
+                                );
+                                head_fallback_active = true;
+                                rt.exec_events_receipts_active.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                _ = fallback_poll_tick.tick(), if is_external_feed => {
+                    if !head_fallback_active && last_head_event.elapsed() < fallback_timeout {
+                        continue;
+                    }
+                    if !head_fallback_active {
+                        warn!(
+                            chain_feed = feed_name,
+                            silent_ms = last_head_event.elapsed().as_millis() as u64,
+                            "external ChainFeed head stream silent past fallback_timeout_ms; failing over to HTTP JSON-RPC head polling"
+                        );
+                        head_fallback_active = true;
+                        rt.exec_events_receipts_active.store(false, Ordering::Release);
+                    }
+                    if let Ok(next_head) = rt.rpc.latest_block_head().await
+                        && next_head.block_number > head.block_number
+                        && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
+                        && !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, true)
+                    {
+                        break;
+                    }
+                }
+                _ = sender_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Local {
+                        let _ = rt.poll_senders_rpc(head.block_number, false).await;
+                    }
+                }
+                _ = eval_tick.tick() => {
+                    if snap.paused || snap.token_count == 0 {
+                        continue;
+                    }
+
+                    if rt.shadow_mode == ShadowMode::Local {
+                        rt.maybe_simulate_local_price_push(&head, &snap);
+                        if rt.taker.is_enabled()
+                            && snap.all_tokens_policy_ready()
+                            && !rt.taker.is_backed_off()
+                        {
+                            rt.spawn_single_flight(&rt.taker_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                                rt_bg.maybe_run_taker(&head_bg, &snap_bg).await;
+                            });
+                        }
+                        continue;
+                    }
+
+                    {
+                        let mut trk = rt.tracker.lock().expect("tracker lock");
+                        trk.reconcile_canonical(&snap, head.block_number);
+                    }
+
+                    // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
+                    if rt.last_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation
+                        && last_calibration_attempt.elapsed() >= Duration::from_secs(2)
+                        && rt.spawn_single_flight(&rt.calibrate_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            if rt_bg.calibrate_gas_limits(&head_bg, &snap_bg).await {
+                                rt_bg.last_calibrated_gen.store(snap_bg.registry_generation, Ordering::Release);
+                            }
+                        })
+                    {
+                        last_calibration_attempt = Instant::now();
+                    }
+
+                    // Publish wrappers on readiness gaps OR config drift (non-blocking background worker + backoff).
+                    let needs_wrappers = match wrappers_need_publish(&rt.cfg, &snap) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(error = %err, "wrapper config diff check failed");
+                            false
+                        }
+                    };
+                    if needs_wrappers {
+                        let can_send = {
+                            let trk = rt.tracker.lock().expect("tracker lock");
+                            trk.pending_wrapper.is_none() && !trk.is_backed_off(LANE_WRAPPERS)
+                        };
+                        if can_send {
+                            rt.spawn_single_flight(&rt.wrapper_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                                if let Err(err) = rt_bg.publish_wrappers(&head_bg, &snap_bg).await {
+                                    warn!(error = %err, "wrapper parameter publication failed");
+                                    let mut trk = rt_bg.tracker.lock().expect("tracker lock");
+                                    trk.record_failure(LANE_WRAPPERS);
+                                }
+                            });
+                        }
+                    }
+
+                    if !snap.all_tokens_risk_ready() {
+                        rt.spawn_risk_publish(&head, &snap, "initial/generation");
+                    } else if rt.pending_capital_risk_refresh.load(Ordering::Acquire) {
+                        rt.spawn_risk_publish(&head, &snap, "post_capital_retry");
+                    }
+
+                    // Non-blocking single-flight Maker price update so slow RPC broadcasts never stall block ingestion!
+                    rt.spawn_single_flight(&rt.price_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                        rt_bg.maybe_publish_prices(&head_bg, &snap_bg).await;
+                    });
+
+                    // Pluggable TakerModule evaluation (default: MooseTakerModule, non-blocking single-flight task).
+                    // In Onchain shadow mode this simulates fills without ever broadcasting `executeTaker*`.
+                    let taker_allowed = rt.taker.is_enabled()
+                        && (rt.shadow_mode != ShadowMode::Off || snap.taker_contract != [0u8; 20])
+                        && snap.all_tokens_policy_ready()
+                        && !rt.taker.is_backed_off();
+                    if taker_allowed {
+                        rt.spawn_single_flight(&rt.taker_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            rt_bg.maybe_run_taker(&head_bg, &snap_bg).await;
+                        });
+                    }
+                }
+                _ = risk_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused {
+                        rt.spawn_risk_publish(&head, &snap, "periodic");
+                    }
+                }
+                _ = xstock_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Local {
+                        rt.spawn_single_flight(&rt.xstock_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            if let Err(err) = rt_bg.maybe_sync_xstock_multipliers(&head_bg, &snap_bg).await {
+                                warn!(error = %err, "xStock multiplier sync check failed");
+                            }
+                        });
+                    }
+                }
+                _ = refill_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Local && rt.cfg.senders.refill.enabled {
+                        rt.spawn_single_flight(&rt.refill_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            if let Err(err) = rt_bg.maybe_run_refill(&head_bg, &snap_bg).await {
+                                warn!(error = %err, "EOA refill / native reserve check failed");
+                            }
+                        });
+                    }
+                }
+                _ = capital_tick.tick() => {
+                    // Pluggable CapitalManagementModule (default: Neverland/Euler lending) runs ONLY in live mode!
+                    if rt.shadow_mode == ShadowMode::Off
+                        && rt.capital.is_enabled()
+                        && snap.token_count > 0
+                        && !snap.paused
+                    {
+                        rt.spawn_single_flight(&rt.capital_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            let mod_name = rt_bg.capital.name();
+                            match rt_bg
+                                .capital
+                                .run_cycle(&CapitalCycleContext {
+                                    cfg: &rt_bg.cfg,
+                                    rpc: &rt_bg.rpc,
+                                    prop_amm: rt_bg.prop_amm,
+                                    valuations: &rt_bg.valuations,
+                                    shorts: &rt_bg.shorts,
+                                    head: &head_bg,
+                                    snap: &snap_bg,
+                                    shadow_mode: rt_bg.shadow_mode,
+                                    metrics: rt_bg.metrics.as_ref(),
+                                })
+                                .await
+                            {
+                                Ok(outcome) => {
+                                    rt_bg.metrics.on_capital_cycle(mod_name, outcome.executed_actions, true);
+                                    if outcome.trigger_risk_republish {
+                                        // Latch pending flag so even if a periodic risk tx is currently in flight,
+                                        // `eval_tick` immediately submits the post-capital refresh once clear!
+                                        rt_bg.pending_capital_risk_refresh.store(true, Ordering::Release);
+                                        rt_bg.spawn_risk_publish(
+                                            &outcome.latest_head,
+                                            &outcome.latest_snapshot,
+                                            "post_capital",
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    rt_bg.metrics.on_capital_cycle(mod_name, 0, false);
+                                    warn!(module = mod_name, error = %err, "capital management cycle failed");
+                                }
+                            }
+                        });
+                    }
+                }
+                _ = taker_depth_tick.tick() => {
+                    if rt.taker.is_enabled() && snap.token_count > 0 && !snap.paused {
+                        rt.spawn_single_flight(&rt.taker_depth_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            rt_bg
+                                .taker
+                                .refresh_liquidity(&TakerContext {
+                                    cfg: &rt_bg.cfg,
+                                    rpc: &rt_bg.rpc,
+                                    head: &head_bg,
+                                    snap: &snap_bg,
+                                    prop_amm: rt_bg.prop_amm,
+                                    valuations: &rt_bg.valuations,
+                                    shadow_mode: rt_bg.shadow_mode,
+                                })
+                                .await;
+                        });
+                    }
+                }
+                _ = shadow_probe_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Off && snap.token_count >= 2 && !snap.paused {
+                        rt.spawn_single_flight(&rt.shadow_probe_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
+                            rt_bg.run_shadow_probes(&head_bg, &snap_bg).await;
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl SharedRuntime {
+    /// Atomically acquires a single-flight `busy` flag and spawns an async background worker
+    /// that unconditionally releases the flag upon completion.
+    fn spawn_single_flight<F, Fut>(
+        &self,
+        busy: &Arc<AtomicBool>,
+        head: &BlockHead,
+        snap: &DecodedPoolSnapshot,
+        task_fn: F,
+    ) -> bool
+    where
+        F: FnOnce(SharedRuntime, BlockHead, DecodedPoolSnapshot) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let rt_bg = self.clone();
+        let head_bg = head.clone();
+        let snap_bg = snap.clone();
+        let busy_bg = busy.clone();
+        tokio::spawn(async move {
+            task_fn(rt_bg, head_bg, snap_bg).await;
+            busy_bg.store(false, Ordering::Release);
+        });
+        true
+    }
+
+
+    /// Launches a non-blocking single-flight background risk publication if not pending or backed off.
+    fn spawn_risk_publish(&self, head: &BlockHead, snap: &DecodedPoolSnapshot, reason: &'static str) {
+        let can_send = {
+            let trk = self.tracker.lock().expect("tracker lock");
+            trk.pending_risk.is_none() && !trk.is_backed_off(LANE_RISK)
+        };
+        if !can_send {
+            return;
+        }
+        self.spawn_single_flight(&self.risk_busy, head, snap, move |rt_bg, head_bg, snap_bg| async move {
+            if let Err(err) = rt_bg.publish_risk(&head_bg, &snap_bg).await {
+                warn!(reason, error = %err, "risk parameter publication failed");
+                let mut trk = rt_bg.tracker.lock().expect("tracker lock");
+                trk.record_failure(LANE_RISK);
+            }
+        });
+    }
+
+    /// Polls senders needing RPC sync. Returns `true` only if EVERY requested sender snapshot succeeded.
+    pub(super) async fn poll_senders_rpc(&self, head_block: u64, force_all: bool) -> bool {
+        let Some(pool_arc) = self.sender_pool.as_ref() else {
+            return true;
+        };
+        let addrs = {
+            let pool = pool_arc.lock().expect("sender pool lock");
+            pool.addresses_needing_poll(head_block, force_all)
+        };
+        let mut all_ok = true;
+        for addr in addrs {
+            match self.rpc.get_account_snapshot(addr, head_block).await {
+                Ok(snap) => {
+                    let mut pool = pool_arc.lock().expect("sender pool lock");
+                    pool.reconcile_rpc_snapshot(snap);
+                }
+                Err(err) => {
+                    all_ok = false;
+                    warn!(sender = %format_address(&addr), error = %err, "RPC account poll failed");
+                }
+            }
+        }
+        let metrics_statuses: Vec<SenderStatusMetric> = {
+            let pool = pool_arc.lock().expect("sender pool lock");
+            pool.statuses()
+                .into_iter()
+                .map(|s| SenderStatusMetric {
+                    address: s.address,
+                    balance_wei: s.balance_wei,
+                    in_flight: s.in_use,
+                    next_nonce: s.pending_nonce,
+                })
+                .collect()
+        };
+        self.metrics.on_sender_balances(&metrics_statuses);
+        all_ok
+    }
+
+
+    async fn submit_updater_tx(
+        &self,
+        req: TxExecutionRequest,
+        publication_lane: Option<u8>,
+        taker_pair: Option<TakerPairMeta>,
+    ) -> Result<TxSubmissionReceipt> {
+        if self.shadow_mode == ShadowMode::Local {
+            bail!("refusing to submit onchain transaction in local shadow mode");
+        }
+        if self.shadow_mode == ShadowMode::Onchain && taker_pair.is_some() {
+            bail!("refusing to submit live taker transaction in onchain shadow mode");
+        }
+        let pool_arc = self
+            .sender_pool
+            .as_ref()
+            .ok_or_else(|| anyhow!("no updater sender pool available"))?;
+
+        let exec_ctx = TxExecutionContext {
+            chain_id: self.cfg.chain.chain_id,
+            rpc: self.rpc.clone(),
+            sender_pool: pool_arc.clone(),
+        };
+        let receipt = self.executor.execute(&exec_ctx, req).await?;
+
+        {
+            let mut inflight = self.in_flight_txs.lock().expect("in_flight_txs lock");
+            inflight.insert(
+                receipt.tx_hash,
+                InFlightTxMeta {
+                    sender: receipt.sender,
+                    nonce: receipt.nonce,
+                    nonce_released: false,
+                    publication_lane,
+                    is_fastlane: receipt.used_fastlane,
+                    taker_pair,
+                },
+            );
+        }
+
+        // Receipt watcher settles via RPC (or defers 1.5s while a healthy execution-events feed
+        // is delivering `ChainEvent::TxIncluded` confirmations in sub-ms, acting purely as a safety net).
+        let rt_watch = self.clone();
+        let tx_hash = receipt.tx_hash;
+        let addr = receipt.sender;
+        let nonce = receipt.nonce;
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let still_pending = rt_watch
+                    .in_flight_txs
+                    .lock()
+                    .expect("in_flight_txs lock")
+                    .contains_key(&tx_hash);
+                if !still_pending {
+                    return;
+                }
+                // While exec-events receipts are active, avoid redundant RPC receipt calls during the first 1.5s.
+                if rt_watch.exec_events_receipts_active.load(Ordering::Acquire)
+                    && started.elapsed() < Duration::from_millis(1_500)
+                {
+                    continue;
+                }
+                if let Ok(Some(rcpt)) = rt_watch.rpc.get_receipt(tx_hash).await {
+                    let inc = rpc_receipt_to_inclusion(tx_hash, addr, nonce, &rcpt);
+                    rt_watch.handle_tx_inclusion(&inc, false);
+                    return;
+                }
+            }
+            let timed_out = rt_watch
+                .in_flight_txs
+                .lock()
+                .expect("in_flight_txs lock")
+                .remove(&tx_hash);
+            if let Some(meta) = timed_out {
+                if let Some(lane) = meta.publication_lane {
+                    let mut trk = rt_watch.tracker.lock().expect("tracker lock");
+                    trk.on_tx_timeout(lane, tx_hash);
+                }
+                if let Some(tp) = meta.taker_pair {
+                    rt_watch.taker.on_tx_confirmed(tp.key, false);
+                    rt_watch.metrics.on_taker_outcome(&tp.label, false, 0, 0);
+                    warn!(
+                        pair = %tp.label,
+                        tx = %format!("0x{}", hex::encode(tx_hash)),
+                        "taker receipt timed out; applying taker exponential backoff"
+                    );
+                }
+            }
+        });
+        Ok(receipt)
+    }
+
+    /// Unified once-only transaction settlement handler shared by BOTH execution events
+    /// (`ChainEvent::TxIncluded`) and the RPC receipt watcher (`eth_getTransactionReceipt`).
+    fn handle_tx_inclusion(&self, inc: &ChainTxInclusion, from_exec_events: bool) -> bool {
+        let meta = self
+            .in_flight_txs
+            .lock()
+            .expect("in_flight_txs lock")
+            .remove(&inc.tx_hash);
+
+        let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
+        let Some(mut meta) = meta else {
+            // Even if this tx was submitted externally from one of our tracked updater EOAs,
+            // keep SenderPool's nonce & balance strictly in sync!
+            if from_exec_events
+                && let Some(pool_arc) = self.sender_pool.as_ref()
+            {
+                let mut pool = pool_arc.lock().expect("sender pool lock");
+                pool.mark_mined(inc.sender, inc.nonce, gas_spent, inc.block_number);
+            }
+            return false;
+        };
+
+        if !meta.nonce_released {
+            if let Some(pool_arc) = self.sender_pool.as_ref() {
+                let mut pool = pool_arc.lock().expect("sender pool lock");
+                pool.mark_mined(meta.sender, meta.nonce, gas_spent, inc.block_number);
+                if meta.is_fastlane {
+                    pool.mark_needs_balance_refresh(meta.sender);
+                }
+            }
+            meta.nonce_released = true;
+        }
+
+        // If an execution-events feed emitted a header-only receipt (status == true, logs empty)
+        // for a Maker/Taker tx whose outcome requires verifying `MakerPageUpdated`/`TakerExecutionCompleted`,
+        // we already released the EOA nonce immediately above — now keep the entry pending so the
+        // RPC receipt watcher fetches the complete logs instead of falsely marking it reverted!
+        if from_exec_events
+            && inc.status
+            && inc.logs.is_empty()
+            && (meta.publication_lane.is_some() || meta.taker_pair.is_some())
+        {
+            self.in_flight_txs
+                .lock()
+                .expect("in_flight_txs lock")
+                .insert(inc.tx_hash, meta);
+            return false;
+        }
+
+        let is_taker_composite = meta.taker_pair.is_some();
+        if let Some(lane) = meta.publication_lane {
+            let apply_lane_backoff = !is_taker_composite;
+            let applied = {
+                let mut trk = self.tracker.lock().expect("tracker lock");
+                trk.on_tx_inclusion_with_backoff(lane, inc.tx_hash, &self.prop_amm, inc, apply_lane_backoff)
+            };
+            // Avoid double-counting gas across Maker and Taker counters on composite `executeTakerWithPrices` txs!
+            let (maker_gas_used, maker_gas_price) = if is_taker_composite {
+                (0, 0)
+            } else {
+                (inc.gas_used, inc.effective_gas_price)
+            };
+            self.metrics
+                .on_maker_tx_outcome(lane, applied, maker_gas_used, maker_gas_price);
+            if !applied {
+                warn!(
+                    lane,
+                    status = inc.status,
+                    from_exec_events,
+                    is_taker_composite,
+                    tx = %format!("0x{}", hex::encode(inc.tx_hash)),
+                    "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed)"
+                );
+            }
+        }
+        if let Some(tp) = meta.taker_pair {
+            let taker_ok = inc.status
+                && !inc.has_fastlane_call_failed(&self.prop_amm)
+                && inc.has_taker_execution_completed(&self.prop_amm);
+            self.taker.on_tx_confirmed(tp.key, taker_ok);
+            self.metrics
+                .on_taker_outcome(&tp.label, taker_ok, inc.gas_used, inc.effective_gas_price);
+            if taker_ok {
+                info!(
+                    pair = %tp.label,
+                    block = inc.block_number,
+                    gas_used = inc.gas_used,
+                    from_exec_events,
+                    tx = %format!("0x{}", hex::encode(inc.tx_hash)),
+                    "confirmed taker swap execution onchain"
+                );
+            } else {
+                warn!(
+                    pair = %tp.label,
+                    status = inc.status,
+                    fastlane_failed = inc.has_fastlane_call_failed(&self.prop_amm),
+                    gas_used = inc.gas_used,
+                    from_exec_events,
+                    tx = %format!("0x{}", hex::encode(inc.tx_hash)),
+                    "taker swap did not execute onchain; applying taker exponential backoff"
+                );
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn rpc_receipt_to_inclusion(
+    tx_hash: [u8; 32],
+    sender: [u8; 20],
+    nonce: u64,
+    rcpt: &TxReceipt,
+) -> ChainTxInclusion {
+    ChainTxInclusion {
+        tx_hash,
+        sender,
+        nonce,
+        status: rcpt.status,
+        block_number: rcpt.block_number,
+        gas_used: rcpt.gas_used,
+        effective_gas_price: rcpt.effective_gas_price,
+        logs: rcpt
+            .logs
+            .iter()
+            .map(|l| ChainLog {
+                address: l.address,
+                topics: l.topics.clone(),
+                data: l.data.clone(),
+            })
+            .collect(),
+    }
+}

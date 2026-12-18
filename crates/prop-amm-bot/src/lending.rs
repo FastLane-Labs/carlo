@@ -19,13 +19,15 @@ use prop_amm_core::lending::{
     EulerVaultState, LendingAction, LendingSnapshot, NeverlandCollateralState,
     NeverlandReserveState, NeverlandState, plan_lending_step,
 };
+use prop_amm_core::modules::DefaultExecutionPricingModule;
 use prop_amm_core::signer::{Eip1559Tx, LocalSigner, base_fee_cap};
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::wire::{
-    encode_euler_borrow_call, encode_euler_deposit_collateral_call, encode_euler_repay_call,
-    encode_euler_withdraw_collateral_call, encode_neverland_borrow_many_call,
-    encode_neverland_repay_many_call, encode_neverland_supply_collateral_call,
-    encode_neverland_withdraw_collateral_call, format_address,
+    addr_matches_hex, encode_euler_borrow_call, encode_euler_deposit_collateral_call,
+    encode_euler_repay_call, encode_euler_withdraw_collateral_call,
+    encode_neverland_borrow_many_call, encode_neverland_repay_many_call,
+    encode_neverland_supply_collateral_call, encode_neverland_withdraw_collateral_call,
+    format_address,
 };
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -200,10 +202,7 @@ async fn read_neverland_state(
         let tok_addr = tok.address;
         let tok_dec = tok.decimals;
         let sym = cfg
-            .monte
-            .tokens
-            .iter()
-            .find(|t| t.address.eq_ignore_ascii_case(&format_address(&tok_addr)))
+            .find_token_by_address(&tok_addr)
             .map(|t| t.symbol.clone())
             .unwrap_or_else(|| format_address(&tok_addr));
         let target_usd = lookup_neverland_target_usd(cfg, &sym, &tok_addr);
@@ -349,7 +348,7 @@ async fn read_euler_states(
                 })?;
                 let fresh_px = cfg_tokens
                     .iter()
-                    .find(|ct| ct.address.eq_ignore_ascii_case(&format_address(&asset)))
+                    .find(|ct| addr_matches_hex(&asset, &ct.address))
                     .and_then(|ct| {
                         if let Some(fp) = ct.fixed_price_usd {
                             return Some(fp);
@@ -432,7 +431,11 @@ async fn execute_lending_action(
 
     // 2. Sign & broadcast from `lendingManager`
     let nonce = rpc.get_nonce(from, "latest").await?;
-    let tip = compute_tip(head.base_fee_wei, cfg.gas.priority_fee_pct_of_base_fee, 1.0);
+    let tip = DefaultExecutionPricingModule::compute_priority_fee(
+        head.base_fee_wei,
+        cfg.gas.priority_fee_pct_of_base_fee,
+        1.0,
+    );
     let fee_cap = base_fee_cap(head.base_fee_wei, cfg.gas.base_fee_headroom_blocks)
         .saturating_add(tip)
         .max(tip);
@@ -535,9 +538,8 @@ fn encode_lending_action(action: &LendingAction) -> Result<(Vec<u8>, &'static st
 }
 
 fn lookup_neverland_target_usd(cfg: &BotConfig, symbol: &str, addr: &[u8; 20]) -> f64 {
-    let addr_hex = format_address(addr);
     for (k, &v) in &cfg.lending.neverland.target_borrows_usd {
-        if k.eq_ignore_ascii_case(symbol) || k.eq_ignore_ascii_case(&addr_hex) {
+        if k.eq_ignore_ascii_case(symbol) || addr_matches_hex(addr, k) {
             return v.max(0.0);
         }
     }
@@ -545,21 +547,10 @@ fn lookup_neverland_target_usd(cfg: &BotConfig, symbol: &str, addr: &[u8; 20]) -
 }
 
 fn lookup_euler_target_usd(cfg: &BotConfig, vault: &[u8; 20]) -> f64 {
-    let addr_hex = format_address(vault);
     for (k, &v) in &cfg.lending.euler.target_borrows_usd {
-        if k.eq_ignore_ascii_case(&addr_hex) {
+        if addr_matches_hex(vault, k) {
             return v.max(0.0);
         }
     }
     0.0
-}
-
-fn compute_tip(base_fee_wei: u128, pct_of_base: f64, min_gwei: f64) -> u128 {
-    let pct_wei = if pct_of_base.is_finite() && pct_of_base > 0.0 {
-        ((base_fee_wei as f64) * (pct_of_base / 100.0)).round() as u128
-    } else {
-        0
-    };
-    let floor_wei = (min_gwei * 1e9).round() as u128;
-    pct_wei.max(floor_wei)
 }

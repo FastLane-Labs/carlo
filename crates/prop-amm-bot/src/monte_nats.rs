@@ -403,29 +403,29 @@ pub fn apply_nats_payload_with_rates(
                             match actor.fair_value_number {
                                 Some(fv) if valid && fv.is_finite() && fv > 0.0 => {
                                     valuations.update_with_timestamp(
-                                        sk,
+                                        &sk,
                                         fv,
                                         true,
                                         status.timestamp_ns,
-                                        src.clone(),
+                                        &src,
                                     );
                                     match unscoped_perm {
                                         Ok(true) => valuations.update_with_timestamp(
-                                            k.to_owned(),
+                                            k,
                                             fv,
                                             true,
                                             status.timestamp_ns,
-                                            src.clone(),
+                                            &src,
                                         ),
-                                        Err(_) => valuations.invalidate(k.to_owned(), "monte:ambiguous-wildcard"),
+                                        Err(_) => valuations.invalidate(k, "monte:ambiguous-wildcard"),
                                         Ok(false) => {}
                                     }
                                 }
                                 _ => {
                                     // Null or invalid fair value MUST invalidate previously cached marks!
-                                    valuations.invalidate(sk, src.clone());
+                                    valuations.invalidate(&sk, &src);
                                     if matches!(unscoped_perm, Ok(true) | Err(_)) {
-                                        valuations.invalidate(k.to_owned(), src.clone());
+                                        valuations.invalidate(k, &src);
                                     }
                                 }
                             }
@@ -436,16 +436,16 @@ pub fn apply_nats_payload_with_rates(
                 for pos in &status.positions {
                     if !pos.instrument.is_empty() && pos.position.is_finite() {
                         let sk = scoped_key(Some(sid), &pos.instrument);
-                        shorts.update_with_timestamp(sk, pos.position, true, status.timestamp_ns, src.clone());
+                        shorts.update_with_timestamp(&sk, pos.position, true, status.timestamp_ns, &src);
                         match tracker.check_unscoped_write("pos", &pos.instrument, sid) {
                             Ok(true) => shorts.update_with_timestamp(
-                                pos.instrument.clone(),
+                                &pos.instrument,
                                 pos.position,
                                 true,
                                 status.timestamp_ns,
-                                src.clone(),
+                                &src,
                             ),
-                            Err(_) => shorts.invalidate(pos.instrument.clone(), "monte:ambiguous-wildcard"),
+                            Err(_) => shorts.invalidate(&pos.instrument, "monte:ambiguous-wildcard"),
                             Ok(false) => {}
                         }
                     }
@@ -466,9 +466,9 @@ pub fn apply_nats_payload_with_rates(
                 for (sym, px_opt) in prices {
                     match px_opt {
                         Some(px) if valid && px.is_finite() && px > 0.0 => {
-                            valuations.update_with_timestamp(sym, px, true, timestamp_ns, src.clone());
+                            valuations.update_with_timestamp(&sym, px, true, timestamp_ns, &src);
                         }
-                        _ => valuations.invalidate(sym, src.clone()),
+                        _ => valuations.invalidate(&sym, &src),
                     }
                 }
             } else if let Ok(DirectValuationSingle {
@@ -480,9 +480,9 @@ pub fn apply_nats_payload_with_rates(
             {
                 match price_usd {
                     Some(px) if valid && px.is_finite() && px > 0.0 => {
-                        valuations.update_with_timestamp(symbol, px, true, timestamp_ns, src);
+                        valuations.update_with_timestamp(&symbol, px, true, timestamp_ns, &src);
                     }
-                    _ => valuations.invalidate(symbol, src),
+                    _ => valuations.invalidate(&symbol, &src),
                 }
             }
         }
@@ -495,7 +495,7 @@ pub fn apply_nats_payload_with_rates(
             }) = serde_json::from_slice::<DirectShortBatch>(payload)
             {
                 for (inst, pos) in positions {
-                    shorts.update_with_timestamp(inst, pos, valid, timestamp_ns, src.clone());
+                    shorts.update_with_timestamp(&inst, pos, valid, timestamp_ns, &src);
                 }
             } else if let Ok(DirectShortSingle {
                 instrument,
@@ -504,7 +504,7 @@ pub fn apply_nats_payload_with_rates(
                 timestamp_ns,
             }) = serde_json::from_slice::<DirectShortSingle>(payload)
             {
-                shorts.update_with_timestamp(instrument, position, valid, timestamp_ns, src);
+                shorts.update_with_timestamp(&instrument, position, valid, timestamp_ns, &src);
             }
         }
         SubjectKind::DirectTakerRate => {
@@ -518,9 +518,9 @@ pub fn apply_nats_payload_with_rates(
                 for (k, r_opt) in rates {
                     match r_opt {
                         Some(r) if valid && r.is_finite() && r > 0.0 => {
-                            market_rates.update_with_timestamp(k, r, true, timestamp_ns, src.clone());
+                            market_rates.update_with_timestamp(&k, r, true, timestamp_ns, &src);
                         }
-                        _ => market_rates.invalidate(k, src.clone()),
+                        _ => market_rates.invalidate(&k, &src),
                     }
                 }
             } else if let Ok(DirectTakerRateSingle {
@@ -532,9 +532,9 @@ pub fn apply_nats_payload_with_rates(
             {
                 match rate {
                     Some(r) if valid && r.is_finite() && r > 0.0 => {
-                        market_rates.update_with_timestamp(key, r, true, timestamp_ns, src);
+                        market_rates.update_with_timestamp(&key, r, true, timestamp_ns, &src);
                     }
-                    _ => market_rates.invalidate(key, src),
+                    _ => market_rates.invalidate(&key, &src),
                 }
             }
         }

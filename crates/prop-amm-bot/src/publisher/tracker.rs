@@ -1,0 +1,292 @@
+//! Canonical vs. in-flight publication sequence tracker and per-lane exponential backoff.
+//!
+//! Keeps confirmed onchain state (`DecodedPoolSnapshot`) strictly separated from pending
+//! broadcasts, enforces the PropAMM contract's `[1..=15]` forward sequence window via atomic
+//! pre-broadcast reservations shared between Maker and price-bundled Taker submissions, and
+//! only clears backoff when `MakerPageUpdated` is verified onchain.
+
+use prop_amm_core::chain_feed::ChainTxInclusion;
+use prop_amm_core::snapshot::DecodedPoolSnapshot;
+use prop_amm_core::wire::{next_price_sequence, sequence_advances};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use super::rpc_receipt_to_inclusion;
+#[cfg(test)]
+use crate::rpc::TxReceipt;
+
+pub(super) const LANE_PRICES: u8 = 1;
+pub(super) const LANE_RISK: u8 = 2;
+pub(super) const LANE_WRAPPERS: u8 = 4;
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingPriceTx {
+    pub(super) reservation_id: u64,
+    pub(super) submitted: bool,
+    pub(super) tx_hash: [u8; 32],
+    pub(super) sequence: u16,
+    pub(super) registry_generation: u32,
+    pub(super) valid_until_block: u64,
+    pub(super) submitted_block: u64,
+    pub(super) sides_mask: u64,
+    pub(super) prices_usd: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingLaneTx {
+    pub(super) tx_hash: [u8; 32],
+    pub(super) sequence: u32,
+    pub(super) registry_generation: u32,
+    pub(super) submitted_at: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct LaneBackoff {
+    pub(super) consecutive_failures: u32,
+    pub(super) next_retry_at: Option<Instant>,
+}
+
+impl LaneBackoff {
+    pub(super) fn is_active(&self) -> bool {
+        self.next_retry_at.is_some_and(|t| Instant::now() < t)
+    }
+
+    pub(super) fn record_failure(&mut self, base_ms: u64, max_ms: u64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
+        let delay_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+        self.next_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PublicationTracker {
+    pub(super) pending_prices: Vec<PendingPriceTx>,
+    pub(super) next_reservation_id: u64,
+    pub(super) pending_risk: Option<PendingLaneTx>,
+    pub(super) pending_wrapper: Option<PendingLaneTx>,
+    pub(super) last_seen_gen: u32,
+    pub(super) price_backoff: LaneBackoff,
+    pub(super) risk_backoff: LaneBackoff,
+    pub(super) wrapper_backoff: LaneBackoff,
+}
+
+impl PublicationTracker {
+    pub(super) fn is_backed_off(&self, lane: u8) -> bool {
+        match lane {
+            LANE_PRICES => self.price_backoff.is_active(),
+            LANE_RISK => self.risk_backoff.is_active(),
+            LANE_WRAPPERS => self.wrapper_backoff.is_active(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn record_failure(&mut self, lane: u8) {
+        match lane {
+            LANE_PRICES => self.price_backoff.record_failure(500, 10_000),
+            LANE_RISK => self.risk_backoff.record_failure(1_000, 15_000),
+            LANE_WRAPPERS => self.wrapper_backoff.record_failure(1_000, 15_000),
+            _ => {}
+        }
+    }
+
+    pub(super) fn reset_backoff(&mut self, lane: u8) {
+        match lane {
+            LANE_PRICES => self.price_backoff.reset(),
+            LANE_RISK => self.risk_backoff.reset(),
+            LANE_WRAPPERS => self.wrapper_backoff.reset(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn reconcile_canonical(&mut self, snap: &DecodedPoolSnapshot, head_block: u64) {
+        let reg_gen = snap.registry_generation;
+        if reg_gen != self.last_seen_gen {
+            self.last_seen_gen = reg_gen;
+            self.price_backoff.reset();
+            self.risk_backoff.reset();
+            self.wrapper_backoff.reset();
+        }
+        let canon_price_seq = snap.price_sequence;
+        self.pending_prices.retain(|p| {
+            // Keep active pre-broadcast reservations alive until explicitly committed or cancelled
+            // unless the registry generation rolled underneath them.
+            if !p.submitted {
+                return p.registry_generation == reg_gen;
+            }
+            p.registry_generation == reg_gen
+                && p.valid_until_block >= head_block
+                && sequence_advances(canon_price_seq, p.sequence)
+        });
+
+        if let Some(pr) = &self.pending_risk {
+            if snap.risk_sequence >= pr.sequence && pr.registry_generation == reg_gen {
+                self.risk_backoff.reset();
+                self.pending_risk = None;
+            } else if pr.registry_generation != reg_gen
+                || pr.submitted_at.elapsed() > Duration::from_secs(12)
+            {
+                self.pending_risk = None;
+            }
+        }
+        if let Some(pw) = &self.pending_wrapper {
+            if snap.wrapper_sequence >= pw.sequence && pw.registry_generation == reg_gen {
+                self.wrapper_backoff.reset();
+                self.pending_wrapper = None;
+            } else if pw.registry_generation != reg_gen
+                || pw.submitted_at.elapsed() > Duration::from_secs(12)
+            {
+                self.pending_wrapper = None;
+            }
+        }
+    }
+
+    pub(super) fn on_tx_inclusion_with_backoff(
+        &mut self,
+        lane: u8,
+        tx_hash: [u8; 32],
+        prop_amm: &[u8; 20],
+        inc: &ChainTxInclusion,
+        apply_backoff_on_fail: bool,
+    ) -> bool {
+        let applied = inc.status
+            && !inc.has_fastlane_call_failed(prop_amm)
+            && inc.has_maker_page_updated(prop_amm, lane);
+        if applied {
+            self.reset_backoff(lane);
+        } else {
+            if apply_backoff_on_fail {
+                self.record_failure(lane);
+            }
+            self.clear_pending_hash(lane, tx_hash);
+        }
+        applied
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_tx_receipt_with_backoff(
+        &mut self,
+        lane: u8,
+        tx_hash: [u8; 32],
+        prop_amm: &[u8; 20],
+        rcpt: &TxReceipt,
+        apply_backoff_on_fail: bool,
+    ) -> bool {
+        let inc = rpc_receipt_to_inclusion(tx_hash, [0u8; 20], 0, rcpt);
+        self.on_tx_inclusion_with_backoff(lane, tx_hash, prop_amm, &inc, apply_backoff_on_fail)
+    }
+
+    pub(super) fn on_tx_timeout(&mut self, lane: u8, tx_hash: [u8; 32]) {
+        self.clear_pending_hash(lane, tx_hash);
+    }
+
+    fn clear_pending_hash(&mut self, lane: u8, tx_hash: [u8; 32]) {
+        match lane {
+            LANE_PRICES => self.pending_prices.retain(|p| p.tx_hash != tx_hash),
+            LANE_RISK => {
+                if self.pending_risk.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+                    self.pending_risk = None;
+                }
+            }
+            LANE_WRAPPERS
+                if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) =>
+            {
+                self.pending_wrapper = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Atomically reserves the next admissible price sequence BEFORE any async broadcast so
+    /// concurrent Maker and price-bundled Taker submissions can never claim the same sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reserve_price_sequence(
+        &mut self,
+        canonical_seq: u16,
+        registry_generation: u32,
+        valid_until_block: u64,
+        submitted_block: u64,
+        sides_mask: u64,
+        prices_usd: Vec<f64>,
+    ) -> Option<(u64, u16)> {
+        let seq = self.next_admissible_price_sequence(canonical_seq)?;
+        self.next_reservation_id = self.next_reservation_id.wrapping_add(1).max(1);
+        let res_id = self.next_reservation_id;
+        self.pending_prices.push(PendingPriceTx {
+            reservation_id: res_id,
+            submitted: false,
+            tx_hash: [0u8; 32],
+            sequence: seq,
+            registry_generation,
+            valid_until_block,
+            submitted_block,
+            sides_mask,
+            prices_usd,
+        });
+        Some((res_id, seq))
+    }
+
+    pub(super) fn commit_price_reservation(&mut self, reservation_id: u64, tx_hash: [u8; 32]) {
+        if let Some(entry) = self
+            .pending_prices
+            .iter_mut()
+            .find(|p| p.reservation_id == reservation_id)
+        {
+            entry.submitted = true;
+            entry.tx_hash = tx_hash;
+        }
+    }
+
+    pub(super) fn cancel_price_reservation(&mut self, reservation_id: u64) {
+        self.pending_prices
+            .retain(|p| p.reservation_id != reservation_id);
+    }
+
+    /// Computes the next admissible price sequence strictly inside the contract's `[1..=15]` forward
+    /// acceptance window relative to the confirmed canonical onchain `price_sequence`.
+    pub(super) fn next_admissible_price_sequence(&self, canonical_seq: u16) -> Option<u16> {
+        let highest = self
+            .pending_prices
+            .last()
+            .map(|p| p.sequence)
+            .unwrap_or(canonical_seq);
+        let candidate = next_price_sequence(highest);
+        if sequence_advances(canonical_seq, candidate) {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(baseline_block, baseline_prices, baseline_sides_mask)` using the latest viable
+    /// pending tx if one is still in-flight, or falling back immediately to confirmed canonical state.
+    pub(super) fn cadence_baseline(
+        &self,
+        snap: &DecodedPoolSnapshot,
+    ) -> (Option<u64>, Option<Vec<f64>>, Option<u64>) {
+        if let Some(last) = self.pending_prices.last()
+            && last.registry_generation == snap.registry_generation
+            && last.prices_usd.len() == snap.token_count
+        {
+            return (
+                Some(last.submitted_block),
+                Some(last.prices_usd.clone()),
+                Some(last.sides_mask),
+            );
+        }
+        if snap.posted_block > 0 {
+            let canon_prices: Option<Vec<f64>> = snap.tokens.iter().map(|t| t.price_usd).collect();
+            return (
+                Some(u64::from(snap.posted_block)),
+                canon_prices,
+                Some(snap.sides_mask),
+            );
+        }
+        (None, None, Some(snap.sides_mask))
+    }
+}

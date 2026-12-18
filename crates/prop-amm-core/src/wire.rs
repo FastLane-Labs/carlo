@@ -1,7 +1,6 @@
 use anyhow::{Result, bail};
-use num_bigint::BigUint;
-use num_traits::ToPrimitive;
 use sha3::{Digest, Keccak256};
+use std::sync::LazyLock;
 
 pub const LAYOUT_VERSION: u8 = 9;
 pub const WIRE_VERSION: u8 = 9;
@@ -73,23 +72,37 @@ impl Word {
         Self(b)
     }
 
-    pub fn from_biguint(v: &BigUint) -> Result<Self> {
-        let bytes = v.to_bytes_be();
-        if bytes.len() > 32 {
-            bail!("uint256 overflow");
-        }
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 32]
+    }
+
+    /// Convert big-endian 256-bit word into 4 little-endian `u64` limbs (`limbs[0]` = bits 0..64).
+    #[inline]
+    fn to_limbs(self) -> [u64; 4] {
+        [
+            u64::from_be_bytes(self.0[24..32].try_into().unwrap()),
+            u64::from_be_bytes(self.0[16..24].try_into().unwrap()),
+            u64::from_be_bytes(self.0[8..16].try_into().unwrap()),
+            u64::from_be_bytes(self.0[0..8].try_into().unwrap()),
+        ]
+    }
+
+    #[inline]
+    fn from_limbs(limbs: [u64; 4]) -> Self {
         let mut b = [0u8; 32];
-        b[32 - bytes.len()..].copy_from_slice(&bytes);
-        Ok(Self(b))
+        b[24..32].copy_from_slice(&limbs[0].to_be_bytes());
+        b[16..24].copy_from_slice(&limbs[1].to_be_bytes());
+        b[8..16].copy_from_slice(&limbs[2].to_be_bytes());
+        b[0..8].copy_from_slice(&limbs[3].to_be_bytes());
+        Self(b)
     }
 
-    pub fn to_biguint(&self) -> BigUint {
-        BigUint::from_bytes_be(&self.0)
-    }
-
-    /// OR a `width`-bit `value` into this word starting at LSB `bit_offset`.
+    /// OR a `width`-bit `value` (`1..=128`) into this word starting at LSB `bit_offset`.
+    /// Stack-only `[u64; 4]` arithmetic (zero heap allocations).
+    #[inline]
     pub fn or_bits(&mut self, bit_offset: usize, width: usize, value: u128) -> Result<()> {
-        if width == 0 || bit_offset + width > 256 {
+        if width == 0 || width > 128 || bit_offset + width > 256 {
             bail!("bit field out of range: offset={bit_offset} width={width}");
         }
         let mask: u128 = if width == 128 {
@@ -100,24 +113,221 @@ impl Word {
         if value > mask {
             bail!("value {value} exceeds {width}-bit width");
         }
-        let shifted = BigUint::from(value) << bit_offset;
-        let combined = self.to_biguint() | shifted;
-        *self = Self::from_biguint(&combined)?;
+        if value == 0 {
+            return Ok(());
+        }
+        let mut limbs = self.to_limbs();
+        let idx = bit_offset / 64;
+        let shift = bit_offset % 64;
+        let lo = value as u64;
+        let hi = (value >> 64) as u64;
+        limbs[idx] |= lo << shift;
+        if shift == 0 {
+            if hi != 0 && idx + 1 < 4 {
+                limbs[idx + 1] |= hi;
+            }
+        } else {
+            let carry0 = lo >> (64 - shift);
+            if idx + 1 < 4 {
+                limbs[idx + 1] |= carry0 | (hi << shift);
+            }
+            let carry1 = hi >> (64 - shift);
+            if carry1 != 0 && idx + 2 < 4 {
+                limbs[idx + 2] |= carry1;
+            }
+        }
+        *self = Self::from_limbs(limbs);
         Ok(())
     }
 
-    /// Extract up to 64 bits starting at LSB `bit_offset`.
-    pub fn get_u64(&self, bit_offset: usize, width: usize) -> u64 {
-        debug_assert!(width <= 64 && bit_offset + width <= 256);
-        let shifted = self.to_biguint() >> bit_offset;
-        let mask = if width == 64 {
-            BigUint::from(u64::MAX)
+    /// Replace a `width`-bit field (`1..=64`) starting at LSB `bit_offset` in place.
+    #[inline]
+    pub fn set_bits(&mut self, bit_offset: usize, width: usize, value: u64) {
+        debug_assert!(width > 0 && width <= 64 && bit_offset + width <= 256);
+        let mut limbs = self.to_limbs();
+        let idx = bit_offset / 64;
+        let shift = bit_offset % 64;
+        let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let v = value & mask;
+        limbs[idx] = (limbs[idx] & !(mask << shift)) | (v << shift);
+        if shift != 0 && idx + 1 < 4 {
+            let hi_mask = mask >> (64 - shift);
+            if hi_mask != 0 {
+                limbs[idx + 1] = (limbs[idx + 1] & !hi_mask) | (v >> (64 - shift));
+            }
+        }
+        *self = Self::from_limbs(limbs);
+    }
+
+    /// Write either the low (`hi == 0`, bits 0..128) or high (`hi == 1`, bits 128..256) `u128` half.
+    #[inline]
+    pub fn set_u128_half(&mut self, hi: usize, value: u128) {
+        let bytes = value.to_be_bytes();
+        if hi == 0 {
+            self.0[16..32].copy_from_slice(&bytes);
         } else {
-            (BigUint::from(1u8) << width) - BigUint::from(1u8)
-        };
-        (shifted & mask).to_u64().unwrap_or(0)
+            self.0[0..16].copy_from_slice(&bytes);
+        }
+    }
+
+    /// Extract up to 64 bits starting at LSB `bit_offset` with zero heap allocations.
+    #[inline]
+    pub fn get_u64(&self, bit_offset: usize, width: usize) -> u64 {
+        debug_assert!(width > 0 && width <= 64 && bit_offset + width <= 256);
+        let limbs = self.to_limbs();
+        let idx = bit_offset / 64;
+        let shift = bit_offset % 64;
+        let mut raw = limbs[idx] >> shift;
+        if shift != 0 && idx + 1 < 4 {
+            raw |= limbs[idx + 1] << (64 - shift);
+        }
+        let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        raw & mask
+    }
+
+    /// Extract up to 128 bits starting at LSB `bit_offset` with zero heap allocations.
+    #[inline]
+    pub fn get_u128(&self, bit_offset: usize, width: usize) -> u128 {
+        debug_assert!(width > 0 && width <= 128 && bit_offset + width <= 256);
+        if width <= 64 {
+            u128::from(self.get_u64(bit_offset, width))
+        } else {
+            let lo = u128::from(self.get_u64(bit_offset, 64));
+            let hi = u128::from(self.get_u64(bit_offset + 64, width - 64));
+            lo | (hi << 64)
+        }
     }
 }
+
+/// Exact zero-allocation 256-bit `floor(a * b / denom)` saturating to `u128::MAX` on overflow.
+#[inline]
+pub fn mul_div_u128(a: u128, b: u128, denom: u128) -> u128 {
+    mul_div_rem_u128(a, b, denom).0
+}
+
+/// Exact zero-allocation 256-bit `ceil(a * b / denom)` saturating to `u128::MAX` on overflow.
+#[inline]
+pub fn mul_div_ceil_u128(a: u128, b: u128, denom: u128) -> u128 {
+    let (q, r) = mul_div_rem_u128(a, b, denom);
+    if r > 0 { q.saturating_add(1) } else { q }
+}
+
+fn mul_div_rem_u128(a: u128, b: u128, denom: u128) -> (u128, u128) {
+    if a == 0 || b == 0 || denom == 0 {
+        return (0, 0);
+    }
+    // Exact 128x128 -> 256-bit product `(hi, lo)`.
+    let a_lo = a as u64 as u128;
+    let a_hi = a >> 64;
+    let b_lo = b as u64 as u128;
+    let b_hi = b >> 64;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid1 = (p0 >> 64) + (p1 & u64::MAX as u128) + (p2 & u64::MAX as u128);
+    let lo = (p0 & u64::MAX as u128) | (mid1 << 64);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid1 >> 64);
+
+    if hi == 0 {
+        return (lo / denom, lo % denom);
+    }
+    if hi >= denom {
+        return (u128::MAX, 0);
+    }
+    // Binary long division for 0 < hi < denom: guaranteed exact 128-bit quotient.
+    let mut rem = hi;
+    let mut quot = 0u128;
+    for i in (0..128).rev() {
+        let bit = (lo >> i) & 1;
+        let overflow = (rem >> 127) != 0;
+        rem = (rem << 1) | bit;
+        if overflow || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+            quot |= 1u128 << i;
+        }
+    }
+    (quot, rem)
+}
+
+/// Precomputed Keccak-256 event topics cached once per process via `LazyLock`.
+pub mod topics {
+    use super::event_topic;
+    use std::sync::LazyLock;
+
+    pub static MAKER_PAGE_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MakerPageUpdated(uint8,bytes,uint256)"));
+    pub static FASTLANE_CALL_FAILED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("FastLaneCallFailed(address,bytes4,bytes)"));
+    pub static TAKER_EXECUTION_COMPLETED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("TakerExecutionCompleted(address,address,uint256)"));
+    pub static MAKER_INVENTORY_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MakerInventoryUpdated(uint8,address,uint128)"));
+    pub static MAKER_MULTIPLIER_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MakerMultiplierUpdated(address,uint256)"));
+    pub static NATIVE_BALANCE_CHECKPOINT: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("NativeBalanceCheckpoint(uint256)"));
+    pub static MAKER_WMON_BALANCE_CHECKPOINT: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MakerWmonBalanceCheckpoint(uint256)"));
+    pub static SHADOW_MODE_SET: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("ShadowModeSet(bool)"));
+    pub static PAUSED: LazyLock<[u8; 32]> = LazyLock::new(|| event_topic("Paused(bool)"));
+    pub static TOKEN_ENABLED_SET: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("TokenEnabledSet(uint8,address,bool,uint256)"));
+    pub static PAIR_ENABLED_SET: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        event_topic("PairEnabledSet(address,address,uint8,uint8,bool,uint256,uint256)")
+    });
+    pub static DEFENSE_CONFIG_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("DefenseConfigUpdated(uint256)"));
+    pub static TAKER_CONTRACT_SET: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("TakerContractSet(address,address)"));
+    pub static MAKER_TOKEN_RETIRED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MakerTokenRetired(uint8,address,uint8,uint32)"));
+    pub static MAKER_LENDING_EXPOSURE_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MakerLendingExposureUpdated(uint8,uint8,uint32,int64)"));
+    pub static NEVERLAND_CONFIGURED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("NeverlandConfigured(address,address,address,address)"));
+    pub static NEVERLAND_BORROW_ASSET_SET: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("NeverlandBorrowAssetSet(address,bool)"));
+    pub static EULER_CONFIGURED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("EulerConfigured(address)"));
+    pub static EULER_VAULT_CONFIGURED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("EulerVaultConfigured(address,address,bool)"));
+    pub static FASTLANE_AUCTION_SET: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("FastLaneAuctionSet(address,address)"));
+    pub static ADMIN_TRANSFERRED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("AdminTransferred(address,address)"));
+    pub static MAKER_TOKEN_ADDED_DETAILS: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        event_topic(
+            "MakerTokenAddedDetails(uint8,address,bool,uint256,uint64,uint16[],int16[],int64,uint16,uint128,uint128,uint256,uint256)",
+        )
+    });
+}
+
+static SEL_PUSH_PRICES: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("pushPrices(bytes)"));
+static SEL_PUSH_RISK: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("pushRiskParams(bytes)"));
+static SEL_PUSH_WRAPPERS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("pushWrapperParams(bytes)"));
+static SEL_GET_POOL_DATA: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getPoolData(uint8,uint8)"));
+static SEL_EXECUTE_TAKER: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("executeTaker(address[],bytes)"));
+static SEL_EXECUTE_TAKER_WITH_PRICES: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)"));
+static SEL_EXECUTE_MOOSE_SWAP: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("executeMooseSwapCalldata(bytes,uint256,uint256)"));
+static SEL_ESTIMATE_IDEAL_VOLUME: LazyLock<[u8; 4]> = LazyLock::new(|| {
+    function_selector(
+        "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)",
+    )
+});
+static SEL_FLASH_EXECUTION_BID: LazyLock<[u8; 4]> = LazyLock::new(|| {
+    function_selector("flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)")
+});
+static SEL_SHADOW_SIMULATE_SWAP: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("shadowSimulateSwap(address,address,uint256)"));
 
 pub fn event_topic(signature: &str) -> [u8; 32] {
     let hash = Keccak256::digest(signature.as_bytes());
@@ -131,8 +341,42 @@ pub fn function_selector(signature: &str) -> [u8; 4] {
     [hash[0], hash[1], hash[2], hash[3]]
 }
 
+/// Zero-allocation case-insensitive comparison between a 20-byte address and a `0x`-prefixed or raw hex string.
+#[inline]
+pub fn addr_matches_hex(addr: &[u8; 20], hex_str: &str) -> bool {
+    let s = hex_str
+        .strip_prefix("0x")
+        .or_else(|| hex_str.strip_prefix("0X"))
+        .unwrap_or(hex_str);
+    let b = s.as_bytes();
+    if b.len() != 40 {
+        return false;
+    }
+    #[inline]
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    for (i, &byte) in addr.iter().enumerate() {
+        let (Some(hi), Some(lo)) = (nibble(b[i * 2]), nibble(b[i * 2 + 1])) else {
+            return false;
+        };
+        if ((hi << 4) | lo) != byte {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn parse_address(hex_str: &str) -> Result<[u8; 20]> {
-    let stripped = hex_str.strip_prefix("0x").or_else(|| hex_str.strip_prefix("0X")).unwrap_or(hex_str);
+    let stripped = hex_str
+        .strip_prefix("0x")
+        .or_else(|| hex_str.strip_prefix("0X"))
+        .unwrap_or(hex_str);
     let raw = hex::decode(stripped)?;
     if raw.len() != 20 {
         bail!("invalid EVM address length {}: {hex_str}", raw.len());
@@ -147,40 +391,40 @@ pub fn format_address(addr: &[u8; 20]) -> String {
 }
 
 /// Encode a USD float price into the contract's packed `uint64` (`mantissa:56 | exponent:8`).
+/// Uses zero-allocation `u128` arithmetic (covers up to ~3.4e20 USD without heap formatting).
+#[inline]
 pub fn encode_price_usd(price_usd: f64) -> Result<u64> {
     if !price_usd.is_finite() || price_usd <= 0.0 {
         bail!("invalid USD price: {price_usd}");
     }
     let wad_f64 = (price_usd * 1e18).round();
-    if !wad_f64.is_finite() || wad_f64 <= 0.0 {
+    if !wad_f64.is_finite() || wad_f64 <= 0.0 || wad_f64 >= (u128::MAX as f64) {
         bail!("USD price out of range: {price_usd}");
     }
-    // Convert safely via BigUint so high-value assets (e.g. BTC at $100k+) never overflow u64.
-    let s = format!("{wad_f64:.0}");
-    let mut wad = BigUint::parse_bytes(s.as_bytes(), 10).ok_or_else(|| anyhow::anyhow!("bad price digits"))?;
-    let max_m = BigUint::from(MAX_PRICE_MANTISSA);
-    let ten = BigUint::from(10u32);
+    let mut wad = wad_f64 as u128;
+    let max_m = u128::from(MAX_PRICE_MANTISSA);
     let mut exponent: u8 = 18;
     while wad > max_m && exponent > 0 {
-        wad /= &ten;
+        wad /= 10;
         exponent -= 1;
     }
-    let mantissa = wad.to_u64().ok_or_else(|| anyhow::anyhow!("price mantissa overflow"))?;
+    let mantissa = u64::try_from(wad).map_err(|_| anyhow::anyhow!("price mantissa overflow"))?;
     if !(MIN_PRICE_MANTISSA..=MAX_PRICE_MANTISSA).contains(&mantissa) {
         bail!("encoded price mantissa {mantissa} outside [{MIN_PRICE_MANTISSA}, {MAX_PRICE_MANTISSA}]");
     }
     Ok(mantissa | (u64::from(exponent) << 56))
 }
 
-/// Decode a packed `uint64` price to WAD `BigUint` (`upper = true` adds 1 mantissa ULP as onchain).
-pub fn decode_price_wad(packed: u64, upper: bool) -> Result<BigUint> {
+/// Decode a packed `uint64` price to 1e18-scaled WAD `u128` (`upper = true` adds 1 mantissa ULP as onchain).
+#[inline]
+pub fn decode_price_wad(packed: u64, upper: bool) -> Result<u128> {
     let mantissa = packed & MAX_PRICE_MANTISSA;
     let exponent = (packed >> 56) as u8;
     if mantissa < MIN_PRICE_MANTISSA || exponent > 18 {
         bail!("invalid packed price: mantissa={mantissa} exponent={exponent}");
     }
-    let scale = BigUint::from(10u32).pow(u32::from(18 - exponent));
-    Ok(BigUint::from(mantissa + u64::from(upper)) * scale)
+    let scale = 10u128.pow(u32::from(18 - exponent));
+    Ok(u128::from(mantissa + u64::from(upper)) * scale)
 }
 
 pub fn decode_price_usd(packed: u64) -> Result<f64> {
@@ -551,7 +795,12 @@ pub fn pack_wrapper_params_payload(input: &WrapperParamsInput) -> Result<Vec<u8>
 /// ABI-encode a single `bytes` argument call such as `pushPrices(bytes)`, `pushRiskParams(bytes)`,
 /// or `pushWrapperParams(bytes)`.
 pub fn encode_single_bytes_call(signature: &str, payload: &[u8]) -> Vec<u8> {
-    let sel = function_selector(signature);
+    let sel = match signature {
+        "pushPrices(bytes)" => *SEL_PUSH_PRICES,
+        "pushRiskParams(bytes)" => *SEL_PUSH_RISK,
+        "pushWrapperParams(bytes)" => *SEL_PUSH_WRAPPERS,
+        _ => function_selector(signature),
+    };
     let padded_len = payload.len().div_ceil(32) * 32;
     let mut out = Vec::with_capacity(4 + 64 + padded_len);
     out.extend_from_slice(&sel);
@@ -723,7 +972,7 @@ fn encode_vault_word_call(signature: &str, vault: [u8; 20], amount: Word) -> Vec
 
 /// ABI-encode `PropAMM.executeTaker(address[],bytes)`.
 pub fn encode_execute_taker_call(tokens_touched: &[[u8; 20]], taker_calldata: &[u8]) -> Vec<u8> {
-    let sel = function_selector("executeTaker(address[],bytes)");
+    let sel = *SEL_EXECUTE_TAKER;
     let offset_tokens = 2 * 32u64;
     let offset_data = offset_tokens + 32 + (tokens_touched.len() as u64) * 32;
     let padded_data = taker_calldata.len().div_ceil(32) * 32;
@@ -750,7 +999,7 @@ pub fn encode_execute_taker_with_prices_call(
     packed_prices: &[u8],
     taker_gas_limit: u64,
 ) -> Vec<u8> {
-    let sel = function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)");
+    let sel = *SEL_EXECUTE_TAKER_WITH_PRICES;
     let padded_taker = taker_calldata.len().div_ceil(32) * 32;
     let padded_prices = packed_prices.len().div_ceil(32) * 32;
     let offset_tokens = 4 * 32u64;
@@ -786,7 +1035,7 @@ pub fn encode_moose_taker_swap_calldata(
     extra_spread_units: u64,
     min_amount_out_floor: u128,
 ) -> Vec<u8> {
-    let sel = function_selector("executeMooseSwapCalldata(bytes,uint256,uint256)");
+    let sel = *SEL_EXECUTE_MOOSE_SWAP;
     let padded = moose_swap_direct_data.len().div_ceil(32) * 32;
     let mut out = Vec::with_capacity(4 + 128 + padded);
     out.extend_from_slice(&sel);
@@ -809,9 +1058,7 @@ pub fn encode_moose_taker_estimate_volume_call(
     max_input_override: u128,
     extra_spread_units: u64,
 ) -> Vec<u8> {
-    let sel = function_selector(
-        "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)",
-    );
+    let sel = *SEL_ESTIMATE_IDEAL_VOLUME;
     let mut out = Vec::with_capacity(4 + (8 + lanes.len() * 4) * 32);
     out.extend_from_slice(&sel);
     let mut a_in = [0u8; 32];
@@ -871,7 +1118,7 @@ pub fn decode_moose_taker_sizing_result(ret: &[u8]) -> Result<OnchainSizingResul
 
 /// ABI-encode `getPoolData(uint8,uint8)`.
 pub fn encode_get_pool_data_call(start: u8, stop: u8) -> Vec<u8> {
-    let sel = function_selector("getPoolData(uint8,uint8)");
+    let sel = *SEL_GET_POOL_DATA;
     let mut out = Vec::with_capacity(4 + 64);
     out.extend_from_slice(&sel);
     out.extend_from_slice(&Word::from_u64(u64::from(start)).0);
@@ -890,7 +1137,7 @@ pub fn encode_set_shadow_mode_call(enabled: bool) -> Vec<u8> {
 /// ABI-encode `PropAMM.shadowSimulateSwap(address,address,uint256)`.
 pub fn encode_shadow_simulate_swap_call(token_in: [u8; 20], token_out: [u8; 20], amount_in: u128) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 96);
-    out.extend_from_slice(&function_selector("shadowSimulateSwap(address,address,uint256)"));
+    out.extend_from_slice(&*SEL_SHADOW_SIMULATE_SWAP);
     let mut a_in = [0u8; 32];
     a_in[12..32].copy_from_slice(&token_in);
     let mut a_out = [0u8; 32];
@@ -997,7 +1244,7 @@ pub fn encode_fastlane_flash_bid(
     prop_amm: [u8; 20],
     searcher_calldata: &[u8],
 ) -> Vec<u8> {
-    let sel = function_selector("flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)");
+    let sel = *SEL_FLASH_EXECUTION_BID;
     let padded_payload = searcher_calldata.len().div_ceil(32) * 32;
     // Head: 7 words. Tail 1 (txHashes): len(1) + 1 zero hash = 2 words. Tail 2 (searcherCallData): len + payload.
     let mut out = Vec::with_capacity(4 + 10 * 32 + padded_payload);
@@ -1102,6 +1349,49 @@ mod tests {
             let upper = decode_price_wad(packed, true).unwrap();
             assert!(upper > lower);
         }
+    }
+
+    #[test]
+    fn zero_alloc_word_bits_mul_div_and_addr_match_are_exact() {
+        // Cross-limb or_bits / get_u64 / get_u128 / set_bits
+        let mut w = Word::zero();
+        w.or_bits(60, 128, (0x1234_5678_9abc_def0u128 << 64) | 0xfedc_ba98_7654_3210u128)
+            .unwrap();
+        assert_eq!(
+            w.get_u128(60, 128),
+            (0x1234_5678_9abc_def0u128 << 64) | 0xfedc_ba98_7654_3210u128
+        );
+        assert_eq!(w.get_u64(60, 64), 0xfedc_ba98_7654_3210u64);
+        w.set_bits(60, 16, 0xaaaa);
+        assert_eq!(w.get_u64(60, 16), 0xaaaa);
+        assert_eq!(w.get_u64(76, 48), 0xfedc_ba98_7654_3210u64 >> 16);
+
+        // Native reserve packing: 120-bit floor at bit 8, 120-bit target at bit 128
+        let mut nr = Word::zero();
+        let floor = 123_456_789_012_345_678_901u128;
+        let target = 987_654_321_098_765_432_109u128;
+        nr.or_bits(8, 120, floor).unwrap();
+        nr.or_bits(128, 120, target).unwrap();
+        assert_eq!(nr.get_u128(8, 120), floor);
+        assert_eq!(nr.get_u128(128, 120), target);
+
+        // Exact 256-bit mul_div_u128 / mul_div_ceil_u128 with >128-bit intermediate product!
+        let a = 1_000_000_000_000_000_000_000_000_000u128; // 1e27
+        let b = 1_750_000_000_000_000_000u128; // 1.75e18 -> product = 1.75e45 > u128::MAX!
+        let wad = 1_000_000_000_000_000_000u128;
+        assert_eq!(mul_div_u128(a, b, wad), 1_750_000_000_000_000_000_000_000_000u128);
+        assert_eq!(mul_div_ceil_u128(a, b, wad), 1_750_000_000_000_000_000_000_000_000u128);
+        assert_eq!(mul_div_u128(10, 1, 3), 3);
+        assert_eq!(mul_div_ceil_u128(10, 1, 3), 4);
+        assert_eq!(mul_div_u128(u128::MAX, u128::MAX, u128::MAX), u128::MAX);
+        assert_eq!(mul_div_u128(u128::MAX, 2, 1), u128::MAX);
+
+        // Zero-alloc address hex comparison (mixed-case EIP-55 vs raw bytes)
+        let usdc = parse_address("0x754704Bc059F8C67012fEd69BC8A327a5aafb603").unwrap();
+        assert!(addr_matches_hex(&usdc, "0x754704bc059f8c67012fed69bc8a327a5aafb603"));
+        assert!(addr_matches_hex(&usdc, "754704Bc059F8C67012fEd69BC8A327a5aafb603"));
+        assert!(!addr_matches_hex(&usdc, "0x754704bc059f8c67012fed69bc8a327a5aafb604"));
+        assert!(!addr_matches_hex(&usdc, "0x1234"));
     }
 
     #[test]

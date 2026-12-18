@@ -101,12 +101,15 @@ impl LocalSigner {
         rlp_bytes(&mut fields, &tx.data);
         rlp_access_list(&mut fields, &tx.access_list);
 
-        // Unsigned sighash: keccak256(0x02 || rlp(fields))
-        let mut unsigned = Vec::with_capacity(1 + 9 + fields.len());
-        unsigned.push(0x02);
-        rlp_list_prefix(&mut unsigned, fields.len());
-        unsigned.extend_from_slice(&fields);
-        let sighash: [u8; 32] = Keccak256::digest(&unsigned).into();
+        // Unsigned sighash: keccak256(0x02 || rlp_list_prefix(fields.len()) || fields)
+        // Stream directly into Keccak256 without allocating a duplicate unsigned buffer!
+        let mut prefix = [0u8; 10];
+        let prefix_len = write_rlp_list_prefix_buf(&mut prefix, fields.len());
+        let mut hasher = Keccak256::new();
+        hasher.update([0x02]);
+        hasher.update(&prefix[..prefix_len]);
+        hasher.update(&fields);
+        let sighash: [u8; 32] = hasher.finalize().into();
 
         let (rec_id, sig) = SECP256K1
             .sign_ecdsa_recoverable(Message::from_digest(sighash), &self.secret_key)
@@ -129,9 +132,13 @@ impl LocalSigner {
 }
 
 fn rlp_access_list(out: &mut Vec<u8>, entries: &[AccessListEntry]) {
-    let mut payload = Vec::new();
+    if entries.is_empty() {
+        out.push(0xc0);
+        return;
+    }
+    let mut payload = Vec::with_capacity(entries.len() * 64);
     for entry in entries {
-        let mut item = Vec::new();
+        let mut item = Vec::with_capacity(32 + entry.storage_keys.len() * 33);
         rlp_bytes(&mut item, &entry.address);
         let mut keys_payload = Vec::with_capacity(entry.storage_keys.len() * 33);
         for key in &entry.storage_keys {
@@ -173,27 +180,33 @@ fn rlp_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
         out.push(0x80 + bytes.len() as u8);
         out.extend_from_slice(bytes);
     } else {
-        let len_bytes = encode_len_be(bytes.len());
+        let be = (bytes.len() as u64).to_be_bytes();
+        let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+        let len_bytes = &be[first..];
         out.push(0xb7 + len_bytes.len() as u8);
-        out.extend_from_slice(&len_bytes);
+        out.extend_from_slice(len_bytes);
         out.extend_from_slice(bytes);
     }
 }
 
-fn rlp_list_prefix(out: &mut Vec<u8>, payload_len: usize) {
+fn write_rlp_list_prefix_buf(buf: &mut [u8; 10], payload_len: usize) -> usize {
     if payload_len <= 55 {
-        out.push(0xc0 + payload_len as u8);
+        buf[0] = 0xc0 + payload_len as u8;
+        1
     } else {
-        let len_bytes = encode_len_be(payload_len);
-        out.push(0xf7 + len_bytes.len() as u8);
-        out.extend_from_slice(&len_bytes);
+        let be = (payload_len as u64).to_be_bytes();
+        let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+        let len_bytes = &be[first..];
+        buf[0] = 0xf7 + len_bytes.len() as u8;
+        buf[1..1 + len_bytes.len()].copy_from_slice(len_bytes);
+        1 + len_bytes.len()
     }
 }
 
-fn encode_len_be(len: usize) -> Vec<u8> {
-    let bytes = (len as u64).to_be_bytes();
-    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
-    bytes[first..].to_vec()
+fn rlp_list_prefix(out: &mut Vec<u8>, payload_len: usize) {
+    let mut buf = [0u8; 10];
+    let n = write_rlp_list_prefix_buf(&mut buf, payload_len);
+    out.extend_from_slice(&buf[..n]);
 }
 
 /// Compound Monad's worst-case +12.5% per block baseFee increase for `blocks` blocks.

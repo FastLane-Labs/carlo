@@ -10,8 +10,6 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
-num-bigint.workspace = true
-num-traits.workspace = true
 prop-amm-core = { path = "../prop-amm-core" }
 reqwest.workspace = true
 serde.workspace = true

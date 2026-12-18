@@ -12,11 +12,56 @@ use prop_amm_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
 use prop_amm_core::wire::{
     MAX_TOKENS, SLOT_NATIVE, ShadowSwapResult, Word, decode_address_return, decode_bool_return,
     decode_shadow_simulate_swap_result, encode_address_arg_call, encode_get_pool_data_call,
-    encode_shadow_simulate_swap_call, event_topic, format_address, function_selector,
+    encode_shadow_simulate_swap_call, format_address, function_selector,
 };
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+static SEL_BALANCE_OF: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("balanceOf(address)"));
+static SEL_TOTAL_SUPPLY: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("totalSupply()"));
+static SEL_GET_CURRENT_MULTIPLIER: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getCurrentMultiplier()"));
+static SEL_GET_RESERVE_TOKENS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getReserveTokensAddresses(address)"));
+static SEL_GET_USER_RESERVE_DATA: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getUserReserveData(address,address)"));
+static SEL_GET_EULER_VAULTS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getEulerVaults()"));
+static SEL_DEBT_OF: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("debtOf(address)"));
+static SEL_ASSET: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("asset()"));
+static SEL_GET_NEVERLAND_ACCT: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getNeverlandAccountData()"));
+static SEL_GET_NEVERLAND_RESERVE_POS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getNeverlandReservePositionV2(address)"));
+static SEL_GET_NEVERLAND_PRICE: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getNeverlandAssetPrice(address)"));
+static SEL_GET_RESERVE_CONFIG: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getReserveConfigurationData(address)"));
+static SEL_GET_RESERVE_CAPS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getReserveCaps(address)"));
+static SEL_GET_EULER_VAULT_POS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getEulerVaultPositionV2(address)"));
+static SEL_EULER_BORROW_PAUSED: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("eulerVaultBorrowPaused(address)"));
+
+#[inline]
+fn encode_sel_addr(sel: [u8; 4], addr: [u8; 20]) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..4].copy_from_slice(&sel);
+    out[16..36].copy_from_slice(&addr);
+    out
+}
+
+#[inline]
+fn encode_sel_addr2(sel: [u8; 4], a: [u8; 20], b: [u8; 20]) -> [u8; 68] {
+    let mut out = [0u8; 68];
+    out[0..4].copy_from_slice(&sel);
+    out[16..36].copy_from_slice(&a);
+    out[48..68].copy_from_slice(&b);
+    out
+}
 
 const ZERO_MARKER_TOP_BYTE: u8 = 0x80;
 
@@ -47,37 +92,6 @@ pub struct TxReceipt {
     pub gas_used: u64,
     pub effective_gas_price: u128,
     pub logs: Vec<ReceiptLog>,
-}
-
-impl TxReceipt {
-    /// Returns true if the receipt emitted `MakerPageUpdated(lane, ...)` from `prop_amm`.
-    pub fn has_maker_page_updated(&self, prop_amm: &[u8; 20], lane: u8) -> bool {
-        let topic0 = event_topic("MakerPageUpdated(uint8,bytes,uint256)");
-        let mut lane_topic = [0u8; 32];
-        lane_topic[31] = lane;
-        self.logs.iter().any(|l| {
-            l.address == *prop_amm
-                && l.topics.len() >= 2
-                && l.topics[0] == topic0
-                && l.topics[1] == lane_topic
-        })
-    }
-
-    /// Returns true if the receipt emitted `FastLaneCallFailed(...)` from `prop_amm`.
-    pub fn has_fastlane_call_failed(&self, prop_amm: &[u8; 20]) -> bool {
-        let topic0 = event_topic("FastLaneCallFailed(address,bytes4,bytes)");
-        self.logs
-            .iter()
-            .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
-    }
-
-    /// Returns true if the receipt emitted `TakerExecutionCompleted(address,address,uint256)` from `prop_amm`.
-    pub fn has_taker_execution_completed(&self, prop_amm: &[u8; 20]) -> bool {
-        let topic0 = event_topic("TakerExecutionCompleted(address,address,uint256)");
-        self.logs
-            .iter()
-            .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -467,11 +481,7 @@ impl RpcClient {
         holder: [u8; 20],
         block_tag: &str,
     ) -> Result<u128> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("balanceOf(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&holder);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_BALANCE_OF, holder);
         let ret = self.eth_call_at(token, &data, block_tag).await?;
         if ret.len() < 32 {
             bail!("short balanceOf response ({} bytes)", ret.len());
@@ -480,7 +490,7 @@ impl RpcClient {
     }
 
     pub async fn read_erc20_total_supply_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
-        let sel = function_selector("totalSupply()");
+        let sel = *SEL_TOTAL_SUPPLY;
         let ret = self.eth_call_at(token, &sel, block_tag).await?;
         if ret.len() < 32 {
             bail!("short totalSupply response ({} bytes)", ret.len());
@@ -490,7 +500,7 @@ impl RpcClient {
 
     /// Reads an xStock issuer's `getCurrentMultiplier()` (first return word) at `block_tag`.
     pub async fn read_xstock_issuer_multiplier_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
-        let sel = function_selector("getCurrentMultiplier()");
+        let sel = *SEL_GET_CURRENT_MULTIPLIER;
         let ret = self.eth_call_at(token, &sel, block_tag).await?;
         if ret.len() < 32 {
             bail!("short getCurrentMultiplier response ({} bytes)", ret.len());
@@ -506,11 +516,7 @@ impl RpcClient {
         asset: [u8; 20],
         block_tag: &str,
     ) -> Result<([u8; 20], [u8; 20], [u8; 20])> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("getReserveTokensAddresses(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&asset);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_GET_RESERVE_TOKENS, asset);
         let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
         if ret.len() < 96 {
             bail!("short Neverland getReserveTokensAddresses response ({} bytes)", ret.len());
@@ -541,14 +547,7 @@ impl RpcClient {
         if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
             return Ok(0);
         }
-        let mut data = Vec::with_capacity(68);
-        data.extend_from_slice(&function_selector("getUserReserveData(address,address)"));
-        let mut w1 = [0u8; 32];
-        w1[12..32].copy_from_slice(&asset);
-        let mut w2 = [0u8; 32];
-        w2[12..32].copy_from_slice(&user);
-        data.extend_from_slice(&w1);
-        data.extend_from_slice(&w2);
+        let data = encode_sel_addr2(*SEL_GET_USER_RESERVE_DATA, asset, user);
         let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
         if ret.len() < 96 {
             bail!("short Neverland getUserReserveData response ({} bytes)", ret.len());
@@ -559,7 +558,7 @@ impl RpcClient {
     /// Reads active Euler liability vaults registered on `PropAMM.getEulerVaults()` at `block_tag`.
     /// Rejects truncated/malformed ABI payloads so unavailable debt is never mistaken for zero.
     pub async fn read_euler_vaults_at(&self, prop_amm: [u8; 20], block_tag: &str) -> Result<Vec<[u8; 20]>> {
-        let sel = function_selector("getEulerVaults()");
+        let sel = *SEL_GET_EULER_VAULTS;
         let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
         if ret.len() < 64 {
             bail!("truncated getEulerVaults() response ({} bytes)", ret.len());
@@ -596,12 +595,8 @@ impl RpcClient {
         account: [u8; 20],
         block_tag: &str,
     ) -> Result<([u8; 20], u128)> {
-        let mut debt_call = Vec::with_capacity(36);
-        debt_call.extend_from_slice(&function_selector("debtOf(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&account);
-        debt_call.extend_from_slice(&w);
-        let asset_sel = function_selector("asset()");
+        let debt_call = encode_sel_addr(*SEL_DEBT_OF, account);
+        let asset_sel = *SEL_ASSET;
         let (asset_ret, debt_ret) = tokio::try_join!(
             self.eth_call_at(vault, &asset_sel, block_tag),
             self.eth_call_at(vault, &debt_call, block_tag),
@@ -637,11 +632,7 @@ impl RpcClient {
         block_tag: &str,
     ) -> Result<(u128, u128)> {
         let native_word = self.get_storage_word_at(prop_amm, SLOT_NATIVE, block_tag).await?;
-        let native_big = native_word.to_biguint();
-        let mask_120 = (num_bigint::BigUint::from(1u8) << 120usize) - num_bigint::BigUint::from(1u8);
-        let floor_u128 = ((&native_big >> 8usize) & &mask_120).try_into().unwrap_or(0u128);
-        let target_u128 = ((&native_big >> 128usize) & &mask_120).try_into().unwrap_or(0u128);
-        Ok((floor_u128, target_u128))
+        Ok((native_word.get_u128(8, 120), native_word.get_u128(128, 120)))
     }
 
     /// Reads `PropAMM.getNeverlandAccountData()` at `block_tag`.
@@ -650,7 +641,7 @@ impl RpcClient {
         prop_amm: [u8; 20],
         block_tag: &str,
     ) -> Result<NeverlandAccountData> {
-        let sel = function_selector("getNeverlandAccountData()");
+        let sel = *SEL_GET_NEVERLAND_ACCT;
         let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
         if ret.len() < 6 * 32 {
             bail!("short getNeverlandAccountData response ({} bytes)", ret.len());
@@ -678,11 +669,7 @@ impl RpcClient {
         asset: [u8; 20],
         block_tag: &str,
     ) -> Result<NeverlandReservePosition> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("getNeverlandReservePositionV2(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&asset);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_GET_NEVERLAND_RESERVE_POS, asset);
         let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
         if ret.len() < 5 * 32 {
             bail!("short getNeverlandReservePositionV2 response ({} bytes)", ret.len());
@@ -703,11 +690,7 @@ impl RpcClient {
         asset: [u8; 20],
         block_tag: &str,
     ) -> Result<u128> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("getNeverlandAssetPrice(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&asset);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_GET_NEVERLAND_PRICE, asset);
         let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
         if ret.len() < 32 {
             bail!("short getNeverlandAssetPrice response ({} bytes)", ret.len());
@@ -722,11 +705,7 @@ impl RpcClient {
         asset: [u8; 20],
         block_tag: &str,
     ) -> Result<NeverlandReserveConfig> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("getReserveConfigurationData(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&asset);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_GET_RESERVE_CONFIG, asset);
         let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
         if ret.len() < 10 * 32 {
             bail!("short getReserveConfigurationData response ({} bytes)", ret.len());
@@ -749,11 +728,7 @@ impl RpcClient {
         asset: [u8; 20],
         block_tag: &str,
     ) -> Result<NeverlandReserveCaps> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("getReserveCaps(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&asset);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_GET_RESERVE_CAPS, asset);
         let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
         if ret.len() < 64 {
             bail!("short getReserveCaps response ({} bytes)", ret.len());
@@ -771,11 +746,7 @@ impl RpcClient {
         liability_vault: [u8; 20],
         block_tag: &str,
     ) -> Result<EulerVaultPosition> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("getEulerVaultPositionV2(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&liability_vault);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_GET_EULER_VAULT_POS, liability_vault);
         let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
         if ret.len() < 11 * 32 {
             bail!("short getEulerVaultPositionV2 response ({} bytes)", ret.len());
@@ -807,11 +778,7 @@ impl RpcClient {
         liability_vault: [u8; 20],
         block_tag: &str,
     ) -> Result<bool> {
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&function_selector("eulerVaultBorrowPaused(address)"));
-        let mut w = [0u8; 32];
-        w[12..32].copy_from_slice(&liability_vault);
-        data.extend_from_slice(&w);
+        let data = encode_sel_addr(*SEL_EULER_BORROW_PAUSED, liability_vault);
         let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
         if ret.len() < 32 {
             bail!("short eulerVaultBorrowPaused response ({} bytes)", ret.len());

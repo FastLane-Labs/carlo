@@ -10,10 +10,8 @@ use crate::snapshot::DecodedPoolSnapshot;
 use crate::wire::{
     DefenseConfig, SLOT_CONTROL, SLOT_DEFENSE_CONFIG, SLOT_INVENTORY, SLOT_INVENTORY_ZERO,
     SLOT_MULTIPLIER, SLOT_PAIR_ENABLED, SLOT_PRICE, SLOT_TAKER_AND_FLAGS, Word, decode_price_usd,
-    event_topic,
+    mul_div_u128, topics,
 };
-use num_bigint::BigUint;
-use num_traits::ToPrimitive;
 
 /// Declares which classes of chain data a `ChainFeed` supplies natively.
 /// Any capability marked `false` is automatically fulfilled by `PublisherService`'s built-in
@@ -106,7 +104,7 @@ pub struct ChainTxInclusion {
 
 impl ChainTxInclusion {
     pub fn has_maker_page_updated(&self, prop_amm: &[u8; 20], lane: u8) -> bool {
-        let topic0 = event_topic("MakerPageUpdated(uint8,bytes,uint256)");
+        let topic0 = *topics::MAKER_PAGE_UPDATED;
         let mut lane_topic = [0u8; 32];
         lane_topic[31] = lane;
         self.logs.iter().any(|l| {
@@ -118,14 +116,14 @@ impl ChainTxInclusion {
     }
 
     pub fn has_fastlane_call_failed(&self, prop_amm: &[u8; 20]) -> bool {
-        let topic0 = event_topic("FastLaneCallFailed(address,bytes4,bytes)");
+        let topic0 = *topics::FASTLANE_CALL_FAILED;
         self.logs
             .iter()
             .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
     }
 
     pub fn has_taker_execution_completed(&self, prop_amm: &[u8; 20]) -> bool {
-        let topic0 = event_topic("TakerExecutionCompleted(address,address,uint256)");
+        let topic0 = *topics::TAKER_EXECUTION_COMPLETED;
         self.logs
             .iter()
             .any(|l| l.address == *prop_amm && !l.topics.is_empty() && l.topics[0] == topic0)
@@ -182,7 +180,7 @@ pub fn apply_prop_amm_log(
     let t0 = log.topics[0];
 
     // 1. MakerPageUpdated(uint8 indexed lane, bytes payload, uint256 control)
-    if t0 == event_topic("MakerPageUpdated(uint8,bytes,uint256)") {
+    if t0 == *topics::MAKER_PAGE_UPDATED {
         if log.topics.len() < 2 || log.data.len() < 64 {
             return PoolDeltaOutcome::NeedsResnapshot("malformed MakerPageUpdated");
         }
@@ -232,7 +230,7 @@ pub fn apply_prop_amm_log(
     }
 
     // 2. MakerInventoryUpdated(uint8 indexed index, address indexed token, uint128 balance)
-    if t0 == event_topic("MakerInventoryUpdated(uint8,address,uint128)") {
+    if t0 == *topics::MAKER_INVENTORY_UPDATED {
         if log.topics.len() < 3 || log.data.len() < 32 {
             return PoolDeltaOutcome::NeedsResnapshot("malformed MakerInventoryUpdated");
         }
@@ -244,13 +242,13 @@ pub fn apply_prop_amm_log(
         }
         snap.tokens[idx].accounted_units = units;
         let inv_slot = usize::from(SLOT_INVENTORY) + (idx >> 1);
-        set_word_u128_half(&mut snap.page_words[inv_slot], idx & 1, units);
-        let slot_is_zero = snap.page_words[inv_slot].0.iter().all(|&b| b == 0);
-        set_word_bits(&mut snap.page_words[usize::from(SLOT_INVENTORY_ZERO)], idx >> 1, 1, u64::from(slot_is_zero));
+        snap.page_words[inv_slot].set_u128_half(idx & 1, units);
+        let slot_is_zero = snap.page_words[inv_slot].is_zero();
+        snap.page_words[usize::from(SLOT_INVENTORY_ZERO)].set_bits(idx >> 1, 1, u64::from(slot_is_zero));
         if snap.tokens[idx].is_rebasing {
             let mult = snap.tokens[idx].stored_multiplier;
             if mult > 0 {
-                snap.tokens[idx].physical_balance = mul_div_1e18(units, mult);
+                snap.tokens[idx].physical_balance = mul_div_u128(units, mult, 1_000_000_000_000_000_000);
             }
         } else {
             snap.tokens[idx].physical_balance = units;
@@ -259,7 +257,7 @@ pub fn apply_prop_amm_log(
     }
 
     // 3. MakerMultiplierUpdated(address indexed token, uint256 multiplier)
-    if t0 == event_topic("MakerMultiplierUpdated(address,uint256)") {
+    if t0 == *topics::MAKER_MULTIPLIER_UPDATED {
         if log.topics.len() < 2 || log.data.len() < 32 {
             return PoolDeltaOutcome::NeedsResnapshot("malformed MakerMultiplierUpdated");
         }
@@ -268,17 +266,17 @@ pub fn apply_prop_amm_log(
         if let Some((idx, tok)) = snap.tokens.iter_mut().enumerate().find(|(_, t)| t.address == token) {
             tok.stored_multiplier = mult;
             if tok.is_rebasing && mult > 0 {
-                tok.physical_balance = mul_div_1e18(tok.accounted_units, mult);
+                tok.physical_balance = mul_div_u128(tok.accounted_units, mult, 1_000_000_000_000_000_000);
             }
             let mult_slot = usize::from(SLOT_MULTIPLIER) + (idx >> 1);
-            set_word_u128_half(&mut snap.page_words[mult_slot], idx & 1, mult);
+            snap.page_words[mult_slot].set_u128_half(idx & 1, mult);
             return PoolDeltaOutcome::Applied;
         }
         return PoolDeltaOutcome::NeedsResnapshot("MakerMultiplierUpdated unknown token");
     }
 
     // 4. NativeBalanceCheckpoint(uint256 balance)
-    if t0 == event_topic("NativeBalanceCheckpoint(uint256)") {
+    if t0 == *topics::NATIVE_BALANCE_CHECKPOINT {
         if log.data.len() >= 32 {
             snap.native_balance_wei = read_u128(&log.data, 0);
             return PoolDeltaOutcome::Applied;
@@ -287,7 +285,7 @@ pub fn apply_prop_amm_log(
     }
 
     // 5. MakerWmonBalanceCheckpoint(uint256 balance)
-    if t0 == event_topic("MakerWmonBalanceCheckpoint(uint256)") {
+    if t0 == *topics::MAKER_WMON_BALANCE_CHECKPOINT {
         if log.data.len() >= 32 {
             let bal = read_u128(&log.data, 0);
             if snap.wmon != [0u8; 20]
@@ -301,33 +299,33 @@ pub fn apply_prop_amm_log(
     }
 
     // 6. ShadowModeSet(bool enabled)
-    if t0 == event_topic("ShadowModeSet(bool)") {
+    if t0 == *topics::SHADOW_MODE_SET {
         if log.data.len() >= 32 {
             let enabled = log.data[31] != 0;
             snap.shadow_mode = enabled;
-            set_word_bits(&mut snap.page_words[usize::from(SLOT_TAKER_AND_FLAGS)], 220, 1, u64::from(enabled));
+            snap.page_words[usize::from(SLOT_TAKER_AND_FLAGS)].set_bits(220, 1, u64::from(enabled));
             return PoolDeltaOutcome::Applied;
         }
         return PoolDeltaOutcome::NeedsResnapshot("malformed ShadowModeSet");
     }
 
     // 7. Paused(bool paused)
-    if t0 == event_topic("Paused(bool)") {
+    if t0 == *topics::PAUSED {
         if log.data.len() >= 32 {
             let paused = log.data[31] != 0;
             snap.paused = paused;
-            set_word_bits(&mut snap.page_words[usize::from(SLOT_CONTROL)], 132, 1, u64::from(paused));
+            snap.page_words[usize::from(SLOT_CONTROL)].set_bits(132, 1, u64::from(paused));
             return PoolDeltaOutcome::Applied;
         }
         return PoolDeltaOutcome::NeedsResnapshot("malformed Paused");
     }
 
     // 8. TokenEnabledSet(uint8 indexed tokenIndex, address indexed token, bool enabled, uint256 tokenEnabledMask)
-    if t0 == event_topic("TokenEnabledSet(uint8,address,bool,uint256)") {
+    if t0 == *topics::TOKEN_ENABLED_SET {
         if log.topics.len() >= 3 && log.data.len() >= 64 {
             let mask = read_word(&log.data, 32).get_u64(0, 20);
             snap.token_enabled_mask = mask;
-            set_word_bits(&mut snap.page_words[usize::from(SLOT_TAKER_AND_FLAGS)], 160, 20, mask);
+            snap.page_words[usize::from(SLOT_TAKER_AND_FLAGS)].set_bits(160, 20, mask);
             for (i, tok) in snap.tokens.iter_mut().enumerate() {
                 tok.enabled = ((mask >> i) & 1) != 0;
             }
@@ -337,7 +335,7 @@ pub fn apply_prop_amm_log(
     }
 
     // 9. PairEnabledSet(address indexed,address indexed,uint8,uint8,bool,uint256,uint256)
-    if t0 == event_topic("PairEnabledSet(address,address,uint8,uint8,bool,uint256,uint256)") {
+    if t0 == *topics::PAIR_ENABLED_SET {
         if log.data.len() >= 5 * 32 {
             let m0 = read_word(&log.data, 3 * 32);
             let m1 = read_word(&log.data, 4 * 32);
@@ -351,7 +349,7 @@ pub fn apply_prop_amm_log(
     }
 
     // 10. DefenseConfigUpdated(uint256 packedConfig)
-    if t0 == event_topic("DefenseConfigUpdated(uint256)") {
+    if t0 == *topics::DEFENSE_CONFIG_UPDATED {
         if log.data.len() >= 32 {
             let w = read_word(&log.data, 0);
             snap.defense = DefenseConfig::unpack(&w);
@@ -362,7 +360,7 @@ pub fn apply_prop_amm_log(
     }
 
     // 11. TakerContractSet(address indexed previousTaker, address indexed newTaker)
-    if t0 == event_topic("TakerContractSet(address,address)") {
+    if t0 == *topics::TAKER_CONTRACT_SET {
         if log.topics.len() >= 3 {
             let new_taker = addr_from_topic(&log.topics[2]);
             snap.taker_contract = new_taker;
@@ -373,17 +371,15 @@ pub fn apply_prop_amm_log(
     }
 
     // 12. Structural / lending / admin changes -> trigger one clean pinned getPoolData(0, 20) resnapshot!
-    if t0 == event_topic("MakerTokenRetired(uint8,address,uint8,uint32)")
-        || t0 == event_topic("MakerLendingExposureUpdated(uint8,uint8,uint32,int64)")
-        || t0 == event_topic("NeverlandConfigured(address,address,address,address)")
-        || t0 == event_topic("NeverlandBorrowAssetSet(address,bool)")
-        || t0 == event_topic("EulerConfigured(address)")
-        || t0 == event_topic("EulerVaultConfigured(address,address,bool)")
-        || t0 == event_topic("FastLaneAuctionSet(address,address)")
-        || t0 == event_topic("AdminTransferred(address,address)")
-        || t0 == event_topic(
-            "MakerTokenAddedDetails(uint8,address,bool,uint256,uint64,uint16[],int16[],int64,uint16,uint128,uint128,uint256,uint256)",
-        )
+    if t0 == *topics::MAKER_TOKEN_RETIRED
+        || t0 == *topics::MAKER_LENDING_EXPOSURE_UPDATED
+        || t0 == *topics::NEVERLAND_CONFIGURED
+        || t0 == *topics::NEVERLAND_BORROW_ASSET_SET
+        || t0 == *topics::EULER_CONFIGURED
+        || t0 == *topics::EULER_VAULT_CONFIGURED
+        || t0 == *topics::FASTLANE_AUCTION_SET
+        || t0 == *topics::ADMIN_TRANSFERRED
+        || t0 == *topics::MAKER_TOKEN_ADDED_DETAILS
     {
         return PoolDeltaOutcome::NeedsResnapshot("structural or lending mutation");
     }
@@ -432,39 +428,10 @@ fn addr_from_topic(topic: &[u8; 32]) -> [u8; 20] {
     out
 }
 
-fn set_word_u128_half(word: &mut Word, hi: usize, value: u128) {
-    let bytes = value.to_be_bytes();
-    if hi == 0 {
-        word.0[16..32].copy_from_slice(&bytes);
-    } else {
-        word.0[0..16].copy_from_slice(&bytes);
-    }
-}
-
-fn set_word_bits(word: &mut Word, bit_offset: usize, width: usize, value: u64) {
-    let mask_val = if width == 64 {
-        BigUint::from(u64::MAX)
-    } else {
-        (BigUint::from(1u8) << width) - BigUint::from(1u8)
-    };
-    let shifted_mask = &mask_val << bit_offset;
-    let max_u256 = BigUint::from_bytes_be(&[0xffu8; 32]);
-    let cleared = word.to_biguint() & (max_u256 ^ shifted_mask);
-    let updated = cleared | ((BigUint::from(value) & mask_val) << bit_offset);
-    if let Ok(next) = Word::from_biguint(&updated) {
-        *word = next;
-    }
-}
-
-fn mul_div_1e18(units: u128, mult: u128) -> u128 {
-    let prod = BigUint::from(units) * BigUint::from(mult);
-    let q = prod / BigUint::from(1_000_000_000_000_000_000u128);
-    q.to_u128().unwrap_or(u128::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::event_topic;
     use crate::snapshot::{DecodedCategoryRecord, DecodedTokenRecord};
     use crate::wire::{LAYOUT_VERSION, encode_price_usd, pack_prices_payload};
 
