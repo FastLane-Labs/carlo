@@ -2,7 +2,7 @@ use super::*;
 use super::tracker::*;
 use crate::modules::TakerPlanContext;
 use crate::moose::MooseClient;
-use crate::taker::{TakerRuntimeState, plan_best_taker_submission, refresh_taker_depths};
+use crate::taker::{TakerRuntimeState, plan_best_taker_submission, refresh_taker_depths, taker_sides_allowed};
 use prop_amm_core::cadence::UpdateRoute;
 use prop_amm_core::config::{
     BorrowsMode, CadenceConfig, CategoryConfig, ChainConfig, ContractConfig, GasConfig,
@@ -126,6 +126,7 @@ fn base_cfg(tokens: Vec<TokenConfig>, categories: Vec<CategoryConfig>) -> BotCon
             strategy_status_subjects: vec![],
             valuation_subjects: vec![],
             offchain_short_subjects: vec![],
+            side_control_subjects: vec![],
             allowed_strategy_ids: vec![],
             monte_strategy_json: None,
             tokens,
@@ -1379,4 +1380,61 @@ async fn taker_enforces_post_http_max_notional_signed_min_out_and_direct_pga_gas
     assert_eq!(c.outer_gas_limit, expected_direct_gas, "DirectPga must never carry phantom FastLane gas overhead");
 
     handle.join().unwrap();
+}
+
+#[test]
+fn external_side_controls_close_sides_for_maker_and_taker() {
+    let snap = dummy_snapshot(
+        vec![
+            make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+            make_tok(1, 0x02, 18, 1, 2000.0, 100_000_000_000_000_000_000),
+            make_tok(2, 0x03, 6, 0, 1.0, 100_000_000_000),
+        ],
+        vec![
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+            DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+        ],
+    );
+    let tok = |symbol: &str, byte: u8, decimals: u8, category: u8, key: Option<&str>, fixed: Option<f64>| TokenConfig {
+        symbol: symbol.into(), address: format_address(&[byte; 20]), decimals, category,
+        is_rebasing: false, fixed_price_usd: fixed, monte_valuation_key: key.map(Into::into),
+        monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+        bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+        wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+    };
+    let cfg = base_cfg(
+        vec![
+            tok("USDC", 0x01, 6, 0, None, Some(1.0)),
+            tok("WETH", 0x02, 18, 1, Some("weth_fv"), None),
+            tok("STABLE2", 0x03, 6, 0, Some("stable2_fv"), None),
+        ],
+        vec![],
+    );
+    let vals = ValuationStore::new();
+    let shorts = OffchainShortStore::new();
+    vals.update("weth_fv", 2000.0, true, "test");
+    vals.update("stable2_fv", 1.0, true, "test");
+    assert_eq!(build_price_plan(&cfg, &snap, &vals, &shorts).unwrap().sides_mask, 0x3f);
+    assert!(taker_sides_allowed(&cfg, &snap, 1, 0, &vals)); // pool sells WETH, buys USDC
+    assert!(taker_sides_allowed(&cfg, &snap, 0, 1, &vals)); // pool sells USDC, buys WETH
+
+    // Reduce-only while long WETH: the pool may sell WETH (ask) but not buy it (bid).
+    vals.update_side_control("weth_fv", false, true, true, None, "test");
+    let plan = build_price_plan(&cfg, &snap, &vals, &shorts).unwrap();
+    assert_eq!(plan.sides_mask, 0x3b); // token 1: ask bit 3 only
+    assert!((plan.prices_usd[1] - 2000.0).abs() < 1e-9); // price still published
+    assert!(taker_sides_allowed(&cfg, &snap, 1, 0, &vals));
+    assert!(!taker_sides_allowed(&cfg, &snap, 0, 1, &vals));
+
+    // An invalid control stops the token; clearing it restores the bot's own decision.
+    vals.update_side_control("weth_fv", true, true, false, None, "test");
+    assert_eq!(build_price_plan(&cfg, &snap, &vals, &shorts).unwrap().sides_mask, 0x33);
+    assert!(!taker_sides_allowed(&cfg, &snap, 1, 0, &vals));
+    vals.clear_side_control("weth_fv");
+    assert_eq!(build_price_plan(&cfg, &snap, &vals, &shorts).unwrap().sides_mask, 0x3f);
+
+    // A control never reopens a side the bot closed itself (missing valuation).
+    vals.invalidate("stable2_fv", "test");
+    vals.update_side_control("stable2_fv", true, true, true, None, "test");
+    assert_eq!(build_price_plan(&cfg, &snap, &vals, &shorts).unwrap().sides_mask & 0x30, 0);
 }

@@ -10,9 +10,9 @@
 
 use crate::leader::FastLaneLeaderClient;
 use crate::moose::{MooseClient, estimate_signed_baseline_human, extract_depth_lanes};
-use crate::publisher::{PricePlan, build_price_plan, compute_compromised_categories};
+use crate::publisher::{PricePlan, allowed_side_bits, build_price_plan, compute_compromised_categories};
 use crate::rpc::{BlockHead, RpcClient};
-use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
+use crate::state::{MarketRateStore, OffchainShortStore, SIDE_ASK, SIDE_BID, ValuationStore};
 use prop_amm_core::config::{BotConfig, ShadowMode, TakerPairConfig};
 use prop_amm_core::modules::{
     ExecutionPricingModule, SendTimingModule, TakerPricingContext, TakerTimingContext,
@@ -268,6 +268,22 @@ pub fn resolve_pair_market_rate(
     (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
+/// On Moose the pool sells `token_in` (its ask side) and buys `token_out` (its bid side), so a
+/// taker trade needs the same side permissions as the maker quote that moves inventory that way.
+pub(crate) fn taker_sides_allowed(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    in_idx: usize,
+    out_idx: usize,
+    valuations: &ValuationStore,
+) -> bool {
+    let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let bits = |idx: usize| {
+        allowed_side_bits(cfg.find_token_by_address(&snap.tokens[idx].address), valuations, max_age)
+    };
+    bits(in_idx) & SIDE_ASK != 0 && bits(out_idx) & SIDE_BID != 0
+}
+
 /// Refreshes Moose liquidity-depth profiles (`MooseLaneDepth`) for all configured taker pairs.
 /// Spaced gently (120ms between requests) to stay comfortably under Moose's 10 req/s rate limit.
 pub async fn refresh_taker_depths(
@@ -461,6 +477,9 @@ pub async fn plan_best_taker_submission(
         if compromised_categories.get(in_cat).copied().unwrap_or(false)
             || compromised_categories.get(out_cat).copied().unwrap_or(false)
         {
+            continue;
+        }
+        if !taker_sides_allowed(cfg, snap, in_idx, out_idx, valuations) {
             continue;
         }
         let addr_in = snap.tokens[in_idx].address;
@@ -721,6 +740,14 @@ pub async fn plan_best_taker_submission(
     let fresh_mon_usd = resolve_mon_usd(cfg, &fresh_snap, &fresh_live_prices, valuations, market_rates, wmon)?;
     let fresh_market_rate = resolve_pair_market_rate(cfg, cand.pair, valuations, market_rates, rate_max_age)?;
     let fresh_compromised = compute_compromised_categories(cfg, &fresh_snap, valuations, shorts);
+    if !taker_sides_allowed(cfg, &fresh_snap, cand.in_idx, cand.out_idx, valuations) {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            "external side control closed this direction while Moose quote was in flight; aborting"
+        );
+        return None;
+    }
     let in_cat = usize::from(fresh_tok_in.category);
     let out_cat = usize::from(fresh_tok_out.category);
     if fresh_compromised.get(in_cat).copied().unwrap_or(false)
@@ -1048,6 +1075,7 @@ mod tests {
                 strategy_status_subjects: vec![],
                 valuation_subjects: vec![],
                 offchain_short_subjects: vec![],
+                side_control_subjects: vec![],
                 allowed_strategy_ids: vec![],
                 monte_strategy_json: None,
                 tokens: vec![

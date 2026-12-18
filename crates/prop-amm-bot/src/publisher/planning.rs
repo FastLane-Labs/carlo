@@ -5,7 +5,7 @@
 //! reasoned about and unit-tested deterministically with zero I/O.
 
 use crate::rpc::BlockHead;
-use crate::state::{OffchainShortStore, ValuationStore};
+use crate::state::{OffchainShortStore, SIDES_BOTH, ValuationStore};
 use anyhow::{Result, anyhow, bail};
 use prop_amm_core::config::{BorrowsMode, BotConfig, CategoryConfig, ShadowMode, TokenConfig};
 use prop_amm_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
@@ -37,6 +37,15 @@ fn resolve_explicit_valuation(
     let key = ct.monte_valuation_key.as_deref()?;
     let px = valuations.get_fresh_scoped(ct.monte_strategy_id.as_deref(), key, max_age)?;
     (px.is_finite() && px > 0.0).then_some(px)
+}
+
+/// Side bits (`SIDE_BID` = bit 0, `SIDE_ASK` = bit 1) an external risk process allows for a
+/// token, from its `monte_valuation_key`. Tokens without a key cannot be controlled: both open.
+pub fn allowed_side_bits(ct: Option<&TokenConfig>, valuations: &ValuationStore, max_age: Duration) -> u64 {
+    match ct.and_then(|c| c.monte_valuation_key.as_deref().map(|k| (c, k))) {
+        Some((c, key)) => valuations.allowed_sides_scoped(c.monte_strategy_id.as_deref(), key, max_age),
+        None => SIDES_BOTH,
+    }
 }
 
 fn find_category_config(cfg: &BotConfig, cfg_cat: u8) -> Option<&CategoryConfig> {
@@ -132,7 +141,8 @@ pub fn compute_compromised_categories(
     compromised
 }
 
-/// Builds a safe price update plan with explicit valuation & offchain-hedge dependency propagation:
+/// Builds a safe price update plan with explicit valuation & offchain-hedge dependency propagation
+/// and external side controls (`monte.side_control_subjects`, applied per token after both):
 /// - NEVER fabricates `$1` for an unpriced token (preserves existing valid onchain mark if present).
 /// - If an unpriced token has nonzero inventory (or anchors a nonzero external offset), disables
 ///   trading sides for every token in that category AND every covariance-linked category when `lambda > 0`.
@@ -205,7 +215,9 @@ pub fn build_price_plan(
         let cat_ok = c < cats && !compromised_cats[c];
         let live = is_fresh[i] && cat_ok;
         if live {
-            sides_mask |= 0b11u64 << (i * 2);
+            // External side controls (e.g. reduce-only) can close a side, never open one.
+            let allowed = allowed_side_bits(cfg.find_token_by_address(&tok.address), valuations, max_age);
+            sides_mask |= (SIDES_BOTH & allowed) << (i * 2);
         }
         token_active.push(live && tok.enabled);
     }

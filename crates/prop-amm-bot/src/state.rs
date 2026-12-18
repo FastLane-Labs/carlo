@@ -62,9 +62,30 @@ fn is_source_timestamp_fresh(source_ts_ns: Option<u64>, max_age: Duration) -> bo
     }
 }
 
+/// Side bit for the pool's bid on a token (the pool buys it: the token flows IN).
+pub const SIDE_BID: u64 = 0b01;
+/// Side bit for the pool's ask on a token (the pool sells it: the token flows OUT).
+pub const SIDE_ASK: u64 = 0b10;
+/// Both sides open: the default when no external side control exists for a token.
+pub const SIDES_BOTH: u64 = SIDE_BID | SIDE_ASK;
+
+/// Per-token side restriction from an external risk process (e.g. `prop_amm.sides.*`).
+/// It can only close sides that the bot would otherwise open, never open one.
+#[derive(Clone, Debug)]
+pub struct SideControlPoint {
+    pub allow_bid: bool,
+    pub allow_ask: bool,
+    pub valid: bool,
+    pub updated_at: Instant,
+    pub source_timestamp_ns: Option<u64>,
+    pub source: String,
+}
+
 #[derive(Clone, Default)]
 pub struct ValuationStore {
     inner: Arc<RwLock<HashMap<String, ValuationPoint>>>,
+    /// Side controls share the valuation key space, so every path that prices a token sees them.
+    side_controls: Arc<RwLock<HashMap<String, SideControlPoint>>>,
 }
 
 /// Thread-safe live store for Monte-tracked onchain market rates (e.g. `prop_amm.taker_rate.*`).
@@ -145,6 +166,58 @@ impl ValuationStore {
 
     pub fn snapshot(&self) -> HashMap<String, ValuationPoint> {
         self.inner.read().expect("valuation lock poisoned").clone()
+    }
+
+    /// Records which sides an external risk process allows for `key`. `valid = false` closes both.
+    pub fn update_side_control(
+        &self,
+        key: impl AsRef<str>,
+        allow_bid: bool,
+        allow_ask: bool,
+        valid: bool,
+        source_timestamp_ns: Option<u64>,
+        source: impl AsRef<str>,
+    ) {
+        let point = SideControlPoint {
+            allow_bid,
+            allow_ask,
+            valid,
+            updated_at: Instant::now(),
+            source_timestamp_ns,
+            source: source.as_ref().to_owned(),
+        };
+        self.side_controls
+            .write()
+            .expect("side control lock poisoned")
+            .insert(key.as_ref().to_owned(), point);
+    }
+
+    /// Removes the side control for `key`: both sides return to the bot's own decision.
+    pub fn clear_side_control(&self, key: impl AsRef<str>) {
+        self.side_controls.write().expect("side control lock poisoned").remove(key.as_ref());
+    }
+
+    /// Side bits allowed for `key` (`SIDE_BID`, `SIDE_ASK`). No control: `SIDES_BOTH`.
+    /// A control that is invalid or older than `max_age` fails closed (0), so an external
+    /// risk process that stops publishing stops the token instead of reopening both sides.
+    /// Direct NATS subjects write unscoped keys, so a strategy-scoped token honours both its
+    /// scoped and its plain key (the stricter one wins).
+    pub fn allowed_sides_scoped(&self, strategy_id: Option<&str>, key: &str, max_age: Duration) -> u64 {
+        let guard = self.side_controls.read().expect("side control lock poisoned");
+        let bits = |k: &str| -> u64 {
+            let Some(pt) = guard.get(k) else {
+                return SIDES_BOTH;
+            };
+            if !pt.valid
+                || pt.updated_at.elapsed() > max_age
+                || !is_source_timestamp_fresh(pt.source_timestamp_ns, max_age)
+            {
+                return 0;
+            }
+            (if pt.allow_bid { SIDE_BID } else { 0 }) | (if pt.allow_ask { SIDE_ASK } else { 0 })
+        };
+        let scoped = scoped_key_cow(strategy_id, key);
+        if scoped.as_ref() == key { bits(key) } else { bits(scoped.as_ref()) & bits(key) }
     }
 }
 
@@ -230,5 +303,53 @@ impl OffchainShortStore {
 
     pub fn snapshot(&self) -> HashMap<String, OffchainPositionPoint> {
         self.inner.read().expect("offchain position lock poisoned").clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AGE: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn side_controls_default_open_and_restrict() {
+        let v = ValuationStore::new();
+        assert_eq!(v.allowed_sides_scoped(None, "eth", AGE), SIDES_BOTH);
+        v.update_side_control("eth", false, true, true, None, "test");
+        assert_eq!(v.allowed_sides_scoped(None, "eth", AGE), SIDE_ASK);
+        v.update_side_control("eth", true, false, true, None, "test");
+        assert_eq!(v.allowed_sides_scoped(None, "eth", AGE), SIDE_BID);
+        v.clear_side_control("eth");
+        assert_eq!(v.allowed_sides_scoped(None, "eth", AGE), SIDES_BOTH);
+    }
+
+    #[test]
+    fn side_controls_fail_closed_when_invalid_or_stale() {
+        let v = ValuationStore::new();
+        v.update_side_control("eth", true, true, false, None, "test");
+        assert_eq!(v.allowed_sides_scoped(None, "eth", AGE), 0);
+        v.update_side_control("eth", true, true, true, Some(1), "test"); // source time in 1970
+        assert_eq!(v.allowed_sides_scoped(None, "eth", AGE), 0);
+        v.update_side_control("eth", true, true, true, None, "test");
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(v.allowed_sides_scoped(None, "eth", Duration::from_millis(1)), 0);
+    }
+
+    #[test]
+    fn side_controls_scoped_token_honours_plain_key() {
+        let v = ValuationStore::new();
+        v.update_side_control("eth", false, true, true, None, "nats");
+        assert_eq!(v.allowed_sides_scoped(Some("s1"), "eth", AGE), SIDE_ASK);
+        v.update_side_control(scoped_key(Some("s1"), "eth"), true, false, true, None, "monte");
+        assert_eq!(v.allowed_sides_scoped(Some("s1"), "eth", AGE), 0);
+    }
+
+    #[test]
+    fn side_controls_do_not_touch_prices() {
+        let v = ValuationStore::new();
+        v.update("eth", 2000.0, true, "test");
+        v.update_side_control("eth", false, false, true, None, "test");
+        assert_eq!(v.get_fresh("eth", AGE), Some(2000.0));
     }
 }

@@ -18,7 +18,7 @@ mod tracker;
 mod tests;
 
 pub use planning::{
-    PricePlan, build_price_plan, build_risk_input, build_synthetic_local_snapshot,
+    PricePlan, allowed_side_bits, build_price_plan, build_risk_input, build_synthetic_local_snapshot,
     build_wrapper_input, compute_compromised_categories, map_onchain_to_config_categories,
     validate_shadow_mode_snapshot, wrappers_need_publish,
 };
@@ -362,6 +362,7 @@ impl PublisherService {
                 strategy_status_subjects: rt.cfg.monte.strategy_status_subjects.clone(),
                 valuation_subjects: rt.cfg.monte.valuation_subjects.clone(),
                 offchain_short_subjects: rt.cfg.monte.offchain_short_subjects.clone(),
+                side_control_subjects: rt.cfg.monte.side_control_subjects.clone(),
                 taker_rate_subjects: if rt.cfg.taker.enabled || rt.taker.is_enabled() {
                     rt.cfg.taker.rate_subjects.clone()
                 } else {

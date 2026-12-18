@@ -203,6 +203,21 @@ valuation_subjects = ["prop_amm.valuation.*"]
 #   exposure instead of netting it, distorting Kelly quotes! Always verify negative = short.
 offchain_short_subjects = ["prop_amm.shorts.*"]
 
+# side_control_subjects — Optional per-token side restrictions from an external risk process
+#   (drawdown monitor, inventory limiter), e.g. reduce-only while long:
+#   `{"sides":{"weth_usd":{"bid":false,"ask":true}},"valid":true,"timestamp_ns":...}`.
+#   Keys are token `monte_valuation_key` values. `bid:false` stops the pool buying the token,
+#   `ask:false` stops it selling; the Moose taker obeys the same sides. A control only closes
+#   sides (a missing valuation or compromised category still closes both). `null` removes a
+#   control. Accepted in `monte-prop-amm-inprocess` mode too.
+#   Depends on: per-token `monte_valuation_key`; risk.stale_valuation_ms (freshness window).
+#   Depended on by: sides bits in pushPrices; Moose taker candidate selection.
+#   Default: [] (off; no behaviour change).
+#   Range: 0 or more NATS subject patterns.
+#   WARNING: Fails closed. An invalid control, or one older than risk.stale_valuation_ms, turns
+#   BOTH sides of that token off, so the publisher must republish within that window.
+# side_control_subjects = ["prop_amm.sides.*"]
+
 # monte_strategy_json — Optional filesystem path to a Monte strategy/signal JSON file, used
 #   ONLY by the standalone `monte-prop-amm-inprocess` binary (which runs Monte's SignalRunner
 #   directly in-process without NATS). Ignored by `prop-amm-bot`.

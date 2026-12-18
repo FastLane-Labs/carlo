@@ -207,6 +207,14 @@ pub struct MonteConfig {
     /// Optional direct JSON offchain-short subjects (e.g. ["prop_amm.shorts.*"]).
     #[serde(default)]
     pub offchain_short_subjects: Vec<String>,
+    /// Optional side-control subjects (e.g. ["prop_amm.sides.*"]) from an external risk process.
+    /// Payload: `{"sides": {"<monte_valuation_key>": {"bid": bool, "ask": bool} | null},
+    /// "valid": bool, "timestamp_ns": u64}`. `bid: false` stops the pool buying the token and
+    /// `ask: false` stops it selling (e.g. reduce-only). Controls close sides, never open them;
+    /// `null` removes a control; an invalid control, or one older than `risk.stale_valuation_ms`,
+    /// closes both sides, so the publisher must republish within that window. Default: [] (off).
+    #[serde(default)]
+    pub side_control_subjects: Vec<String>,
     /// Optional strategy ID allowlist for `strategy.*.status` NATS messages.
     /// When non-empty, status snapshots from other strategies are ignored so aliases cannot collide.
     #[serde(default)]
