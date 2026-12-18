@@ -25,6 +25,12 @@ contract MockMooseAggregator is IMooseAggregator {
     mapping(bytes32 => uint256) public liveRateWad;
     mapping(bytes32 => uint256) public liveSlopeWad;
     bytes32 public expectedSigHash;
+    /// @notice Optional test toggle mirroring Moose's `XStockRounding.exactDebit` strict balance check.
+    bool public requireExactCallerInputBalance;
+
+    function setRequireExactCallerInputBalance(bool enabled) external {
+        requireExactCallerInputBalance = enabled;
+    }
 
     function setLiveMarket(address tokenIn, address tokenOut, uint256 rateWad, uint256 slopeWad) external {
         bytes32 k = keccak256(abi.encode(tokenIn, tokenOut));
@@ -51,6 +57,9 @@ contract MockMooseAggregator is IMooseAggregator {
             if (gasleft() < budget + budget / 63 + 300_000) revert InsufficientGas();
         }
 
+        if (requireExactCallerInputBalance) {
+            require(ERC20(trade.tokenIn).balanceOf(msg.sender) == trade.amountIn, "moose: unrepresentable remainder");
+        }
         SafeTransferLib.safeTransferFrom(ERC20(trade.tokenIn), msg.sender, address(this), trade.amountIn);
 
         uint256 inScale = 10 ** ERC20(trade.tokenIn).decimals();
@@ -380,16 +389,19 @@ contract PropAMMMooseTakerTest is Test {
 
         // Oversized trade ($10,000 — twice ideal) reverts on taker: min out even with wide Moose slippage!
         IMooseAggregator.Trade memory tooBig = _dummyTrade(address(usdc), address(weth), 10_000e6, 1);
-        bytes memory tooBigCall =
-            abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (abi.encodeCall(IMooseAggregator.swapDirect, (tooBig, sig)), 0));
+        bytes memory tooBigCall = abi.encodeCall(
+            PropAMMMooseTaker.executeMooseSwapCalldata, (abi.encodeCall(IMooseAggregator.swapDirect, (tooBig, sig)), 0, 0)
+        );
         vm.prank(updater);
         vm.expectRevert();
         amm.executeTaker(touched, tooBigCall);
 
         // Buffered trade fills cleanly and increases PropAMM WETH inventory profitably!
         IMooseAggregator.Trade memory safeTrade = _dummyTrade(address(usdc), address(weth), buf50.bufferedAmountIn, 1);
-        bytes memory safeCall =
-            abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (abi.encodeCall(IMooseAggregator.swapDirect, (safeTrade, sig)), 0));
+        bytes memory safeCall = abi.encodeCall(
+            PropAMMMooseTaker.executeMooseSwapCalldata,
+            (abi.encodeCall(IMooseAggregator.swapDirect, (safeTrade, sig)), 0, 0)
+        );
         vm.prank(updater);
         bytes memory ret = amm.executeTaker(touched, safeCall);
         (uint256 spentIn, uint256 gotOut, uint256 minOut) = abi.decode(ret, (uint256, uint256, uint256));
@@ -412,7 +424,7 @@ contract PropAMMMooseTakerTest is Test {
 
         IMooseAggregator.Trade memory trade = _dummyTrade(address(usdc), address(weth), 10_000e6, 1);
         bytes memory mooseData = abi.encodeCall(IMooseAggregator.swapDirect, (trade, hex"1234"));
-        bytes memory takerCall = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0));
+        bytes memory takerCall = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0, 0));
 
         address[] memory touched = new address[](2);
         touched[0] = address(usdc);
@@ -450,7 +462,7 @@ contract PropAMMMooseTakerTest is Test {
         IMooseAggregator.Trade memory capTrade = _dummyTrade(address(usdc), address(weth), 10_000e6, 1);
         bytes memory takerCall = abi.encodeCall(
             PropAMMMooseTaker.executeMooseSwapCalldata,
-            (abi.encodeCall(IMooseAggregator.swapDirect, (capTrade, hex"ab")), 0)
+            (abi.encodeCall(IMooseAggregator.swapDirect, (capTrade, hex"ab")), 0, 0)
         );
         address[] memory touched = new address[](2);
         touched[0] = address(usdc);
@@ -478,10 +490,10 @@ contract PropAMMMooseTakerTest is Test {
         bytes memory mooseData = abi.encodeCall(IMooseAggregator.swapDirect, (dummy, hex"00"));
         vm.prank(attacker);
         vm.expectRevert("taker: only propAMM");
-        mooseTaker.executeMooseSwapCalldata(mooseData, 0);
+        mooseTaker.executeMooseSwapCalldata(mooseData, 0, 0);
         vm.prank(admin);
         vm.expectRevert("taker: only propAMM");
-        mooseTaker.executeMooseSwapCalldata(mooseData, 0);
+        mooseTaker.executeMooseSwapCalldata(mooseData, 0, 0);
 
         // List rebasing xStock SPYx (multiplier = 1.05e18) and execute USDC -> SPYx via Moose!
         spyx.mintShares(address(amm), 100e18);
@@ -546,7 +558,7 @@ contract PropAMMMooseTakerTest is Test {
         IMooseAggregator.Trade memory xTrade = _dummyTrade(address(spyx), address(usdc), 5e18, 1);
         bytes memory xCall = abi.encodeCall(
             PropAMMMooseTaker.executeMooseSwapCalldata,
-            (abi.encodeCall(IMooseAggregator.swapDirect, (xTrade, hex"aa")), 0)
+            (abi.encodeCall(IMooseAggregator.swapDirect, (xTrade, hex"aa")), 0, 0)
         );
         address[] memory touched = new address[](2);
         touched[0] = address(spyx);
@@ -574,7 +586,7 @@ contract PropAMMMooseTakerTest is Test {
         IMooseAggregator.Trade memory bigGasTrade = _dummyTrade(address(usdc), address(weth), 1_000e6, 1);
         bigGasTrade.executionGas = 10_000_000;
         bytes memory mooseData = abi.encodeCall(IMooseAggregator.swapDirect, (bigGasTrade, hex"cc"));
-        bytes memory takerCall = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0));
+        bytes memory takerCall = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0, 0));
         address[] memory touched = new address[](2);
         touched[0] = address(usdc);
         touched[1] = address(weth);
@@ -598,5 +610,326 @@ contract PropAMMMooseTakerTest is Test {
         vm.prank(updater);
         (bool pOk, bool tOk,) = amm.executeTakerWithPrices{gas: 12_400_000}(touched, takerCall, fresh3, 0);
         assertTrue(pOk && tOk, "properly provisioned direct composite must clear Moose gasleft() check");
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Expired Bundled Prices & Planned MinAmountOutFloor Stale-Mark Guards
+    // -------------------------------------------------------------------------
+
+    function testExpiredBundledPriceAndMinAmountOutFloorBlockStaleExecution() public {
+        _bootstrapUsdcWeth(100_000e6, 50e18, 0, 0, 0);
+        address[] memory touched = new address[](2);
+        touched[0] = address(weth);
+        touched[1] = address(usdc);
+
+        // Planned bundle moves WETH $2,000 -> $2,200; Moose only offers $2,100 (profitable vs stale $2,000, loss vs $2,200!)
+        bytes memory plannedPrices = _packPrices(1e18, 2200e18);
+        moose.setLiveMarket(address(weth), address(usdc), 2100e18, 0);
+        IMooseAggregator.Trade memory trade = _dummyTrade(address(weth), address(usdc), 1e18, 1);
+        bytes memory mooseData = abi.encodeCall(IMooseAggregator.swapDirect, (trade, hex"aa"));
+
+        // A) If bundled prices expire (11 blocks later), executeTakerWithPrices MUST revert even with floor=0!
+        uint256 snap = vm.snapshotState();
+        vm.roll(block.number + 11);
+        bytes memory callNoFloor = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0, 0));
+        vm.prank(updater);
+        vm.expectRevert(
+            abi.encodeWithSelector(PropAMM.CompositeExecutionFailed.selector, bytes("maker: expired price tx"), bytes(""))
+        );
+        amm.executeTakerWithPrices(touched, callNoFloor, plannedPrices, 0);
+        assertEq(weth.balanceOf(address(amm)), 50e18, "expired bundle must never sell WETH against stale mark");
+        assertTrue(vm.revertToState(snap));
+
+        // B) Even on direct executeTaker (no bundled prices), minAmountOutFloor = 2,200 USDC blocks stale $2,100 fill!
+        bytes memory callWithFloor = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (mooseData, 0, 2_200e6));
+        vm.prank(updater);
+        vm.expectRevert();
+        amm.executeTaker(touched, callWithFloor);
+        assertEq(weth.balanceOf(address(amm)), 50e18);
+
+        // C) If another updater pushed an EVEN HIGHER price ($2,250), a superseded (non-expired) bundle skips
+        //    pushPrices cleanly, enforces max(liveMinOut=2250, floor=2200)=2250, and settles at $2,260!
+        bytes memory newerPrices = _packPrices(1e18, 2250e18);
+        vm.prank(updater);
+        amm.pushPrices(newerPrices);
+        moose.setLiveMarket(address(weth), address(usdc), 2260e18, 0);
+        vm.prank(updater);
+        (bool pUpdated, bool tExecuted,) = amm.executeTakerWithPrices(touched, callWithFloor, plannedPrices, 0);
+        assertFalse(pUpdated, "superseded sequence should be skipped");
+        assertTrue(tExecuted, "valid trade clearing both newer onchain mark and planned floor must settle");
+        assertEq(usdc.balanceOf(address(amm)), 102_260e6);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Same-Category Cap Sizing & FastLane bidReserved Exclusion from WMON Cap
+    // -------------------------------------------------------------------------
+
+    function testSameCategoryCapSizing() public {
+        // Same-category arb at saturated $200k cap MUST size to 0 (not revert maker: balance!)
+        usdc.mint(address(amm), 100_000e6);
+        weth.mint(address(amm), 100_000e18);
+        weth.mint(address(moose), 100_000e18);
+
+        vm.startPrank(admin);
+        amm.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(usdc),
+                decimals: 6,
+                category: 0,
+                price: P.encodePrice(1e18),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](1),
+                pairSpreads: new uint16[](0)
+            })
+        );
+        amm.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(weth),
+                decimals: 18,
+                category: 0,
+                price: P.encodePrice(1e18),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](0),
+                pairSpreads: new uint16[](1)
+            })
+        );
+        address[] memory toks = new address[](2);
+        toks[0] = address(usdc);
+        toks[1] = address(weth);
+        uint256[] memory tLimits = new uint256[](2);
+        tLimits[0] = type(uint256).max;
+        tLimits[1] = type(uint256).max;
+        uint8[] memory cats = new uint8[](1);
+        uint256[] memory cLimits = new uint256[](1);
+        cLimits[0] = 200_000e18;
+        amm.setInventoryCaps(toks, tLimits, cats, cLimits);
+        vm.stopPrank();
+
+        uint32 gen = amm.registryGeneration();
+        uint256[] memory risk = new uint256[](5);
+        risk[0] = uint256(S.WIRE_VERSION) | (uint256(2) << 8) | (uint256(1) << 16) | (uint256(20) << 56)
+            | (uint256(gen) << 144) | (uint256(++riskSeq) << 176);
+        uint256[] memory wrappers = new uint256[](3);
+        wrappers[0] = uint256(S.WIRE_VERSION) | (uint256(2) << 8) | (uint256(1) << 16) | (uint256(gen) << 32)
+            | (uint256(++wrapperSeq) << 64);
+        vm.startPrank(updater);
+        amm.pushRiskParams(_wordsToBytes(risk));
+        amm.pushWrapperParams(_wordsToBytes(wrappers));
+        amm.pushPrices(_packPrices(1e18, 1e18));
+        vm.stopPrank();
+
+        PropAMMMooseTaker.MooseLaneDepth[] memory lanes = new PropAMMMooseTaker.MooseLaneDepth[](1);
+        lanes[0] = PropAMMMooseTaker.MooseLaneDepth(100_000e6, 0, 0, 0);
+        PropAMMMooseTaker.SizingResult memory saturated =
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), 1.01e18, lanes, 2500, 10_000e6, 0);
+        assertEq(saturated.bufferedAmountIn, 0, "saturated same-category cap must block net-growing arb");
+
+        // Giving $50 headroom caps a 1% same-category arb to <= $5,000 input -> settles cleanly!
+        cLimits[0] = 200_050e18;
+        vm.prank(admin);
+        amm.setInventoryCaps(toks, tLimits, cats, cLimits);
+        PropAMMMooseTaker.SizingResult memory capped =
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), 1.01e18, lanes, 2500, 10_000e6, 0);
+        assertGt(capped.bufferedAmountIn, 0);
+        assertLe(capped.idealAmountIn, 5_000e6);
+        moose.setLiveMarket(address(usdc), address(weth), 1.01e18, 0);
+        IMooseAggregator.Trade memory sameCatTrade = _dummyTrade(address(usdc), address(weth), capped.bufferedAmountIn, 1);
+        bytes memory sameCatCall = abi.encodeCall(
+            PropAMMMooseTaker.executeMooseSwapCalldata,
+            (abi.encodeCall(IMooseAggregator.swapDirect, (sameCatTrade, hex"bb")), 0, capped.minAmountOut)
+        );
+        vm.prank(updater);
+        amm.executeTaker(toks, sameCatCall);
+    }
+
+    function testFastLaneBidExcludedFromWmonCap() public {
+        // FastLane temporarily held 3 MON bid MUST NOT trip WMON's category cap!
+        (address proxy2,) = factory.deployPropAMM(admin);
+        PropAMM amm2 = PropAMM(payable(proxy2));
+        PropAMMMooseTaker taker2 = new PropAMMMooseTaker(address(amm2), address(moose), admin);
+        usdc.mint(address(amm2), 100_000e6);
+        vm.deal(address(this), 21_000 ether);
+        wmon.deposit{value: 20_500 ether}();
+        wmon.transfer(address(moose), 20_500e18);
+        vm.startPrank(admin);
+        amm2.setUpdater(updater, true);
+        amm2.setTakerContract(address(taker2));
+        amm2.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(usdc),
+                decimals: 6,
+                category: 0,
+                price: P.encodePrice(1e18),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](1),
+                pairSpreads: new uint16[](0)
+            })
+        );
+        amm2.addNewToken(
+            IPropAMMRegistry.NewToken({
+                token: address(wmon),
+                decimals: 18,
+                category: 1,
+                price: P.encodePrice(5e16),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: new int16[](2),
+                pairSpreads: new uint16[](1)
+            })
+        );
+        address[] memory toks2 = new address[](2);
+        toks2[0] = address(usdc);
+        toks2[1] = address(wmon);
+        {
+            uint256[] memory tLimits = new uint256[](2);
+            tLimits[0] = type(uint256).max;
+            tLimits[1] = type(uint256).max;
+            uint8[] memory cats2 = new uint8[](2);
+            cats2[1] = 1;
+            uint256[] memory cLimits2 = new uint256[](2);
+            cLimits2[0] = type(uint256).max;
+            cLimits2[1] = 1_001e18;
+            amm2.setInventoryCaps(toks2, tLimits, cats2, cLimits2);
+        }
+        vm.stopPrank();
+
+        {
+            uint32 gen2 = amm2.registryGeneration();
+            uint256[] memory risk2 = new uint256[](5);
+            risk2[0] = uint256(S.WIRE_VERSION) | (uint256(2) << 8) | (uint256(2) << 16) | (uint256(20) << 56)
+                | (uint256(gen2) << 144) | (uint256(1) << 176);
+            risk2[1] = uint256(1) << 165;
+            uint256[] memory wrap2 = new uint256[](3);
+            wrap2[0] = uint256(S.WIRE_VERSION) | (uint256(2) << 8) | (uint256(2) << 16) | (uint256(gen2) << 32)
+                | (uint256(1) << 64);
+            uint256[] memory p2 = new uint256[](2);
+            p2[0] = uint256(1) | (uint256(1) << 16) | (uint256(0x0f) << 17) | (uint256(2) << 81)
+                | (uint256(S.WIRE_VERSION) << 89) | (uint256(gen2) << 97) | (uint256(block.number + 10) << 129);
+            p2[1] = uint256(P.encodePrice(1e18)) | (uint256(P.encodePrice(5e16)) << 64);
+            vm.startPrank(updater);
+            amm2.pushRiskParams(_wordsToBytes(risk2));
+            amm2.pushWrapperParams(_wordsToBytes(wrap2));
+            amm2.pushPrices(_wordsToBytes(p2));
+            vm.stopPrank();
+        }
+
+        moose.setLiveMarket(address(usdc), address(wmon), 20.018e18, 0);
+        bytes memory wrapped;
+        {
+            IMooseAggregator.Trade memory wmonTrade = _dummyTrade(address(usdc), address(wmon), 1_000e6, 19_000e18);
+            bytes memory wmonCall = abi.encodeCall(
+                PropAMMMooseTaker.executeMooseSwapCalldata,
+                (abi.encodeCall(IMooseAggregator.swapDirect, (wmonTrade, hex"cc")), 0, 0)
+            );
+            wrapped = abi.encodeCall(PropAMM.executeTaker, (toks2, wmonCall));
+        }
+        // Receiving $1,000.90 WMON under $1,001 cap with a 3 MON ($0.15) temporary bid MUST succeed!
+        (bool ok,) = auction.relay{value: 3 ether}(address(amm2), updater, 3 ether, wrapped);
+        assertTrue(ok, "temporary FastLane bid must be excluded from WMON category cap");
+        assertEq(wmon.balanceOf(address(amm2)), 20_018e18);
+        assertEq(address(amm2).balance, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Rebasing xStock Exact-Debit Funding (1.75x) & 16-Lane Sizing View Gas
+    // -------------------------------------------------------------------------
+
+    function testXStockExactDebitFundingAt175MultiplierAnd16LaneSizingGas() public {
+        _bootstrapUsdcWeth(200_000e6, 50e18, 0, 0, 0);
+
+        // Part A: 16 quadratic lanes MUST fit comfortably below Monad's 30M eth_call limit!
+        PropAMMMooseTaker.MooseLaneDepth[] memory manyLanes = new PropAMMMooseTaker.MooseLaneDepth[](16);
+        for (uint256 i; i < 16; ++i) {
+            manyLanes[i] = PropAMMMooseTaker.MooseLaneDepth(50_000e6, i * 1e13, 1e12, 1e9);
+        }
+        uint256 g0 = gasleft();
+        PropAMMMooseTaker.SizingResult memory est16 =
+            mooseTaker.estimateIdealVolume(address(usdc), address(weth), 5.025e14, manyLanes, 2500, 10_000e6, 0);
+        uint256 gasUsed = g0 - gasleft();
+        assertGt(est16.bufferedAmountIn, 0);
+        assertLt(gasUsed, 20_000_000, "16-lane estimateIdealVolume should stay well under Monad 30M eth_call cap");
+
+        // Part B: At 1.75x multiplier, exact share amount `floor((1e18+3)*1.75) = 1.75e18+5` leaves
+        //         unrepresentable 2-wei dust if untrimmed. Pre-swap share trim MUST leave exact balance!
+        spyx.setMultiplier(1.75e18);
+        spyx.mintShares(address(amm), 100e18);
+        int16[] memory cov2 = new int16[](3);
+        uint16[] memory ps2 = new uint16[](2);
+        vm.startPrank(admin);
+        amm.addNewTokenWithRebasing(
+            IPropAMMRegistry.NewToken({
+                token: address(spyx),
+                decimals: 18,
+                category: 2,
+                price: P.encodePrice(500e18),
+                tokenBidSpread: 0,
+                tokenAskSpread: 0,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: cov2,
+                pairSpreads: ps2
+            }),
+            true
+        );
+        address[] memory xCapToks = new address[](1);
+        xCapToks[0] = address(spyx);
+        uint256[] memory xCapVals = new uint256[](1);
+        xCapVals[0] = type(uint256).max;
+        uint8[] memory xCapCats = new uint8[](1);
+        xCapCats[0] = 2;
+        uint256[] memory xCapCatVals = new uint256[](1);
+        xCapCatVals[0] = type(uint256).max;
+        amm.setInventoryCaps(xCapToks, xCapVals, xCapCats, xCapCatVals);
+        vm.stopPrank();
+
+        uint32 gen = amm.registryGeneration();
+        uint256[] memory rWords = new uint256[](5);
+        rWords[0] = uint256(S.WIRE_VERSION) | (uint256(3) << 8) | (uint256(3) << 16) | (uint256(20) << 56)
+            | (uint256(gen) << 144) | (uint256(++riskSeq) << 176);
+        rWords[1] = (uint256(1) << 165) | (uint256(2) << 250);
+        uint256[] memory wWords = new uint256[](3);
+        wWords[0] = uint256(S.WIRE_VERSION) | (uint256(3) << 8) | (uint256(3) << 16) | (uint256(gen) << 32)
+            | (uint256(++wrapperSeq) << 64);
+        uint256[] memory pWords = new uint256[](2);
+        pWords[0] = uint256(++priceSeq) | (uint256(1) << 16) | (uint256(0x3f) << 17) | (uint256(3) << 81)
+            | (uint256(S.WIRE_VERSION) << 89) | (uint256(gen) << 97) | (uint256(block.number + 10) << 129);
+        pWords[1] = uint256(P.encodePrice(1e18)) | (uint256(P.encodePrice(2000e18)) << 64)
+            | (uint256(P.encodePrice(500e18)) << 128);
+        vm.startPrank(updater);
+        amm.pushRiskParams(_wordsToBytes(rWords));
+        amm.pushWrapperParams(_wordsToBytes(wWords));
+        amm.pushPrices(_wordsToBytes(pWords));
+        vm.stopPrank();
+
+        uint256 reprAmt = 1.75e18 + 5; // exact floor((1e18 + 3) * 1.75)
+        moose.setLiveMarket(address(spyx), address(usdc), 505e18, 0);
+        moose.setRequireExactCallerInputBalance(true);
+        IMooseAggregator.Trade memory xTrade = _dummyTrade(address(spyx), address(usdc), reprAmt, 1);
+        bytes memory xCall = abi.encodeCall(
+            PropAMMMooseTaker.executeMooseSwapCalldata,
+            (abi.encodeCall(IMooseAggregator.swapDirect, (xTrade, hex"dd")), 0, 0)
+        );
+        address[] memory touched = new address[](2);
+        touched[0] = address(spyx);
+        touched[1] = address(usdc);
+        vm.prank(updater);
+        amm.executeTaker(touched, xCall);
+        assertEq(spyx.sharesOf(address(mooseTaker)), 0, "zero xStock shares may remain in taker");
     }
 }

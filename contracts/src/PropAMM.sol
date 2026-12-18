@@ -511,7 +511,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         view
         returns (Cache.TakerPricingContext memory)
     {
-        return Cache.loadTakerContextView(takerTokenIn, takerTokenOut);
+        return Cache.loadTakerContextView(takerTokenIn, takerTokenOut, bidReserved);
     }
 
     /// @notice Executes an arbitrary call on the configured `takerContract` and atomically
@@ -566,11 +566,18 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         uint256 takerGasLimit
     ) private returns (bool priceUpdated, bool takerExecuted, bytes memory takerResult) {
         bytes memory priceReason;
-        if (packedPrices.length != 0 && !Publication.priceUpdateShouldBeSkipped(packedPrices)) {
-            try this.pushPricesInternal(packedPrices) {
-                priceUpdated = true;
-            } catch (bytes memory reason) {
-                priceReason = reason;
+        if (packedPrices.length != 0) {
+            // An expired bundled price payload indicates the entire composite tx is stale;
+            // abort BEFORE running the taker leg so it cannot execute against older onchain marks.
+            if (Publication.pricePayloadExpired(packedPrices)) {
+                revert CompositeExecutionFailed(bytes("maker: expired price tx"), "");
+            }
+            if (!Publication.priceUpdateShouldBeSkipped(packedPrices)) {
+                try this.pushPricesInternal(packedPrices) {
+                    priceUpdated = true;
+                } catch (bytes memory reason) {
+                    revert CompositeExecutionFailed(reason, "");
+                }
             }
         }
 

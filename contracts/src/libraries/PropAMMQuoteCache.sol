@@ -33,6 +33,7 @@ library PropAMMQuoteCache {
         uint256 outputUnits;
         uint256 inputMultiplier;
         uint256 outputMultiplier;
+        uint256 nativeBalance;
         M.Curve curve;
         Caps.Snapshot quoteCaps;
         Caps.Snapshot settleCaps;
@@ -182,7 +183,7 @@ library PropAMMQuoteCache {
     ///      to be enabled (e.g. a pool may unwind an overweight asset even when maker bids are off),
     ///      but still enforces initialization, unpaused state, per-token risk/wrapper readiness,
     ///      and fresh valid prices.
-    function loadTakerContextView(address takerTokenIn, address takerTokenOut)
+    function loadTakerContextView(address takerTokenIn, address takerTokenOut, uint256 reservedBid)
         internal
         view
         returns (TakerPricingContext memory out)
@@ -193,6 +194,8 @@ library PropAMMQuoteCache {
         require(uint8(control) == S.LAYOUT_VERSION, "propamm: not initialized");
         require(takerTokenIn != takerTokenOut, "taker: identical tokens");
         require((control & S.PAUSED) == 0, "taker: paused");
+        uint256 heldNative = address(this).balance;
+        ctx.nativeBalance = heldNative > reservedBid ? heldNative - reservedBid : 0;
 
         // Map taker direction (PropAMM sends takerTokenIn, receives takerTokenOut) into Maker
         // coordinates (makerIn = takerTokenOut, makerOut = takerTokenIn).
@@ -571,6 +574,7 @@ library PropAMMQuoteCache {
         LoadedContext memory ctx,
         EndpointState memory ep
     ) private view returns (uint256 control, uint256 inWord, uint256 outWord) {
+        ctx.nativeBalance = address(this).balance;
         control = S.read(S.CONTROL);
         require(uint8(control) == S.LAYOUT_VERSION, "propamm: not initialized");
         if (tokenIn == tokenOut) _unavailable(routing, 7);
@@ -1026,7 +1030,7 @@ library PropAMMQuoteCache {
         uint256 bal = i == ctx.tokenIn.index
             ? ctx.inputBalance
             : i == ctx.tokenOut.index ? ctx.outputBalance : I.amountByIndex(i, S.readInventoryUnits(i, invZero));
-        if (wmonPacked != 0 && i == uint8(wmonPacked)) bal += address(this).balance;
+        if (wmonPacked != 0 && i == uint8(wmonPacked)) bal += ctx.nativeBalance;
         return Math.mulDiv(bal, P.price(i, false), 10 ** dec);
     }
 
@@ -1042,10 +1046,10 @@ library PropAMMQuoteCache {
         (uint8 wIdx, bool hasW) = S.wmonTokenIndex();
         base.inputBalance = ctx.inputBalance;
         base.inputCategoryBalance =
-            hasW && ctx.tokenIn.index == wIdx ? ctx.inputBalance + address(this).balance : ctx.inputBalance;
+            hasW && ctx.tokenIn.index == wIdx ? ctx.inputBalance + ctx.nativeBalance : ctx.inputBalance;
         base.outputBalance = ctx.outputBalance;
         base.outputCategoryBalance = sameCategory
-            ? (hasW && ctx.tokenOut.index == wIdx ? ctx.outputBalance + address(this).balance : ctx.outputBalance)
+            ? (hasW && ctx.tokenOut.index == wIdx ? ctx.outputBalance + ctx.nativeBalance : ctx.outputBalance)
             : 0;
         base.otherUsd = otherUsd;
         base.inputPrice = ctx.priceInWad;

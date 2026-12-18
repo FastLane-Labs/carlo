@@ -6,7 +6,7 @@ import {ERC20} from "solmate/tokens/ERC20.sol";
 import {SafeTransferLib} from "solmate/utils/SafeTransferLib.sol";
 import {IPropAMMTakerHost} from "./interfaces/IPropAMMTaker.sol";
 import {IMooseAggregator} from "./interfaces/IMooseAggregator.sol";
-import {IXStockShares} from "./interfaces/IXStock.sol";
+import {IXStockShares, IXStockMultiplier} from "./interfaces/IXStock.sol";
 import {PropAMMQuoteCache as Cache} from "./libraries/PropAMMQuoteCache.sol";
 import {PropAMMRoutingMath as M} from "./libraries/PropAMMRoutingMath.sol";
 import {PropAMMInventoryCaps as Caps} from "./libraries/PropAMMInventoryCaps.sol";
@@ -22,7 +22,7 @@ interface IPropAMMTakerPricing {
 /// @notice Optional, maximally simple taker contract for a single user-owned `PropAMM` that
 ///         executes through Moose's `swapDirect` onchain adaptive router while computing ALL
 ///         inventory leans, Kelly risk, volume-rate costs, wrapper curves, and inventory caps
-///         onchain using the exact same formulae as the Maker side.
+///         onchain using Maker's risk/cost functions evaluated on fixed outgoing USD notional.
 ///
 /// ============================================================================
 /// CRITICAL SECURITY NOTES
@@ -204,32 +204,44 @@ contract PropAMMMooseTaker {
         uint256 hardMaxIn,
         uint256 extraSpreadUnits
     ) private view returns (uint256 bestX, int256 bestS) {
-        // Unimodal ternary search maximizing `surplusUsd(x) = mooseOutputUsd(x) - requiredOutUsd(x)`
-        // over `[0, hardMaxIn]`. Both `mooseOutputUsd` (concave) and `-requiredOutUsd` (concave)
-        // preserve unimodality across wrapper kinks, risk-credit caps, and lane exhaustion!
+        // Golden-section search maximizing `surplusUsd(x) = mooseOutputUsd(x) - requiredOutUsd(x)`
+        // over `[0, hardMaxIn]`. Reuses one interior evaluation per step (~4.6x lower view gas than
+        // ternary search so 16 quadratic lanes remain comfortably below Monad's 30M eth_call cap).
         uint256 lo = 0;
         uint256 hi = hardMaxIn;
-        for (uint256 iter; iter < 28 && hi - lo > 2; ++iter) {
-            uint256 third = (hi - lo) / 3;
-            uint256 m1 = lo + third;
-            uint256 m2 = hi - third;
-            if (
-                _surplusUsdAt(ctx, marketRateWad, lanes, m1, extraSpreadUnits)
-                    < _surplusUsdAt(ctx, marketRateWad, lanes, m2, extraSpreadUnits)
-            ) {
+        uint256 m1 = lo + Math.mulDiv(hi - lo, 381_966_011, 1_000_000_000);
+        uint256 m2 = hi - Math.mulDiv(hi - lo, 381_966_011, 1_000_000_000);
+        int256 s1 = m1 != 0 ? _surplusUsdAt(ctx, marketRateWad, lanes, m1, extraSpreadUnits) : int256(0);
+        int256 s2 = m2 != 0 ? _surplusUsdAt(ctx, marketRateWad, lanes, m2, extraSpreadUnits) : int256(0);
+
+        for (uint256 iter; iter < 16 && hi - lo > 3; ++iter) {
+            if (s1 < s2) {
                 lo = m1;
+                m1 = m2;
+                s1 = s2;
+                m2 = hi - Math.mulDiv(hi - lo, 381_966_011, 1_000_000_000);
+                s2 = m2 != 0 ? _surplusUsdAt(ctx, marketRateWad, lanes, m2, extraSpreadUnits) : int256(0);
             } else {
                 hi = m2;
+                m2 = m1;
+                s2 = s1;
+                m1 = lo + Math.mulDiv(hi - lo, 381_966_011, 1_000_000_000);
+                s1 = m1 != 0 ? _surplusUsdAt(ctx, marketRateWad, lanes, m1, extraSpreadUnits) : int256(0);
             }
         }
-        uint256[3] memory probes = [lo, (lo + hi) / 2, hi];
-        for (uint256 i; i < 3; ++i) {
-            uint256 x = probes[i];
-            if (x == 0) continue;
-            int256 s = _surplusUsdAt(ctx, marketRateWad, lanes, x, extraSpreadUnits);
-            if (s > bestS) {
-                bestS = s;
-                bestX = x;
+        if (m1 != 0 && s1 > bestS) {
+            bestS = s1;
+            bestX = m1;
+        }
+        if (m2 != 0 && s2 > bestS) {
+            bestS = s2;
+            bestX = m2;
+        }
+        if (hi != 0) {
+            int256 sHi = _surplusUsdAt(ctx, marketRateWad, lanes, hi, extraSpreadUnits);
+            if (sHi > bestS) {
+                bestS = sHi;
+                bestX = hi;
             }
         }
     }
@@ -239,25 +251,32 @@ contract PropAMMMooseTaker {
     // -------------------------------------------------------------------------
 
     /// @notice Executes verbatim signed `MooseAggregator.swapDirect(trade, signature)` calldata
-    ///         from `POST https://api.moose.trade/v1/quote` while enforcing live onchain `minAmountOut`
-    ///         and `PropAMM` inventory caps.
-    function executeMooseSwapCalldata(bytes calldata mooseSwapDirectData, uint256 extraSpreadUnits)
-        external
-        onlyPropAMM
-        returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut)
-    {
+    ///         from `POST https://api.moose.trade/v1/quote` while enforcing
+    ///         `max(liveOnchainMinAmountOut, minAmountOutFloor)` and `PropAMM` inventory caps.
+    /// @param minAmountOutFloor Optional offchain planned floor (0 = live onchain reservation floor
+    ///        only) preventing fills under a stale onchain mark if a bundled price update did not land.
+    function executeMooseSwapCalldata(
+        bytes calldata mooseSwapDirectData,
+        uint256 extraSpreadUnits,
+        uint256 minAmountOutFloor
+    ) external onlyPropAMM returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
         (address tokenIn, address tokenOut, uint256 tradeAmountIn) = _readMooseTradeHeader(mooseSwapDirectData);
-        return _executeVerifiedMooseCall(tokenIn, tokenOut, tradeAmountIn, mooseSwapDirectData, extraSpreadUnits);
+        return _executeVerifiedMooseCall(
+            tokenIn, tokenOut, tradeAmountIn, mooseSwapDirectData, extraSpreadUnits, minAmountOutFloor
+        );
     }
 
     /// @notice Typed wrapper for Solidity callers / tests.
     function executeMooseSwap(
         IMooseAggregator.Trade calldata trade,
         bytes calldata signature,
-        uint256 extraSpreadUnits
+        uint256 extraSpreadUnits,
+        uint256 minAmountOutFloor
     ) external onlyPropAMM returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
         bytes memory callData = abi.encodeCall(IMooseAggregator.swapDirect, (trade, signature));
-        return _executeVerifiedMooseCall(trade.tokenIn, trade.tokenOut, trade.amountIn, callData, extraSpreadUnits);
+        return _executeVerifiedMooseCall(
+            trade.tokenIn, trade.tokenOut, trade.amountIn, callData, extraSpreadUnits, minAmountOutFloor
+        );
     }
 
     /// @dev Reads `(trade.tokenIn, trade.tokenOut, trade.amountIn)` directly from verbatim
@@ -293,7 +312,8 @@ contract PropAMMMooseTaker {
         address tokenOut,
         uint256 tradeAmountIn,
         bytes memory mooseCalldata,
-        uint256 extraSpreadUnits
+        uint256 extraSpreadUnits,
+        uint256 minAmountOutFloor
     ) private returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
         require(tokenIn != address(0) && tokenOut != address(0), "taker: use ERC20 WMON");
         require(tradeAmountIn > 0, "taker: zero amount");
@@ -301,6 +321,9 @@ contract PropAMMMooseTaker {
         Cache.TakerPricingContext memory ctx = IPropAMMTakerPricing(PROP_AMM).takerPricingContext(tokenIn, tokenOut);
         int256 riskDeltaUsdWad;
         (minAmountOut,, riskDeltaUsdWad) = _minAmountOut(ctx, tradeAmountIn, extraSpreadUnits);
+        if (minAmountOutFloor > minAmountOut) {
+            minAmountOut = minAmountOutFloor;
+        }
 
         uint256 netSpentIn;
         (amountOut, netSpentIn) = _runMooseSwapAndSweep(
@@ -327,6 +350,28 @@ contract PropAMMMooseTaker {
         uint256 outBefore = ERC20(ex.tokenOut).balanceOf(address(this));
 
         IPropAMMTakerHost(PROP_AMM).takerBorrowInventory(ex.tokenIn, ex.borrowAmount, address(this));
+        uint256 returnedBeforeSwap;
+        if (ex.inRebasing) {
+            // Moose's `XStockRounding.exactDebit` requires `balanceOf(this) - tradeAmountIn` to be
+            // share-representable. Returning excess borrowed dust shares back to PROP_AMM before
+            // `swapDirect` leaves `balanceOf(this) == tradeAmountIn` (zero remainder is always valid).
+            uint256 curBal = ERC20(ex.tokenIn).balanceOf(address(this));
+            if (curBal > ex.tradeAmountIn) {
+                (uint256 m,,) = IXStockMultiplier(ex.tokenIn).getCurrentMultiplier();
+                if (m != 0) {
+                    uint256 targetShares = Math.mulDiv(ex.tradeAmountIn, WAD, m, Math.Rounding.Ceil);
+                    uint256 curShares = IXStockShares(ex.tokenIn).sharesOf(address(this));
+                    if (curShares > targetShares && Math.mulDiv(targetShares, m, WAD) == ex.tradeAmountIn) {
+                        require(
+                            IXStockShares(ex.tokenIn).transferShares(PROP_AMM, curShares - targetShares),
+                            "taker: pre-swap share trim"
+                        );
+                        uint256 trimmedBal = ERC20(ex.tokenIn).balanceOf(address(this));
+                        returnedBeforeSwap = curBal > trimmedBal ? curBal - trimmedBal : 0;
+                    }
+                }
+            }
+        }
         _resetAndApprove(ex.tokenIn, MOOSE_AGGREGATOR, ex.tradeAmountIn);
 
         {
@@ -354,7 +399,8 @@ contract PropAMMMooseTaker {
             uint256 inPost = ERC20(ex.tokenIn).balanceOf(address(this));
             returnedIn = inRem > inPost ? inRem - inPost : 0;
         }
-        netSpentIn = ex.borrowAmount > returnedIn ? ex.borrowAmount - returnedIn : 0;
+        uint256 totalReturned = returnedBeforeSwap + returnedIn;
+        netSpentIn = ex.borrowAmount > totalReturned ? ex.borrowAmount - totalReturned : 0;
     }
 
     function _sweepToPropAMM(address token, bool rebasing) private {
@@ -461,14 +507,31 @@ contract PropAMMMooseTaker {
             ? ctx.settleCaps.tokenLimit - ctx.settleCaps.inputBalance
             : 0;
         uint256 maxOutCap = remOutTok;
-        if (!ctx.settleCaps.sameCategory && ctx.settleCaps.categoryLimit < type(uint256).max) {
+        if (ctx.settleCaps.categoryLimit < type(uint256).max) {
             uint256 curCatUsd = ctx.settleCaps.otherUsd
                 + Math.mulDiv(ctx.settleCaps.inputCategoryBalance, ctx.settleCaps.inputPrice, ctx.settleCaps.inputScale);
+            if (ctx.settleCaps.sameCategory) {
+                curCatUsd += Math.mulDiv(
+                    ctx.settleCaps.outputCategoryBalance, ctx.settleCaps.outputPrice, ctx.settleCaps.outputScale
+                );
+            }
             uint256 remCatUsd =
                 ctx.settleCaps.categoryLimit > curCatUsd ? ctx.settleCaps.categoryLimit - curCatUsd : 0;
-            if (remCatUsd <= M.MAX_NOTIONAL_USD_WAD) {
-                uint256 remOutCat = Math.mulDiv(remCatUsd, ctx.curve.inputScale, ctx.curve.priceInWad);
-                maxOutCap = Math.min(maxOutCap, remOutCat);
+            if (!ctx.settleCaps.sameCategory) {
+                if (remCatUsd <= M.MAX_NOTIONAL_USD_WAD) {
+                    uint256 remOutCat = Math.mulDiv(remCatUsd, ctx.curve.inputScale, ctx.curve.priceInWad);
+                    maxOutCap = Math.min(maxOutCap, remOutCat);
+                }
+            } else {
+                // Profitable same-category swaps increase net category USD by `(marketRate * priceIn - priceOut)` per human tokenIn.
+                uint256 outUsdPerHumanInWad = Math.mulDiv(marketRateWad, ctx.settleCaps.inputPrice, WAD);
+                if (outUsdPerHumanInWad > ctx.settleCaps.outputPrice) {
+                    if (remCatUsd == 0) return 0;
+                    uint256 netGainPerHumanInWad = outUsdPerHumanInWad - ctx.settleCaps.outputPrice;
+                    uint256 maxInSameCat = Math.mulDiv(remCatUsd, ctx.curve.outputScale, netGainPerHumanInWad);
+                    hardMax = Math.min(hardMax, maxInSameCat);
+                    if (hardMax == 0) return 0;
+                }
             }
         }
         if (maxOutCap == 0) return 0;
@@ -498,7 +561,7 @@ contract PropAMMMooseTaker {
         // Binary search fractional marginal impact delta in [0, WAD] so sum(laneInput(delta)) == totalInput
         uint256 lo = 0;
         uint256 hi = WAD;
-        for (uint256 iter; iter < 24; ++iter) {
+        for (uint256 iter; iter < 16; ++iter) {
             uint256 mid = (lo + hi) / 2;
             if (_sumLaneInputs(curve.outputScale, lanes, mid) < totalInput) lo = mid;
             else hi = mid;

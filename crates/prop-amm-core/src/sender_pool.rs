@@ -282,9 +282,24 @@ impl SenderPool {
         desired_tip_cap: u128,
         value_wei: u128,
     ) -> Result<SenderAssignment> {
+        self.acquire_for_tx_capped(gas_limit, desired_fee_cap, desired_tip_cap, value_wei, None)
+    }
+
+    /// Same as `acquire_for_tx`, with an optional ceiling `max_effective_tip_cap` that skips any
+    /// EOA whose replacement bump would push `effective_tip` above the caller's economic budget
+    /// (used for opportunistic taker swaps while Maker price updates keep `None`).
+    pub fn acquire_for_tx_capped(
+        &mut self,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+        max_effective_tip_cap: Option<u128>,
+    ) -> Result<SenderAssignment> {
         let len = self.slots.len();
         let mut saw_synced = false;
         let mut saw_idle = false;
+        let mut saw_tip_eligible = false;
         let mut min_needed_wei = u128::MAX;
         for offset in 0..len {
             let idx = (self.next_cursor + offset) % len;
@@ -298,7 +313,7 @@ impl SenderPool {
             }
             saw_idle = true;
 
-            // Compute replacement minimums FIRST so affordability checks use final fees.
+            // Compute replacement minimums FIRST so budget & affordability checks use final fees.
             let (min_fee, min_tip) = if !slot.was_last_mined && slot.last_fee_cap > 0 {
                 (
                     bump_15_pct(slot.last_fee_cap),
@@ -308,6 +323,12 @@ impl SenderPool {
                 (0, 0)
             };
             let effective_tip = desired_tip_cap.max(min_tip);
+            if let Some(max_tip) = max_effective_tip_cap
+                && effective_tip > max_tip
+            {
+                continue;
+            }
+            saw_tip_eligible = true;
             let effective_fee = desired_fee_cap.max(min_fee).max(effective_tip);
             let required_balance = u128::from(gas_limit)
                 .saturating_mul(effective_fee)
@@ -342,6 +363,12 @@ impl SenderPool {
         }
         if !saw_idle {
             bail!("all updater EOAs currently in use");
+        }
+        if !saw_tip_eligible {
+            bail!(
+                "no idle updater EOA fits effective priority fee cap {:?} (replacement bump too high)",
+                max_effective_tip_cap
+            );
         }
         bail!("no idle updater EOA has at least {min_needed_wei} wei MON (including replacement bump)")
     }
@@ -651,5 +678,50 @@ mod tests {
         });
         let recovered = pool.acquire_for_tx(100, 100, 10, 0).unwrap();
         assert_eq!(recovered.nonce, 10);
+    }
+
+    #[test]
+    fn acquire_for_tx_capped_skips_over_bumped_eoa_and_picks_clean_sender() {
+        let signers = test_signers();
+        let a0_addr = signers[0].address();
+        let a1_addr = signers[1].address();
+        let mut pool = SenderPool::new(signers, 2).unwrap();
+        for (addr, nonce) in [(a0_addr, 5), (a1_addr, 7)] {
+            pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+                address: addr,
+                latest_nonce: nonce,
+                pending_nonce: nonce,
+                balance_wei: 100_000_000_000_000_000_000,
+                block_number: 100,
+            });
+        }
+        // EOA 0 submits with huge tip = 1000 wei, then times out unmined so its replacement bump is 1150 wei!
+        let s0 = pool.acquire_for_tx(10_000, 2_000, 1_000, 0).unwrap();
+        assert_eq!(s0.address, a0_addr);
+        pool.mark_submitted(&s0, [1u8; 32], 101, 2_000, 1_000);
+        // Advance block past reuse_after_blocks -> EOA 0 released unmined (`min_tip = 1150`)
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: a0_addr,
+            latest_nonce: 5,
+            pending_nonce: 6,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 104,
+        });
+        // Rotate cursor back to EOA 0 by consuming & cancelling EOA 1
+        let s1_tmp = pool.acquire_for_tx(10_000, 200, 50, 0).unwrap();
+        assert_eq!(s1_tmp.address, a1_addr);
+        pool.cancel_assignment(&s1_tmp);
+
+        // Request with max_effective_tip_cap = Some(200) MUST skip bumped EOA 0 (needs 1150) and pick clean EOA 1!
+        let picked = pool.acquire_for_tx_capped(10_000, 200, 50, 0, Some(200)).unwrap();
+        assert_eq!(picked.address, a1_addr);
+        assert_eq!(picked.effective_tip_cap, 50);
+
+        // With EOA 1 busy, EOA 0 alone cannot satisfy Some(200) -> returns Err cleanly!
+        assert!(pool.acquire_for_tx_capped(10_000, 200, 50, 0, Some(200)).is_err());
+        // Uncapped Maker tx (None) CAN still use bumped EOA 0!
+        let maker = pool.acquire_for_tx_capped(10_000, 200, 50, 0, None).unwrap();
+        assert_eq!(maker.address, a0_addr);
+        assert!(maker.effective_tip_cap >= 1150);
     }
 }

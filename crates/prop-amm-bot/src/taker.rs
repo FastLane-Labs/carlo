@@ -9,14 +9,16 @@
 //!    buffered size; and enforce the simplified `required_surplus_gas_multiplier` fire gate.
 
 use crate::leader::FastLaneLeaderClient;
-use crate::moose::{MooseClient, extract_depth_lanes};
+use crate::moose::{MooseClient, estimate_signed_baseline_human, extract_depth_lanes};
+use crate::publisher::{PricePlan, build_price_plan, compute_compromised_categories};
 use crate::rpc::{BlockHead, RpcClient};
-use crate::state::{MarketRateStore, ValuationStore};
+use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
 use prop_amm_core::config::{BotConfig, TakerPairConfig};
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::taker::{
     MooseLaneDepth, TakerFireDecision, TakerFireInputs, TakerPayment, TakerSizingParams,
-    compute_taker_outer_gas_limit, evaluate_taker_fire, moose_modeled_output_human,
+    compute_taker_outer_gas_limit, estimate_moose_surplus_fee_human, evaluate_taker_fire,
+    evaluate_taker_required_out, moose_modeled_output_human, quantize_xstock_representable_amount,
     size_taker_swap_local,
 };
 use prop_amm_core::wire::{
@@ -124,6 +126,7 @@ pub struct TakerSubmission {
     pub addr_in: [u8; 20],
     pub addr_out: [u8; 20],
     pub amount_in_raw: u128,
+    pub planned_min_amount_out_raw: u128,
     pub expected_surplus_usd: f64,
     pub decision: TakerFireDecision,
     pub outer_gas_limit: u64,
@@ -133,6 +136,11 @@ pub struct TakerSubmission {
     pub fresh_head: BlockHead,
     pub target_block: u64,
     pub min_pga_tip_wei: u128,
+    /// Coherent post-HTTP Maker price plan built from the exact same validated Monte snapshot.
+    pub bundled_price_plan: Option<PricePlan>,
+    /// True whenever the trade was evaluated against Monte prices that differ from onchain marks;
+    /// the publisher MUST NOT downgrade to plain `executeTaker` if bundling cannot proceed.
+    pub requires_bundled_prices: bool,
 }
 
 /// Resolves a `TakerPairConfig` token identifier (symbol in `monte.tokens` or `0x` address) to its
@@ -176,7 +184,8 @@ pub fn resolve_live_prices(
         .collect()
 }
 
-/// Resolves the live USD price of native MON for computing gas hurdle & FastLane bid sizing.
+/// Resolves the fresh live USD price of native MON for computing gas hurdle & FastLane bid sizing.
+/// Never falls back unconditionally to a stale onchain WMON mark when the configured live feed is absent.
 fn resolve_mon_usd(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
@@ -185,19 +194,14 @@ fn resolve_mon_usd(
     wmon: [u8; 20],
 ) -> Option<f64> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
-    if let Some(key) = cfg.taker.mon_valuation_key.as_deref().filter(|s| !s.trim().is_empty())
-        && let Some(px) = valuations
+    if let Some(key) = cfg.taker.mon_valuation_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        return valuations
             .get_fresh(key, max_age)
-            .or_else(|| market_rates.get_fresh(key, max_age))
-    {
-        return Some(px);
+            .or_else(|| market_rates.get_fresh(key, max_age));
     }
     if let Some(idx) = snap.tokens.iter().position(|t| t.address == wmon) {
         let live = resolve_live_prices(cfg, snap, valuations);
         if let Some(px) = live.get(idx).copied().flatten() {
-            return Some(px);
-        }
-        if let Some(px) = snap.tokens[idx].price_usd.filter(|p| p.is_finite() && *p > 0.0) {
             return Some(px);
         }
     }
@@ -253,6 +257,10 @@ pub async fn refresh_taker_depths(
 ) {
     if !cfg.taker.enabled || cfg.taker.pairs.is_empty() || snap.token_count == 0 {
         return;
+    }
+    // Retry GET /v1/config lazily if startup verification missed (populates surplusFeeBps / cap).
+    if !moose.is_config_verified() {
+        let _ = moose.verify_config().await;
     }
     let live_prices = resolve_live_prices(cfg, snap, valuations);
     for (idx, pair) in cfg.taker.pairs.iter().enumerate() {
@@ -323,7 +331,6 @@ struct RankedCandidate<'a> {
     out_idx: usize,
     addr_in: [u8; 20],
     addr_out: [u8; 20],
-    market_rate: f64,
     volume_buffer: f64,
     min_trade_usd: f64,
     depth: CachedPairDepth,
@@ -351,7 +358,7 @@ pub async fn plan_best_taker_submission(
     wmon: [u8; 20],
     valuations: &ValuationStore,
     market_rates: &MarketRateStore,
-    compromised_categories: &[bool],
+    shorts: &OffchainShortStore,
     will_bundle_prices: bool,
 ) -> Option<TakerSubmission> {
     if !cfg.taker.enabled
@@ -363,6 +370,8 @@ pub async fn plan_best_taker_submission(
     {
         return None;
     }
+
+    let compromised_categories = compute_compromised_categories(cfg, snap, valuations, shorts);
 
     let leader_stale = Duration::from_millis(cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
     let lookahead = cfg.cadence.fastlane.lookahead_blocks.max(1);
@@ -477,7 +486,6 @@ pub async fn plan_best_taker_submission(
                 out_idx,
                 addr_in,
                 addr_out,
-                market_rate,
                 volume_buffer,
                 min_trade_usd,
                 depth,
@@ -506,8 +514,6 @@ pub async fn plan_best_taker_submission(
             .is_some_and(|p| ((p - price_out_usd).abs() / price_out_usd) < 5e-5);
 
     let mut chosen_amount_in = cand.local.buffered_amount_in_raw;
-    let mut chosen_surplus_usd = cand.local.expected_surplus_usd;
-    let mut chosen_req_out_usd = cand.local.required_out_usd;
     let mut used_onchain_sizing = false;
 
     if cfg.taker.use_onchain_sizing_call && (!will_bundle_prices || prices_match_onchain) {
@@ -537,14 +543,11 @@ pub async fn plan_best_taker_submission(
                         return None;
                     }
                     let in_scale = 10f64.powi(i32::from(tok_in.decimals));
-                    let out_scale = 10f64.powi(i32::from(tok_out.decimals));
                     let onchain_notional = (onchain.buffered_amount_in as f64 / in_scale) * price_in_usd;
                     if onchain_notional < cand.min_trade_usd {
                         return None;
                     }
                     chosen_amount_in = onchain.buffered_amount_in;
-                    chosen_surplus_usd = onchain_surplus;
-                    chosen_req_out_usd = (onchain.expected_output as f64 / out_scale) * price_out_usd - onchain_surplus;
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to decode PropAMMMooseTaker.estimateIdealVolume; skipping");
@@ -563,6 +566,10 @@ pub async fn plan_best_taker_submission(
         }
     }
 
+    // For rebasing xStocks with multiplier > 1e18, quantize `chosen_amount_in` down to an exact
+    // share-representable balance so Moose's `XStockRounding.exactDebit` always succeeds cleanly.
+    chosen_amount_in =
+        quantize_xstock_representable_amount(chosen_amount_in, tok_in.is_rebasing, tok_in.stored_multiplier);
     if chosen_amount_in < 20 {
         return None;
     }
@@ -591,7 +598,7 @@ pub async fn plan_best_taker_submission(
         }
     };
 
-    // Update cached depth & re-check surplus against the fresh route depth!
+    // Update cached depth & verify external lanes (excluding our own PropAMM) have full capacity.
     let fresh_lanes = extract_depth_lanes(&quote.routes, tok_in.decimals, prop_amm);
     let tx_gas = if quote.tx_gas > 0 {
         quote.tx_gas
@@ -612,31 +619,164 @@ pub async fn plan_best_taker_submission(
         return None;
     }
     state.update_depth((cand.addr_in, cand.addr_out), fresh_lanes.clone(), tx_gas, exec_gas);
+    let total_fresh_external_cap = fresh_lanes
+        .iter()
+        .fold(0u128, |acc, l| acc.saturating_add(l.max_input_raw));
+    if total_fresh_external_cap < chosen_amount_in {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            chosen_amount_in,
+            total_fresh_external_cap,
+            "Moose fresh external lane capacity below chosen amount_in; aborting"
+        );
+        return None;
+    }
+
+    // Re-validate a coherent post-HTTP Monte snapshot (fair values, market rate, MON/USD, hedges,
+    // and compromised-category status) so an in-flight invalidation can never slip through!
+    let fresh_live_prices = resolve_live_prices(cfg, snap, valuations);
+    let fresh_price_in_usd = fresh_live_prices[cand.in_idx]?;
+    let fresh_price_out_usd = fresh_live_prices[cand.out_idx]?;
+    let fresh_mon_usd = resolve_mon_usd(cfg, snap, valuations, market_rates, wmon)?;
+    let fresh_market_rate = resolve_pair_market_rate(cand.pair, valuations, market_rates, rate_max_age)?;
+    let fresh_compromised = compute_compromised_categories(cfg, snap, valuations, shorts);
+    let in_cat = usize::from(tok_in.category);
+    let out_cat = usize::from(tok_out.category);
+    if fresh_compromised.get(in_cat).copied().unwrap_or(false)
+        || fresh_compromised.get(out_cat).copied().unwrap_or(false)
+    {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            "category became compromised while Moose quote was in flight; aborting"
+        );
+        return None;
+    }
+
+    let fresh_req = evaluate_taker_required_out(
+        snap,
+        &fresh_live_prices,
+        cand.in_idx,
+        cand.out_idx,
+        chosen_amount_in,
+        cfg.taker.extra_edge_bps,
+        cfg.taker.allow_risk_credit,
+        cfg.taker.max_risk_credit_bps,
+    )?;
+
     let in_scale = 10f64.powi(i32::from(tok_in.decimals));
+    let out_scale = 10f64.powi(i32::from(tok_out.decimals));
     let chosen_human = (chosen_amount_in as f64) / in_scale;
-    let fresh_exp_out_human = moose_modeled_output_human(in_scale, cand.market_rate, &fresh_lanes, chosen_human);
-    let fresh_exp_out_usd = fresh_exp_out_human * price_out_usd;
-    let fresh_surplus = fresh_exp_out_usd - chosen_req_out_usd;
-    chosen_surplus_usd = chosen_surplus_usd.min(fresh_surplus);
+    if chosen_human * fresh_price_in_usd < cand.min_trade_usd {
+        return None;
+    }
+    let fresh_exp_gross_out_human =
+        moose_modeled_output_human(in_scale, fresh_market_rate, &fresh_lanes, chosen_human);
+
+    // Deduct Moose's onchain SurplusFee drag (strictly as a protocol fee cost; Monte remains sole price signal!).
+    let (surplus_fee_bps, surplus_fee_cap_bps) = moose.surplus_fee_params();
+    let est_moose_fee_human = if surplus_fee_bps > 0 {
+        estimate_signed_baseline_human(&quote.routes, tok_out.decimals, chosen_amount_in)
+            .map(|baseline_human| {
+                let trade_min_out_human = (quote.min_amount_out_raw as f64) / out_scale;
+                estimate_moose_surplus_fee_human(
+                    fresh_exp_gross_out_human,
+                    baseline_human,
+                    trade_min_out_human,
+                    surplus_fee_bps,
+                    surplus_fee_cap_bps,
+                )
+            })
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let fresh_exp_net_out_human = (fresh_exp_gross_out_human - est_moose_fee_human).max(0.0);
+    let fresh_exp_net_out_raw = ((fresh_exp_net_out_human * out_scale).floor().clamp(0.0, u128::MAX as f64)) as u128;
+    if fresh_exp_net_out_raw <= fresh_req.min_amount_out_raw {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            fresh_exp_net_out_raw,
+            min_amount_out_raw = fresh_req.min_amount_out_raw,
+            est_moose_fee_human,
+            "net expected output after Moose surplus fee no longer clears reservation floor; aborting"
+        );
+        return None;
+    }
+    let chosen_surplus_usd = fresh_exp_net_out_human * fresh_price_out_usd - fresh_req.required_out_usd;
+
+    // Determine whether this trade depends on bundling fresh Monte prices and build a coherent
+    // PricePlan from the EXACT same post-HTTP state (never downgrading a price-dependent trade!).
+    let prices_match_onchain_now = tok_in
+        .price_usd
+        .is_some_and(|p| ((p - fresh_price_in_usd).abs() / fresh_price_in_usd) < 5e-5)
+        && tok_out
+            .price_usd
+            .is_some_and(|p| ((p - fresh_price_out_usd).abs() / fresh_price_out_usd) < 5e-5);
+    let requires_bundled_prices = !prices_match_onchain_now;
+    let bundled_price_plan = if will_bundle_prices {
+        match build_price_plan(cfg, snap, valuations, shorts) {
+            Ok(plan) => {
+                // Ensure the built price plan actually carries the exact same fresh valuations for both endpoints!
+                let in_ok = (plan.sides_mask & (0b11u64 << (cand.in_idx * 2))) != 0
+                    && (plan.prices_usd[cand.in_idx] - fresh_price_in_usd).abs() <= fresh_price_in_usd * 1e-6;
+                let out_ok = (plan.sides_mask & (0b11u64 << (cand.out_idx * 2))) != 0
+                    && (plan.prices_usd[cand.out_idx] - fresh_price_out_usd).abs() <= fresh_price_out_usd * 1e-6;
+                if !in_ok || !out_ok {
+                    debug!(
+                        token_in = %cand.pair.token_in,
+                        token_out = %cand.pair.token_out,
+                        "bundled price plan drifted or lost fresh endpoint valuation after Moose quote; aborting"
+                    );
+                    return None;
+                }
+                Some(plan)
+            }
+            Err(err) => {
+                if requires_bundled_prices {
+                    debug!(
+                        token_in = %cand.pair.token_in,
+                        token_out = %cand.pair.token_out,
+                        error = %err,
+                        "cannot build required bundled price plan after Moose quote; aborting"
+                    );
+                    return None;
+                }
+                None
+            }
+        }
+    } else if requires_bundled_prices {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            "fresh Monte prices diverged from onchain marks while price bundling is unavailable; aborting"
+        );
+        return None;
+    } else {
+        None
+    };
 
     // Re-read latest block head & re-evaluate FastLane leader AFTER the Moose HTTP round-trip!
     let fresh_head = latest_head.read().expect("latest_head lock").clone();
     let target_block = fresh_head.block_number + lookahead;
     let fastlane_now = check_fastlane(fresh_head.block_number);
     let min_pga_tip_now = compute_min_tip(fresh_head.base_fee_wei);
+    let actual_bundles_prices = bundled_price_plan.is_some();
 
     let final_outer_gas = compute_taker_outer_gas_limit(
         tx_gas,
         exec_gas,
         cfg.taker.wrapper_gas_overhead,
         fastlane_now,
-        will_bundle_prices,
+        actual_bundles_prices,
     );
     let final_decision = evaluate_taker_fire(&TakerFireInputs {
         expected_surplus_usd: chosen_surplus_usd,
         outer_gas_limit: final_outer_gas,
         base_fee_wei: fresh_head.base_fee_wei,
-        mon_usd,
+        mon_usd: fresh_mon_usd,
         required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
         min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
         fastlane_available: fastlane_now,
@@ -653,16 +793,19 @@ pub async fn plan_best_taker_submission(
             surplus_usd = chosen_surplus_usd,
             hurdle_usd = final_decision.min_gas_hurdle_usd,
             reason = final_decision.reason,
-            "taker candidate aborted on final Moose gas/depth check"
+            "taker candidate aborted on final Moose gas/depth/fee check"
         );
         return None;
     }
 
-    let taker_calldata = encode_moose_taker_swap_calldata(&quote.tx_data, extra_spread_units);
+    let taker_calldata =
+        encode_moose_taker_swap_calldata(&quote.tx_data, extra_spread_units, fresh_req.min_amount_out_raw);
 
     info!(
         pair = %format!("{}->{}", cand.pair.token_in, cand.pair.token_out),
         amount_in = chosen_amount_in,
+        planned_min_out = fresh_req.min_amount_out_raw,
+        est_moose_fee = format!("{:.6}", est_moose_fee_human),
         surplus_usd = format!("{:.4}", chosen_surplus_usd),
         gas_hurdle_usd = format!("{:.4}", final_decision.min_gas_hurdle_usd),
         net_surplus_usd = format!("{:.4}", final_decision.net_surplus_usd),
@@ -677,6 +820,7 @@ pub async fn plan_best_taker_submission(
         addr_in: cand.addr_in,
         addr_out: cand.addr_out,
         amount_in_raw: chosen_amount_in,
+        planned_min_amount_out_raw: fresh_req.min_amount_out_raw,
         expected_surplus_usd: chosen_surplus_usd,
         decision: final_decision,
         outer_gas_limit: final_outer_gas,
@@ -685,6 +829,8 @@ pub async fn plan_best_taker_submission(
         fresh_head,
         target_block,
         min_pga_tip_wei: min_pga_tip_now,
+        bundled_price_plan,
+        requires_bundled_prices,
     })
 }
 

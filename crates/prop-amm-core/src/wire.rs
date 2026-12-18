@@ -780,17 +780,22 @@ pub fn encode_execute_taker_with_prices_call(
     out
 }
 
-/// ABI-encode `PropAMMMooseTaker.executeMooseSwapCalldata(bytes,uint256)`.
-pub fn encode_moose_taker_swap_calldata(moose_swap_direct_data: &[u8], extra_spread_units: u64) -> Vec<u8> {
-    let sel = function_selector("executeMooseSwapCalldata(bytes,uint256)");
+/// ABI-encode `PropAMMMooseTaker.executeMooseSwapCalldata(bytes,uint256,uint256)`.
+pub fn encode_moose_taker_swap_calldata(
+    moose_swap_direct_data: &[u8],
+    extra_spread_units: u64,
+    min_amount_out_floor: u128,
+) -> Vec<u8> {
+    let sel = function_selector("executeMooseSwapCalldata(bytes,uint256,uint256)");
     let padded = moose_swap_direct_data.len().div_ceil(32) * 32;
-    let mut out = Vec::with_capacity(4 + 96 + padded);
+    let mut out = Vec::with_capacity(4 + 128 + padded);
     out.extend_from_slice(&sel);
-    out.extend_from_slice(&Word::from_u64(64).0); // offset(bytes)
+    out.extend_from_slice(&Word::from_u64(96).0); // offset(bytes)
     out.extend_from_slice(&Word::from_u64(extra_spread_units).0);
+    out.extend_from_slice(&Word::from_u128(min_amount_out_floor).0);
     out.extend_from_slice(&Word::from_u64(moose_swap_direct_data.len() as u64).0);
     out.extend_from_slice(moose_swap_direct_data);
-    out.resize(4 + 96 + padded, 0);
+    out.resize(4 + 128 + padded, 0);
     out
 }
 
@@ -1149,10 +1154,10 @@ mod tests {
         assert_eq!(&euler_repay[36..68], &[0xff; 32]);
 
         // Verify PropAMMMooseTaker & executeTakerWithPrices codecs
-        let moose_cd = encode_moose_taker_swap_calldata(&[0x6b, 0xfe, 0xf1, 0xb7, 0xaa], 0);
+        let moose_cd = encode_moose_taker_swap_calldata(&[0x6b, 0xfe, 0xf1, 0xb7, 0xaa], 0, 12345);
         assert_eq!(
             &moose_cd[0..4],
-            &function_selector("executeMooseSwapCalldata(bytes,uint256)")
+            &function_selector("executeMooseSwapCalldata(bytes,uint256,uint256)")
         );
         let exec_wp = encode_execute_taker_with_prices_call(
             &[[0x11; 20], [0x22; 20]],

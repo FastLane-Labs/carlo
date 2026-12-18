@@ -1055,6 +1055,7 @@ impl SharedRuntime {
                 value_wei,
                 gas_limit,
                 tip_wei,
+                None,
                 access_list,
                 Some(LANE_PRICES),
                 is_fastlane,
@@ -1106,8 +1107,6 @@ impl SharedRuntime {
             let trk = self.tracker.lock().expect("tracker lock");
             !trk.is_backed_off(LANE_PRICES) && trk.next_admissible_price_sequence(snap.price_sequence).is_some()
         };
-        let compromised_cats = compute_compromised_categories(&self.cfg, snap, &self.valuations, &self.shorts);
-
         let Some(sub) = plan_best_taker_submission(
             &self.cfg,
             &self.rpc,
@@ -1121,7 +1120,7 @@ impl SharedRuntime {
             self.wmon,
             &self.valuations,
             &self.market_rates,
-            &compromised_cats,
+            &self.shorts,
             can_bundle_prices,
         )
         .await
@@ -1135,9 +1134,10 @@ impl SharedRuntime {
             .block_number
             .saturating_add(u64::from(self.cfg.cadence.max_price_tx_age_blocks.max(1)));
 
-        // Optionally bundle fresh Monte prices atomically via `PropAMM.executeTakerWithPrices`.
+        // Optionally bundle the exact coherent post-HTTP PricePlan via `PropAMM.executeTakerWithPrices`.
+        // NEVER silently downgrade a price-dependent taker trade to plain `executeTaker`!
         let mut bundled_price_info: Option<(u16, u64, Vec<f64>)> = None;
-        let prop_amm_calldata = if self.cfg.taker.bundle_fresh_prices {
+        let prop_amm_calldata = if let Some(plan) = sub.bundled_price_plan {
             let next_seq = {
                 let trk = self.tracker.lock().expect("tracker lock");
                 if trk.is_backed_off(LANE_PRICES) {
@@ -1148,7 +1148,6 @@ impl SharedRuntime {
             };
             if let Some(seq) = next_seq
                 && let Ok(valid_until_u32) = u32::try_from(valid_until_block)
-                && let Ok(plan) = build_price_plan(&self.cfg, snap, &self.valuations, &self.shorts)
                 && let Ok(packed_prices) = pack_prices_payload(
                     seq,
                     true,
@@ -1160,9 +1159,21 @@ impl SharedRuntime {
             {
                 bundled_price_info = Some((seq, plan.sides_mask, plan.prices_usd));
                 encode_execute_taker_with_prices_call(&tokens_touched, &sub.taker_calldata, &packed_prices, 0)
+            } else if sub.requires_bundled_prices {
+                warn!(
+                    pair = %sub.pair_label,
+                    "aborting price-dependent Moose taker tx: bundled price sequence unavailable"
+                );
+                return;
             } else {
                 encode_execute_taker_call(&tokens_touched, &sub.taker_calldata)
             }
+        } else if sub.requires_bundled_prices {
+            warn!(
+                pair = %sub.pair_label,
+                "aborting price-dependent Moose taker tx: no bundled price plan"
+            );
+            return;
         } else {
             encode_execute_taker_call(&tokens_touched, &sub.taker_calldata)
         };
@@ -1200,6 +1211,7 @@ impl SharedRuntime {
                 value_wei,
                 sub.outer_gas_limit,
                 tip_wei,
+                Some(sub.decision.max_allowed_tip_wei),
                 Vec::new(),
                 pub_lane,
                 is_fastlane,
@@ -1373,6 +1385,7 @@ impl SharedRuntime {
                 0,
                 gas_limit,
                 tip,
+                None,
                 Vec::new(),
                 Some(LANE_RISK),
                 false,
@@ -1435,6 +1448,7 @@ impl SharedRuntime {
                 0,
                 gas_limit,
                 tip,
+                None,
                 Vec::new(),
                 Some(LANE_WRAPPERS),
                 false,
@@ -1524,6 +1538,7 @@ impl SharedRuntime {
                 0,
                 gas_limit,
                 tip,
+                None,
                 Vec::new(),
                 None,
                 false,
@@ -1967,6 +1982,7 @@ impl SharedRuntime {
         value_wei: u128,
         gas_limit: u64,
         tip_wei: u128,
+        max_effective_tip_cap: Option<u128>,
         access_list: Vec<AccessListEntry>,
         publication_lane: Option<u8>,
         is_fastlane: bool,
@@ -1975,10 +1991,10 @@ impl SharedRuntime {
         let base_cap = base_fee_cap(head.base_fee_wei, self.cfg.gas.base_fee_headroom_blocks);
         let desired_fee_cap = base_cap.saturating_add(tip_wei).max(tip_wei);
 
-        // Affordability is checked AFTER per-sender >=15% replacement bumps inside acquire_for_tx!
+        // Affordability & optional taker tip budget are checked AFTER per-sender >=15% replacement bumps!
         let assignment = {
             let mut pool = self.sender_pool.lock().expect("sender pool lock");
-            pool.acquire_for_tx(gas_limit, desired_fee_cap, tip_wei, value_wei)?
+            pool.acquire_for_tx_capped(gas_limit, desired_fee_cap, tip_wei, value_wei, max_effective_tip_cap)?
         };
 
         let final_tip = assignment.effective_tip_cap;
@@ -3042,5 +3058,219 @@ mod tests {
         assert!(!trk.on_tx_receipt_with_backoff(LANE_PRICES, tx_hash, &prop_amm, &reverted, false));
         assert!(trk.pending_prices.is_empty(), "pending price must be cleared so sequence window never strands");
         assert!(!trk.is_backed_off(LANE_PRICES), "taker composite revert must NOT back off Maker price lane");
+    }
+
+    #[tokio::test]
+    async fn taker_aborts_on_inflight_monte_invalidation_insufficient_cap_and_moose_surplus_fee() {
+        use prop_amm_core::wire::{SLOT_CATEGORY_CAP, SLOT_TOKEN_CAP};
+        use serde_json::json;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut snap = dummy_snapshot(
+            vec![
+                make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+                make_tok(1, 0x02, 18, 1, 2000.0, 100_000_000_000_000_000_000),
+            ],
+            vec![
+                DecodedCategoryRecord {
+                    category: 0,
+                    external_offset_micro: 0,
+                    category_spread_units: 0,
+                    anchor_token_index: 0,
+                    wrapper_target_micro_usd: 0,
+                },
+                DecodedCategoryRecord {
+                    category: 1,
+                    external_offset_micro: 0,
+                    category_spread_units: 0,
+                    anchor_token_index: 1,
+                    wrapper_target_micro_usd: 0,
+                },
+            ],
+        );
+        let mut caps = Word::zero();
+        caps.or_bits(0, 24, 0x00ff_ffff).unwrap();
+        caps.or_bits(24, 24, 0x00ff_ffff).unwrap();
+        snap.page_words[usize::from(SLOT_TOKEN_CAP)] = caps;
+        snap.page_words[usize::from(SLOT_CATEGORY_CAP)] = caps;
+        snap.taker_contract = [0x99; 20];
+
+        let mut cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "USDC".into(),
+                    address: format_address(&[0x01; 20]),
+                    decimals: 6,
+                    category: 0,
+                    is_rebasing: false,
+                    fixed_price_usd: Some(1.0),
+                    monte_valuation_key: None,
+                    monte_position_instrument: None,
+                    monte_position_unit_scale: 1.0,
+                    monte_strategy_id: None,
+                    bid_spread_bps: 1.0,
+                    ask_spread_bps: 1.0,
+                    volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0,
+                    wrapper_coeff: 0.0,
+                    wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "WETH".into(),
+                    address: format_address(&[0x02; 20]),
+                    decimals: 18,
+                    category: 1,
+                    is_rebasing: false,
+                    fixed_price_usd: None,
+                    monte_valuation_key: Some("weth_fv".into()),
+                    monte_position_instrument: None,
+                    monte_position_unit_scale: 1.0,
+                    monte_strategy_id: None,
+                    bid_spread_bps: 2.0,
+                    ask_spread_bps: 2.0,
+                    volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0,
+                    wrapper_coeff: 0.0,
+                    wrapper_refund_permille: 0,
+                },
+            ],
+            vec![],
+        );
+        cfg.taker.enabled = true;
+        cfg.taker.use_onchain_sizing_call = false;
+        cfg.taker.max_trade_usd = 10_000.0;
+        cfg.taker.taker_volume_buffer = 0.0;
+        cfg.cadence.fastlane.enabled = false;
+        cfg.taker.mon_valuation_key = Some("mon_usd".into());
+        cfg.taker.pairs.push(
+            serde_json::from_str(r#"{"token_in":"WETH","token_out":"USDC","monte_market_rate_key":"market"}"#)
+                .unwrap(),
+        );
+
+        let head = BlockHead {
+            block_number: 1000,
+            block_hash: [0; 32],
+            base_fee_wei: 100_000_000_000,
+        };
+        let live_head = Arc::new(RwLock::new(head.clone()));
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        let rates = MarketRateStore::new();
+
+        // Local mock Moose server serving 3 scenarios (each: depth refresh + execution quote = 2 reqs):
+        //   Scenario 1 (reqs 0..2): In-flight Monte invalidation during execution quote -> MUST abort!
+        //   Scenario 2 (reqs 2..4): Execution quote has insufficient external capacity -> MUST abort!
+        //   Scenario 3 (reqs 4..6): Stale signed Moose curve triggers 20 USDC surplus fee wiping 10 USDC arb -> MUST abort!
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", srv.local_addr().unwrap());
+        let moose = MooseClient::new(addr.clone(), [0x55; 20], 143).unwrap();
+        moose.set_surplus_fee_params(5000, 100);
+        let rpc = RpcClient::new(vec![addr.clone()]).unwrap();
+        let leader = FastLaneLeaderClient::new(addr).unwrap();
+        let v_bg = vals.clone();
+        let r_bg = rates.clone();
+
+        let handle = std::thread::spawn(move || {
+            for i in 0..6 {
+                let (mut s, _) = srv.accept().unwrap();
+                let mut bytes = Vec::new();
+                let req = loop {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes[pos + 4..])
+                    {
+                        break body;
+                    }
+                };
+                if i == 1 {
+                    // Scenario 1: invalidate WETH valuation + market rate while quote HTTP is in flight!
+                    v_bg.invalidate("weth_fv", "test");
+                    r_bg.invalidate("market", "test");
+                }
+                let agg = format_address(&[0x55; 20]);
+                let (max_in, r0_wad) = match i {
+                    3 => ("1000000000000000000", "2010000000000000000000"), // Scenario 2: only 1 WETH external cap vs 5 WETH requested!
+                    5 => ("10000000000000000000", "1994000000000000000000"), // Scenario 3: stale signed baseline 1994 -> 20 USDC Moose fee > 10 USDC gross edge!
+                    _ => ("10000000000000000000", "2002000000000000000000"),
+                };
+                let curve = json!({
+                    "inputScale": "1000000000000000000",
+                    "outputScale": "1000000",
+                    "maxInput": max_in,
+                    "r0Wad": r0_wad,
+                    "r1Wad": "0",
+                    "r2Wad": "0"
+                });
+                let body = json!({
+                    "spender": agg,
+                    "trade": {
+                        "amountIn": req["amountIn"],
+                        "minAmountOut": "9000000000",
+                        "tokenIn": req["tokenIn"],
+                        "tokenOut": req["tokenOut"],
+                        "executionGas": 10_000_000,
+                        "routes": [{
+                            "curve": curve,
+                            "hops": [{"pools": [{"pool": format_address(&[0x22; 20]), "curve": curve}]}]
+                        }]
+                    },
+                    "transaction": {
+                        "chainId": 143,
+                        "to": agg,
+                        "data": format!("0x6bfef1b7{}", "00".repeat(160))
+                    }
+                })
+                .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let state = TakerRuntimeState::new();
+
+        // Scenario 1: In-flight Monte invalidation -> MUST return None!
+        vals.update("weth_fv", 2200.0, true, "test");
+        vals.update("mon_usd", 0.05, true, "test");
+        rates.update("market", 2300.0, true, "test");
+        refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
+        let s1 = plan_best_taker_submission(
+            &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
+            &vals, &rates, &shorts, true,
+        )
+        .await;
+        assert!(s1.is_none(), "in-flight Monte invalidation must abort taker submission");
+
+        // Scenario 2: Fresh external capacity (1 WETH) < chosen amount_in (5 WETH) -> MUST return None!
+        vals.update("weth_fv", 2000.0, true, "test");
+        rates.update("market", 2010.0, true, "test");
+        refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
+        let s2 = plan_best_taker_submission(
+            &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
+            &vals, &rates, &shorts, true,
+        )
+        .await;
+        assert!(s2.is_none(), "insufficient fresh external capacity must abort taker submission");
+
+        // Scenario 3: Gross 10 USDC arb (5 WETH @ 2002 vs 2000) wiped out by 20 USDC Moose surplus fee -> MUST return None!
+        vals.update("weth_fv", 2000.0, true, "test");
+        rates.update("market", 2002.0, true, "test");
+        refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
+        let s3 = plan_best_taker_submission(
+            &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
+            &vals, &rates, &shorts, true,
+        )
+        .await;
+        assert!(s3.is_none(), "Moose surplus fee wiping out expected surplus must abort taker submission");
+
+        handle.join().unwrap();
     }
 }

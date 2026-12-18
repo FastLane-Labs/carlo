@@ -12,6 +12,8 @@ use prop_amm_core::taker::{MooseCurveRaw, MooseLaneDepth, extract_depth_lane_wit
 use prop_amm_core::wire::{format_address, function_selector, parse_address};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -20,6 +22,9 @@ pub struct MooseClient {
     expected_aggregator: [u8; 20],
     expected_chain_id: u64,
     http: reqwest::Client,
+    surplus_fee_bps: Arc<AtomicU16>,
+    surplus_fee_cap_bps: Arc<AtomicU16>,
+    config_verified: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +35,10 @@ pub struct MooseConfigResponse {
     pub aggregator: MooseContractRef,
     #[serde(default)]
     pub max_transaction_gas: Option<u64>,
+    #[serde(default)]
+    pub surplus_fee_bps: Option<u16>,
+    #[serde(default)]
+    pub surplus_fee_cap_bps: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +80,8 @@ struct RawMooseTrade {
     token_in: String,
     token_out: String,
     amount_in: Value,
+    #[serde(default)]
+    min_amount_out: Value,
     #[serde(default)]
     deadline: Value,
     #[serde(default)]
@@ -117,6 +128,8 @@ struct RawMoosePool {
 #[serde(rename_all = "camelCase")]
 struct RawMooseCurve {
     input_scale: Value,
+    #[serde(default)]
+    output_scale: Option<Value>,
     r0_wad: Value,
     r1_wad: Value,
     r2_wad: Value,
@@ -149,6 +162,7 @@ pub struct MooseQuoteData {
     pub execution_gas: u64,
     pub deadline: u64,
     pub simulation_block: u64,
+    pub min_amount_out_raw: u128,
     pub routes: Vec<MooseRoute>,
 }
 
@@ -166,7 +180,28 @@ impl MooseClient {
             expected_aggregator,
             expected_chain_id,
             http,
+            surplus_fee_bps: Arc::new(AtomicU16::new(0)),
+            surplus_fee_cap_bps: Arc::new(AtomicU16::new(0)),
+            config_verified: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Returns live `(surplus_fee_bps, surplus_fee_cap_bps)` populated from `GET /v1/config`.
+    pub fn surplus_fee_params(&self) -> (u16, u16) {
+        (
+            self.surplus_fee_bps.load(Ordering::Relaxed),
+            self.surplus_fee_cap_bps.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn is_config_verified(&self) -> bool {
+        self.config_verified.load(Ordering::Relaxed)
+    }
+
+    pub fn set_surplus_fee_params(&self, fee_bps: u16, cap_bps: u16) {
+        self.surplus_fee_bps.store(fee_bps, Ordering::Relaxed);
+        self.surplus_fee_cap_bps.store(cap_bps, Ordering::Relaxed);
+        self.config_verified.store(true, Ordering::Relaxed);
     }
 
     /// Calls `GET /v1/config` and verifies that the live Moose API matches our configured
@@ -202,6 +237,13 @@ impl MooseClient {
                 format_address(&self.expected_aggregator)
             );
         }
+        if let Some(fee_bps) = cfg.surplus_fee_bps {
+            self.surplus_fee_bps.store(fee_bps, Ordering::Relaxed);
+        }
+        if let Some(cap_bps) = cfg.surplus_fee_cap_bps {
+            self.surplus_fee_cap_bps.store(cap_bps, Ordering::Relaxed);
+        }
+        self.config_verified.store(true, Ordering::Relaxed);
         Ok(cfg)
     }
 
@@ -311,6 +353,7 @@ pub fn parse_and_verify_quote_json(
     let tx_gas = parse_u64_value(&parsed.transaction.gas).unwrap_or(0);
     let execution_gas = parse_u64_value(&parsed.trade.execution_gas).unwrap_or(0);
     let deadline = parse_u64_value(&parsed.trade.deadline).unwrap_or(0);
+    let min_amount_out_raw = parse_u128_value(&parsed.trade.min_amount_out).unwrap_or(0);
     let simulation_block = parsed
         .simulation_block
         .map(|b| b.block_number)
@@ -340,6 +383,7 @@ pub fn parse_and_verify_quote_json(
         execution_gas,
         deadline,
         simulation_block,
+        min_amount_out_raw,
         routes,
     })
 }
@@ -393,6 +437,121 @@ pub fn extract_depth_lanes(
     lanes
 }
 
+/// Evaluates Moose's canonical signed-curve baseline (`_quotedOutput(trade.routes, amountIn)`)
+/// in human `token_out` units, strictly for computing Moose's `SurplusFee` protocol fee drag.
+/// NEVER use this baseline as a market price signal!
+pub fn estimate_signed_baseline_human(
+    routes: &[MooseRoute],
+    token_out_decimals: u8,
+    amount_in_raw: u128,
+) -> Option<f64> {
+    if routes.is_empty() || amount_in_raw == 0 {
+        return None;
+    }
+    let out_token_scale = 10f64.powi(i32::from(token_out_decimals));
+    let mut curves: Vec<MooseCurveRaw> = Vec::new();
+    for route in routes {
+        if route.hops.len() == 1 && !route.hops[0].pools.is_empty() {
+            for p in &route.hops[0].pools {
+                let mut c = p.curve.clone();
+                c.max_input_raw = c.max_input_raw.min(route.curve.max_input_raw);
+                if c.max_input_raw > 0 && c.input_scale > 0.0 && c.r0_wad > 0.0 {
+                    curves.push(c);
+                }
+            }
+        } else if route.curve.max_input_raw > 0 && route.curve.input_scale > 0.0 && route.curve.r0_wad > 0.0 {
+            curves.push(route.curve.clone());
+        }
+    }
+    if curves.is_empty() {
+        return None;
+    }
+
+    let curve_out_human = |c: &MooseCurveRaw, x_raw: f64| -> f64 {
+        if x_raw <= 0.0 {
+            return 0.0;
+        }
+        let x = x_raw / c.input_scale;
+        let y_wad = x * (c.r0_wad + 0.5 * c.r1_wad * x + (1.0 / 6.0) * c.r2_wad * x * x);
+        if !y_wad.is_finite() || y_wad <= 0.0 {
+            return 0.0;
+        }
+        let c_out_scale = c.output_scale.unwrap_or(out_token_scale);
+        (y_wad / 1e18) * (c_out_scale / out_token_scale)
+    };
+
+    let total_raw = amount_in_raw as f64;
+    if curves.len() == 1 {
+        let cap = curves[0].max_input_raw as f64;
+        return Some(curve_out_human(&curves[0], total_raw.min(cap)));
+    }
+
+    // Waterfill by raw marginal rate `m(x_raw) = (r0 + r1*x + 0.5*r2*x^2) * (out_scale / in_scale)`
+    let raw_r0 = |c: &MooseCurveRaw| -> f64 {
+        let c_out_scale = c.output_scale.unwrap_or(out_token_scale);
+        (c.r0_wad / 1e18) * (c_out_scale / c.input_scale)
+    };
+    let alloc_at_waterline = |c: &MooseCurveRaw, w_raw: f64| -> f64 {
+        let cap = c.max_input_raw as f64;
+        let c_out_scale = c.output_scale.unwrap_or(out_token_scale);
+        let scale = c_out_scale / c.input_scale;
+        if scale <= 0.0 {
+            return 0.0;
+        }
+        let r_target = (w_raw / scale) * 1e18;
+        if r_target >= c.r0_wad {
+            return 0.0;
+        }
+        let drop = c.r0_wad - r_target;
+        let k1 = if c.r1_wad < 0.0 { -c.r1_wad } else { 0.0 };
+        let k2 = if c.r2_wad < 0.0 { -c.r2_wad } else { 0.0 };
+        if k1 == 0.0 && k2 == 0.0 {
+            return cap;
+        }
+        let x = if k2 == 0.0 {
+            drop / k1
+        } else {
+            let disc = k1 * k1 + 2.0 * k2 * drop;
+            ((disc.sqrt() - k1) / k2).max(0.0)
+        };
+        (x * c.input_scale).min(cap)
+    };
+
+    let max_w = curves.iter().map(raw_r0).fold(0.0f64, f64::max);
+    if max_w <= 0.0 {
+        return None;
+    }
+    let mut lo = 0.0f64;
+    let mut hi = max_w;
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        let sum: f64 = curves.iter().map(|c| alloc_at_waterline(c, mid)).sum();
+        if sum < total_raw {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+
+    let mut remaining = total_raw;
+    let mut total_out_human = 0.0f64;
+    // Order highest starting rate first so tie-breaking at flat waterlines fills best lanes first.
+    let mut order: Vec<usize> = (0..curves.len()).collect();
+    order.sort_by(|&a, &b| raw_r0(&curves[b]).total_cmp(&raw_r0(&curves[a])));
+    for idx in order {
+        if remaining <= 0.0 {
+            break;
+        }
+        let c = &curves[idx];
+        let alloc = alloc_at_waterline(c, lo).min(remaining);
+        if alloc > 0.0 {
+            remaining -= alloc;
+            total_out_human += curve_out_human(c, alloc);
+        }
+    }
+    Some(total_out_human)
+}
+
 fn swap_direct_selector() -> [u8; 4] {
     // Exact canonical signature of `IMooseAggregator.swapDirect(Trade,bytes)` (verified via `forge inspect`):
     // = 0x6bfef1b7
@@ -402,8 +561,14 @@ fn swap_direct_selector() -> [u8; 4] {
 }
 
 fn parse_curve(raw: &RawMooseCurve) -> Result<MooseCurveRaw> {
+    let output_scale = raw
+        .output_scale
+        .as_ref()
+        .and_then(|v| parse_f64_value(v).ok())
+        .filter(|s| s.is_finite() && *s > 0.0);
     Ok(MooseCurveRaw {
         input_scale: parse_f64_value(&raw.input_scale)?,
+        output_scale,
         r0_wad: parse_f64_value(&raw.r0_wad)?,
         r1_wad: parse_f64_value(&raw.r1_wad)?,
         r2_wad: parse_f64_value(&raw.r2_wad)?,
@@ -547,5 +712,38 @@ mod tests {
         assert!(parse_and_verify_quote_json(&raw, 143, [0x99; 20], usdc, wmon, 1_000_000_000).is_err());
         // Wrong amountIn rejected
         assert!(parse_and_verify_quote_json(&raw, 143, agg, usdc, wmon, 999).is_err());
+    }
+
+    #[test]
+    fn signed_baseline_and_min_amount_out_match_moose_surplus_fee() {
+        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
+        let raw = format!(
+            r#"{{
+                "spender": "0xd1b844a2443704bcb2f737a7434513437438b65e",
+                "trade": {{
+                    "tokenIn": "0x0202020202020202020202020202020202020202",
+                    "tokenOut": "0x0101010101010101010101010101010101010101",
+                    "amountIn": "5000000000000000000",
+                    "minAmountOut": "9000000000",
+                    "executionGas": 10000000,
+                    "routes": [{{
+                        "curve": {{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}},
+                        "hops": [{{"pools": [{{"pool":"0x2222222222222222222222222222222222222222","curve":{{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}}}}]}}]
+                    }}]
+                }},
+                "transaction": {{
+                    "chainId": 143,
+                    "to": "0xd1b844a2443704bcb2f737a7434513437438b65e",
+                    "data": "{fake_data}",
+                    "value": "0x0",
+                    "gas": "0xb00000"
+                }}
+            }}"#
+        );
+        let agg = parse_address("0xd1b844a2443704bcb2f737a7434513437438b65e").unwrap();
+        let q = parse_and_verify_quote_json(&raw, 143, agg, [0x02; 20], [0x01; 20], 5_000_000_000_000_000_000).unwrap();
+        assert_eq!(q.min_amount_out_raw, 9_000_000_000);
+        let baseline = estimate_signed_baseline_human(&q.routes, 6, 5_000_000_000_000_000_000).unwrap();
+        assert!((baseline - 9_970.0).abs() < 1e-6, "got {baseline}");
     }
 }

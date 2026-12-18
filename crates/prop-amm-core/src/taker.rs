@@ -19,6 +19,7 @@ pub const MONAD_MAX_TX_GAS: u64 = 30_000_000;
 #[derive(Clone, Debug)]
 pub struct MooseCurveRaw {
     pub input_scale: f64,
+    pub output_scale: Option<f64>,
     pub r0_wad: f64,
     pub r1_wad: f64,
     pub r2_wad: f64,
@@ -148,6 +149,253 @@ pub struct TakerLocalSizing {
     pub required_out_usd: f64,
     pub market_rate_wad: u128,
     pub max_input_override_raw: u128,
+}
+
+/// Fixed-input taker reservation evaluation matching `PropAMMMooseTaker._minAmountOut`.
+#[derive(Clone, Debug)]
+pub struct TakerRequiredOut {
+    pub required_out_usd: f64,
+    pub min_amount_out_raw: u128,
+    pub risk_delta_usd: f64,
+}
+
+/// Evaluates `PropAMMMooseTaker._minAmountOut` locally for a specific fixed `amount_in_raw`
+/// against `live_prices_usd` (used both during initial sizing and post-Moose-HTTP revalidation).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_taker_required_out(
+    snap: &DecodedPoolSnapshot,
+    live_prices_usd: &[Option<f64>],
+    token_in_idx: usize,
+    token_out_idx: usize,
+    amount_in_raw: u128,
+    extra_edge_bps: f64,
+    allow_risk_credit: bool,
+    max_risk_credit_bps: u16,
+) -> Option<TakerRequiredOut> {
+    if snap.paused
+        || !snap.risk_ready
+        || !snap.wrapper_ready
+        || amount_in_raw == 0
+        || token_in_idx == token_out_idx
+        || token_in_idx >= snap.tokens.len()
+        || token_out_idx >= snap.tokens.len()
+    {
+        return None;
+    }
+    let tok_in = &snap.tokens[token_in_idx];
+    let tok_out = &snap.tokens[token_out_idx];
+    if !tok_in.risk_ready || !tok_in.wrapper_ready || !tok_out.risk_ready || !tok_out.wrapper_ready {
+        return None;
+    }
+
+    let price_usd_at = |idx: usize| -> Option<f64> {
+        live_prices_usd
+            .get(idx)
+            .copied()
+            .flatten()
+            .or_else(|| snap.tokens.get(idx).and_then(|t| t.price_usd))
+            .filter(|p| p.is_finite() && *p > 0.0)
+    };
+    let price_in_usd = price_usd_at(token_in_idx)?;
+    let price_out_usd = price_usd_at(token_out_idx)?;
+
+    let in_scale = 10f64.powi(i32::from(tok_in.decimals));
+    let out_scale = 10f64.powi(i32::from(tok_out.decimals));
+    let in_dust_raw = transfer_dust(tok_in.is_rebasing, tok_in.stored_multiplier);
+    let out_dust_raw = transfer_dust(tok_out.is_rebasing, tok_out.stored_multiplier);
+    if amount_in_raw.saturating_add(in_dust_raw) > tok_in.physical_balance {
+        return None;
+    }
+
+    let in_cat = usize::from(tok_out.category);
+    let out_cat = usize::from(tok_in.category);
+    let lambda = f64::from(snap.lambda_q) / 1e6;
+
+    let (variance_rate, gradient_usd) = if lambda > 0.0 && in_cat != out_cat {
+        let cov = |a: usize, b: usize| -> f64 {
+            snap.covariance_ticks
+                .get(a)
+                .and_then(|r| r.get(b))
+                .copied()
+                .map(f64::from)
+                .unwrap_or(0.0)
+                * 1e-9
+        };
+        let var_rate = cov(in_cat, in_cat) + cov(out_cat, out_cat) - 2.0 * cov(in_cat, out_cat);
+        let mut grad = 0.0f64;
+        for (c, cat) in snap.categories.iter().enumerate() {
+            let cov_diff = cov(in_cat, c) - cov(out_cat, c);
+            if cov_diff == 0.0 {
+                continue;
+            }
+            let anchor_price = price_usd_at(usize::from(cat.anchor_token_index))?;
+            let mut exp_usd = (cat.external_offset_micro as f64) * anchor_price / 1e6;
+            for (i, t) in snap.tokens.iter().enumerate() {
+                if usize::from(t.category) != c {
+                    continue;
+                }
+                let p = price_usd_at(i)?;
+                let mut raw_bal = if i == token_in_idx || i == token_out_idx {
+                    t.physical_balance
+                } else {
+                    accounted_amount_raw(t.accounted_units, t.is_rebasing, t.stored_multiplier)
+                };
+                if t.address == snap.wmon {
+                    raw_bal = raw_bal.saturating_add(snap.native_balance_wei);
+                }
+                exp_usd += (raw_bal as f64) / 10f64.powi(i32::from(t.decimals)) * p;
+            }
+            grad += exp_usd * cov_diff;
+        }
+        (var_rate, grad)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let in_inv_usd = (tok_in.physical_balance as f64 / in_scale) * price_in_usd;
+    let out_inv_usd = (tok_out.physical_balance as f64 / out_scale) * price_out_usd;
+
+    let entry_fixed = if tok_out.wrapper_kind == 1 {
+        tok_out.wrapper_coeff_wad as f64 / WAD_F64
+    } else {
+        0.0
+    };
+    let entry_slope = if tok_out.wrapper_kind == 2 {
+        let target_usd = snap
+            .categories
+            .get(in_cat)
+            .map(|c| c.wrapper_target_micro_usd as f64 / 1e6)
+            .unwrap_or(0.0);
+        if target_usd <= 0.0 {
+            return None;
+        }
+        (tok_out.wrapper_coeff_wad as f64 / WAD_F64) / target_usd
+    } else {
+        0.0
+    };
+
+    let exit_fixed = if tok_in.wrapper_kind == 1 {
+        tok_in.wrapper_coeff_wad as f64 / WAD_F64
+    } else {
+        0.0
+    };
+    let exit_slope = if tok_in.wrapper_kind == 2 {
+        let target_usd = snap
+            .categories
+            .get(out_cat)
+            .map(|c| c.wrapper_target_micro_usd as f64 / 1e6)
+            .unwrap_or(0.0);
+        if target_usd <= 0.0 {
+            return None;
+        }
+        (tok_in.wrapper_coeff_wad as f64 / WAD_F64)
+            * (f64::from(tok_in.wrapper_refund_permille) / 1000.0)
+            / target_usd
+    } else {
+        0.0
+    };
+
+    let amount_in_human = (amount_in_raw as f64) / in_scale;
+    let in_dust_human = (in_dust_raw as f64) / in_scale;
+    let notional_usd = (amount_in_human + in_dust_human) * price_in_usd;
+    let mut risk_delta = if lambda > 0.0 {
+        (notional_usd * notional_usd * variance_rate + 2.0 * notional_usd * gradient_usd) * lambda
+    } else {
+        0.0
+    };
+    let max_credit_frac = f64::from(max_risk_credit_bps) / 10_000.0;
+    if !allow_risk_credit && risk_delta < 0.0 {
+        risk_delta = 0.0;
+    } else if risk_delta < 0.0 {
+        let max_credit = notional_usd * max_credit_frac;
+        if -risk_delta > max_credit {
+            risk_delta = -max_credit;
+        }
+    }
+    let vol_cost = notional_usd * notional_usd * (f64::from(tok_out.volume_rate_units) / 1e9);
+    let entry_cost = if entry_fixed != 0.0 {
+        notional_usd * entry_fixed
+    } else if entry_slope != 0.0 {
+        0.5 * entry_slope * notional_usd * (2.0 * out_inv_usd + notional_usd)
+    } else {
+        0.0
+    };
+    let exit_cost = if exit_fixed != 0.0 {
+        notional_usd * exit_fixed
+    } else if exit_slope != 0.0 {
+        let refundable = notional_usd.min(in_inv_usd);
+        -0.5 * exit_slope * refundable * (2.0 * in_inv_usd - refundable)
+    } else {
+        0.0
+    };
+    let extra_cost = notional_usd * (extra_edge_bps / 10_000.0);
+    let required_out_usd = notional_usd + risk_delta + vol_cost + entry_cost + exit_cost + extra_cost;
+    if !required_out_usd.is_finite() || required_out_usd <= 0.0 {
+        return None;
+    }
+    let min_amount_out_raw = ((required_out_usd / price_out_usd) * out_scale)
+        .ceil()
+        .clamp(0.0, u128::MAX as f64) as u128
+        + out_dust_raw;
+
+    Some(TakerRequiredOut {
+        required_out_usd,
+        min_amount_out_raw,
+        risk_delta_usd: risk_delta,
+    })
+}
+
+/// Quantizes `amount_raw` down to the nearest balance representable in integer shares at
+/// `stored_multiplier` (1e18-scaled) so Moose's `XStockRounding.exactDebit` always succeeds when
+/// `PropAMMMooseTaker` holds exact shares (`balance - amount == 0`).
+/// For non-rebasing tokens or `multiplier <= 1e18`, every integer amount is already representable.
+pub fn quantize_xstock_representable_amount(amount_raw: u128, is_rebasing: bool, stored_multiplier: u128) -> u128 {
+    const WAD: u128 = 1_000_000_000_000_000_000;
+    if !is_rebasing || stored_multiplier <= WAD || amount_raw == 0 {
+        return amount_raw;
+    }
+    // Find largest integer share count `s` with `floor(s * m / 1e18) <= amount_raw`:
+    // check `s_ceil = ceil(amount_raw * 1e18 / m)` first so already-representable values stay exact.
+    use num_bigint::BigUint;
+    let amt = BigUint::from(amount_raw);
+    let m = BigUint::from(stored_multiplier);
+    let wad = BigUint::from(WAD);
+    let s_ceil = (&amt * &wad + &m - BigUint::from(1u8)) / &m;
+    let repr_ceil = (&s_ceil * &m) / &wad;
+    let repr = if repr_ceil <= amt {
+        repr_ceil
+    } else if s_ceil > BigUint::from(0u8) {
+        ((&s_ceil - BigUint::from(1u8)) * &m) / &wad
+    } else {
+        BigUint::from(0u8)
+    };
+    u128::try_from(&repr).unwrap_or(amount_raw)
+}
+
+/// Exact mirror of Moose's `SurplusFee.calculate(output, baseline, minimum, feeBps, capBps)`
+/// in human output units. Used strictly to deduct Moose's protocol fee from Monte-anchored
+/// expected gross output — NEVER as a trading price signal!
+pub fn estimate_moose_surplus_fee_human(
+    expected_gross_out_human: f64,
+    signed_baseline_human: f64,
+    trade_min_out_human: f64,
+    surplus_fee_bps: u16,
+    surplus_fee_cap_bps: u16,
+) -> f64 {
+    if !expected_gross_out_human.is_finite()
+        || !signed_baseline_human.is_finite()
+        || !trade_min_out_human.is_finite()
+        || surplus_fee_bps == 0
+        || expected_gross_out_human <= signed_baseline_human
+        || expected_gross_out_human <= trade_min_out_human
+    {
+        return 0.0;
+    }
+    let surplus = expected_gross_out_human - signed_baseline_human;
+    let cap_surplus = signed_baseline_human.max(0.0) * (f64::from(surplus_fee_cap_bps) / 10_000.0);
+    let feeable = surplus.min(cap_surplus);
+    let uncapped_fee = feeable * (f64::from(surplus_fee_bps) / 10_000.0);
+    uncapped_fee.min(expected_gross_out_human - trade_min_out_human).max(0.0)
 }
 
 /// Fast local mirror of `PropAMMMooseTaker.estimateIdealVolume` used to pre-filter candidate pairs
@@ -308,12 +556,12 @@ pub fn size_taker_swap_local(
 
     let mut hard_max_raw = avail_in_raw.min(lane_cap_sum).min(max_input_override_raw);
 
-    // Check TOKEN_CAP / CATEGORY_CAP room for incoming `token_out`.
+    // Check TOKEN_CAP / CATEGORY_CAP room for incoming `token_out` (including net growth on same-category swaps).
     let raw_tok_cap = snap.token_cap_raw(params.token_out_idx);
     let rem_out_tok_raw = raw_tok_cap.saturating_sub(tok_out.physical_balance);
     let mut max_out_cap_human = (rem_out_tok_raw as f64) / out_scale;
     let raw_cat_cap_wad = snap.category_cap_usd_wad(in_cat);
-    if in_cat != out_cat && raw_cat_cap_wad < u128::MAX {
+    if raw_cat_cap_wad < u128::MAX {
         let cat_cap_usd = (raw_cat_cap_wad as f64) / WAD_F64;
         let mut cur_cat_usd = 0.0f64;
         for (i, t) in snap.tokens.iter().enumerate() {
@@ -321,7 +569,7 @@ pub fn size_taker_swap_local(
                 continue;
             }
             let p = price_usd_at(i)?;
-            let mut bal = if i == params.token_out_idx {
+            let mut bal = if i == params.token_out_idx || i == params.token_in_idx {
                 t.physical_balance
             } else {
                 accounted_amount_raw(t.accounted_units, t.is_rebasing, t.stored_multiplier)
@@ -332,7 +580,24 @@ pub fn size_taker_swap_local(
             cur_cat_usd += (bal as f64) / 10f64.powi(i32::from(t.decimals)) * p;
         }
         let rem_cat_usd = (cat_cap_usd - cur_cat_usd).max(0.0);
-        max_out_cap_human = max_out_cap_human.min(rem_cat_usd / price_out_usd);
+        if in_cat != out_cat {
+            max_out_cap_human = max_out_cap_human.min(rem_cat_usd / price_out_usd);
+        } else {
+            // Profitable same-category arb increases category USD by `(market_rate * price_out - price_in)` per human tokenIn.
+            let net_gain_usd_per_in = params.market_rate * price_out_usd - price_in_usd;
+            if net_gain_usd_per_in > 0.0 {
+                if rem_cat_usd <= 0.0 {
+                    return None;
+                }
+                let max_in_same_cat_raw = ((rem_cat_usd / net_gain_usd_per_in) * in_scale)
+                    .floor()
+                    .clamp(0.0, u128::MAX as f64) as u128;
+                hard_max_raw = hard_max_raw.min(max_in_same_cat_raw);
+                if hard_max_raw == 0 {
+                    return None;
+                }
+            }
+        }
     }
     if max_out_cap_human <= 0.0 {
         return None;
@@ -565,13 +830,13 @@ pub fn compute_taker_outer_gas_limit(
     // Real EVM 63/64 hops OUTSIDE MooseAggregator proxy:
     //   Direct executeTaker:               3 (PropAMM proxy, taker.call, moose.call)
     //   Direct executeTakerWithPrices:     5 (+ executeTakerChild CALL + PropAMM proxy)
-    //   FastLane executeTaker:             7 (+ AuctionHandler proxy, fastLaneCall, PropAMM proxy, self.call)
-    //   FastLane executeTakerWithPrices:   9 (+ executeTakerChild CALL + PropAMM proxy)
+    //   FastLane executeTaker:             9 (+ AuctionHandler proxy, this.bidWrapper CALL + proxy, fastLaneCall, PropAMM proxy, self.call)
+    //   FastLane executeTakerWithPrices:  11 (+ executeTakerChild CALL + PropAMM proxy)
     let outer_hops: u32 = match (via_fastlane, bundles_prices) {
         (false, false) => 3,
         (false, true) => 5,
-        (true, false) => 7,
-        (true, true) => 9,
+        (true, false) => 9,
+        (true, true) => 11,
     };
     for _ in 0..outer_hops {
         needed = needed.saturating_mul(64).div_ceil(63).saturating_add(15_000);
@@ -611,12 +876,16 @@ pub struct TakerFireDecision {
     pub min_gas_hurdle_usd: f64,
     pub net_surplus_usd: f64,
     pub payment: TakerPayment,
+    /// Hard ceiling on per-gas priority fee (wei) enforced during EOA selection so sender
+    /// replacement bumps can never violate `max_pga_tip_mon` or make the tx negative EV.
+    pub max_allowed_tip_wei: u128,
     pub reason: &'static str,
 }
 
 /// Simplified takerbot fire gate:
-/// fires iff `expected_surplus_usd - raw_gas_cost_usd * required_surplus_gas_multiplier > min_net_surplus_usd`
-/// and computes either a FastLane bid or a PGA priority fee from a bounded share of net surplus.
+/// fires iff `expected_surplus_usd - raw_gas_cost_usd * required_surplus_gas_multiplier > min_net_surplus_usd`,
+/// accounts for both FastLane's transaction priority fee and `max_pga_tip_mon` hard cap, and returns
+/// an explicit `max_allowed_tip_wei` ceiling for EOA replacement-bump safety.
 pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
     let fallback_payment = TakerPayment::DirectPga {
         priority_fee_wei: inp.min_pga_priority_fee_wei,
@@ -633,6 +902,7 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
             min_gas_hurdle_usd: 0.0,
             net_surplus_usd: 0.0,
             payment: fallback_payment,
+            max_allowed_tip_wei: 0,
             reason: "nonpositive_surplus_or_price",
         };
     }
@@ -649,43 +919,81 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
             min_gas_hurdle_usd,
             net_surplus_usd,
             payment: fallback_payment,
+            max_allowed_tip_wei: 0,
             reason: "below_gas_surplus_hurdle",
         };
     }
 
+    let min_tip_cost_usd =
+        (inp.min_pga_priority_fee_wei as f64) * (inp.outer_gas_limit as f64) / WAD_F64 * inp.mon_usd;
+
     if inp.fastlane_available && inp.fastlane_bid_pct > 0.0 && inp.max_fastlane_bid_mon > 0.0 {
-        let bid_mon = (net_surplus_usd * inp.fastlane_bid_pct / inp.mon_usd).min(inp.max_fastlane_bid_mon);
-        let bid_wei = (bid_mon * WAD_F64).floor().clamp(0.0, u128::MAX as f64) as u128;
-        if bid_wei > 0 {
-            return TakerFireDecision {
-                should_fire: true,
-                raw_gas_cost_usd,
-                min_gas_hurdle_usd,
-                net_surplus_usd,
-                payment: TakerPayment::FastLane { bid_wei },
-                reason: "fire_fastlane",
-            };
+        // FastLane transactions STILL pay Monad's transaction priority fee on top of base fee!
+        let fl_net_surplus_usd = net_surplus_usd - min_tip_cost_usd;
+        if fl_net_surplus_usd > inp.min_net_surplus_usd && fl_net_surplus_usd > 0.0 {
+            let bid_mon = (fl_net_surplus_usd * inp.fastlane_bid_pct / inp.mon_usd).min(inp.max_fastlane_bid_mon);
+            let bid_wei = (bid_mon * WAD_F64).floor().clamp(0.0, u128::MAX as f64) as u128;
+            let bid_usd = (bid_wei as f64) / WAD_F64 * inp.mon_usd;
+            let tip_headroom_usd = net_surplus_usd - inp.min_net_surplus_usd - bid_usd;
+            if bid_wei > 0 && tip_headroom_usd >= min_tip_cost_usd {
+                let max_tip_from_margin = (tip_headroom_usd / inp.mon_usd * WAD_F64 / (inp.outer_gas_limit as f64))
+                    .floor()
+                    .clamp(0.0, u128::MAX as f64) as u128;
+                return TakerFireDecision {
+                    should_fire: true,
+                    raw_gas_cost_usd,
+                    min_gas_hurdle_usd,
+                    net_surplus_usd: fl_net_surplus_usd,
+                    payment: TakerPayment::FastLane { bid_wei },
+                    max_allowed_tip_wei: max_tip_from_margin.max(inp.min_pga_priority_fee_wei),
+                    reason: "fire_fastlane",
+                };
+            }
         }
     }
 
+    let max_pga_tip_mon = inp.max_pga_tip_mon.max(0.0);
     let uncapped_tip_mon = (net_surplus_usd * inp.pga_tip_pct / inp.mon_usd).max(0.0);
-    let capped_tip_mon = uncapped_tip_mon.min(inp.max_pga_tip_mon.max(0.0));
+    let capped_tip_mon = uncapped_tip_mon.min(max_pga_tip_mon);
     let tip_budget_wei = capped_tip_mon * WAD_F64;
     let computed_tip = (tip_budget_wei / (inp.outer_gas_limit as f64))
         .floor()
         .clamp(0.0, u128::MAX as f64) as u128;
     let priority_fee_wei = computed_tip.max(inp.min_pga_priority_fee_wei);
-    let pga_cost_usd = (priority_fee_wei as f64) * (inp.outer_gas_limit as f64) / WAD_F64 * inp.mon_usd;
-    if pga_cost_usd >= net_surplus_usd {
+    let pga_tip_mon = (priority_fee_wei as f64) * (inp.outer_gas_limit as f64) / WAD_F64;
+    if pga_tip_mon > max_pga_tip_mon + 1e-12 {
         return TakerFireDecision {
             should_fire: false,
             raw_gas_cost_usd,
             min_gas_hurdle_usd,
             net_surplus_usd,
             payment: TakerPayment::DirectPga { priority_fee_wei },
+            max_allowed_tip_wei: 0,
+            reason: "min_pga_tip_exceeds_cap",
+        };
+    }
+    let pga_cost_usd = pga_tip_mon * inp.mon_usd;
+    let remaining_surplus_usd = net_surplus_usd - pga_cost_usd;
+    if remaining_surplus_usd <= inp.min_net_surplus_usd || remaining_surplus_usd <= 0.0 {
+        return TakerFireDecision {
+            should_fire: false,
+            raw_gas_cost_usd,
+            min_gas_hurdle_usd,
+            net_surplus_usd,
+            payment: TakerPayment::DirectPga { priority_fee_wei },
+            max_allowed_tip_wei: 0,
             reason: "pga_tip_exceeds_net_surplus",
         };
     }
+
+    let max_tip_from_cap = (max_pga_tip_mon * WAD_F64 / (inp.outer_gas_limit as f64))
+        .floor()
+        .clamp(0.0, u128::MAX as f64) as u128;
+    let max_tip_from_surplus = ((net_surplus_usd - inp.min_net_surplus_usd) / inp.mon_usd * WAD_F64
+        / (inp.outer_gas_limit as f64))
+        .floor()
+        .clamp(0.0, u128::MAX as f64) as u128;
+    let max_allowed_tip_wei = max_tip_from_cap.min(max_tip_from_surplus).max(priority_fee_wei);
 
     TakerFireDecision {
         should_fire: true,
@@ -693,6 +1001,7 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
         min_gas_hurdle_usd,
         net_surplus_usd,
         payment: TakerPayment::DirectPga { priority_fee_wei },
+        max_allowed_tip_wei,
         reason: "fire_pga",
     }
 }
@@ -860,6 +1169,7 @@ mod tests {
         // Real Moose curve shape: USDC (6 dec) -> WMON (18 dec), r0 = 123.5689e18, r1 = -1.4419e13
         let c1 = MooseCurveRaw {
             input_scale: 1e6,
+            output_scale: None,
             r0_wad: 123.568965587e18,
             r1_wad: -14_419_659_196_258.0,
             r2_wad: 766_012_670.0, // positive convex r2 -> conservatively clamped to 0
@@ -868,6 +1178,7 @@ mod tests {
         // Identical liquidity depth at a 2x stale r0 (proportional r1): must yield identical k1!
         let c2 = MooseCurveRaw {
             input_scale: 1e6,
+            output_scale: None,
             r0_wad: 2.0 * c1.r0_wad,
             r1_wad: 2.0 * c1.r1_wad,
             r2_wad: -100_000_000.0, // negative concave r2 -> retained
@@ -881,6 +1192,7 @@ mod tests {
         // Check non-decimal input_scale invariance (input_scale = 100 * 10^6 => 100x larger scale_ratio)
         let c3 = MooseCurveRaw {
             input_scale: 1e8,
+            output_scale: None,
             r0_wad: c1.r0_wad,
             r1_wad: c1.r1_wad * 100.0,
             r2_wad: 0.0,
@@ -990,10 +1302,11 @@ mod tests {
         let d_fl = evaluate_taker_fire(&fl);
         assert!(d_fl.should_fire);
         match d_fl.payment {
-            // 25% of $1.00 / $0.05 = 5 MON
+            // FastLane net surplus subtracts 1 gwei * 12M = 0.012 MON ($0.0006) tx priority fee:
+            // 25% of ($1.00 - $0.0006) / $0.05 = 4.997 MON
             TakerPayment::FastLane { bid_wei } => {
                 let mon = (bid_wei as f64) / 1e18;
-                assert!((mon - 5.0).abs() < 1e-6, "got {mon}");
+                assert!((mon - 4.997).abs() < 1e-6, "got {mon}");
             }
             _ => panic!("expected FastLane payment"),
         }
@@ -1027,5 +1340,71 @@ mod tests {
         assert_eq!(transfer_dust(false, 1_000_000_000_000_000_000), 0);
         assert_eq!(transfer_dust(true, 1_000_000_000_000_000_000), 2);
         assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 3);
+    }
+
+    #[test]
+    fn fire_gate_enforces_pga_cap_fastlane_priority_fee_and_tip_budget() {
+        // Case A: min_pga_priority_fee_wei (10 gwei * 14M = 0.14 MON) exceeds max_pga_tip_mon (0.10 MON) -> MUST REJECT!
+        let mut gate = TakerFireInputs {
+            expected_surplus_usd: 1.0,
+            outer_gas_limit: 14_000_000,
+            base_fee_wei: 100_000_000_000,
+            mon_usd: 0.05,
+            required_surplus_gas_multiplier: 1.2,
+            min_net_surplus_usd: 0.0,
+            fastlane_available: false,
+            fastlane_bid_pct: 0.25,
+            pga_tip_pct: 0.15,
+            max_fastlane_bid_mon: 10.0,
+            max_pga_tip_mon: 0.10,
+            min_pga_priority_fee_wei: 10_000_000_000,
+        };
+        let d_cap = evaluate_taker_fire(&gate);
+        assert!(!d_cap.should_fire);
+        assert_eq!(d_cap.reason, "min_pga_tip_exceeds_cap");
+
+        // Case B: FastLane with multiplier=1.0, expected=$0.072, base_gas=$0.070, min_tip=$0.007 -> net negative -> MUST REJECT!
+        gate.fastlane_available = true;
+        gate.expected_surplus_usd = 0.072;
+        gate.required_surplus_gas_multiplier = 1.0;
+        gate.max_pga_tip_mon = 2.0;
+        let d_fl_neg = evaluate_taker_fire(&gate);
+        assert!(!d_fl_neg.should_fire, "FastLane must account for tx priority fee");
+
+        // Case C: Profitable FastLane trade returns a strict `max_allowed_tip_wei` ceiling keeping net EV positive!
+        gate.expected_surplus_usd = 0.20; // base=$0.07, min_tip=$0.007, fl_net=$0.123, bid=25%=$0.03075
+        let d_fl_ok = evaluate_taker_fire(&gate);
+        assert!(d_fl_ok.should_fire);
+        let TakerPayment::FastLane { bid_wei } = d_fl_ok.payment else {
+            panic!("expected FastLane");
+        };
+        let max_total_cost_usd = d_fl_ok.raw_gas_cost_usd
+            + (bid_wei as f64 / 1e18) * gate.mon_usd
+            + (d_fl_ok.max_allowed_tip_wei as f64 * gate.outer_gas_limit as f64 / 1e18) * gate.mon_usd;
+        assert!(max_total_cost_usd <= gate.expected_surplus_usd + 1e-6);
+    }
+
+    #[test]
+    fn moose_surplus_fee_and_xstock_representable_quantization() {
+        // Exact mirror of SurplusFee.calculate(10_010, 9_970, 9_000, 5000, 100) = 20 USDC!
+        let fee_wide = estimate_moose_surplus_fee_human(10_010.0, 9_970.0, 9_000.0, 5000, 100);
+        assert!((fee_wide - 20.0).abs() < 1e-9, "got {fee_wide}");
+        // Clipped by trade.minAmountOut = 10_000 -> fee = 10 USDC!
+        let fee_tight = estimate_moose_surplus_fee_human(10_010.0, 9_970.0, 10_000.0, 5000, 100);
+        assert!((fee_tight - 10.0).abs() < 1e-9, "got {fee_tight}");
+        // No positive slippage -> zero fee!
+        assert_eq!(estimate_moose_surplus_fee_human(9_960.0, 9_970.0, 9_000.0, 5000, 100), 0.0);
+        // Capped at 1% feeable surplus (50% * 1% = 50 bps of baseline = 50 USDC on 10,000)
+        let fee_capped = estimate_moose_surplus_fee_human(10_500.0, 10_000.0, 9_000.0, 5000, 100);
+        assert!((fee_capped - 50.0).abs() < 1e-9, "got {fee_capped}");
+
+        // At 1.75x multiplier, `1.75e18 + 6` is unrepresentable -> quantizes cleanly down to `1.75e18 + 5`!
+        let m = 1_750_000_000_000_000_000u128;
+        let q = quantize_xstock_representable_amount(1_750_000_000_000_000_006u128, true, m);
+        assert_eq!(q, 1_750_000_000_000_000_005u128);
+        // Already representable amount stays exact, and non-rebasing / unit multiplier stays untouched!
+        assert_eq!(quantize_xstock_representable_amount(q, true, m), q);
+        assert_eq!(quantize_xstock_representable_amount(12345, false, m), 12345);
+        assert_eq!(quantize_xstock_representable_amount(12345, true, 1_000_000_000_000_000_000), 12345);
     }
 }

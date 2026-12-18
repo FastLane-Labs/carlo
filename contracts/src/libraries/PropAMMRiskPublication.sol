@@ -79,6 +79,18 @@ library PropAMMRiskPublication {
         emit MakerPageUpdated(1, payload, control);
     }
 
+    function pricePayloadExpired(bytes calldata packed) internal view returns (bool) {
+        uint8 count = P.tokenCount();
+        if (count == 0 || packed.length != (1 + (uint256(count) + 3) / 4) * 32) return false;
+        uint256 header = word(packed, 0);
+        if (
+            header >> PRICE_HEADER_BITS != 0 || uint8(header >> PRICE_VERSION_SHIFT) != S.WIRE_VERSION
+                || uint8(header >> PRICE_COUNT_SHIFT) != count
+        ) return false;
+        uint32 validUntil = uint32(header >> PRICE_VALID_UNTIL_SHIFT);
+        return validUntil != 0 && block.number > validUntil;
+    }
+
     function priceUpdateShouldBeSkipped(bytes calldata packed) internal view returns (bool) {
         uint8 count = P.tokenCount();
         if (count == 0 || packed.length != (1 + (uint256(count) + 3) / 4) * 32) return false;
