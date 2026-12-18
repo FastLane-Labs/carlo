@@ -59,6 +59,8 @@ const LANE_WRAPPERS: u8 = 4;
 
 #[derive(Clone, Debug)]
 struct PendingPriceTx {
+    reservation_id: u64,
+    submitted: bool,
     tx_hash: [u8; 32],
     sequence: u16,
     registry_generation: u32,
@@ -103,6 +105,7 @@ impl LaneBackoff {
 #[derive(Default)]
 struct PublicationTracker {
     pending_prices: Vec<PendingPriceTx>,
+    next_reservation_id: u64,
     pending_risk: Option<PendingLaneTx>,
     pending_wrapper: Option<PendingLaneTx>,
     last_seen_gen: u32,
@@ -149,6 +152,11 @@ impl PublicationTracker {
         }
         let canon_price_seq = snap.price_sequence;
         self.pending_prices.retain(|p| {
+            // Keep active pre-broadcast reservations alive until explicitly committed or cancelled
+            // unless the registry generation rolled underneath them.
+            if !p.submitted {
+                return p.registry_generation == reg_gen;
+            }
             p.registry_generation == reg_gen
                 && p.valid_until_block >= head_block
                 && sequence_advances(canon_price_seq, p.sequence)
@@ -239,6 +247,51 @@ impl PublicationTracker {
         }
     }
 
+    /// Atomically reserves the next admissible price sequence BEFORE any async broadcast so
+    /// concurrent Maker and price-bundled Taker submissions can never claim the same sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_price_sequence(
+        &mut self,
+        canonical_seq: u16,
+        registry_generation: u32,
+        valid_until_block: u64,
+        submitted_block: u64,
+        sides_mask: u64,
+        prices_usd: Vec<f64>,
+    ) -> Option<(u64, u16)> {
+        let seq = self.next_admissible_price_sequence(canonical_seq)?;
+        self.next_reservation_id = self.next_reservation_id.wrapping_add(1).max(1);
+        let res_id = self.next_reservation_id;
+        self.pending_prices.push(PendingPriceTx {
+            reservation_id: res_id,
+            submitted: false,
+            tx_hash: [0u8; 32],
+            sequence: seq,
+            registry_generation,
+            valid_until_block,
+            submitted_block,
+            sides_mask,
+            prices_usd,
+        });
+        Some((res_id, seq))
+    }
+
+    fn commit_price_reservation(&mut self, reservation_id: u64, tx_hash: [u8; 32]) {
+        if let Some(entry) = self
+            .pending_prices
+            .iter_mut()
+            .find(|p| p.reservation_id == reservation_id)
+        {
+            entry.submitted = true;
+            entry.tx_hash = tx_hash;
+        }
+    }
+
+    fn cancel_price_reservation(&mut self, reservation_id: u64) {
+        self.pending_prices
+            .retain(|p| p.reservation_id != reservation_id);
+    }
+
     /// Computes the next admissible price sequence strictly inside the contract's `[1..=15]` forward
     /// acceptance window relative to the confirmed canonical onchain `price_sequence`.
     fn next_admissible_price_sequence(&self, canonical_seq: u16) -> Option<u16> {
@@ -307,6 +360,7 @@ struct TakerPairMeta {
 struct InFlightTxMeta {
     sender: [u8; 20],
     nonce: u64,
+    nonce_released: bool,
     publication_lane: Option<u8>,
     is_fastlane: bool,
     taker_pair: Option<TakerPairMeta>,
@@ -328,6 +382,7 @@ struct SharedRuntime {
     executor: Arc<dyn TxExecutionModule>,
     metrics: Arc<dyn MetricsPublisherModule>,
     latest_head: Arc<RwLock<BlockHead>>,
+    latest_snap: Arc<RwLock<DecodedPoolSnapshot>>,
     sender_pool: Option<Arc<Mutex<SenderPool>>>,
     gas_refiller_signer: Option<LocalSigner>,
     gas_scaler: Arc<Mutex<GasScaler>>,
@@ -343,7 +398,9 @@ struct SharedRuntime {
     accept_nats_valuations: bool,
     refill_busy: Arc<AtomicBool>,
     capital_busy: Arc<AtomicBool>,
+    pending_capital_risk_refresh: Arc<AtomicBool>,
     xstock_busy: Arc<AtomicBool>,
+    price_busy: Arc<AtomicBool>,
     risk_busy: Arc<AtomicBool>,
     wrapper_busy: Arc<AtomicBool>,
     calibrate_busy: Arc<AtomicBool>,
@@ -485,6 +542,7 @@ impl PublisherService {
                     block_hash: [0u8; 32],
                     base_fee_wei: 0,
                 })),
+                latest_snap: Arc::new(RwLock::new(empty_placeholder_snapshot())),
                 sender_pool,
                 gas_refiller_signer,
                 gas_scaler: Arc::new(Mutex::new(gas_scaler)),
@@ -498,7 +556,9 @@ impl PublisherService {
                 accept_nats_valuations,
                 refill_busy: Arc::new(AtomicBool::new(false)),
                 capital_busy: Arc::new(AtomicBool::new(false)),
+                pending_capital_risk_refresh: Arc::new(AtomicBool::new(false)),
                 xstock_busy: Arc::new(AtomicBool::new(false)),
+                price_busy: Arc::new(AtomicBool::new(false)),
                 risk_busy: Arc::new(AtomicBool::new(false)),
                 wrapper_busy: Arc::new(AtomicBool::new(false)),
                 calibrate_busy: Arc::new(AtomicBool::new(false)),
@@ -640,6 +700,7 @@ impl PublisherService {
             rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?
         };
         validate_shadow_mode_snapshot(rt.shadow_mode, rt.prop_amm, &snap, &rt.cfg.chain.rpc_urls)?;
+        *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
 
         match rt.shadow_mode {
             ShadowMode::Off => {
@@ -808,10 +869,51 @@ impl PublisherService {
             shutdown.clone(),
         );
         let mut chain_rx_open = true;
-        let mut last_feed_event = Instant::now();
-        let mut fallback_active = false;
+        // Track head freshness independently from TxIncluded/AccountUpdated traffic so a receipt-only
+        // feed (`provides_heads == false`) or stalled head stream immediately falls back to RPC heads!
+        let mut last_head_event = Instant::now();
+        let mut head_fallback_active = is_external_feed && !feed_caps.provides_heads;
         let fallback_timeout =
             Duration::from_millis(rt.cfg.chain.exec_events.fallback_timeout_ms.max(500));
+
+        // Unified state-acceptance gate shared by `ChainEvent::Block`, `ResyncRequired`, and fallback RPC poll:
+        // enforces monotonic block progression, Onchain shadow-mode fail-closed shutdown, tracker reconciliation,
+        // `latest_head`/`latest_snap` publication, and metrics recording.
+        let accept_snapshot = |rt: &SharedRuntime,
+                               head: &mut BlockHead,
+                               snap: &mut DecodedPoolSnapshot,
+                               next_head: BlockHead,
+                               next_snap: DecodedPoolSnapshot,
+                               using_fallback: bool|
+         -> bool {
+            if rt.shadow_mode == ShadowMode::Onchain && !next_snap.shadow_mode {
+                error!(
+                    prop_amm = %format_address(&rt.prop_amm),
+                    block = next_head.block_number,
+                    "PropAMM.shadowMode() was disabled onchain while running in --shadow-mode onchain; stopping cleanly"
+                );
+                return false;
+            }
+            if next_snap.registry_generation != snap.registry_generation {
+                info!(
+                    old_gen = snap.registry_generation,
+                    new_gen = next_snap.registry_generation,
+                    tokens = next_snap.token_count,
+                    "PropAMM registry generation changed; recalibrating gas & republishing policies"
+                );
+            }
+            {
+                let mut trk = rt.tracker.lock().expect("tracker lock");
+                trk.reconcile_canonical(&next_snap, next_head.block_number);
+            }
+            *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
+            *rt.latest_snap.write().expect("latest_snap lock") = next_snap.clone();
+            *head = next_head;
+            *snap = next_snap;
+            rt.metrics
+                .on_block(head.block_number, head.base_fee_wei, snap, using_fallback);
+            true
+        };
 
         // 5. Main event loop (fast non-blocking ChainEvent / cadence loop; slow maintenance runs in background tasks!).
         let mut fallback_poll_tick =
@@ -841,22 +943,31 @@ impl PublisherService {
                                 chain_feed = feed_name,
                                 "external ChainFeed channel closed; switching permanently to HTTP JSON-RPC fallback polling"
                             );
-                            fallback_active = true;
+                            head_fallback_active = true;
                             rt.exec_events_receipts_active.store(false, Ordering::Release);
                         }
                         continue;
                     };
                     match ev {
                         ChainEvent::Block { head: ev_head, logs, snapshot } => {
-                            last_feed_event = Instant::now();
-                            let recovered_from_fallback = fallback_active;
-                            if fallback_active {
+                            // Never let a delayed/buffered feed message rewind the accepted head backwards!
+                            if ev_head.block_number < head.block_number
+                                || (ev_head.block_number == head.block_number
+                                    && ev_head.block_hash == head.block_hash
+                                    && head.block_hash != [0u8; 32])
+                            {
+                                continue;
+                            }
+
+                            last_head_event = Instant::now();
+                            let recovered_from_fallback = head_fallback_active;
+                            if head_fallback_active && feed_caps.provides_heads {
                                 info!(
                                     chain_feed = feed_name,
                                     block = ev_head.block_number,
-                                    "external ChainFeed resumed; leaving HTTP RPC fallback mode"
+                                    "external ChainFeed resumed; leaving HTTP RPC head fallback mode"
                                 );
-                                fallback_active = false;
+                                head_fallback_active = false;
                                 rt.exec_events_receipts_active
                                     .store(feed_caps.provides_tx_receipts, Ordering::Release);
                             }
@@ -871,7 +982,8 @@ impl PublisherService {
                                 head = next_head;
                                 snap.block_number = head.block_number;
                                 snap.base_fee_per_gas = head.base_fee_wei;
-                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
+                                *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, head_fallback_active);
                                 continue;
                             }
 
@@ -930,39 +1042,17 @@ impl PublisherService {
                                 }
                             };
 
-                            if let Some(next_snap) = next_snap_opt {
-                                if rt.shadow_mode == ShadowMode::Onchain && !next_snap.shadow_mode {
-                                    error!(
-                                        prop_amm = %format_address(&rt.prop_amm),
-                                        block = next_head.block_number,
-                                        "PropAMM.shadowMode() was disabled onchain while running in --shadow-mode onchain; stopping cleanly"
-                                    );
-                                    break;
-                                }
-                                if next_snap.registry_generation != snap.registry_generation {
-                                    info!(
-                                        old_gen = snap.registry_generation,
-                                        new_gen = next_snap.registry_generation,
-                                        tokens = next_snap.token_count,
-                                        "PropAMM registry generation changed; recalibrating gas & republishing policies"
-                                    );
-                                }
-                                {
-                                    let mut trk = rt.tracker.lock().expect("tracker lock");
-                                    trk.reconcile_canonical(&next_snap, next_head.block_number);
-                                }
-                                *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
-                                head = next_head;
-                                snap = next_snap;
-                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
+                            if let Some(next_snap) = next_snap_opt
+                                && !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active)
+                            {
+                                break;
                             }
                         }
                         ChainEvent::TxIncluded(inc) => {
-                            last_feed_event = Instant::now();
+                            // Deliberately do NOT reset `last_head_event` on receipt traffic!
                             rt.handle_tx_inclusion(&inc, true);
                         }
                         ChainEvent::AccountUpdated(acct) => {
-                            last_feed_event = Instant::now();
                             if let Some(pool_arc) = rt.sender_pool.as_ref() {
                                 let mut pool = pool_arc.lock().expect("sender pool lock");
                                 pool.reconcile_rpc_snapshot(acct);
@@ -971,16 +1061,12 @@ impl PublisherService {
                         ChainEvent::ResyncRequired { reason } => {
                             warn!(chain_feed = feed_name, reason = %reason, "ChainFeed requested resync; fetching pinned RPC snapshot");
                             if let Ok(next_head) = rt.rpc.latest_block_head().await
+                                && next_head.block_number >= head.block_number
                                 && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
                             {
-                                {
-                                    let mut trk = rt.tracker.lock().expect("tracker lock");
-                                    trk.reconcile_canonical(&next_snap, next_head.block_number);
+                                if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active) {
+                                    break;
                                 }
-                                *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
-                                head = next_head;
-                                snap = next_snap;
-                                rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
                                 if rt.shadow_mode != ShadowMode::Local {
                                     let _ = rt.poll_senders_rpc(head.block_number, true).await;
                                 }
@@ -993,45 +1079,31 @@ impl PublisherService {
                                     reason = %reason,
                                     "external ChainFeed disconnected; failing over immediately to HTTP JSON-RPC polling"
                                 );
-                                fallback_active = true;
+                                head_fallback_active = true;
                                 rt.exec_events_receipts_active.store(false, Ordering::Release);
                             }
                         }
                     }
                 }
                 _ = fallback_poll_tick.tick(), if is_external_feed => {
-                    if !fallback_active && last_feed_event.elapsed() < fallback_timeout {
+                    if !head_fallback_active && last_head_event.elapsed() < fallback_timeout {
                         continue;
                     }
-                    if !fallback_active {
+                    if !head_fallback_active {
                         warn!(
                             chain_feed = feed_name,
-                            silent_ms = last_feed_event.elapsed().as_millis() as u64,
-                            "external ChainFeed silent past fallback_timeout_ms; failing over to HTTP JSON-RPC polling"
+                            silent_ms = last_head_event.elapsed().as_millis() as u64,
+                            "external ChainFeed head stream silent past fallback_timeout_ms; failing over to HTTP JSON-RPC head polling"
                         );
-                        fallback_active = true;
+                        head_fallback_active = true;
                         rt.exec_events_receipts_active.store(false, Ordering::Release);
                     }
                     if let Ok(next_head) = rt.rpc.latest_block_head().await
                         && next_head.block_number > head.block_number
                         && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
+                        && !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, true)
                     {
-                        if rt.shadow_mode == ShadowMode::Onchain && !next_snap.shadow_mode {
-                            error!(
-                                prop_amm = %format_address(&rt.prop_amm),
-                                block = next_head.block_number,
-                                "PropAMM.shadowMode() was disabled onchain while running in --shadow-mode onchain; stopping cleanly"
-                            );
-                            break;
-                        }
-                        {
-                            let mut trk = rt.tracker.lock().expect("tracker lock");
-                            trk.reconcile_canonical(&next_snap, next_head.block_number);
-                        }
-                        *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
-                        head = next_head;
-                        snap = next_snap;
-                        rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, fallback_active);
+                        break;
                     }
                 }
                 _ = sender_tick.tick() => {
@@ -1116,9 +1188,24 @@ impl PublisherService {
 
                     if !snap.all_tokens_risk_ready() {
                         rt.spawn_risk_publish(&head, &snap, "initial/generation");
+                    } else if rt.pending_capital_risk_refresh.load(Ordering::Acquire) {
+                        rt.spawn_risk_publish(&head, &snap, "post_capital_retry");
                     }
 
-                    rt.maybe_publish_prices(&head, &snap).await;
+                    // Non-blocking single-flight Maker price update so slow RPC broadcasts never stall block ingestion!
+                    if rt
+                        .price_busy
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let rt_bg = rt.clone();
+                        let head_bg = head.clone();
+                        let snap_bg = snap.clone();
+                        tokio::spawn(async move {
+                            rt_bg.maybe_publish_prices(&head_bg, &snap_bg).await;
+                            rt_bg.price_busy.store(false, Ordering::Release);
+                        });
+                    }
 
                     // Pluggable TakerModule evaluation (default: MooseTakerModule, non-blocking single-flight task).
                     // In Onchain shadow mode this simulates fills without ever broadcasting `executeTaker*`.
@@ -1207,6 +1294,11 @@ impl PublisherService {
                                 Ok(outcome) => {
                                     rt_bg.metrics.on_capital_cycle(mod_name, outcome.executed_actions, true);
                                     if outcome.trigger_risk_republish {
+                                        // Latch pending flag so even if a periodic risk tx is currently in flight,
+                                        // `eval_tick` immediately submits the post-capital refresh once clear!
+                                        rt_bg
+                                            .pending_capital_risk_refresh
+                                            .store(true, Ordering::Release);
                                         rt_bg.spawn_risk_publish(
                                             &outcome.latest_head,
                                             &outcome.latest_snapshot,
@@ -1416,11 +1508,9 @@ impl SharedRuntime {
             }
         };
 
-        let (last_sent_block, last_sent_prices, last_sides_mask, next_seq) = {
+        let (last_sent_block, last_sent_prices, last_sides_mask) = {
             let trk = self.tracker.lock().expect("tracker lock");
-            let (blk, px, sides) = trk.cadence_baseline(snap);
-            let seq = trk.next_admissible_price_sequence(snap.price_sequence);
-            (blk, px, sides, seq)
+            trk.cadence_baseline(snap)
         };
 
         let lookahead_target = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
@@ -1443,14 +1533,44 @@ impl SharedRuntime {
             cadence: &cadence_snap,
             is_shadow_local: false,
         });
-        let route = timing_decision.route;
+        let mut route = timing_decision.route;
         if route == UpdateRoute::Skip {
             return;
         }
         let target_block = timing_decision.target_block;
         let valid_until_block = timing_decision.valid_until_block;
+        let actual_target_fastlane = if target_block == lookahead_target {
+            target_fastlane
+        } else {
+            self.leader.is_fastlane_enabled(target_block, leader_stale)
+        };
+        if let UpdateRoute::UrgentFastLane { reason } = &route
+            && actual_target_fastlane != Some(true)
+        {
+            route = UpdateRoute::UrgentPgaFallback { reason: reason.clone() };
+        }
 
-        let Some(seq) = next_seq else {
+        let Ok(valid_until_u32) = u32::try_from(valid_until_block) else {
+            return;
+        };
+
+        // Atomically reserve the next admissible price sequence BEFORE any async broadcast
+        // so concurrent Maker and price-bundled Taker submissions can never collide on sequence!
+        let Some((reservation_id, seq)) = ({
+            let mut trk = self.tracker.lock().expect("tracker lock");
+            if trk.is_backed_off(LANE_PRICES) {
+                None
+            } else {
+                trk.reserve_price_sequence(
+                    snap.price_sequence,
+                    snap.registry_generation,
+                    valid_until_block,
+                    head.block_number,
+                    plan.sides_mask,
+                    plan.prices_usd.clone(),
+                )
+            }
+        }) else {
             warn!(
                 canonical_seq = snap.price_sequence,
                 "pending price updates filled contract sequence window; awaiting inclusion/expiry"
@@ -1458,9 +1578,6 @@ impl SharedRuntime {
             return;
         };
 
-        let Ok(valid_until_u32) = u32::try_from(valid_until_block) else {
-            return;
-        };
         let payload = match pack_prices_payload(
             seq,
             true,
@@ -1471,6 +1588,7 @@ impl SharedRuntime {
         ) {
             Ok(p) => p,
             Err(err) => {
+                self.tracker.lock().expect("tracker lock").cancel_price_reservation(reservation_id);
                 warn!(error = %err, "failed to pack pushPrices payload");
                 return;
             }
@@ -1496,7 +1614,10 @@ impl SharedRuntime {
                     scaled.price_push_direct
                 }
             }
-            UpdateRoute::Skip => return,
+            UpdateRoute::Skip => {
+                self.tracker.lock().expect("tracker lock").cancel_price_reservation(reservation_id);
+                return;
+            }
         };
 
         let priced = self.pricing.price_maker_update(&MakerPricingContext {
@@ -1506,7 +1627,7 @@ impl SharedRuntime {
             target_block,
             valid_until_block,
             gas_limit: initial_gas_limit,
-            fastlane_available: target_fastlane,
+            fastlane_available: actual_target_fastlane,
         });
 
         // Respect custom ExecutionPricingModule route overrides (FastLane vs Direct PGA) when selecting gas & route.
@@ -1574,15 +1695,7 @@ impl SharedRuntime {
             Ok(rcpt) => {
                 {
                     let mut trk = self.tracker.lock().expect("tracker lock");
-                    trk.pending_prices.push(PendingPriceTx {
-                        tx_hash: rcpt.tx_hash,
-                        sequence: seq,
-                        registry_generation: snap.registry_generation,
-                        valid_until_block,
-                        submitted_block: head.block_number,
-                        sides_mask: plan.sides_mask,
-                        prices_usd: plan.prices_usd,
-                    });
+                    trk.commit_price_reservation(reservation_id, rcpt.tx_hash);
                 }
                 self.metrics.on_maker_price_push(
                     lane_name,
@@ -1607,6 +1720,7 @@ impl SharedRuntime {
             Err(err) => {
                 {
                     let mut trk = self.tracker.lock().expect("tracker lock");
+                    trk.cancel_price_reservation(reservation_id);
                     trk.record_failure(LANE_PRICES);
                 }
                 warn!(lane = lane_name, error = %err, "price update submission failed");
@@ -1877,18 +1991,71 @@ impl SharedRuntime {
                     let sym_out = token_symbol_for_addr(&self.cfg, tok_out.address);
                     let bid_bps = (tok_in.bid_spread_units as f64) / 100.0;
                     let ask_bps = (tok_out.ask_spread_units as f64) / 100.0;
+                    let cat_in_bps = snap
+                        .categories
+                        .get(usize::from(tok_in.category))
+                        .map(|c| (c.category_spread_units as f64) / 100.0)
+                        .unwrap_or(0.0);
+                    let cat_out_bps = if tok_out.category != tok_in.category {
+                        snap.categories
+                            .get(usize::from(tok_out.category))
+                            .map(|c| (c.category_spread_units as f64) / 100.0)
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let pair_spread_bps = self
+                        .cfg
+                        .monte
+                        .pair_spreads_bps
+                        .get(&format!("{sym_in}/{sym_out}"))
+                        .or_else(|| self.cfg.monte.pair_spreads_bps.get(&format!("{sym_out}/{sym_in}")))
+                        .copied()
+                        .unwrap_or(0.0);
                     let vol_bps = ((tok_in.volume_rate_units as f64) / 100.0) * (probe_usd / 1_000.0);
                     let age_blocks = vs
                         .posted_block
                         .map(|b| head.block_number.saturating_sub(b))
                         .unwrap_or(0);
                     let widen_bps = (age_blocks as f64) * self.cfg.risk.widen_per_block_bps;
-                    let total_bps = bid_bps + ask_bps + vol_bps + widen_bps;
+                    let total_bps = bid_bps + ask_bps + cat_in_bps + cat_out_bps + pair_spread_bps + vol_bps + widen_bps;
                     let amt_in_h = probe_usd / px_in;
                     let sim_out_h = (probe_usd / px_out) * (1.0 - total_bps / 10_000.0).max(0.0);
+
+                    // Evaluate actual token & category inventory caps from `snap` (synthetic pools have INFINITY caps;
+                    // real deployed pools with cap=0 accurately report `caps_ok = false`!).
+                    let in_scale = 10f64.powi(i32::from(tok_in.decimals));
+                    let add_in_raw = (amt_in_h * in_scale).round().clamp(0.0, u128::MAX as f64) as u128;
+                    let tok_cap = snap.token_cap_raw(in_idx);
+                    let tok_cap_ok = tok_cap == u128::MAX || tok_in.physical_balance.saturating_add(add_in_raw) <= tok_cap;
+                    let cat_cap_wad = snap.category_cap_usd_wad(usize::from(tok_in.category));
+                    let cat_cap_ok = if cat_cap_wad == u128::MAX {
+                        true
+                    } else if cat_cap_wad == 0 {
+                        false
+                    } else {
+                        let cat_cap_usd = (cat_cap_wad as f64) / 1e18;
+                        let cur_cat_usd: f64 = snap
+                            .tokens
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| t.category == tok_in.category)
+                            .map(|(idx, t)| {
+                                let p = prices.get(idx).copied().unwrap_or(0.0);
+                                (t.physical_balance as f64 / 10f64.powi(i32::from(t.decimals))) * p
+                            })
+                            .sum();
+                        let delta_usd = if tok_in.category == tok_out.category {
+                            (probe_usd - sim_out_h * px_out).max(0.0)
+                        } else {
+                            probe_usd
+                        };
+                        cur_cat_usd + delta_usd <= cat_cap_usd
+                    };
+                    let caps_ok = tok_cap_ok && cat_cap_ok;
                     let pair_label = format!("{sym_in}->{sym_out}");
                     self.metrics
-                        .on_shadow_swap_probe(&pair_label, probe_usd, total_bps, true);
+                        .on_shadow_swap_probe(&pair_label, probe_usd, total_bps, caps_ok);
                     info!(
                         mode = "local",
                         pair = %pair_label,
@@ -1896,6 +2063,7 @@ impl SharedRuntime {
                         sim_amount_out = format!("{:.6}", sim_out_h),
                         notional_usd = format!("{:.2}", probe_usd),
                         est_spread_bps = format!("{:.2}", total_bps),
+                        caps_ok,
                         age_blocks,
                         total_sim_pushes = vs.sim_price_pushes,
                         est_total_gas_mon = format!("{:.4}", vs.sim_gas_mon_spent),
@@ -1928,6 +2096,7 @@ impl SharedRuntime {
                 rpc: &self.rpc,
                 leader: &self.leader,
                 latest_head: &self.latest_head,
+                latest_snap: &self.latest_snap,
                 head,
                 snap,
                 prop_amm: self.prop_amm,
@@ -1944,6 +2113,27 @@ impl SharedRuntime {
         else {
             return;
         };
+
+        // Publisher-level authorization guard: protects against buggy custom `TakerModule`s
+        // returning `should_fire == false`, empty calldata, zero gas, or expired validity windows!
+        if !plan.decision.should_fire
+            || plan.outer_gas_limit == 0
+            || plan.taker_calldata.is_empty()
+            || plan.tokens_touched.is_empty()
+            || plan.valid_until_block < plan.fresh_head.block_number
+        {
+            warn!(
+                module = self.taker.name(),
+                pair = %plan.pair_label,
+                should_fire = plan.decision.should_fire,
+                reason = plan.decision.reason,
+                gas_limit = plan.outer_gas_limit,
+                valid_until = plan.valid_until_block,
+                head_block = plan.fresh_head.block_number,
+                "publisher rejected unauthorized or malformed TakerExecutionPlan"
+            );
+            return;
+        }
 
         // In BOTH Local and Onchain shadow modes, NEVER submit any real taker transaction!
         if self.shadow_mode != ShadowMode::Off {
@@ -2003,37 +2193,76 @@ impl SharedRuntime {
         }
 
         let valid_until_block = plan.valid_until_block;
+        // Re-check latest pool state against generation/pause right before reserving & submitting.
+        let latest_snap = self.latest_snap.read().expect("latest_snap lock").clone();
+        if latest_snap.paused
+            || latest_snap.taker_contract == [0u8; 20]
+            || (latest_snap.registry_generation != 0
+                && latest_snap.registry_generation != snap.registry_generation)
+        {
+            warn!(
+                module = self.taker.name(),
+                pair = %plan.pair_label,
+                "aborting taker submission: pool paused, unset takerContract, or generation changed"
+            );
+            return;
+        }
+        let canon_price_seq = if latest_snap.registry_generation == snap.registry_generation {
+            latest_snap.price_sequence
+        } else {
+            snap.price_sequence
+        };
 
-        // Optionally bundle the exact coherent post-HTTP PricePlan via `PropAMM.executeTakerWithPrices`.
+        // Optionally bundle the exact coherent post-HTTP PricePlan via `PropAMM.executeTakerWithPrices`,
+        // using atomic sequence reservation so Maker & Taker never collide on the same sequence!
         // NEVER silently downgrade a price-dependent taker trade to plain `executeTaker`!
-        let mut bundled_price_info: Option<(u16, u64, Vec<f64>)> = None;
+        let mut bundled_reservation_id: Option<u64> = None;
         let prop_amm_calldata = if let Some(price_plan) = plan.bundled_price_plan {
-            let next_seq = {
-                let trk = self.tracker.lock().expect("tracker lock");
+            let reserved = {
+                let mut trk = self.tracker.lock().expect("tracker lock");
                 if trk.is_backed_off(LANE_PRICES) {
                     None
                 } else {
-                    trk.next_admissible_price_sequence(snap.price_sequence)
+                    trk.reserve_price_sequence(
+                        canon_price_seq,
+                        snap.registry_generation,
+                        valid_until_block,
+                        plan.fresh_head.block_number,
+                        price_plan.sides_mask,
+                        price_plan.prices_usd.clone(),
+                    )
                 }
             };
-            if let Some(seq) = next_seq
-                && let Ok(valid_until_u32) = u32::try_from(valid_until_block)
-                && let Ok(packed_prices) = pack_prices_payload(
-                    seq,
-                    true,
-                    price_plan.sides_mask,
-                    snap.registry_generation,
-                    valid_until_u32,
-                    &price_plan.packed_prices,
-                )
-            {
-                bundled_price_info = Some((seq, price_plan.sides_mask, price_plan.prices_usd));
-                encode_execute_taker_with_prices_call(
-                    &plan.tokens_touched,
-                    &plan.taker_calldata,
-                    &packed_prices,
-                    0,
-                )
+            if let Some((res_id, seq)) = reserved {
+                if let Ok(valid_until_u32) = u32::try_from(valid_until_block)
+                    && let Ok(packed_prices) = pack_prices_payload(
+                        seq,
+                        true,
+                        price_plan.sides_mask,
+                        snap.registry_generation,
+                        valid_until_u32,
+                        &price_plan.packed_prices,
+                    )
+                {
+                    bundled_reservation_id = Some(res_id);
+                    encode_execute_taker_with_prices_call(
+                        &plan.tokens_touched,
+                        &plan.taker_calldata,
+                        &packed_prices,
+                        0,
+                    )
+                } else {
+                    self.tracker.lock().expect("tracker lock").cancel_price_reservation(res_id);
+                    if plan.requires_bundled_prices {
+                        warn!(
+                            module = self.taker.name(),
+                            pair = %plan.pair_label,
+                            "aborting price-dependent taker tx: failed packing bundled prices"
+                        );
+                        return;
+                    }
+                    encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
+                }
             } else if plan.requires_bundled_prices {
                 warn!(
                     module = self.taker.name(),
@@ -2083,7 +2312,7 @@ impl SharedRuntime {
         .saturating_add(tip_wei)
         .max(tip_wei);
 
-        let pub_lane = bundled_price_info.as_ref().map(|_| LANE_PRICES);
+        let pub_lane = bundled_reservation_id.map(|_| LANE_PRICES);
         let exec_req = TxExecutionRequest {
             kind: TxKind::TakerSwap,
             route: tx_route,
@@ -2110,17 +2339,9 @@ impl SharedRuntime {
             .await
         {
             Ok(rcpt) => {
-                if let Some((seq, sides_mask, prices_usd)) = bundled_price_info {
+                if let Some(res_id) = bundled_reservation_id {
                     let mut trk = self.tracker.lock().expect("tracker lock");
-                    trk.pending_prices.push(PendingPriceTx {
-                        tx_hash: rcpt.tx_hash,
-                        sequence: seq,
-                        registry_generation: snap.registry_generation,
-                        valid_until_block,
-                        submitted_block: plan.fresh_head.block_number,
-                        sides_mask,
-                        prices_usd,
-                    });
+                    trk.commit_price_reservation(res_id, rcpt.tx_hash);
                 }
                 // Only set pair cooldown on broadcast; backoff reset waits for confirmed receipt!
                 self.taker.on_attempt_dispatched(plan.pair_key);
@@ -2146,6 +2367,10 @@ impl SharedRuntime {
                 );
             }
             Err(err) => {
+                if let Some(res_id) = bundled_reservation_id {
+                    let mut trk = self.tracker.lock().expect("tracker lock");
+                    trk.cancel_price_reservation(res_id);
+                }
                 self.taker.on_dispatch_error(plan.pair_key);
                 warn!(
                     module = self.taker.name(),
@@ -2305,6 +2530,8 @@ impl SharedRuntime {
                 submitted_at: Instant::now(),
             });
         }
+        self.pending_capital_risk_refresh
+            .store(false, Ordering::Release);
         info!(
             tokens = snap.token_count,
             categories = snap.category_count,
@@ -2930,6 +3157,7 @@ impl SharedRuntime {
                 InFlightTxMeta {
                     sender: receipt.sender,
                     nonce: receipt.nonce,
+                    nonce_released: false,
                     publication_lane,
                     is_fastlane: receipt.used_fastlane,
                     taker_pair,
@@ -3002,7 +3230,7 @@ impl SharedRuntime {
             .remove(&inc.tx_hash);
 
         let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
-        let Some(meta) = meta else {
+        let Some(mut meta) = meta else {
             // Even if this tx was submitted externally from one of our tracked updater EOAs,
             // keep SenderPool's nonce & balance strictly in sync!
             if from_exec_events
@@ -3014,27 +3242,54 @@ impl SharedRuntime {
             return false;
         };
 
-        if let Some(pool_arc) = self.sender_pool.as_ref() {
-            let mut pool = pool_arc.lock().expect("sender pool lock");
-            pool.mark_mined(meta.sender, meta.nonce, gas_spent, inc.block_number);
-            if meta.is_fastlane {
-                pool.mark_needs_balance_refresh(meta.sender);
+        if !meta.nonce_released {
+            if let Some(pool_arc) = self.sender_pool.as_ref() {
+                let mut pool = pool_arc.lock().expect("sender pool lock");
+                pool.mark_mined(meta.sender, meta.nonce, gas_spent, inc.block_number);
+                if meta.is_fastlane {
+                    pool.mark_needs_balance_refresh(meta.sender);
+                }
             }
+            meta.nonce_released = true;
         }
+
+        // If an execution-events feed emitted a header-only receipt (status == true, logs empty)
+        // for a Maker/Taker tx whose outcome requires verifying `MakerPageUpdated`/`TakerExecutionCompleted`,
+        // we already released the EOA nonce immediately above — now keep the entry pending so the
+        // RPC receipt watcher fetches the complete logs instead of falsely marking it reverted!
+        if from_exec_events
+            && inc.status
+            && inc.logs.is_empty()
+            && (meta.publication_lane.is_some() || meta.taker_pair.is_some())
+        {
+            self.in_flight_txs
+                .lock()
+                .expect("in_flight_txs lock")
+                .insert(inc.tx_hash, meta);
+            return false;
+        }
+
+        let is_taker_composite = meta.taker_pair.is_some();
         if let Some(lane) = meta.publication_lane {
-            let apply_lane_backoff = meta.taker_pair.is_none();
+            let apply_lane_backoff = !is_taker_composite;
             let applied = {
                 let mut trk = self.tracker.lock().expect("tracker lock");
                 trk.on_tx_inclusion_with_backoff(lane, inc.tx_hash, &self.prop_amm, inc, apply_lane_backoff)
             };
+            // Avoid double-counting gas across Maker and Taker counters on composite `executeTakerWithPrices` txs!
+            let (maker_gas_used, maker_gas_price) = if is_taker_composite {
+                (0, 0)
+            } else {
+                (inc.gas_used, inc.effective_gas_price)
+            };
             self.metrics
-                .on_maker_tx_outcome(lane, applied, inc.gas_used, inc.effective_gas_price);
+                .on_maker_tx_outcome(lane, applied, maker_gas_used, maker_gas_price);
             if !applied {
                 warn!(
                     lane,
                     status = inc.status,
                     from_exec_events,
-                    is_taker_composite = meta.taker_pair.is_some(),
+                    is_taker_composite,
                     tx = %format!("0x{}", hex::encode(inc.tx_hash)),
                     "publication tx did not apply MakerPageUpdated (reverted or FastLaneCallFailed)"
                 );
@@ -3779,6 +4034,69 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
     })
 }
 
+fn empty_placeholder_snapshot() -> DecodedPoolSnapshot {
+    DecodedPoolSnapshot {
+        schema_version: prop_amm_core::wire::WIRE_VERSION as u16,
+        block_number: 0,
+        base_fee_per_gas: 0,
+        parent_block_hash: [0u8; 32],
+        layout_version: prop_amm_core::wire::LAYOUT_VERSION,
+        token_count: 0,
+        category_count: 0,
+        price_sequence: 0,
+        posted_block: 0,
+        sides_mask: 0,
+        paused: false,
+        enabled: false,
+        risk_ready: false,
+        wrapper_ready: false,
+        max_age: 20,
+        widen_per_block_units: 50,
+        lambda_q: 0,
+        registry_generation: 0,
+        risk_sequence: 0,
+        wrapper_sequence: 0,
+        lending_sequence: 0,
+        admin: [0u8; 20],
+        taker_contract: [0u8; 20],
+        shadow_mode: false,
+        token_enabled_mask: 0,
+        token_risk_ready_mask: 0,
+        token_wrapper_ready_mask: 0,
+        defense: prop_amm_core::wire::DefenseConfig {
+            enabled: true,
+            fastlane_enabled: true,
+            priority_fee_enabled: true,
+            same_block_discount_enabled: true,
+            fastlane_friction_units: 1200,
+            tier1_ratio_bps: 5000,
+            tier1_friction_units: 600,
+            tier2_ratio_bps: 10000,
+            tier2_friction_units: 800,
+            tier3_ratio_bps: 15000,
+            tier3_friction_units: 1200,
+            same_block_divisor: 4,
+            same_block_subtract_units: 100,
+            zero_base_fee_friction_units: 1200,
+        },
+        pair_mask_0: Word::zero(),
+        pair_mask_1: Word::zero(),
+        tokens: Vec::new(),
+        categories: Vec::new(),
+        covariance_ticks: Vec::new(),
+        native_balance_wei: 0,
+        neverland_pool: [0u8; 20],
+        neverland_borrow_mask: 0,
+        neverland_provider: [0u8; 20],
+        neverland_oracle: [0u8; 20],
+        neverland_collateral: [0u8; 20],
+        euler_evc: [0u8; 20],
+        wmon: [0u8; 20],
+        fastlane_auction: [0u8; 20],
+        page_words: [Word::zero(); 128],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4046,18 +4364,19 @@ mod tests {
         let prop_amm = [0xaa; 20];
         // Simulate 20 consecutive reverted submissions -> tracker clears each revert and stays at seq 2!
         for i in 0..20u8 {
-            let seq = trk.next_admissible_price_sequence(snap.price_sequence).unwrap();
+            let (res_id, seq) = trk
+                .reserve_price_sequence(
+                    snap.price_sequence,
+                    snap.registry_generation,
+                    1005,
+                    1000,
+                    0x03,
+                    vec![1.0],
+                )
+                .unwrap();
             assert_eq!(seq, 2);
             let h = [i; 32];
-            trk.pending_prices.push(PendingPriceTx {
-                tx_hash: h,
-                sequence: seq,
-                registry_generation: snap.registry_generation,
-                valid_until_block: 1005,
-                submitted_block: 1000,
-                sides_mask: 0x03,
-                prices_usd: vec![1.0],
-            });
+            trk.commit_price_reservation(res_id, h);
             let reverted = TxReceipt { status: false, block_number: 1001, gas_used: 50_000, effective_gas_price: 50, logs: vec![] };
             assert!(!trk.on_tx_receipt_with_backoff(LANE_PRICES, h, &prop_amm, &reverted, true));
         }
@@ -4178,15 +4497,11 @@ mod tests {
         let prop_amm = [0xaa; 20];
         let mut trk = PublicationTracker::default();
         let tx_hash = [0x42; 32];
-        trk.pending_prices.push(PendingPriceTx {
-            tx_hash,
-            sequence: 2,
-            registry_generation: 3,
-            valid_until_block: 1010,
-            submitted_block: 1000,
-            sides_mask: 0x0f,
-            prices_usd: vec![1.0, 2000.0],
-        });
+        let (res_id, seq) = trk
+            .reserve_price_sequence(1, 3, 1010, 1000, 0x0f, vec![1.0, 2000.0])
+            .unwrap();
+        assert_eq!(seq, 2);
+        trk.commit_price_reservation(res_id, tx_hash);
         let reverted = TxReceipt {
             status: false,
             block_number: 1001,
@@ -4294,6 +4609,7 @@ mod tests {
             base_fee_wei: 100_000_000_000,
         };
         let live_head = Arc::new(RwLock::new(head.clone()));
+        let live_snap = Arc::new(RwLock::new(snap.clone()));
         let vals = ValuationStore::new();
         let shorts = OffchainShortStore::new();
         let rates = MarketRateStore::new();
@@ -4385,7 +4701,7 @@ mod tests {
         rates.update("market", 2300.0, true, "test");
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s1 = plan_best_taker_submission(
-            &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
+            &cfg, &rpc, &moose, &leader, &live_head, &live_snap, &state, &head, &snap, [0xaa; 20], [0x03; 20],
             &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
         )
         .await;
@@ -4396,7 +4712,7 @@ mod tests {
         rates.update("market", 2010.0, true, "test");
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s2 = plan_best_taker_submission(
-            &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
+            &cfg, &rpc, &moose, &leader, &live_head, &live_snap, &state, &head, &snap, [0xaa; 20], [0x03; 20],
             &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
         )
         .await;
@@ -4407,7 +4723,7 @@ mod tests {
         rates.update("market", 2002.0, true, "test");
         refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
         let s3 = plan_best_taker_submission(
-            &cfg, &rpc, &moose, &leader, &live_head, &state, &head, &snap, [0xaa; 20], [0x03; 20],
+            &cfg, &rpc, &moose, &leader, &live_head, &live_snap, &state, &head, &snap, [0xaa; 20], [0x03; 20],
             &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
         )
         .await;
@@ -4554,6 +4870,7 @@ mod tests {
             InFlightTxMeta {
                 sender: [0x11; 20],
                 nonce: 4,
+                nonce_released: false,
                 publication_lane: Some(LANE_PRICES),
                 is_fastlane: false,
                 taker_pair: None,
@@ -4742,5 +5059,418 @@ mod tests {
             rendered.contains("prop_amm_maker_price_pushes_total{lane=\"regular\",simulated=\"true\"} 1"),
             "expected simulated regular push metric, got:\n{rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness_hold() {
+        use crate::modules::{PrometheusMetricsModule, TakerExecutionPlan};
+        use prop_amm_core::taker::TakerFireDecision;
+
+        // 1. Atomic price sequence reservation prevents Maker + Taker concurrent collision!
+        let mut trk = PublicationTracker::default();
+        let (r1, s1) = trk
+            .reserve_price_sequence(1, 3, 1010, 1000, 0x0f, vec![1.0, 2000.0])
+            .unwrap();
+        let (r2, s2) = trk
+            .reserve_price_sequence(1, 3, 1010, 1000, 0x0f, vec![1.0, 2001.0])
+            .unwrap();
+        assert_eq!((s1, s2), (2, 3), "concurrent reservations must receive distinct monotonic sequences");
+        trk.cancel_price_reservation(r2);
+        let (_, s3) = trk
+            .reserve_price_sequence(1, 3, 1010, 1000, 0x0f, vec![1.0, 2002.0])
+            .unwrap();
+        assert_eq!(s3, 3, "cancelling an uncommitted reservation frees its sequence cleanly");
+        trk.commit_price_reservation(r1, [0x77; 32]);
+
+        // 2. Custom taker returning `should_fire = false` MUST be blocked before reaching TxExecutionModule!
+        let exec_calls = Arc::new(AtomicU32::new(0));
+        struct CountingExec(Arc<AtomicU32>);
+        impl TxExecutionModule for CountingExec {
+            fn name(&self) -> &'static str {
+                "counting-exec"
+            }
+            fn execute<'a>(
+                &'a self,
+                _ctx: &'a TxExecutionContext,
+                _req: TxExecutionRequest,
+            ) -> crate::modules::BoxFuture<'a, Result<TxSubmissionReceipt>> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async { Err(anyhow!("should never be called")) })
+            }
+        }
+        struct UnauthorizedTaker;
+        impl TakerModule for UnauthorizedTaker {
+            fn name(&self) -> &'static str {
+                "unauthorized-taker"
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn refresh_interval(&self) -> Duration {
+                Duration::from_secs(30)
+            }
+            fn on_startup<'a>(&'a self, _: &'a TakerContext<'a>) -> crate::modules::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn refresh_liquidity<'a>(&'a self, _: &'a TakerContext<'a>) -> crate::modules::BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+            fn plan_execution<'a>(
+                &'a self,
+                ctx: &'a TakerPlanContext<'a>,
+            ) -> crate::modules::BoxFuture<'a, Option<TakerExecutionPlan>> {
+                let h = ctx.head.clone();
+                Box::pin(async move {
+                    Some(TakerExecutionPlan {
+                        pair_label: "USDC->WETH".into(),
+                        pair_key: ([0x01; 20], [0x02; 20]),
+                        tokens_touched: vec![[0x01; 20], [0x02; 20]],
+                        amount_in_raw: 1_000_000,
+                        planned_min_amount_out_raw: 1,
+                        expected_gross_out_human: 1.0,
+                        expected_net_out_human: 1.0,
+                        protocol_fee_usd: 0.0,
+                        expected_surplus_usd: 0.01,
+                        decision: TakerFireDecision {
+                            should_fire: false, // Deliberately unauthorized!
+                            raw_gas_cost_usd: 0.50,
+                            min_gas_hurdle_usd: 0.60,
+                            net_surplus_usd: -0.59,
+                            payment: TakerPayment::DirectPga { priority_fee_wei: 1_000_000_000 },
+                            max_allowed_tip_wei: 0,
+                            reason: "below_gas_surplus_hurdle",
+                        },
+                        outer_gas_limit: 500_000,
+                        taker_calldata: vec![0xde, 0xad, 0xbe, 0xef],
+                        used_onchain_sizing: false,
+                        fresh_head: h.clone(),
+                        target_block: h.block_number + 1,
+                        valid_until_block: h.block_number + 6,
+                        min_pga_tip_wei: 1_000_000_000,
+                        bundled_price_plan: None,
+                        requires_bundled_prices: false,
+                    })
+                })
+            }
+            fn is_backed_off(&self) -> bool {
+                false
+            }
+            fn on_attempt_dispatched(&self, _: ([u8; 20], [u8; 20])) {}
+            fn on_dispatch_error(&self, _: ([u8; 20], [u8; 20])) {}
+            fn on_tx_confirmed(&self, _: ([u8; 20], [u8; 20]), _: bool) {}
+        }
+
+        let mut cfg = base_cfg(
+            vec![TokenConfig {
+                symbol: "USDC".into(),
+                address: format_address(&[0x01; 20]),
+                decimals: 6,
+                category: 0,
+                is_rebasing: false,
+                fixed_price_usd: Some(1.0),
+                monte_valuation_key: None,
+                monte_position_instrument: None,
+                monte_position_unit_scale: 1.0,
+                monte_strategy_id: None,
+                bid_spread_bps: 1.0,
+                ask_spread_bps: 1.0,
+                volume_rate_bps_per_1000_usd: 0.0,
+                wrapper_kind: 0,
+                wrapper_coeff: 0.0,
+                wrapper_refund_permille: 0,
+            }],
+            vec![],
+        );
+        cfg.contract.prop_amm_address = format_address(&[0u8; 20]);
+        let prom = Arc::new(PrometheusMetricsModule::new());
+        let mods = BotModules::defaults(&cfg, ShadowMode::Local)
+            .unwrap()
+            .with_taker_module(Arc::new(UnauthorizedTaker))
+            .with_execution_module(Arc::new(CountingExec(exec_calls.clone())))
+            .with_metrics_module(prom.clone());
+        let svc = PublisherService::new_with_modules(
+            cfg.clone(),
+            ValuationStore::new(),
+            OffchainShortStore::new(),
+            true,
+            Some(ShadowMode::Local),
+            mods,
+        )
+        .unwrap();
+        let head = BlockHead {
+            block_number: 1000,
+            block_hash: [0u8; 32],
+            base_fee_wei: 50_000_000_000,
+        };
+        let mut snap = build_synthetic_local_snapshot(&cfg, &head).unwrap();
+        snap.taker_contract = [0x99; 20];
+        *svc.rt.latest_snap.write().unwrap() = snap.clone();
+
+        svc.rt.maybe_run_taker(&head, &snap).await;
+        assert_eq!(exec_calls.load(Ordering::Acquire), 0);
+        assert_eq!(svc.rt.virtual_shadow.lock().unwrap().sim_taker_fills, 0);
+
+        // 3. Header-only exec-event receipt (status=true, empty logs) must NOT clobber the subsequent
+        //    complete RPC receipt, AND composite gas must NOT be double-counted across Maker + Taker!
+        let tx_hash = [0x88; 32];
+        svc.rt.in_flight_txs.lock().unwrap().insert(
+            tx_hash,
+            InFlightTxMeta {
+                sender: [0x11; 20],
+                nonce: 7,
+                nonce_released: false,
+                publication_lane: Some(LANE_PRICES),
+                is_fastlane: false,
+                taker_pair: Some(TakerPairMeta {
+                    key: ([0x01; 20], [0x02; 20]),
+                    label: "USDC->WETH".into(),
+                }),
+            },
+        );
+        let header_only = ChainTxInclusion {
+            tx_hash,
+            sender: [0x11; 20],
+            nonce: 7,
+            status: true,
+            block_number: 1001,
+            gas_used: 1_000_000,
+            effective_gas_price: 100_000_000_000, // 0.10 MON
+            logs: vec![],
+        };
+        assert!(
+            !svc.rt.handle_tx_inclusion(&header_only, true),
+            "header-only exec-event receipt with empty logs must defer final settlement to full receipt"
+        );
+        assert!(
+            svc.rt.in_flight_txs.lock().unwrap().get(&tx_hash).is_some_and(|m| m.nonce_released),
+            "EOA nonce must still be marked released immediately while awaiting full logs"
+        );
+
+        let mut lane1 = [0u8; 32];
+        lane1[31] = LANE_PRICES;
+        let full_rpc_receipt = ChainTxInclusion {
+            logs: vec![
+                ChainLog {
+                    address: svc.rt.prop_amm,
+                    topics: vec![
+                        prop_amm_core::wire::event_topic("MakerPageUpdated(uint8,bytes,uint256)"),
+                        lane1,
+                    ],
+                    data: vec![],
+                },
+                ChainLog {
+                    address: svc.rt.prop_amm,
+                    topics: vec![prop_amm_core::wire::event_topic(
+                        "TakerExecutionCompleted(address,address,uint256)",
+                    )],
+                    data: vec![],
+                },
+            ],
+            ..header_only
+        };
+        assert!(svc.rt.handle_tx_inclusion(&full_rpc_receipt, false));
+        let rendered = prom.render_snapshot();
+        assert!(rendered.contains("prop_amm_taker_outcomes_total{pair=\"USDC->WETH\",outcome=\"filled\"} 1"));
+        assert!(rendered.contains("prop_amm_maker_tx_outcomes_total{lane=\"1\",outcome=\"applied\"} 1"));
+        // 0.10 MON counted ONCE on taker counter and 0.0 on maker counter (no double-counting!)
+        assert!(rendered.contains("prop_amm_taker_gas_spent_mon_total 0.100000"));
+        assert!(rendered.contains("prop_amm_maker_gas_spent_mon_total 0.000000"));
+    }
+
+    #[tokio::test]
+    async fn taker_enforces_post_http_max_notional_signed_min_out_and_direct_pga_gas() {
+        use prop_amm_core::modules::{
+            MakerSendDecision, TakerSendDecision, TakerTimingContext,
+        };
+        use prop_amm_core::taker::compute_taker_outer_gas_limit;
+        use prop_amm_core::wire::{SLOT_CATEGORY_CAP, SLOT_TOKEN_CAP};
+        use serde_json::json;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut snap = dummy_snapshot(
+            vec![
+                make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+                make_tok(1, 0x02, 18, 1, 0.05, 500_000_000_000_000_000_000_000), // WMON @ $0.05
+            ],
+            vec![
+                DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+                DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+            ],
+        );
+        let mut caps = Word::zero();
+        caps.or_bits(0, 24, 0x00ff_ffff).unwrap();
+        caps.or_bits(24, 24, 0x00ff_ffff).unwrap();
+        snap.page_words[usize::from(SLOT_TOKEN_CAP)] = caps;
+        snap.page_words[usize::from(SLOT_CATEGORY_CAP)] = caps;
+        snap.taker_contract = [0x99; 20];
+
+        let mut cfg = base_cfg(
+            vec![
+                TokenConfig {
+                    symbol: "USDC".into(), address: format_address(&[0x01; 20]), decimals: 6, category: 0,
+                    is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+                TokenConfig {
+                    symbol: "WMON".into(), address: format_address(&[0x02; 20]), decimals: 18, category: 1,
+                    is_rebasing: false, fixed_price_usd: None, monte_valuation_key: Some("wmon_fv".into()),
+                    monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                    bid_spread_bps: 2.0, ask_spread_bps: 2.0, volume_rate_bps_per_1000_usd: 0.0,
+                    wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+                },
+            ],
+            vec![],
+        );
+        cfg.taker.enabled = true;
+        cfg.taker.use_onchain_sizing_call = false;
+        cfg.taker.max_trade_usd = 1_000.0;
+        cfg.taker.taker_volume_buffer = 0.0;
+        cfg.taker.fastlane_bid_pct = 0.0; // Forces DirectPga even when FastLane leader is enabled!
+        cfg.cadence.fastlane.enabled = true;
+        cfg.taker.mon_valuation_key = Some("wmon_fv".into());
+        cfg.taker.pairs.push(
+            serde_json::from_str(r#"{"token_in":"WMON","token_out":"USDC","monte_market_rate_key":"market"}"#)
+                .unwrap(),
+        );
+
+        let head = BlockHead { block_number: 1000, block_hash: [0; 32], base_fee_wei: 50_000_000_000 };
+        let live_head = Arc::new(RwLock::new(head.clone()));
+        let live_snap = Arc::new(RwLock::new(snap.clone()));
+        let vals = ValuationStore::new();
+        let shorts = OffchainShortStore::new();
+        let rates = MarketRateStore::new();
+
+        // Mock server handles:
+        //   req 0: depth refresh
+        //   req 1: Scenario A (in-flight WMON fair value jumps $0.050 -> $0.055 pushing 20k WMON to $1,100 > $1,000 max_trade_usd -> MUST abort!)
+        //   req 2: Scenario B (Moose signed minAmountOut = 1,050 USDC > modeled 1,020 USDC -> MUST abort!)
+        //   req 3: Scenario C (valid quote with fastlane_bid_pct = 0 -> MUST choose DirectPga with DirectPga outer gas limit, NOT FastLane gas!)
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", srv.local_addr().unwrap());
+        let moose = MooseClient::new(addr.clone(), [0x55; 20], 143).unwrap();
+        moose.set_surplus_fee_params(0, 0);
+        let rpc = RpcClient::new(vec![addr.clone()]).unwrap();
+        let leader = FastLaneLeaderClient::new(addr).unwrap();
+        let v_bg = vals.clone();
+
+        let handle = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut s, _) = srv.accept().unwrap();
+                let mut bytes = Vec::new();
+                let req = loop {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes[pos + 4..])
+                    {
+                        break body;
+                    }
+                };
+                if i == 1 {
+                    // Jump WMON fair value from $0.050 to $0.055 mid-flight ($1,000 -> $1,100 > max_trade_usd!)
+                    v_bg.update("wmon_fv", 0.055, true, "test");
+                }
+                let agg = format_address(&[0x55; 20]);
+                let min_out = if i == 2 { "1050000000" } else { "900000000" };
+                let curve = json!({
+                    "inputScale": "1000000000000000000",
+                    "outputScale": "1000000",
+                    "maxInput": "100000000000000000000000",
+                    "r0Wad": "51000000000000000",
+                    "r1Wad": "0",
+                    "r2Wad": "0"
+                });
+                let body = json!({
+                    "spender": agg,
+                    "trade": {
+                        "amountIn": req["amountIn"],
+                        "minAmountOut": min_out,
+                        "tokenIn": req["tokenIn"],
+                        "tokenOut": req["tokenOut"],
+                        "executionGas": 10_000_000,
+                        "routes": [{
+                            "curve": curve,
+                            "hops": [{"pools": [{"pool": format_address(&[0x22; 20]), "curve": curve}]}]
+                        }]
+                    },
+                    "transaction": {
+                        "chainId": 143,
+                        "to": agg,
+                        "data": format!("0x6bfef1b7{}", "00".repeat(160)),
+                        "gas": 10_500_000
+                    }
+                })
+                .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let state = TakerRuntimeState::new();
+        let pricing = DefaultExecutionPricingModule::new(cfg.gas.clone(), cfg.cadence.fastlane.bid_mon);
+        struct ShiftTiming;
+        impl SendTimingModule for ShiftTiming {
+            fn name(&self) -> &'static str { "shift-timing" }
+            fn decide_maker_send(&self, ctx: &MakerTimingContext<'_>) -> MakerSendDecision {
+                MakerSendDecision { route: UpdateRoute::Skip, target_block: ctx.cadence.current_block + 2, valid_until_block: ctx.cadence.current_block + 6 }
+            }
+            fn decide_taker_send(&self, ctx: &TakerTimingContext<'_>) -> TakerSendDecision {
+                TakerSendDecision { allow_send: true, target_block: ctx.head_block + 2, valid_until_block: ctx.head_block + 6, reason: "ok" }
+            }
+        }
+        let timing = ShiftTiming;
+
+        // Initial depth refresh
+        vals.update("wmon_fv", 0.05, true, "test");
+        rates.update("market", 0.056, true, "test");
+        refresh_taker_depths(&cfg, &snap, [0xaa; 20], &vals, &moose, &state).await;
+
+        // Scenario A: Repriced notional ($1,100) exceeds max_trade_usd ($1,000) -> MUST abort!
+        let a = plan_best_taker_submission(
+            &cfg, &rpc, &moose, &leader, &live_head, &live_snap, &state, &head, &snap, [0xaa; 20], [0x02; 20],
+            &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
+        )
+        .await;
+        assert!(a.is_none(), "post-HTTP repriced notional > max_trade_usd must abort");
+
+        // Scenario B: Signed Moose minAmountOut (1,050 USDC) > modeled gross output (1,020 USDC) -> MUST abort!
+        vals.update("wmon_fv", 0.05, true, "test");
+        rates.update("market", 0.051, true, "test");
+        let b = plan_best_taker_submission(
+            &cfg, &rpc, &moose, &leader, &live_head, &live_snap, &state, &head, &snap, [0xaa; 20], [0x02; 20],
+            &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
+        )
+        .await;
+        assert!(b.is_none(), "signed Moose minAmountOut exceeding modeled gross output must abort");
+
+        // Scenario C: Valid DirectPga submission uses exact DirectPga outer gas (NOT FastLane gas!) and respects timing target_block!
+        let c = plan_best_taker_submission(
+            &cfg, &rpc, &moose, &leader, &live_head, &live_snap, &state, &head, &snap, [0xaa; 20], [0x02; 20],
+            &vals, &rates, &shorts, true, ShadowMode::Off, &pricing, &timing,
+        )
+        .await
+        .expect("valid DirectPga submission must succeed");
+        assert!(matches!(c.decision.payment, TakerPayment::DirectPga { .. }));
+        assert_eq!(c.target_block, 1002);
+        let expected_direct_gas = compute_taker_outer_gas_limit(
+            10_500_000,
+            10_000_000,
+            cfg.taker.wrapper_gas_overhead,
+            false,
+            c.bundled_price_plan.is_some(),
+        );
+        assert_eq!(c.outer_gas_limit, expected_direct_gas, "DirectPga must never carry phantom FastLane gas overhead");
+
+        handle.join().unwrap();
     }
 }

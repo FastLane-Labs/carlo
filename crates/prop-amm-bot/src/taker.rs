@@ -363,6 +363,7 @@ struct RankedCandidate<'a> {
     addr_out: [u8; 20],
     volume_buffer: f64,
     min_trade_usd: f64,
+    max_trade_usd: f64,
     depth: CachedPairDepth,
     local: prop_amm_core::taker::TakerLocalSizing,
     prefilter_decision: TakerFireDecision,
@@ -372,8 +373,9 @@ struct RankedCandidate<'a> {
 /// and cached Moose depth profiles, skips any category whose risk/hedge/valuation dependencies are
 /// compromised, optionally calls `PropAMMMooseTaker.estimateIdealVolume` onchain with exact
 /// `extra_spread_units`, fetches fresh verbatim Moose `swapDirect` calldata for the buffered volume,
-/// and re-evaluates the latest block head + FastLane leader + `required_surplus_gas_multiplier` gate
-/// AFTER the Moose HTTP call before returning a ready `TakerSubmission`.
+/// and re-evaluates the latest block head + latest pool snapshot + FastLane leader +
+/// `required_surplus_gas_multiplier` gate AFTER the Moose HTTP call before returning a ready
+/// `TakerSubmission`.
 #[allow(clippy::too_many_arguments)]
 pub async fn plan_best_taker_submission(
     cfg: &BotConfig,
@@ -381,6 +383,7 @@ pub async fn plan_best_taker_submission(
     moose: &MooseClient,
     leader: &FastLaneLeaderClient,
     latest_head: &Arc<RwLock<BlockHead>>,
+    latest_snap: &Arc<RwLock<DecodedPoolSnapshot>>,
     state: &TakerRuntimeState,
     head: &BlockHead,
     snap: &DecodedPoolSnapshot,
@@ -405,12 +408,24 @@ pub async fn plan_best_taker_submission(
         return None;
     }
 
+    // Fail closed if Moose `/v1/config` has never succeeded yet (ensures aggregator address,
+    // chainId, and live `surplusFeeBps` / `surplusFeeCapBps` are verified before sizing/bidding!).
+    if !moose.is_config_verified()
+        && let Err(err) = moose.verify_config().await
+    {
+        warn!(
+            error = %err,
+            "deferring Moose taker: /v1/config unverified (surplus fee & aggregator unknown)"
+        );
+        return None;
+    }
+
     let compromised_categories = compute_compromised_categories(cfg, snap, valuations, shorts);
 
     let leader_stale = Duration::from_millis(cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
     let lookahead = cfg.cadence.fastlane.lookahead_blocks.max(1);
-    let check_fastlane = |blk: u64| -> bool {
-        cfg.cadence.fastlane.enabled && leader.is_fastlane_enabled(blk + lookahead, leader_stale) == Some(true)
+    let check_fastlane_target = |target_blk: u64| -> bool {
+        cfg.cadence.fastlane.enabled && leader.is_fastlane_enabled(target_blk, leader_stale) == Some(true)
     };
     let compute_min_tip = |base_fee_wei: u128| -> u128 {
         let pct_tip = ((base_fee_wei as f64) * (cfg.gas.priority_fee_pct_of_base_fee / 100.0)).round() as u128;
@@ -418,7 +433,9 @@ pub async fn plan_best_taker_submission(
         pct_tip.max(floor_tip)
     };
 
-    let pre_fastlane = check_fastlane(head.block_number);
+    let pre_fastlane_leader = check_fastlane_target(head.block_number + lookahead);
+    let pre_want_fastlane =
+        pre_fastlane_leader && cfg.taker.fastlane_bid_pct > 0.0 && cfg.taker.max_fastlane_bid_mon > 0.0;
     let pre_min_tip = compute_min_tip(head.base_fee_wei);
 
     let mon_usd = resolve_mon_usd(cfg, snap, valuations, market_rates, wmon)?;
@@ -490,7 +507,7 @@ pub async fn plan_best_taker_submission(
             depth.est_tx_gas,
             depth.est_execution_gas,
             cfg.taker.wrapper_gas_overhead,
-            pre_fastlane,
+            pre_want_fastlane,
             will_bundle_prices,
         );
         let pair_label = format!("{}->{}", pair.token_in, pair.token_out);
@@ -505,7 +522,7 @@ pub async fn plan_best_taker_submission(
                 mon_usd,
                 required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
                 min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
-                fastlane_available: pre_fastlane,
+                fastlane_available: pre_fastlane_leader,
                 fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
                 pga_tip_pct: cfg.taker.pga_tip_pct,
                 max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
@@ -528,6 +545,7 @@ pub async fn plan_best_taker_submission(
                 addr_out,
                 volume_buffer,
                 min_trade_usd,
+                max_trade_usd,
                 depth,
                 local,
                 prefilter_decision: decision,
@@ -588,7 +606,7 @@ pub async fn plan_best_taker_submission(
                     }
                     let in_scale = 10f64.powi(i32::from(tok_in.decimals));
                     let onchain_notional = (onchain.buffered_amount_in as f64 / in_scale) * price_in_usd;
-                    if onchain_notional < cand.min_trade_usd {
+                    if onchain_notional < cand.min_trade_usd || onchain_notional > cand.max_trade_usd {
                         return None;
                     }
                     chosen_amount_in = onchain.buffered_amount_in;
@@ -677,16 +695,39 @@ pub async fn plan_best_taker_submission(
         return None;
     }
 
+    // Refresh BOTH latest_head and latest_snap after the Moose HTTP round-trip so we never mix
+    // stale pre-HTTP pool inventory/policy/generation with a newer block head!
+    let fresh_head = latest_head.read().expect("latest_head lock").clone();
+    let fresh_snap = latest_snap.read().expect("latest_snap lock").clone();
+    if fresh_snap.registry_generation != snap.registry_generation
+        || fresh_snap.paused
+        || !fresh_snap.all_tokens_policy_ready()
+        || (require_taker_contract && fresh_snap.taker_contract == [0u8; 20])
+        || cand.in_idx >= fresh_snap.tokens.len()
+        || cand.out_idx >= fresh_snap.tokens.len()
+        || fresh_snap.tokens[cand.in_idx].address != cand.addr_in
+        || fresh_snap.tokens[cand.out_idx].address != cand.addr_out
+    {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            "pool snapshot changed generation/policy while Moose quote was in flight; aborting"
+        );
+        return None;
+    }
+    let fresh_tok_in = &fresh_snap.tokens[cand.in_idx];
+    let fresh_tok_out = &fresh_snap.tokens[cand.out_idx];
+
     // Re-validate a coherent post-HTTP Monte snapshot (fair values, market rate, MON/USD, hedges,
-    // and compromised-category status) so an in-flight invalidation can never slip through!
-    let fresh_live_prices = resolve_live_prices(cfg, snap, valuations);
+    // and compromised-category status) against `fresh_snap`!
+    let fresh_live_prices = resolve_live_prices(cfg, &fresh_snap, valuations);
     let fresh_price_in_usd = fresh_live_prices[cand.in_idx]?;
     let fresh_price_out_usd = fresh_live_prices[cand.out_idx]?;
-    let fresh_mon_usd = resolve_mon_usd(cfg, snap, valuations, market_rates, wmon)?;
+    let fresh_mon_usd = resolve_mon_usd(cfg, &fresh_snap, valuations, market_rates, wmon)?;
     let fresh_market_rate = resolve_pair_market_rate(cfg, cand.pair, valuations, market_rates, rate_max_age)?;
-    let fresh_compromised = compute_compromised_categories(cfg, snap, valuations, shorts);
-    let in_cat = usize::from(tok_in.category);
-    let out_cat = usize::from(tok_out.category);
+    let fresh_compromised = compute_compromised_categories(cfg, &fresh_snap, valuations, shorts);
+    let in_cat = usize::from(fresh_tok_in.category);
+    let out_cat = usize::from(fresh_tok_out.category);
     if fresh_compromised.get(in_cat).copied().unwrap_or(false)
         || fresh_compromised.get(out_cat).copied().unwrap_or(false)
     {
@@ -699,7 +740,7 @@ pub async fn plan_best_taker_submission(
     }
 
     let fresh_req = evaluate_taker_required_out(
-        snap,
+        &fresh_snap,
         &fresh_live_prices,
         cand.in_idx,
         cand.out_idx,
@@ -709,19 +750,42 @@ pub async fn plan_best_taker_submission(
         cfg.taker.max_risk_credit_bps,
     )?;
 
-    let in_scale = 10f64.powi(i32::from(tok_in.decimals));
-    let out_scale = 10f64.powi(i32::from(tok_out.decimals));
+    let in_scale = 10f64.powi(i32::from(fresh_tok_in.decimals));
+    let out_scale = 10f64.powi(i32::from(fresh_tok_out.decimals));
     let chosen_human = (chosen_amount_in as f64) / in_scale;
-    if chosen_human * fresh_price_in_usd < cand.min_trade_usd {
+    let fresh_notional_in_usd = chosen_human * fresh_price_in_usd;
+    if fresh_notional_in_usd < cand.min_trade_usd || fresh_notional_in_usd > cand.max_trade_usd {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            fresh_notional_in_usd,
+            min_trade_usd = cand.min_trade_usd,
+            max_trade_usd = cand.max_trade_usd,
+            "post-HTTP repriced notional outside [min_trade_usd, max_trade_usd]; aborting"
+        );
         return None;
     }
     let fresh_exp_gross_out_human =
         moose_modeled_output_human(in_scale, fresh_market_rate, &fresh_lanes, chosen_human);
+    let fresh_exp_gross_out_raw =
+        ((fresh_exp_gross_out_human * out_scale).floor().clamp(0.0, u128::MAX as f64)) as u128;
+    // If Moose's own signed `trade.minAmountOut` already exceeds our live modeled gross output,
+    // `MooseAggregator.swapDirect` will deterministically revert onchain -> skip without burning gas!
+    if quote.min_amount_out_raw > 0 && fresh_exp_gross_out_raw < quote.min_amount_out_raw {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            fresh_exp_gross_out_raw,
+            moose_min_amount_out_raw = quote.min_amount_out_raw,
+            "modeled gross output below Moose signed trade.minAmountOut; aborting"
+        );
+        return None;
+    }
 
     // Deduct Moose's onchain SurplusFee drag (strictly as a protocol fee cost; Monte remains sole price signal!).
     let (surplus_fee_bps, surplus_fee_cap_bps) = moose.surplus_fee_params();
     let est_moose_fee_human = if surplus_fee_bps > 0 {
-        estimate_signed_baseline_human(&quote.routes, tok_out.decimals, chosen_amount_in)
+        estimate_signed_baseline_human(&quote.routes, fresh_tok_out.decimals, chosen_amount_in)
             .map(|baseline_human| {
                 let trade_min_out_human = (quote.min_amount_out_raw as f64) / out_scale;
                 estimate_moose_surplus_fee_human(
@@ -753,17 +817,17 @@ pub async fn plan_best_taker_submission(
 
     // Determine whether this trade depends on bundling fresh Monte prices and build a coherent
     // PricePlan from the EXACT same post-HTTP state (never downgrading a price-dependent trade!).
-    let prices_match_onchain_now = tok_in
+    let prices_match_onchain_now = fresh_tok_in
         .price_usd
         .is_some_and(|p| ((p - fresh_price_in_usd).abs() / fresh_price_in_usd) < 5e-5)
-        && tok_out
+        && fresh_tok_out
             .price_usd
             .is_some_and(|p| ((p - fresh_price_out_usd).abs() / fresh_price_out_usd) < 5e-5);
     let requires_bundled_prices = !prices_match_onchain_now;
     let bundled_price_plan = if shadow_mode != ShadowMode::Off {
         None
     } else if will_bundle_prices {
-        match build_price_plan(cfg, snap, valuations, shorts) {
+        match build_price_plan(cfg, &fresh_snap, valuations, shorts) {
             Ok(plan) => {
                 // Ensure the built price plan actually carries the exact same fresh valuations for both endpoints!
                 let in_ok = (plan.sides_mask & (0b11u64 << (cand.in_idx * 2))) != 0
@@ -804,55 +868,84 @@ pub async fn plan_best_taker_submission(
         None
     };
 
-    // Re-read latest block head & re-evaluate FastLane leader AFTER the Moose HTTP round-trip!
-    let fresh_head = latest_head.read().expect("latest_head lock").clone();
+    // Coordinate SendTimingModule -> target validator -> exact route gas limit -> ExecutionPricingModule!
+    // Ensures custom timing target-block overrides AND DirectPga fallbacks always use the exact
+    // validator's FastLane status and exact outer gas limit (never inflating DirectPga with FastLane gas!).
     let pair_label = format!("{}->{}", cand.pair.token_in, cand.pair.token_out);
-    let fastlane_now = check_fastlane(fresh_head.block_number);
     let min_pga_tip_now = compute_min_tip(fresh_head.base_fee_wei);
     let actual_bundles_prices = bundled_price_plan.is_some();
 
-    let final_outer_gas = compute_taker_outer_gas_limit(
-        tx_gas,
-        exec_gas,
-        cfg.taker.wrapper_gas_overhead,
-        fastlane_now,
-        actual_bundles_prices,
-    );
-    let final_decision = pricing.price_taker_execution(&TakerPricingContext {
-        pair_label: &pair_label,
-        block_number: fresh_head.block_number,
-        target_block: fresh_head.block_number + lookahead,
-        inputs: TakerFireInputs {
-            expected_surplus_usd: chosen_surplus_usd,
-            outer_gas_limit: final_outer_gas,
-            base_fee_wei: fresh_head.base_fee_wei,
-            mon_usd: fresh_mon_usd,
-            required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
-            min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
-            fastlane_available: fastlane_now,
-            fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
-            pga_tip_pct: cfg.taker.pga_tip_pct,
-            max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
-            max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
-            min_pga_priority_fee_wei: min_pga_tip_now,
-        },
-    });
-    if !final_decision.should_fire {
-        debug!(
-            token_in = %cand.pair.token_in,
-            token_out = %cand.pair.token_out,
-            surplus_usd = chosen_surplus_usd,
-            hurdle_usd = final_decision.min_gas_hurdle_usd,
-            reason = final_decision.reason,
-            "taker candidate aborted on final Moose gas/depth/fee check"
+    let price_for_target = |target_blk: u64| -> (u64, TakerFireDecision, bool) {
+        let fl_leader = check_fastlane_target(target_blk);
+        let try_fl =
+            fl_leader && cfg.taker.fastlane_bid_pct > 0.0 && cfg.taker.max_fastlane_bid_mon > 0.0;
+        let gas_initial = compute_taker_outer_gas_limit(
+            tx_gas,
+            exec_gas,
+            cfg.taker.wrapper_gas_overhead,
+            try_fl,
+            actual_bundles_prices,
         );
-        return None;
-    }
+        let dec = pricing.price_taker_execution(&TakerPricingContext {
+            pair_label: &pair_label,
+            block_number: fresh_head.block_number,
+            target_block: target_blk,
+            inputs: TakerFireInputs {
+                expected_surplus_usd: chosen_surplus_usd,
+                outer_gas_limit: gas_initial,
+                base_fee_wei: fresh_head.base_fee_wei,
+                mon_usd: fresh_mon_usd,
+                required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
+                min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
+                fastlane_available: fl_leader,
+                fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
+                pga_tip_pct: cfg.taker.pga_tip_pct,
+                max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
+                max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
+                min_pga_priority_fee_wei: min_pga_tip_now,
+            },
+        });
+        // If FastLane gas was estimated but pricing fell back to DirectPga, recompute with exact
+        // DirectPga outer gas so neither the gas limit nor the hurdle is inflated by ~1.5M gas!
+        if try_fl && matches!(dec.payment, prop_amm_core::taker::TakerPayment::DirectPga { .. }) {
+            let gas_pga = compute_taker_outer_gas_limit(
+                tx_gas,
+                exec_gas,
+                cfg.taker.wrapper_gas_overhead,
+                false,
+                actual_bundles_prices,
+            );
+            let dec_pga = pricing.price_taker_execution(&TakerPricingContext {
+                pair_label: &pair_label,
+                block_number: fresh_head.block_number,
+                target_block: target_blk,
+                inputs: TakerFireInputs {
+                    expected_surplus_usd: chosen_surplus_usd,
+                    outer_gas_limit: gas_pga,
+                    base_fee_wei: fresh_head.base_fee_wei,
+                    mon_usd: fresh_mon_usd,
+                    required_surplus_gas_multiplier: cfg.taker.required_surplus_gas_multiplier,
+                    min_net_surplus_usd: cfg.taker.min_net_surplus_usd,
+                    fastlane_available: false,
+                    fastlane_bid_pct: cfg.taker.fastlane_bid_pct,
+                    pga_tip_pct: cfg.taker.pga_tip_pct,
+                    max_fastlane_bid_mon: cfg.taker.max_fastlane_bid_mon,
+                    max_pga_tip_mon: cfg.taker.max_pga_tip_mon,
+                    min_pga_priority_fee_wei: min_pga_tip_now,
+                },
+            });
+            return (gas_pga, dec_pga, false);
+        }
+        (gas_initial, dec, fl_leader)
+    };
+
+    let default_target = fresh_head.block_number + lookahead;
+    let (mut final_outer_gas, mut final_decision, default_fl) = price_for_target(default_target);
 
     let timing_dec = timing.decide_taker_send(&TakerTimingContext {
         pair_label: &pair_label,
         head_block: fresh_head.block_number,
-        fastlane_available: fastlane_now,
+        fastlane_available: default_fl,
         expected_surplus_usd: chosen_surplus_usd,
         net_surplus_usd: final_decision.net_surplus_usd,
         in_cooldown: state.is_in_cooldown((cand.addr_in, cand.addr_out), cooldown),
@@ -868,6 +961,23 @@ pub async fn plan_best_taker_submission(
     }
     let target_block = timing_dec.target_block;
     let valid_until_block = timing_dec.valid_until_block;
+    if target_block != default_target {
+        let (re_gas, re_dec, _) = price_for_target(target_block);
+        final_outer_gas = re_gas;
+        final_decision = re_dec;
+    }
+    if !final_decision.should_fire {
+        debug!(
+            token_in = %cand.pair.token_in,
+            token_out = %cand.pair.token_out,
+            target_block,
+            surplus_usd = chosen_surplus_usd,
+            hurdle_usd = final_decision.min_gas_hurdle_usd,
+            reason = final_decision.reason,
+            "taker candidate aborted on final Moose gas/depth/fee check"
+        );
+        return None;
+    }
 
     let taker_calldata =
         encode_moose_taker_swap_calldata(&quote.tx_data, extra_spread_units, fresh_req.min_amount_out_raw);

@@ -400,12 +400,32 @@ pub fn extract_depth_lanes(
     let mut raw_curves = Vec::new();
     for route in routes {
         if route.hops.len() == 1 {
-            for p in &route.hops[0].pools {
-                if p.pool == exclude_pool {
+            // Multiple pools inside a single 1-hop route share `route.curve.max_input_raw` onchain
+            // (`AdaptiveSwapEngine` enforces the aggregate route cap). Sort external pools best-r0
+            // first and allocate `rem_cap` across them so flattened capacity never exceeds route max!
+            let mut ext_pools: Vec<&MooseCurveRaw> = route.hops[0]
+                .pools
+                .iter()
+                .filter(|p| p.pool != exclude_pool && p.curve.max_input_raw > 0)
+                .map(|p| &p.curve)
+                .collect();
+            ext_pools.sort_by(|a, b| {
+                b.r0_wad
+                    .partial_cmp(&a.r0_wad)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut rem_cap = route.curve.max_input_raw;
+            for c in ext_pools {
+                if rem_cap == 0 {
+                    break;
+                }
+                let take = c.max_input_raw.min(rem_cap);
+                if take == 0 {
                     continue;
                 }
-                let mut curve = p.curve.clone();
-                curve.max_input_raw = curve.max_input_raw.min(route.curve.max_input_raw);
+                let mut curve = c.clone();
+                curve.max_input_raw = take;
+                rem_cap = rem_cap.saturating_sub(take);
                 raw_curves.push(curve);
             }
         } else if !route.hops.is_empty() {
@@ -712,6 +732,53 @@ mod tests {
         assert!(parse_and_verify_quote_json(&raw, 143, [0x99; 20], usdc, wmon, 1_000_000_000).is_err());
         // Wrong amountIn rejected
         assert!(parse_and_verify_quote_json(&raw, 143, agg, usdc, wmon, 999).is_err());
+    }
+
+    #[test]
+    fn shared_one_hop_route_capacity_is_never_multiplied_across_sibling_pools() {
+        let route = MooseRoute {
+            curve: MooseCurveRaw {
+                input_scale: 1e18,
+                output_scale: Some(1e6),
+                max_input_raw: 15_000_000_000_000_000_000_000, // 15,000 WMON aggregate route ceiling
+                r0_wad: 0.05 * 1e18,
+                r1_wad: 0.0,
+                r2_wad: 0.0,
+            },
+            hops: vec![MooseRouteHop {
+                pools: vec![
+                    MooseRoutePool {
+                        pool: [0x11; 20],
+                        curve: MooseCurveRaw {
+                            input_scale: 1e18,
+                            output_scale: Some(1e6),
+                            max_input_raw: 15_000_000_000_000_000_000_000,
+                            r0_wad: 0.0501 * 1e18,
+                            r1_wad: 0.0,
+                            r2_wad: 0.0,
+                        },
+                    },
+                    MooseRoutePool {
+                        pool: [0x22; 20],
+                        curve: MooseCurveRaw {
+                            input_scale: 1e18,
+                            output_scale: Some(1e6),
+                            max_input_raw: 15_000_000_000_000_000_000_000,
+                            r0_wad: 0.0500 * 1e18,
+                            r1_wad: 0.0,
+                            r2_wad: 0.0,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let lanes = extract_depth_lanes(&[route], 18, [0xaa; 20]);
+        let total_cap: u128 = lanes.iter().map(|l| l.max_input_raw).sum();
+        assert_eq!(
+            total_cap, 15_000_000_000_000_000_000_000,
+            "flattened sibling pools must never exceed shared route.curve.max_input_raw"
+        );
     }
 
     #[test]

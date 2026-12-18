@@ -221,7 +221,9 @@ pub struct TakerSendDecision {
 }
 
 /// Pluggable send-timing scheduler deciding *when* Maker price pushes and Taker swaps should fire,
-/// which block they target, and their `validUntilBlock` window.
+/// which block they target for inclusion (`target_block` is the lookahead inclusion target, NOT a
+/// sleep timer — to delay sending until a later tick, return `UpdateRoute::Skip` / `allow_send: false`),
+/// and their `validUntilBlock` window.
 ///
 /// The default implementation ([`DefaultSendTimingModule`]) uses only the repo's simple block/bps/spread
 /// cadence thresholds (`3 blocks / 6 bps / 30% spread` + separate FastLane thresholds) with ZERO

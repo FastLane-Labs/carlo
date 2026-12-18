@@ -89,8 +89,11 @@ Deploy your self-owned `PropAMM` (and optionally your dedicated `PropAMMMooseTak
 ```sh
 # Option A: Pure `cast send` (no Solidity compilation needed at all!)
 cast send "$FACTORY_ADDRESS" \
-  "deployPropAMM(address,bytes32)" "$ADMIN_ADDRESS" "$(cast keccak 'my-prop-amm-v1')" \
+  "deployPropAMM(address)" "$ADMIN_ADDRESS" \
   --rpc-url "$MONAD_RPC_URL" --private-key "$ADMIN_KEY"
+# (Optional custom WMON/FastLane or CREATE2 salt:
+#  cast send "$FACTORY_ADDRESS" "deployPropAMMWithConfig(address,address,address,bytes32)" \
+#    "$ADMIN_ADDRESS" "$WMON" "$FASTLANE_AUCTION" "$(cast keccak 'my-prop-amm-v1')" ...)
 
 # Option B: Foundry script deploying PropAMM + PropAMMMooseTaker together
 cd contracts

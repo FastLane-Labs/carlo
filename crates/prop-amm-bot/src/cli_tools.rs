@@ -11,7 +11,7 @@ use crate::moose::{MooseClient, extract_depth_lanes};
 use crate::rpc::{FactoryPoolStatus, RpcClient};
 use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
 use crate::taker::resolve_pair_market_rate;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use prop_amm_core::config::{BorrowsMode, BotConfig, TokenConfig};
 use prop_amm_core::gas_scaler::GasScaler;
 use prop_amm_core::signer::LocalSigner;
@@ -1006,6 +1006,8 @@ pub struct SetupPlanOptions {
     pub token_cap_usd: f64,
     pub category_cap_usd: f64,
     pub taker_address: Option<String>,
+    /// Optional uppercase-symbol -> USD reference price overrides (from `--price SYMBOL=USD`).
+    pub ref_prices_usd: std::collections::BTreeMap<String, f64>,
     pub allow_template: bool,
     pub offline: bool,
 }
@@ -1024,17 +1026,37 @@ pub async fn cmd_plan_setup(config: &Path, opts: SetupPlanOptions) -> Result<()>
 
     let (snap_opt, approved_updaters, onchain_roles) = if !opts.offline && prop_amm != [0u8; 20] {
         let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
-        let head = rpc.latest_block_head().await?;
+        let head = rpc
+            .latest_block_head()
+            .await
+            .context("plan-setup RPC head read failed (fix RPC or pass --offline to emit a fresh-deploy script)")?;
         let tag = head.block_tag();
-        let snap = rpc.read_prop_amm_state_at(prop_amm, &tag).await.ok();
+        let snap = rpc.read_prop_amm_state_at(prop_amm, &tag).await.with_context(|| {
+            format!(
+                "plan-setup failed reading getPoolData(0, 20) on {} (fix RPC/address or pass --offline)",
+                format_address(&prop_amm)
+            )
+        })?;
         let mut approved = BTreeSet::new();
         for addr in &env_updaters {
-            if rpc.read_is_approved_updater_at(prop_amm, *addr, &tag).await.unwrap_or(false) {
+            let is_app = rpc
+                .read_is_approved_updater_at(prop_amm, *addr, &tag)
+                .await
+                .with_context(|| {
+                    format!(
+                        "plan-setup failed reading isApprovedUpdater({}) (fix RPC or pass --offline)",
+                        format_address(addr)
+                    )
+                })?;
+            if is_app {
                 approved.insert(*addr);
             }
         }
-        let roles = rpc.read_prop_amm_roles_at(prop_amm, &tag).await.ok();
-        (snap, approved, roles)
+        let roles = rpc
+            .read_prop_amm_roles_at(prop_amm, &tag)
+            .await
+            .context("plan-setup failed reading gasRefiller/lendingManager roles (fix RPC or pass --offline)")?;
+        (Some(snap), approved, Some(roles))
     } else {
         (None, BTreeSet::new(), None)
     };
@@ -1093,7 +1115,12 @@ pub fn render_setup_plan(
         writeln!(out, "#    (Factory has ZERO post-deploy authority over your pool or beacon.)")?;
         writeln!(
             out,
-            "cast send {factory} \"deployPropAMM(address,bytes32)\" \"$ADMIN_ADDRESS\" \"$(cast keccak 'my-prop-amm-v1')\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\""
+            "cast send {factory} \"deployPropAMM(address)\" \"$ADMIN_ADDRESS\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\""
+        )?;
+        writeln!(
+            out,
+            "#    (Or with custom WMON/FastLane/CREATE2 salt: `cast send {factory} \"deployPropAMMWithConfig(address,address,address,bytes32)\" \"$ADMIN_ADDRESS\" {} {} \"$(cast keccak 'my-prop-amm-v1')\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"`)",
+            cfg.contract.wmon_address, cfg.contract.fastlane_auction_address
         )?;
         writeln!(
             out,
@@ -1157,11 +1184,33 @@ pub fn render_setup_plan(
     // Sort missing tokens by category ascending so new categories are introduced sequentially (0, 1, ...)
     missing_tokens.sort_by_key(|t| t.category);
 
+    let resolve_ref_price = |tok: &TokenConfig, addr: [u8; 20]| -> Option<f64> {
+        if let Some(&px) = opts.ref_prices_usd.get(&tok.symbol.to_ascii_uppercase())
+            && px.is_finite()
+            && px > 0.0
+        {
+            return Some(px);
+        }
+        if let Some(px) = tok.fixed_price_usd
+            && px.is_finite()
+            && px > 0.0
+        {
+            return Some(px);
+        }
+        snap.and_then(|s| {
+            s.tokens
+                .iter()
+                .find(|t| t.address == addr)
+                .and_then(|t| t.price_usd)
+                .filter(|p| p.is_finite() && *p > 0.0)
+        })
+    };
+
     if !missing_tokens.is_empty() {
         writeln!(out, "# 3. Register configured tokens (pre-encoded uint64 packed prices, covariance & pair spreads)")?;
         for tok in &missing_tokens {
             let addr = parse_address(&tok.address)?;
-            let init_px = tok.fixed_price_usd.unwrap_or(1.0);
+            let init_px = resolve_ref_price(tok, addr).unwrap_or(1.0);
             let packed_price = encode_price_usd(init_px)?;
             let bid_u = bps_to_u16_units(tok.bid_spread_bps)?;
             let ask_u = bps_to_u16_units(tok.ask_spread_bps)?;
@@ -1236,6 +1285,7 @@ pub fn render_setup_plan(
     // 4. Set non-zero Inventory Caps (caps default to 0 on token listing!)
     let mut cap_tok_addrs = Vec::new();
     let mut cap_tok_limits = Vec::new();
+    let mut unpriced_cap_tokens: Vec<String> = Vec::new();
     let mut cap_cat_ids = Vec::new();
     let mut cap_cat_limits = Vec::new();
 
@@ -1251,11 +1301,14 @@ pub fn render_setup_plan(
             None => true,
         };
         if needs_cap {
-            let ref_px = tok.fixed_price_usd.unwrap_or(1.0);
-            let whole_units = (opts.token_cap_usd / ref_px).round().clamp(1.0, u64::MAX as f64) as u128;
-            let raw_limit = whole_units.saturating_mul(10u128.pow(u32::from(tok.decimals)));
-            cap_tok_addrs.push(format_address(&addr));
-            cap_tok_limits.push(raw_limit.to_string());
+            if let Some(ref_px) = resolve_ref_price(tok, addr) {
+                let whole_units = (opts.token_cap_usd / ref_px).round().clamp(1.0, u64::MAX as f64) as u128;
+                let raw_limit = whole_units.saturating_mul(10u128.pow(u32::from(tok.decimals)));
+                cap_tok_addrs.push(format_address(&addr));
+                cap_tok_limits.push(raw_limit.to_string());
+            } else {
+                unpriced_cap_tokens.push(format!("{}={}", tok.symbol, format_address(&addr)));
+            }
         }
     }
     let mut seen_cats = BTreeSet::new();
@@ -1273,20 +1326,35 @@ pub fn render_setup_plan(
             }
         }
     }
-    if !cap_tok_addrs.is_empty() || !cap_cat_ids.is_empty() {
+    if !cap_tok_addrs.is_empty() || !cap_cat_ids.is_empty() || !unpriced_cap_tokens.is_empty() {
         writeln!(
             out,
             "# 4. Set non-zero inventory caps (tokenCap≈${:.0}, categoryCap=${:.0}; caps default to 0 on listing!)",
             opts.token_cap_usd, opts.category_cap_usd
         )?;
-        writeln!(
-            out,
-            "cast send \"$PROP_AMM\" \"setInventoryCaps(address[],uint256[],uint8[],uint256[])\" \"[{}]\" \"[{}]\" \"[{}]\" \"[{}]\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"\n",
-            cap_tok_addrs.join(","),
-            cap_tok_limits.join(","),
-            cap_cat_ids.join(","),
-            cap_cat_limits.join(","),
-        )?;
+        if !unpriced_cap_tokens.is_empty() {
+            writeln!(
+                out,
+                "#    WARNING: skipped raw tokenCap for dynamically priced token(s) with no reference USD mark: {}",
+                unpriced_cap_tokens.join(", ")
+            )?;
+            writeln!(
+                out,
+                "#    Re-run `plan-setup` with `--price SYMBOL=USD` (e.g. `--price WMON=0.05`) or after initial `pushPrices` so raw token caps match your target USD notional!"
+            )?;
+        }
+        if !cap_tok_addrs.is_empty() || !cap_cat_ids.is_empty() {
+            writeln!(
+                out,
+                "cast send \"$PROP_AMM\" \"setInventoryCaps(address[],uint256[],uint8[],uint256[])\" \"[{}]\" \"[{}]\" \"[{}]\" \"[{}]\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"\n",
+                cap_tok_addrs.join(","),
+                cap_tok_limits.join(","),
+                cap_cat_ids.join(","),
+                cap_cat_limits.join(","),
+            )?;
+        } else {
+            writeln!(out)?;
+        }
     }
 
     // 5. Approve updater EOAs & least-privilege roles from .env
@@ -1345,7 +1413,7 @@ pub fn render_setup_plan(
             )?;
             writeln!(
                 out,
-                "#   cd contracts && forge create src/PropAMMMooseTaker.sol:PropAMMMooseTaker --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\" --broadcast --constructor-args \"$ADMIN_ADDRESS\" \"$PROP_AMM\" {}",
+                "#   cd contracts && forge create src/PropAMMMooseTaker.sol:PropAMMMooseTaker --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\" --broadcast --constructor-args \"$PROP_AMM\" {} \"$ADMIN_ADDRESS\"",
                 cfg.taker.moose_aggregator_address
             )?;
             writeln!(
@@ -1391,22 +1459,50 @@ pub fn render_setup_plan(
 
     let mut pair_as = Vec::new();
     let mut pair_bs = Vec::new();
+    let mut preserved_one_way: Vec<String> = Vec::new();
     for i in 0..cfg.monte.tokens.len() {
         for j in (i + 1)..cfg.monte.tokens.len() {
             let a = parse_address(&cfg.monte.tokens[i].address)?;
             let b = parse_address(&cfg.monte.tokens[j].address)?;
-            let already_pair = snap.is_some_and(|s| {
-                let ia = s.tokens.iter().position(|t| t.address == a);
-                let ib = s.tokens.iter().position(|t| t.address == b);
-                match (ia, ib) {
-                    (Some(x), Some(y)) => s.is_directed_pair_enabled(x, y) && s.is_directed_pair_enabled(y, x),
-                    _ => false,
-                }
+            let pair_state = snap.and_then(|s| {
+                let ia = s.tokens.iter().position(|t| t.address == a)?;
+                let ib = s.tokens.iter().position(|t| t.address == b)?;
+                Some((
+                    s.is_directed_pair_enabled(ia, ib),
+                    s.is_directed_pair_enabled(ib, ia),
+                ))
             });
-            if !already_pair {
-                pair_as.push(format_address(&a));
-                pair_bs.push(format_address(&b));
+            match pair_state {
+                Some((true, true)) => {}
+                Some((true, false)) => {
+                    preserved_one_way.push(format!(
+                        "{}->{} enabled, {}->{} intentionally disabled",
+                        cfg.monte.tokens[i].symbol,
+                        cfg.monte.tokens[j].symbol,
+                        cfg.monte.tokens[j].symbol,
+                        cfg.monte.tokens[i].symbol,
+                    ));
+                }
+                Some((false, true)) => {
+                    preserved_one_way.push(format!(
+                        "{}->{} enabled, {}->{} intentionally disabled",
+                        cfg.monte.tokens[j].symbol,
+                        cfg.monte.tokens[i].symbol,
+                        cfg.monte.tokens[i].symbol,
+                        cfg.monte.tokens[j].symbol,
+                    ));
+                }
+                Some((false, false)) | None => {
+                    pair_as.push(format_address(&a));
+                    pair_bs.push(format_address(&b));
+                }
             }
+        }
+    }
+    if !preserved_one_way.is_empty() {
+        writeln!(out, "# 9b. Preserving existing one-way pair restrictions:")?;
+        for note in &preserved_one_way {
+            writeln!(out, "#   {note}")?;
         }
     }
     if !pair_as.is_empty() {
@@ -1504,12 +1600,18 @@ mod tests {
                 token_cap_usd: 100_000.0,
                 category_cap_usd: 100_000.0,
                 taker_address: None,
+                ref_prices_usd: std::collections::BTreeMap::from([("WMON".to_owned(), 0.05)]),
                 allow_template: true,
                 offline: true,
             },
         )
         .unwrap();
 
+        assert!(script.contains("deployPropAMM(address)\" \"$ADMIN_ADDRESS\""));
+        assert!(!script.contains("deployPropAMM(address,bytes32)"));
+        assert!(script.contains("--constructor-args \"$PROP_AMM\" 0xD1B844a2443704BCB2f737A7434513437438B65e \"$ADMIN_ADDRESS\""));
+        // At $0.05 WMON, $100k cap = 2,000,000 WMON = 2000000e18 raw units (NOT 100000e18!)
+        assert!(script.contains("2000000000000000000000000"));
         assert!(script.contains("setShadowMode(bool)\" true"));
         assert!(script.contains("addNewToken("));
         assert!(script.contains("setInventoryCaps("));

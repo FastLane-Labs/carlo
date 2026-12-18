@@ -96,6 +96,10 @@ enum Command {
         /// Optional already-deployed `PropAMMMooseTaker` address to include in `setTakerContract`.
         #[arg(long)]
         taker_address: Option<String>,
+        /// Optional reference USD price(s) for dynamically priced tokens (repeatable, e.g. `--price WMON=0.05 --price WETH=2500`).
+        /// Used for `tokenCap` raw-unit sizing and initial `addNewToken` marks when onchain marks are not yet live.
+        #[arg(long = "price", value_name = "SYMBOL=USD")]
+        ref_prices: Vec<String>,
         /// Permit placeholder zero PropAMM address (emits full fresh-deploy setup script).
         #[arg(long)]
         allow_template: bool,
@@ -238,9 +242,23 @@ async fn async_main() -> Result<()> {
             token_cap_usd,
             category_cap_usd,
             taker_address,
+            ref_prices,
             allow_template,
             offline,
         } => {
+            let mut parsed_prices = std::collections::BTreeMap::new();
+            for entry in &ref_prices {
+                let (sym, px_str) = entry.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("invalid --price '{entry}'; expected SYMBOL=USD (e.g. --price WMON=0.05)")
+                })?;
+                let px: f64 = px_str.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("invalid USD price in --price '{entry}'")
+                })?;
+                if !px.is_finite() || px <= 0.0 {
+                    anyhow::bail!("--price '{entry}' must be a finite positive USD price");
+                }
+                parsed_prices.insert(sym.trim().to_ascii_uppercase(), px);
+            }
             cmd_plan_setup(
                 &config,
                 SetupPlanOptions {
@@ -248,6 +266,7 @@ async fn async_main() -> Result<()> {
                     token_cap_usd,
                     category_cap_usd,
                     taker_address,
+                    ref_prices_usd: parsed_prices,
                     allow_template,
                     offline,
                 },
