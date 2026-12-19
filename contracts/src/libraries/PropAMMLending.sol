@@ -113,6 +113,7 @@ library PropAMMLending {
         }
         (,, uint256 scaledATokenBalance, uint256 scaledVariableDebt,) = neverlandReservePosition(asset);
         emit NeverlandReserveInvariantCheckpoint(asset, scaledATokenBalance, scaledVariableDebt);
+        _updateCollateralExposure(asset, amount, true, 0);
     }
 
     function borrowNeverlandAsset(address asset, uint256 amount) internal {
@@ -134,6 +135,14 @@ library PropAMMLending {
         (, bool known) = P.resolve(asset);
         require(known, "maker: unregistered debt asset");
         Inventory.reconcile(asset);
+        uint256 avail = ERC20(asset).balanceOf(address(this));
+        require(avail > 0, "lending: empty wallet");
+        if (amount == type(uint256).max) {
+            (, uint256 owed,,,) = neverlandReservePosition(asset);
+            if (avail < owed) amount = avail;
+        } else if (amount > avail) {
+            amount = avail;
+        }
         _resetAndApprove(asset, pool, amount);
         repaid = INeverlandPool(pool).repay(asset, amount, NEVERLAND_VARIABLE_RATE_MODE, address(this));
         _clearApproval(asset, pool);
@@ -155,6 +164,7 @@ library PropAMMLending {
         emit NeverlandCollateralWithdrawn(collateralAsset, withdrawn);
         (,, uint256 scaledATokenBalance, uint256 scaledVariableDebt,) = neverlandReservePosition(collateralAsset);
         emit NeverlandReserveInvariantCheckpoint(collateralAsset, scaledATokenBalance, scaledVariableDebt);
+        _updateCollateralExposure(collateralAsset, withdrawn, false, 0);
     }
 
     function neverlandReservePosition(address asset)
@@ -284,6 +294,7 @@ library PropAMMLending {
         emit EulerCollateralSharesCheckpoint(
             liabilityVault, collateralVault, IEVault(collateralVault).balanceOf(address(this))
         );
+        _updateCollateralExposure(collateralAsset, amount, true, 1);
     }
 
     function borrowEuler(
@@ -315,6 +326,14 @@ library PropAMMLending {
         require(vaultAllowed[liabilityVault] && collateralOf[liabilityVault] != address(0), "euler vault not allowed");
         address debtAsset = IEVault(liabilityVault).asset();
         Inventory.reconcile(debtAsset);
+        uint256 avail = ERC20(debtAsset).balanceOf(address(this));
+        require(avail > 0, "lending: empty wallet");
+        if (amount == type(uint256).max) {
+            uint256 owed = IEVault(liabilityVault).debtOf(address(this));
+            if (avail < owed) amount = avail;
+        } else if (amount > avail) {
+            amount = avail;
+        }
         _resetAndApprove(debtAsset, liabilityVault, amount);
         repaid = IEVault(liabilityVault).repay(amount, address(this));
         _clearApproval(debtAsset, liabilityVault);
@@ -339,12 +358,20 @@ library PropAMMLending {
         Inventory.reconcile(collateralAsset);
         uint256 sharesBefore = IEVault(collateralVault).balanceOf(address(this));
         uint256 balBefore = ERC20(collateralAsset).balanceOf(address(this));
-        IEVault(collateralVault).withdraw(amount, address(this), address(this));
+        if (amount == type(uint256).max) {
+            // ERC-4626 / Euler EVK full unwind uses `redeem(shares)` rather than `withdraw(type(uint256).max)`.
+            if (sharesBefore != 0) {
+                IEVault(collateralVault).redeem(sharesBefore, address(this), address(this));
+            }
+        } else {
+            IEVault(collateralVault).withdraw(amount, address(this), address(this));
+        }
         uint256 sharesAfter = IEVault(collateralVault).balanceOf(address(this));
         withdrawn = ERC20(collateralAsset).balanceOf(address(this)) - balBefore;
         Inventory.reconcile(collateralAsset);
         emit EulerCollateralWithdrawnV2(liabilityVault, collateralVault, withdrawn, sharesBefore - sharesAfter);
         emit EulerCollateralSharesCheckpoint(liabilityVault, collateralVault, sharesAfter);
+        _updateCollateralExposure(collateralAsset, withdrawn, false, 1);
     }
 
     function eulerPosition(address liabilityVault, address collateralVault)
@@ -362,6 +389,15 @@ library PropAMMLending {
         p.debtExact = IEVault(liabilityVault).debtOfExact(address(this));
         p.debtInterestAccumulator = IEVault(liabilityVault).interestAccumulator();
         (p.collateralValue, p.liabilityValue) = IEVault(liabilityVault).accountLiquidity(address(this), false);
+    }
+
+    /// @dev Supplying collateral reduces onchain wallet balance while preserving economic ownership
+    ///      (aToken / Euler shares), so `externalOffset` shifts +amount on supply and -amount on withdraw.
+    function _updateCollateralExposure(address asset, uint256 amount, bool supplied, uint8 venue) private {
+        if (amount == 0) return;
+        (, bool known) = P.resolve(asset);
+        if (!known) return;
+        updateExposure(asset, amount, !supplied, venue);
     }
 
     function updateExposure(address asset, uint256 amount, bool borrowed, uint8 venue) internal {

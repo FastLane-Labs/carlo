@@ -129,6 +129,7 @@ fn base_cfg(tokens: Vec<TokenConfig>, categories: Vec<CategoryConfig>) -> BotCon
             side_control_subjects: vec![],
             allowed_strategy_ids: vec![],
             monte_strategy_json: None,
+            max_feed_silence_secs: 10.0,
             tokens,
             categories,
             pair_spreads_bps: Default::default(),
@@ -252,7 +253,7 @@ fn compaction_remaps_category_targets_and_converts_debt_to_anchor_units() {
     let mut debts = HashMap::new();
     debts.insert([0x03; 20], 10.0);
 
-    let risk = build_risk_input(&cfg, &snap, &vals, &shorts, &debts, 2).unwrap();
+    let risk = build_risk_input(&cfg, &snap, &vals, &shorts, &debts, &HashMap::new(), 2).unwrap();
     // Onchain category 1 MUST receive C's target (-99) minus 20 anchor units of debt = -119_000_000 micro units!
     assert_eq!(risk.category_offsets_micro[0], -5_000_000);
     assert_eq!(risk.category_offsets_micro[1], -119_000_000);
@@ -780,6 +781,7 @@ fn custom_chain_feed_plugs_in_and_deduplicates_exec_event_vs_rpc_tx_settlement()
             nonce: 4,
             nonce_released: false,
             publication_lane: Some(LANE_PRICES),
+            publication_seq: None,
             is_fastlane: false,
             taker_pair: None,
         },
@@ -1128,6 +1130,7 @@ async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness
             nonce: 7,
             nonce_released: false,
             publication_lane: Some(LANE_PRICES),
+            publication_seq: None,
             is_fastlane: false,
             taker_pair: Some(TakerPairMeta {
                 key: ([0x01; 20], [0x02; 20]),
@@ -1437,4 +1440,237 @@ fn external_side_controls_close_sides_for_maker_and_taker() {
     vals.invalidate("stable2_fv", "test");
     vals.update_side_control("stable2_fv", true, true, true, None, "test");
     assert_eq!(build_price_plan(&cfg, &snap, &vals, &shorts).unwrap().sides_mask & 0x30, 0);
+}
+
+#[test]
+fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediately() {
+    let mut snap = dummy_snapshot(
+        vec![
+            make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+            make_tok(1, 0x02, 18, 1, 2000.0, 100_000_000_000_000_000_000),
+        ],
+        vec![
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+            DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+        ],
+    );
+    snap.price_sequence = 6;
+    snap.sides_mask = 0x0f; // both tokens quoting onchain
+
+    let mut cfg = base_cfg(vec![], vec![]);
+    cfg.senders.refill.enabled = false;
+    cfg.taker.enabled = false;
+    cfg.shadow.mode = ShadowMode::Local;
+    let svc = PublisherService::new(
+        cfg,
+        ValuationStore::new(),
+        OffchainShortStore::new(),
+    )
+    .unwrap();
+    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+
+    // 1. A superseded price tx (seq=5 reverting after canonical seq=6 already landed) MUST NOT
+    //    trigger LANE_PRICES backoff!
+    let tx_superseded = [0x11; 32];
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_superseded,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 1,
+            nonce_released: false,
+            publication_lane: Some(LANE_PRICES),
+            publication_seq: Some(5),
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_superseded,
+            sender: [0x22; 20],
+            nonce: 1,
+            status: false,
+            block_number: 1002,
+            gas_used: 80_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![],
+        },
+        false,
+    );
+    assert!(
+        !svc.rt.tracker.lock().unwrap().is_backed_off(LANE_PRICES),
+        "benignly superseded price tx must NOT back off LANE_PRICES"
+    );
+
+    // 2. A non-superseded failure (seq=7 > canonical seq=6) DOES trigger backoff.
+    let tx_real_fail = [0x12; 32];
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_real_fail,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 2,
+            nonce_released: false,
+            publication_lane: Some(LANE_PRICES),
+            publication_seq: Some(7),
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_real_fail,
+            sender: [0x22; 20],
+            nonce: 2,
+            status: false,
+            block_number: 1003,
+            gas_used: 80_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![],
+        },
+        false,
+    );
+    assert!(svc.rt.tracker.lock().unwrap().is_backed_off(LANE_PRICES));
+
+    // 3. An unconfirmed stop-quoting update (`sides_mask = 0x03`, pulling token 1 sides) submitted on
+    //    block 1000 must still deduplicate on block 1000, but fall back to canonical `snap.sides_mask`
+    //    on block 1001 so a dropped stop-quoting tx re-sends immediately on the very next block!
+    let mut tracker = PublicationTracker::default();
+    let (res_id, _seq) = tracker
+        .reserve_price_sequence(6, snap.registry_generation, 1006, 1000, 0x03, vec![1.0, 2000.0])
+        .unwrap();
+    tracker.commit_price_reservation(res_id, [0x33; 32]);
+    let (_, _, same_blk_mask) = tracker.cadence_baseline(&snap, 1000);
+    assert_eq!(same_blk_mask, Some(0x03));
+    let (_, _, next_blk_mask) = tracker.cadence_baseline(&snap, 1001);
+    assert_eq!(
+        next_blk_mask,
+        Some(0x0f),
+        "unconfirmed stop-quoting pull must fall back to canonical onchain sides_mask on next block"
+    );
+}
+
+#[test]
+fn price_plan_includes_pair_spread_and_skips_stalling_on_zero_inventory_unpriced_token() {
+    let mut tok2 = make_tok(2, 0x03, 18, 2, 1.0, 0); // zero inventory, packed_price == 0, unpriced!
+    tok2.packed_price = 0;
+    tok2.price_usd = None;
+    let mut snap = dummy_snapshot(
+        vec![
+            make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+            make_tok(1, 0x02, 18, 1, 0.05, 1_000_000_000_000_000_000_000),
+            tok2,
+        ],
+        vec![
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+            DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+            DecodedCategoryRecord { category: 2, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 2, wrapper_target_micro_usd: 0 },
+        ],
+    );
+    // Enable directed pairs USDC -> WMON (bit 0) and WMON -> USDC (bit 19)
+    snap.pair_mask_0 = Word::from_u64((1u64 << 0) | (1u64 << 19));
+
+    let tok_cfg = |symbol: &str, byte: u8, decimals: u8, category: u8, key: Option<&str>, fixed: Option<f64>, bid: f64, ask: f64| TokenConfig {
+        symbol: symbol.into(), address: format_address(&[byte; 20]), decimals, category,
+        is_rebasing: false, fixed_price_usd: fixed, monte_valuation_key: key.map(Into::into),
+        monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+        bid_spread_bps: bid, ask_spread_bps: ask, volume_rate_bps_per_1000_usd: 0.0,
+        wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+    };
+    let mut cfg = base_cfg(
+        vec![
+            tok_cfg("USDC", 0x01, 6, 0, None, Some(1.0), 1.0, 1.0),
+            tok_cfg("WMON", 0x02, 18, 1, Some("wmon_fv"), None, 2.0, 2.0),
+            tok_cfg("SPYX", 0x03, 18, 2, Some("spyx_fv"), None, 2.0, 2.0),
+        ],
+        vec![],
+    );
+    cfg.monte.pair_spreads_bps.insert("USDC/WMON".into(), 5.0);
+
+    let vals = ValuationStore::new();
+    let shorts = OffchainShortStore::new();
+    vals.update("wmon_fv", 0.05, true, "test");
+    // Deliberately leave `spyx_fv` missing! Because SPYX has 0 inventory and is not another active
+    // token's category anchor, it MUST NOT stall USDC/WMON pricing!
+    let plan = build_price_plan(&cfg, &snap, &vals, &shorts)
+        .expect("zero-inventory unpriced token must not stall active tokens");
+    assert_eq!(plan.sides_mask & 0x0f, 0x0f, "USDC & WMON must remain quoting");
+    assert_eq!(plan.sides_mask & 0x30, 0x00, "unpriced SPYX sides must stay disabled");
+    // Effective one-way spread on USDC/WMON = USDC(1) + WMON(2) + pair(5) = 8.0 bps!
+    assert!(
+        (plan.effective_spreads_bps[0] - 8.0).abs() < 1e-9,
+        "expected 8.0 bps effective spread, got {}",
+        plan.effective_spreads_bps[0]
+    );
+    assert!(
+        (plan.effective_spreads_bps[1] - 8.0).abs() < 1e-9,
+        "expected 8.0 bps effective spread, got {}",
+        plan.effective_spreads_bps[1]
+    );
+}
+
+#[test]
+fn risk_input_credits_onchain_collateral_and_short_store_bumps_revision() {
+    let snap = dummy_snapshot(
+        vec![
+            make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+            make_tok(1, 0x02, 18, 1, 2000.0, 10_000_000_000_000_000_000),
+        ],
+        vec![
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+            DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+        ],
+    );
+    let mut cfg = base_cfg(
+        vec![
+            TokenConfig {
+                symbol: "USDC".into(), address: format_address(&[0x01; 20]), decimals: 6, category: 0,
+                is_rebasing: false, fixed_price_usd: Some(1.0), monte_valuation_key: None,
+                monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+            },
+            TokenConfig {
+                symbol: "WETH".into(), address: format_address(&[0x02; 20]), decimals: 18, category: 1,
+                is_rebasing: false, fixed_price_usd: None, monte_valuation_key: Some("weth_fv".into()),
+                monte_position_instrument: None, monte_position_unit_scale: 1.0, monte_strategy_id: None,
+                bid_spread_bps: 1.0, ask_spread_bps: 1.0, volume_rate_bps_per_1000_usd: 0.0,
+                wrapper_kind: 0, wrapper_coeff: 0.0, wrapper_refund_permille: 0,
+            },
+        ],
+        vec![
+            CategoryConfig {
+                category: 0, anchor_symbol: "USDC".into(), category_spread_bps: 0.0,
+                target_anchor_units: 500_000.0, wrapper_target_usd: 0.0, covariance_row: vec![0.0],
+            },
+            CategoryConfig {
+                category: 1, anchor_symbol: "WETH".into(), category_spread_bps: 0.0,
+                target_anchor_units: 0.0, wrapper_target_usd: 0.0, covariance_row: vec![0.0, 1e-6],
+            },
+        ],
+    );
+    cfg.risk.borrows_mode = BorrowsMode::Onchain;
+    let vals = ValuationStore::new();
+    vals.update("weth_fv", 2000.0, true, "test");
+    let shorts = OffchainShortStore::new();
+
+    // 5 WETH posted as lending collateral + 2 WETH borrowed -> net external offset = +3 WETH (+3_000_000 micro)!
+    let mut debts = HashMap::new();
+    debts.insert([0x02; 20], 2.0);
+    let mut cols = HashMap::new();
+    cols.insert([0x02; 20], 5.0);
+    let risk = build_risk_input(&cfg, &snap, &vals, &shorts, &debts, &cols, 2).unwrap();
+    assert_eq!(risk.category_offsets_micro[1], 3_000_000);
+
+    // OffchainShortStore revision increments on genuine value/validity change and stays steady on duplicates!
+    let r0 = shorts.revision();
+    shorts.update("HYPERLIQUID.ETHUSDCP", -10.0, "test");
+    let r1 = shorts.revision();
+    assert!(r1 > r0);
+    shorts.update("HYPERLIQUID.ETHUSDCP", -10.0, "test");
+    assert_eq!(shorts.revision(), r1, "identical short update must not bump revision");
+    shorts.update("HYPERLIQUID.ETHUSDCP", -12.5, "test");
+    let r2 = shorts.revision();
+    assert!(r2 > r1);
+    shorts.invalidate("HYPERLIQUID.ETHUSDCP", "test");
+    assert!(shorts.revision() > r2);
 }

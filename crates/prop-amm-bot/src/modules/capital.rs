@@ -133,6 +133,7 @@ impl CapitalManagementModule for DefaultCapitalManagementModule {
                 ctx.valuations,
                 ctx.head,
                 ctx.snap,
+                ctx.snap.paused || ctx.snap.shadow_mode,
             )
             .await?;
             Ok(CapitalCycleOutcome {

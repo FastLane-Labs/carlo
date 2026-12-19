@@ -222,6 +222,11 @@ pub struct MonteConfig {
     /// Optional path to a Monte strategy/valuation JSON config (used by `monte-inprocess` runner).
     #[serde(default)]
     pub monte_strategy_json: Option<String>,
+    /// Maximum seconds an offchain Monte market-data feed may remain silent before `monte-inprocess`
+    /// marks it stale and invalidates dependent valuations (default: 10.0s; per-instrument limits in
+    /// Monte `RuntimeConfig.max_feed_silence_seconds` and CLI `--max-feed-silence-secs` take precedence).
+    #[serde(default = "default_max_feed_silence_secs")]
+    pub max_feed_silence_secs: f64,
     /// Active tokens configured for this PropAMM (maximum 20).
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
@@ -694,10 +699,11 @@ pub struct TakerConfig {
     /// Optional extra edge in bps passed to `PropAMMMooseTaker` onchain `minAmountOut` (default: 0.0).
     #[serde(default)]
     pub extra_edge_bps: f64,
-    /// Mirror of `PropAMMMooseTaker.allowRiskCredit` (default: true).
-    #[serde(default = "default_true")]
+    /// Mirror of `PropAMMMooseTaker.allowRiskCredit` (default: false — matches Maker's zero floor so a
+    /// stale hedge offset cannot push taker execution below fair value).
+    #[serde(default)]
     pub allow_risk_credit: bool,
-    /// Mirror of `PropAMMMooseTaker.maxRiskCreditBps` (default: 500 = 5%).
+    /// Mirror of `PropAMMMooseTaker.maxRiskCreditBps` (default: 50 = 0.5% when explicitly opted in).
     #[serde(default = "default_max_risk_credit_bps")]
     pub max_risk_credit_bps: u16,
     /// Share of net surplus bid on FastLane when the upcoming leader supports FastLane (default: 0.25).
@@ -764,7 +770,7 @@ impl Default for TakerConfig {
             required_surplus_gas_multiplier: default_required_surplus_gas_multiplier(),
             min_net_surplus_usd: 0.0,
             extra_edge_bps: 0.0,
-            allow_risk_credit: true,
+            allow_risk_credit: false,
             max_risk_credit_bps: default_max_risk_credit_bps(),
             fastlane_bid_pct: default_taker_fastlane_bid_pct(),
             pga_tip_pct: default_taker_pga_tip_pct(),
@@ -1022,6 +1028,9 @@ impl BotConfig {
             })?;
         }
 
+        if !self.monte.max_feed_silence_secs.is_finite() || self.monte.max_feed_silence_secs <= 0.0 {
+            bail!("monte.max_feed_silence_secs must be finite and > 0");
+        }
         if self.risk.max_age_blocks == 0 {
             bail!("risk.max_age_blocks must be >= 1");
         }
@@ -1173,6 +1182,19 @@ impl BotConfig {
         }
         if l.enabled && !l.neverland.enabled && !l.euler.enabled {
             bail!("lending.enabled=true requires lending.neverland.enabled=true and/or lending.euler.enabled=true");
+        }
+        if l.enabled {
+            if !matches!(self.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
+                bail!(
+                    "lending.enabled=true requires risk.borrows_mode = \"onchain\" or \"both\" (otherwise periodic pushRiskParams will erase onchain debt from externalOffset!)"
+                );
+            }
+            if l.neverland.enabled && !self.risk.neverland_enabled {
+                bail!("lending.neverland.enabled=true requires risk.neverland_enabled=true so debt & collateral remain accounted in pushRiskParams");
+            }
+            if l.euler.enabled && !self.risk.euler_enabled {
+                bail!("lending.euler.enabled=true requires risk.euler_enabled=true so debt & collateral remain accounted in pushRiskParams");
+            }
         }
         let check_ladder = |name: &str, hard: f64, crit: f64, warn: f64, target: f64, excess: f64| -> Result<()> {
             for (k, v) in [
@@ -1407,8 +1429,11 @@ fn default_taker_volume_buffer() -> f64 {
 fn default_required_surplus_gas_multiplier() -> f64 {
     1.20
 }
+fn default_max_feed_silence_secs() -> f64 {
+    10.0
+}
 fn default_max_risk_credit_bps() -> u16 {
-    500
+    50
 }
 fn default_taker_fastlane_bid_pct() -> f64 {
     0.25
@@ -1494,16 +1519,37 @@ mod tests {
         bad_cov.monte.categories[1].covariance_row = vec![0.0, 0.0025];
         assert!(bad_cov.validate().is_err());
 
-        // Lending validation: enabled=true with neither venue enabled fails; non-monotonic ladder fails; valid passes!
+        // Lending validation:
+        // - enabled=true with neither venue enabled fails
+        // - enabled=true while risk.borrows_mode = "offchain" fails (would silently wipe debt on risk push!)
+        // - enabled=true with neverland enabled requires risk.neverland_enabled = true
+        // - non-monotonic health factor ladder fails; valid config passes!
         let mut bad_lend = cfg.clone();
         bad_lend.lending.enabled = true;
         assert!(bad_lend.validate().is_err());
 
         bad_lend.lending.neverland.enabled = true;
+        assert!(
+            bad_lend.validate().is_err(),
+            "lending.enabled=true with borrows_mode=offchain must fail validation"
+        );
+        bad_lend.risk.borrows_mode = BorrowsMode::Onchain;
+        assert!(
+            bad_lend.validate().is_err(),
+            "lending.neverland.enabled=true without risk.neverland_enabled=true must fail validation"
+        );
+        bad_lend.risk.neverland_enabled = true;
         assert!(bad_lend.validate().is_ok());
 
         bad_lend.lending.neverland.warning_health_factor = 1.90; // > target 1.60 -> invalid!
         assert!(bad_lend.validate().is_err());
+
+        // Safe taker risk-credit defaults and positive max_feed_silence_secs validation
+        assert!(!TakerConfig::default().allow_risk_credit);
+        assert_eq!(TakerConfig::default().max_risk_credit_bps, 50);
+        let mut bad_silence = cfg.clone();
+        bad_silence.monte.max_feed_silence_secs = 0.0;
+        assert!(bad_silence.validate().is_err());
 
         let mut bad_euler = cfg.clone();
         bad_euler.lending.enabled = true;

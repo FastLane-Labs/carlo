@@ -184,7 +184,13 @@ pub fn evaluate_taker_required_out(
     }
     let tok_in = &snap.tokens[token_in_idx];
     let tok_out = &snap.tokens[token_out_idx];
-    if !tok_in.risk_ready || !tok_in.wrapper_ready || !tok_out.risk_ready || !tok_out.wrapper_ready {
+    if !tok_in.enabled
+        || !tok_out.enabled
+        || !tok_in.risk_ready
+        || !tok_in.wrapper_ready
+        || !tok_out.risk_ready
+        || !tok_out.wrapper_ready
+    {
         return None;
     }
 
@@ -421,7 +427,13 @@ pub fn size_taker_swap_local(
 
     let tok_in = &snap.tokens[params.token_in_idx];
     let tok_out = &snap.tokens[params.token_out_idx];
-    if !tok_in.risk_ready || !tok_in.wrapper_ready || !tok_out.risk_ready || !tok_out.wrapper_ready {
+    if !tok_in.enabled
+        || !tok_out.enabled
+        || !tok_in.risk_ready
+        || !tok_in.wrapper_ready
+        || !tok_out.risk_ready
+        || !tok_out.wrapper_ready
+    {
         return None;
     }
 
@@ -1402,5 +1414,40 @@ mod tests {
         assert_eq!(quantize_xstock_representable_amount(q, true, m), q);
         assert_eq!(quantize_xstock_representable_amount(12345, false, m), 12345);
         assert_eq!(quantize_xstock_representable_amount(12345, true, 1_000_000_000_000_000_000), 12345);
+    }
+
+    #[test]
+    fn disabled_tokens_rejected_by_local_sizing_and_required_out() {
+        let mut snap = test_snapshot(500_000_000_000, 100_000_000_000_000_000_000, 0, 0);
+        let lanes = vec![MooseLaneDepth {
+            max_input_raw: 10_000_000_000_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 1_000_000_000_000_000,
+            quad_wad_per_input2: 0,
+        }];
+        let params = TakerSizingParams {
+            token_in_idx: 1,
+            token_out_idx: 0,
+            market_rate: 2050.0, // clear 250 bps spot edge
+            volume_buffer: 0.1,
+            min_trade_usd: 50.0,
+            max_trade_usd: 50_000.0,
+            extra_edge_bps: 0.0,
+            allow_risk_credit: false,
+            max_risk_credit_bps: 50,
+        };
+        assert!(size_taker_swap_local(&snap, &[Some(1.0), Some(2000.0)], &lanes, &params).is_some());
+        assert!(
+            evaluate_taker_required_out(&snap, &[Some(1.0), Some(2000.0)], 1, 0, 1_000_000_000_000_000_000, 0.0, false, 50)
+                .is_some()
+        );
+
+        // Disabling either token MUST reject both sizing and required-out evaluation!
+        snap.tokens[1].enabled = false;
+        assert!(size_taker_swap_local(&snap, &[Some(1.0), Some(2000.0)], &lanes, &params).is_none());
+        assert!(
+            evaluate_taker_required_out(&snap, &[Some(1.0), Some(2000.0)], 1, 0, 1_000_000_000_000_000_000, 0.0, false, 50)
+                .is_none()
+        );
     }
 }

@@ -265,18 +265,31 @@ impl PublicationTracker {
 
     /// Returns `(baseline_block, baseline_prices, baseline_sides_mask)` using the latest viable
     /// pending tx if one is still in-flight, or falling back immediately to confirmed canonical state.
+    ///
+    /// Safety invariant: if a pending stop-quoting update (`(snap.sides_mask & !last.sides_mask) != 0`)
+    /// has not confirmed onchain by the next block (`head_block > last.submitted_block`), report the
+    /// canonical `snap.sides_mask` instead of the unconfirmed `last.sides_mask` so `evaluate_cadence`
+    /// immediately re-sends the quote pull rather than waiting until `valid_until_block` expires!
     pub(super) fn cadence_baseline(
         &self,
         snap: &DecodedPoolSnapshot,
+        head_block: u64,
     ) -> (Option<u64>, Option<Vec<f64>>, Option<u64>) {
         if let Some(last) = self.pending_prices.last()
             && last.registry_generation == snap.registry_generation
             && last.prices_usd.len() == snap.token_count
         {
+            let unconfirmed_side_pull =
+                (snap.sides_mask & !last.sides_mask) != 0 && head_block > last.submitted_block;
+            let sides = if unconfirmed_side_pull {
+                snap.sides_mask
+            } else {
+                last.sides_mask
+            };
             return (
                 Some(last.submitted_block),
                 Some(last.prices_usd.clone()),
-                Some(last.sides_mask),
+                Some(sides),
             );
         }
         if snap.posted_block > 0 {

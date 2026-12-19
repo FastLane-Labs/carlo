@@ -182,6 +182,13 @@ strategy_status_subjects = ["strategy.*.status"]
 #   Decrease (1 ID): safest production choice on a shared NATS cluster — ignores stray strategies.
 allowed_strategy_ids = []
 
+# max_feed_silence_secs — Default maximum exchange feed silence (in seconds) before the
+#   in-process Monte runner marks a feed stale and stops publishing affected valuations.
+#   Can be overridden per-instrument in a Monte `RuntimeConfig` JSON (`max_feed_silence_seconds`)
+#   or via `--max-feed-silence-secs` on the CLI.
+#   Default: 10.0 (tighten to 2.0-5.0s for high-frequency liquid CEX feeds; raise for illiquid venues).
+max_feed_silence_secs = 10.0
+
 # valuation_subjects — Optional direct JSON valuation subjects (`{"symbol":..., "price_usd":...,
 #   "valid":true, "timestamp_ns":...}` or batch `{"prices":{...}}`), e.g. for custom price feeds
 #   or bridges alongside Monte.
@@ -1667,9 +1674,10 @@ extra_edge_bps = 0.0
 # allow_risk_credit / max_risk_credit_bps — Mirror of `PropAMMMooseTaker` risk policy.
 #   When `allow_risk_credit = true`, risk-reducing inventory unwinds receive negative Kelly risk
 #   delta (lowering `minAmountOut` up to `max_risk_credit_bps` bps below fair value).
-#   Defaults: allow_risk_credit = true, max_risk_credit_bps = 500 (5%).
-allow_risk_credit = true
-max_risk_credit_bps = 500
+#   Defaults: allow_risk_credit = false (safe zero floor matching Maker; opt in explicitly via
+#   `PropAMMMooseTaker.setRiskPolicy` only when external hedges are fresh), max_risk_credit_bps = 50 (0.5%).
+allow_risk_credit = false
+max_risk_credit_bps = 50
 
 # fastlane_bid_pct / pga_tip_pct / max_fastlane_bid_mon / max_pga_tip_mon — Share of net
 #   surplus spent on inclusion priority: FastLane bid when the upcoming leader runs FastLane,

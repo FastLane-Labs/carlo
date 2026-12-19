@@ -588,10 +588,14 @@ contract PropAMMTest is Test {
         uint256 expectedAge2 = (((2000e18 * (1_000_000 - 900)) / 1_000_000) * 1e18) / upperEthPrice;
         assertEq(quoteAge2, expectedAge2);
 
-        // Priority fee defense with cold FastLane auction: gasPrice = 3 * baseFee (> 2.5x) -> 12 bp raw penalty
-        vm.cool(address(auction));
-        vm.txGasPrice(150 gwei);
+        // Priority fee defense with FastLane disabled (verifies exact priority-fee tier3 independent of EVM cold cost):
+        // gasPrice = 3 * baseFee (priorityFee = 2 * baseFee > 1.5x tier3) -> 12 bp raw penalty.
         uint256 snap = vm.snapshotState();
+        S.DefenseConfig memory pfOnly = amm.getDefenseConfig();
+        pfOnly.fastlaneEnabled = false;
+        vm.prank(admin);
+        amm.setDefenseConfig(pfOnly);
+        vm.txGasPrice(150 gwei);
         vm.prank(trader);
         uint256 outDefended = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
         uint256 expectedDefended = M.applyExecutionFriction(quoteAge2, 1200);
@@ -872,14 +876,15 @@ contract PropAMMTest is Test {
         amm.setNeverlandBorrowAssets(borrowAssets, allowed);
 
         amm.neverlandSupplyCollateral(50_000e6, true);
+        assertEq(amm.makerLendingSequence(), 2); // collateral supply preserves net exposure atomically!
         uint256[] memory borrowAmts = new uint256[](1);
         borrowAmts[0] = 10e18;
         amm.neverlandBorrowMany(borrowAssets, borrowAmts);
-        assertEq(amm.makerLendingSequence(), 2);
+        assertEq(amm.makerLendingSequence(), 3);
         assertEq(weth.balanceOf(address(amm)), 260e18);
 
         amm.neverlandRepayMany(borrowAssets, borrowAmts);
-        assertEq(amm.makerLendingSequence(), 3);
+        assertEq(amm.makerLendingSequence(), 4);
 
         // Setup dynamic Euler vaults
         MockEulerEVC evc = new MockEulerEVC();
@@ -889,11 +894,18 @@ contract PropAMMTest is Test {
 
         amm.configureEuler(address(evc));
         amm.setEulerVault(address(debtVault), address(colVault), true);
-        amm.eulerDepositCollateral(address(debtVault), 25_000e6, true);
-        amm.eulerBorrow(address(debtVault), 5e18);
         assertEq(amm.makerLendingSequence(), 5);
-        amm.eulerRepay(address(debtVault), 5e18);
+        amm.eulerDepositCollateral(address(debtVault), 25_000e6, true);
         assertEq(amm.makerLendingSequence(), 6);
+        amm.eulerBorrow(address(debtVault), 5e18);
+        assertEq(amm.makerLendingSequence(), 7);
+        amm.eulerRepay(address(debtVault), 5e18);
+        assertEq(amm.makerLendingSequence(), 8);
+        // Full dust-free unwind via type(uint256).max uses ERC-4626 redeem(shares)!
+        uint256 withdrawnEuler = amm.eulerWithdrawCollateral(address(debtVault), type(uint256).max);
+        assertEq(withdrawnEuler, 25_000e6);
+        assertEq(colVault.balanceOf(address(amm)), 0);
+        assertEq(amm.makerLendingSequence(), 9);
         vm.stopPrank();
     }
 

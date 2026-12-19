@@ -15,6 +15,7 @@ interface IEVault {
     function convertToAssets(uint256 shares) external view returns (uint256);
     function deposit(uint256 amount, address receiver) external returns (uint256);
     function withdraw(uint256 amount, address receiver, address owner) external returns (uint256);
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256);
     function borrow(uint256 amount, address receiver) external returns (uint256);
     function repay(uint256 amount, address receiver) external returns (uint256);
     function debtOf(address account) external view returns (uint256);

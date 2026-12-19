@@ -1736,7 +1736,6 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     function neverlandSupplyCollateral(uint256 amount, bool useAsCollateral) external onlyLendingManager nonReentrant {
-        require(!S.isShadowMode(), "propamm: shadow mode");
         Lending.supplyNeverlandCollateral(amount, useAsCollateral);
     }
 
@@ -1873,7 +1872,6 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint256 shares)
     {
-        require(!S.isShadowMode(), "propamm: shadow mode");
         return Lending.depositEulerCollateral(
             liabilityVault, amount, enableAccount, eulerLiabilityVaults, eulerCollateralVaultOfLiability
         );

@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use prop_amm_core::config::BotConfig;
 use prop_amm_core::lending::{
     EulerVaultState, LendingAction, LendingSnapshot, NeverlandCollateralState,
-    NeverlandReserveState, NeverlandState, plan_lending_step,
+    NeverlandReserveState, NeverlandState, WAD_18, plan_lending_protective_step, plan_lending_step,
 };
 use prop_amm_core::modules::DefaultExecutionPricingModule;
 use prop_amm_core::signer::{Eip1559Tx, LocalSigner, base_fee_cap};
@@ -31,7 +31,7 @@ use prop_amm_core::wire::{
 };
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const MAX_PHASES_PER_CYCLE: usize = 4;
 const LENDING_MANAGER_LOW_GAS_WEI: u128 = 500_000_000_000_000_000; // 0.5 MON
@@ -45,6 +45,7 @@ pub struct LendingCycleOutcome {
 
 /// Runs up to `MAX_PHASES_PER_CYCLE` strictly ordered lending maintenance phases,
 /// re-reading pinned canonical onchain state between every phase.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_lending_cycle(
     cfg: &BotConfig,
     rpc: &RpcClient,
@@ -53,6 +54,7 @@ pub async fn run_lending_cycle(
     valuations: &ValuationStore,
     initial_head: &BlockHead,
     initial_snap: &DecodedPoolSnapshot,
+    protective_only: bool,
 ) -> Result<LendingCycleOutcome> {
     if !cfg.lending.enabled {
         return Ok(LendingCycleOutcome {
@@ -78,8 +80,41 @@ pub async fn run_lending_cycle(
 
     for phase in 0..MAX_PHASES_PER_CYCLE {
         let lending_snap = read_lending_snapshot(cfg, rpc, prop_amm, valuations, &head, &snap).await?;
-        let plan = plan_lending_step(&cfg.lending, &lending_snap);
+        let plan = if protective_only {
+            plan_lending_protective_step(&cfg.lending, &lending_snap)
+        } else {
+            plan_lending_step(&cfg.lending, &lending_snap)
+        };
         if plan.actions.is_empty() {
+            // Surface unrecoverable critical health / coverage immediately so operators get paged!
+            if let Some(nv) = lending_snap.neverland.as_ref()
+                && nv.total_debt_base > 0
+                && nv.health_factor_wad != u128::MAX
+            {
+                let hf = (nv.health_factor_wad as f64) / (WAD_18 as f64);
+                if hf <= cfg.lending.neverland.critical_health_factor {
+                    error!(
+                        health_factor = format!("{hf:.3}"),
+                        critical_hf = cfg.lending.neverland.critical_health_factor,
+                        debt_usd = (nv.total_debt_base as f64) / 1e8,
+                        collateral_usd = (nv.total_collateral_base as f64) / 1e8,
+                        "CRITICAL: Neverland health factor at/below critical threshold with NO idle debt tokens, NO idle collateral, and NO cross-venue donor available — manual collateral/repay required immediately!"
+                    );
+                }
+            }
+            for v in &lending_snap.euler {
+                if v.debt_assets > 0 && v.liability_value > 0 {
+                    let cov = (v.collateral_value as f64) / (v.liability_value as f64);
+                    if cov <= cfg.lending.euler.critical_coverage {
+                        error!(
+                            liability_vault = %format_address(&v.liability_vault),
+                            coverage = format!("{cov:.3}"),
+                            critical_coverage = cfg.lending.euler.critical_coverage,
+                            "CRITICAL: Euler vault coverage at/below critical threshold with NO idle debt tokens, NO idle collateral, and NO cross-venue donor available — manual collateral/repay required immediately!"
+                        );
+                    }
+                }
+            }
             break;
         }
 

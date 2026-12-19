@@ -166,7 +166,10 @@ pub fn build_price_plan(
     let mut packed_prices = Vec::with_capacity(n);
     let mut prices_usd = Vec::with_capacity(n);
     let mut is_fresh = vec![false; n];
-    let mut eff_spreads = Vec::with_capacity(n);
+    let mut bid_bps_vec = Vec::with_capacity(n);
+    let mut ask_bps_vec = Vec::with_capacity(n);
+    let mut cat_bps_vec = Vec::with_capacity(n);
+    let mut syms: Vec<Option<&str>> = Vec::with_capacity(n);
 
     for (i, tok) in snap.tokens.iter().enumerate() {
         let cfg_tok = cfg.find_token_by_address(&tok.address);
@@ -179,7 +182,11 @@ pub fn build_price_plan(
                 is_fresh[i] = true;
             }
             None => {
-                // Never invent $1! Keep the existing valid onchain mark if available.
+                // Never invent $1 for any inventory-bearing or offset-anchoring token!
+                // Preserve existing valid onchain mark if available; ONLY if the token has ZERO
+                // inventory, is NOT an offset anchor, and has no onchain mark yet (e.g. a newly
+                // added disabled token with no feed yet), emit a safe non-zero wire placeholder
+                // with its trading sides strictly OFF so active tokens can continue updating!
                 if tok.packed_price != 0 {
                     if let Some(onchain_px) = tok.price_usd {
                         packed_prices.push(tok.packed_price);
@@ -191,10 +198,21 @@ pub fn build_price_plan(
                         );
                     }
                 } else {
-                    bail!(
-                        "token index {i} ({}) has no fresh valuation and no onchain mark",
-                        format_address(&tok.address)
-                    );
+                    let c = usize::from(tok.category);
+                    let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
+                    let is_offset_anchor = snap
+                        .categories
+                        .get(c)
+                        .is_some_and(|cat| cat.anchor_token_index == tok.index && cat.external_offset_micro != 0);
+                    if !has_inventory && !is_offset_anchor {
+                        packed_prices.push(encode_price_usd(1.0)?);
+                        prices_usd.push(1.0);
+                    } else {
+                        bail!(
+                            "token index {i} ({}) has no fresh valuation and no onchain mark",
+                            format_address(&tok.address)
+                        );
+                    }
                 }
             }
         }
@@ -205,7 +223,64 @@ pub fn build_price_plan(
         let ask_bps = cfg_tok
             .map(|c| c.ask_spread_bps)
             .unwrap_or_else(|| f64::from(tok.ask_spread_units) / 100.0);
-        eff_spreads.push((bid_bps + ask_bps).max(1.0));
+        let cat_bps = cfg_tok
+            .and_then(|c| find_category_config(cfg, c.category))
+            .map(|cat| cat.category_spread_bps)
+            .or_else(|| {
+                snap.categories
+                    .get(usize::from(tok.category))
+                    .map(|cat| f64::from(cat.category_spread_units) / 100.0)
+            })
+            .unwrap_or(0.0);
+        bid_bps_vec.push(bid_bps);
+        ask_bps_vec.push(ask_bps);
+        cat_bps_vec.push(cat_bps);
+        syms.push(cfg_tok.map(|c| c.symbol.as_str()));
+    }
+
+    // Compute each token's true tightest one-way effective quote spread across enabled pairs
+    // (falling back to all configured pairs if none are enabled yet), including pair spreads and
+    // category spreads so `spread_move_pct` reflects the actual quoted spread!
+    let pair_spread_bps = |a: usize, b: usize| -> f64 {
+        if let (Some(sa), Some(sb)) = (syms[a], syms[b])
+            && let Some(&v) = cfg
+                .monte
+                .pair_spreads_bps
+                .get(&format!("{sa}/{sb}"))
+                .or_else(|| cfg.monte.pair_spreads_bps.get(&format!("{sb}/{sa}")))
+        {
+            return v;
+        }
+        0.0
+    };
+    let mut eff_spreads = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut min_enabled = f64::INFINITY;
+        let mut min_any = f64::INFINITY;
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let ps = pair_spread_bps(i, j);
+            let cat_sum = cat_bps_vec[i] + cat_bps_vec[j];
+            let s_in = bid_bps_vec[i] + ask_bps_vec[j] + cat_sum + ps;
+            let s_out = bid_bps_vec[j] + ask_bps_vec[i] + cat_sum + ps;
+            min_any = min_any.min(s_in).min(s_out);
+            if snap.is_directed_pair_enabled(i, j) {
+                min_enabled = min_enabled.min(s_in);
+            }
+            if snap.is_directed_pair_enabled(j, i) {
+                min_enabled = min_enabled.min(s_out);
+            }
+        }
+        let chosen = if min_enabled.is_finite() {
+            min_enabled
+        } else if min_any.is_finite() {
+            min_any
+        } else {
+            bid_bps_vec[i] + ask_bps_vec[i] + 2.0 * cat_bps_vec[i]
+        };
+        eff_spreads.push(chosen.max(1.0));
     }
 
     let mut sides_mask = 0u64;
@@ -273,6 +348,7 @@ pub fn build_risk_input(
     valuations: &ValuationStore,
     shorts: &OffchainShortStore,
     onchain_debt_by_addr: &HashMap<[u8; 20], f64>,
+    onchain_collateral_by_addr: &HashMap<[u8; 20], f64>,
     risk_sequence: u32,
 ) -> Result<RiskParamsInput> {
     let toks = snap.token_count;
@@ -395,6 +471,9 @@ pub fn build_risk_input(
 
         if let Some(&debt_units) = onchain_debt_by_addr.get(&tok.address) {
             external_units_by_cat[c] -= convert_to_anchor(debt_units)?;
+        }
+        if let Some(&col_units) = onchain_collateral_by_addr.get(&tok.address) {
+            external_units_by_cat[c] += convert_to_anchor(col_units)?;
         }
 
         if matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)

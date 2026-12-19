@@ -332,6 +332,12 @@ contract MockEulerVault {
         return amount;
     }
 
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256) {
+        balanceOf[owner] -= shares;
+        ERC20(asset).transfer(receiver, shares);
+        return shares;
+    }
+
     function borrow(uint256 amount, address receiver) external returns (uint256) {
         debtOf[msg.sender] += amount;
         ERC20(asset).transfer(receiver, amount);

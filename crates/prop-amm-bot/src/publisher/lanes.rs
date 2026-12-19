@@ -22,7 +22,7 @@ use prop_amm_core::wire::{
     pack_prices_payload, pack_risk_params_payload, pack_wrapper_params_payload,
     price_push_access_list_keys,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -208,9 +208,6 @@ impl SharedRuntime {
     }
 
     pub(super) async fn maybe_publish_prices(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
-        if self.tracker.lock().expect("tracker lock").is_backed_off(LANE_PRICES) {
-            return;
-        }
         let plan = match build_price_plan(&self.cfg, snap, &self.valuations, &self.shorts) {
             Ok(p) => p,
             Err(err) => {
@@ -218,10 +215,14 @@ impl SharedRuntime {
                 return;
             }
         };
-
+        // Urgent stop-quoting transitions MUST NEVER be delayed by price-lane backoff!
+        let disabling_live_side = (snap.sides_mask & !plan.sides_mask) != 0;
         let baseline = {
             let trk = self.tracker.lock().expect("tracker lock");
-            trk.cadence_baseline(snap)
+            if !disabling_live_side && trk.is_backed_off(LANE_PRICES) {
+                return;
+            }
+            trk.cadence_baseline(snap, head.block_number)
         };
 
         let Some(eval) = self.evaluate_maker_price_route(head, snap, &plan, baseline, false) else {
@@ -235,7 +236,7 @@ impl SharedRuntime {
         // so concurrent Maker and price-bundled Taker submissions can never collide on sequence!
         let Some((reservation_id, seq)) = ({
             let mut trk = self.tracker.lock().expect("tracker lock");
-            if trk.is_backed_off(LANE_PRICES) {
+            if !disabling_live_side && trk.is_backed_off(LANE_PRICES) {
                 None
             } else {
                 trk.reserve_price_sequence(
@@ -302,7 +303,10 @@ impl SharedRuntime {
             target_block: eval.target_block,
         };
 
-        match self.submit_updater_tx(exec_req, Some(LANE_PRICES), None).await {
+        match self
+            .submit_updater_tx(exec_req, Some(LANE_PRICES), Some(seq), None)
+            .await
+        {
             Ok(rcpt) => {
                 {
                     let mut trk = self.tracker.lock().expect("tracker lock");
@@ -480,6 +484,7 @@ impl SharedRuntime {
         // using atomic sequence reservation so Maker & Taker never collide on the same sequence!
         // NEVER silently downgrade a price-dependent taker trade to plain `executeTaker`!
         let mut bundled_reservation_id: Option<u64> = None;
+        let mut bundled_price_seq: Option<u16> = None;
         let prop_amm_calldata = if let Some(price_plan) = plan.bundled_price_plan {
             let reserved = {
                 let mut trk = self.tracker.lock().expect("tracker lock");
@@ -508,6 +513,7 @@ impl SharedRuntime {
                     )
                 {
                     bundled_reservation_id = Some(res_id);
+                    bundled_price_seq = Some(seq);
                     encode_execute_taker_with_prices_call(
                         &plan.tokens_touched,
                         &plan.taker_calldata,
@@ -594,6 +600,7 @@ impl SharedRuntime {
             .submit_updater_tx(
                 exec_req,
                 pub_lane,
+                bundled_price_seq,
                 Some(TakerPairMeta {
                     key: plan.pair_key,
                     label: plan.pair_label.clone(),
@@ -678,16 +685,20 @@ impl SharedRuntime {
             },
             publication_lane,
             None,
+            None,
         )
         .await
     }
 
     pub(super) async fn publish_risk(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
         let block_tag = head.block_tag();
+        let shorts_rev_snapshot = self.shorts.revision();
 
-        // Read all configured onchain lending liabilities concurrently pinned to the EXACT same block_tag!
+        // Read all configured onchain lending liabilities AND posted collateral concurrently pinned
+        // to the EXACT same block_tag so net Kelly exposure (`wallet + collateral - debt`) is exact!
         // Unlisted Neverland tokens (e.g. xStocks) return 0 cleanly; any actual RPC/ABI error fails closed!
         let mut onchain_debt_by_addr: HashMap<[u8; 20], f64> = HashMap::new();
+        let mut onchain_collateral_by_addr: HashMap<[u8; 20], f64> = HashMap::new();
         if matches!(self.cfg.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
             if self.cfg.risk.neverland_enabled && snap.neverland_provider != [0u8; 20] {
                 let mut set: JoinSet<Result<([u8; 20], u8, u128)>> = JoinSet::new();
@@ -713,12 +724,48 @@ impl SharedRuntime {
                         Ok((asset, decimals, raw))
                     });
                 }
+                let col_task = if snap.neverland_collateral != [0u8; 20]
+                    && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == snap.neverland_collateral)
+                {
+                    let rpc = self.rpc.clone();
+                    let prop_amm = self.prop_amm;
+                    let col_asset = col_tok.address;
+                    let col_dec = col_tok.decimals;
+                    let tag = block_tag.clone();
+                    Some(tokio::spawn(async move {
+                        let pos = rpc
+                            .read_neverland_reserve_position_at(prop_amm, col_asset, &tag)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Neverland collateral RPC failed for {}",
+                                    format_address(&col_asset)
+                                )
+                            })?;
+                        Ok::<([u8; 20], u8, u128), anyhow::Error>((
+                            col_asset,
+                            col_dec,
+                            pos.current_a_token_balance,
+                        ))
+                    }))
+                } else {
+                    None
+                };
+
                 while let Some(joined) = set.join_next().await {
                     let (asset, decimals, raw_debt) =
                         joined.context("Neverland debt task panicked")??;
                     if raw_debt > 0 {
                         let units = (raw_debt as f64) / 10f64.powi(i32::from(decimals));
                         *onchain_debt_by_addr.entry(asset).or_default() += units;
+                    }
+                }
+                if let Some(ct) = col_task {
+                    let (col_asset, col_dec, raw_col) =
+                        ct.await.context("Neverland collateral task panicked")??;
+                    if raw_col > 0 {
+                        let units = (raw_col as f64) / 10f64.powi(i32::from(col_dec));
+                        *onchain_collateral_by_addr.entry(col_asset).or_default() += units;
                     }
                 }
             }
@@ -728,34 +775,46 @@ impl SharedRuntime {
                     .read_euler_vaults_at(self.prop_amm, &block_tag)
                     .await
                     .context("Euler getEulerVaults() RPC failed")?;
-                type EulerDebtTask = Result<([u8; 20], [u8; 20], u128)>;
-                let mut set: JoinSet<EulerDebtTask> = JoinSet::new();
+                type EulerPosTask = Result<([u8; 20], crate::rpc::EulerVaultPosition)>;
+                let mut set: JoinSet<EulerPosTask> = JoinSet::new();
                 for vault in vaults {
                     let rpc = self.rpc.clone();
                     let prop_amm = self.prop_amm;
                     let tag = block_tag.clone();
                     set.spawn(async move {
-                        let (asset, raw_debt) = rpc
-                            .read_euler_vault_debt_at(vault, prop_amm, &tag)
+                        let pos = rpc
+                            .read_euler_vault_position_at(prop_amm, vault, &tag)
                             .await
                             .with_context(|| {
-                                format!("Euler debt RPC failed for vault {}", format_address(&vault))
+                                format!(
+                                    "Euler position RPC failed for vault {}",
+                                    format_address(&vault)
+                                )
                             })?;
-                        Ok((vault, asset, raw_debt))
+                        Ok((vault, pos))
                     });
                 }
+                let mut seen_euler_col_vaults: HashSet<[u8; 20]> = HashSet::new();
                 while let Some(joined) = set.join_next().await {
-                    let (vault, asset, raw_debt) = joined.context("Euler debt task panicked")??;
-                    let tok = snap.tokens.iter().find(|t| t.address == asset).ok_or_else(|| {
+                    let (vault, pos) = joined.context("Euler position task panicked")??;
+                    let debt_tok = snap.tokens.iter().find(|t| t.address == pos.debt_asset).ok_or_else(|| {
                         anyhow!(
                             "Euler vault {} debt asset {} is not in active registry",
                             format_address(&vault),
-                            format_address(&asset)
+                            format_address(&pos.debt_asset)
                         )
                     })?;
-                    if raw_debt > 0 {
-                        let units = (raw_debt as f64) / 10f64.powi(i32::from(tok.decimals));
-                        *onchain_debt_by_addr.entry(asset).or_default() += units;
+                    if pos.debt_assets > 0 {
+                        let units = (pos.debt_assets as f64) / 10f64.powi(i32::from(debt_tok.decimals));
+                        *onchain_debt_by_addr.entry(pos.debt_asset).or_default() += units;
+                    }
+                    // Deduplicate by `collateral_vault` in case multiple liability vaults share one collateral vault!
+                    if pos.collateral_assets > 0
+                        && seen_euler_col_vaults.insert(pos.collateral_vault)
+                        && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == pos.collateral_asset)
+                    {
+                        let units = (pos.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
+                        *onchain_collateral_by_addr.entry(pos.collateral_asset).or_default() += units;
                     }
                 }
             }
@@ -768,6 +827,7 @@ impl SharedRuntime {
             &self.valuations,
             &self.shorts,
             &onchain_debt_by_addr,
+            &onchain_collateral_by_addr,
             risk_seq,
         )?;
         let payload = pack_risk_params_payload(&risk_input)?;
@@ -812,6 +872,8 @@ impl SharedRuntime {
         }
         self.pending_capital_risk_refresh
             .store(false, Ordering::Release);
+        self.last_risk_shorts_rev
+            .store(shorts_rev_snapshot, Ordering::Release);
         info!(
             tokens = snap.token_count,
             categories = snap.category_count,

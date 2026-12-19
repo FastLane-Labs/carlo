@@ -149,10 +149,19 @@ pub struct StrategyStreamTracker {
     /// Tracks which `strategy_id` owns each unscoped valuation/position key under wildcard
     /// subscriptions (`allowed_strategies.is_empty()`). `Some(sid)` = single-owner; `None` = collided.
     unscoped_owners: Arc<Mutex<HashMap<String, Option<String>>>>,
+    known_valuation_keys: Arc<HashSet<String>>,
 }
 
 impl StrategyStreamTracker {
     pub fn new(allowed_strategy_ids: &[String], accept_valuations: bool) -> Self {
+        Self::new_with_known_keys(allowed_strategy_ids, HashSet::new(), accept_valuations)
+    }
+
+    pub fn new_with_known_keys(
+        allowed_strategy_ids: &[String],
+        known_valuation_keys: HashSet<String>,
+        accept_valuations: bool,
+    ) -> Self {
         let allowed: HashSet<String> = allowed_strategy_ids
             .iter()
             .map(|s| s.trim().to_owned())
@@ -163,6 +172,7 @@ impl StrategyStreamTracker {
             allowed_strategies: Arc::new(allowed),
             accept_valuations,
             unscoped_owners: Arc::new(Mutex::new(HashMap::new())),
+            known_valuation_keys: Arc::new(known_valuation_keys),
         }
     }
 
@@ -237,6 +247,9 @@ pub struct MonteNatsConfig {
     pub taker_rate_subjects: Vec<String>,
     pub side_control_subjects: Vec<String>,
     pub allowed_strategy_ids: Vec<String>,
+    /// Configured `monte_valuation_key` values across `[[monte.tokens]]`. When non-empty, side-control
+    /// messages naming an unrecognized key emit a warning so config typos are caught immediately.
+    pub known_valuation_keys: HashSet<String>,
     /// Set `false` in `monte-inprocess` mode so NATS does not overwrite in-process SignalGraph marks.
     pub accept_valuations: bool,
 }
@@ -270,7 +283,11 @@ pub fn spawn_monte_nats_listener(
             info!("no Monte NATS subjects configured; NATS listener idle");
             return;
         }
-        let tracker = StrategyStreamTracker::new(&cfg.allowed_strategy_ids, cfg.accept_valuations);
+        let tracker = StrategyStreamTracker::new_with_known_keys(
+            &cfg.allowed_strategy_ids,
+            cfg.known_valuation_keys.clone(),
+            cfg.accept_valuations,
+        );
 
         loop {
             match run_nats_session(&cfg.nats_addr, &subjects, &tracker, &valuations, &shorts, &market_rates).await {
@@ -399,7 +416,9 @@ pub fn apply_nats_payload_with_rates(
     market_rates: &MarketRateStore,
 ) {
     match kind {
-        SubjectKind::DirectSideControl => apply_side_control_payload(subject, payload, valuations),
+        SubjectKind::DirectSideControl => {
+            apply_side_control_payload(subject, payload, &tracker.known_valuation_keys, valuations)
+        }
         SubjectKind::StrategyStatus => {
             if let Ok(status) = serde_json::from_slice::<MonteStrategyStatus>(payload) {
                 let sid = status.strategy_id.trim();
@@ -564,11 +583,23 @@ pub fn apply_nats_payload_with_rates(
     }
 }
 
-fn apply_side_control_payload(subject: &str, payload: &[u8], valuations: &ValuationStore) {
+fn apply_side_control_payload(
+    subject: &str,
+    payload: &[u8],
+    known_valuation_keys: &HashSet<String>,
+    valuations: &ValuationStore,
+) {
     let src = format!("nats:{subject}");
     match serde_json::from_slice::<DirectSideControlBatch>(payload) {
         Ok(DirectSideControlBatch { sides, valid, timestamp_ns }) => {
             for (key, ctl) in sides {
+                if !known_valuation_keys.is_empty() && !known_valuation_keys.contains(&key) {
+                    warn!(
+                        subject,
+                        key = %key,
+                        "side-control message references key not matching any configured token's monte_valuation_key"
+                    );
+                }
                 match ctl {
                     Some(c) => valuations.update_side_control(&key, c.bid, c.ask, valid, timestamp_ns, &src),
                     // An invalid message never reopens a side, even for a key it names as `null`.

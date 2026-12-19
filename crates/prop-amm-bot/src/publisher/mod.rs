@@ -41,7 +41,7 @@ use prop_amm_core::chain_feed::{
     ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
     PoolDeltaOutcome, apply_prop_amm_log,
 };
-use prop_amm_core::config::{BotConfig, ShadowMode};
+use prop_amm_core::config::{BorrowsMode, BotConfig, ShadowMode};
 use prop_amm_core::gas_scaler::GasScaler;
 use prop_amm_core::modules::{
     ExecutionPricingModule, SendTimingModule, SenderStatusMetric, TxExecutionRequest,
@@ -50,10 +50,10 @@ use prop_amm_core::modules::{
 use prop_amm_core::sender_pool::SenderPool;
 use prop_amm_core::signer::LocalSigner;
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
-use prop_amm_core::wire::{format_address, parse_address};
-use std::collections::HashMap;
+use prop_amm_core::wire::{format_address, parse_address, sequence_advances};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -71,6 +71,7 @@ struct InFlightTxMeta {
     nonce: u64,
     nonce_released: bool,
     publication_lane: Option<u8>,
+    publication_seq: Option<u16>,
     is_fastlane: bool,
     taker_pair: Option<TakerPairMeta>,
 }
@@ -117,8 +118,10 @@ struct SharedRuntime {
     taker_busy: Arc<AtomicBool>,
     taker_depth_busy: Arc<AtomicBool>,
     shadow_probe_busy: Arc<AtomicBool>,
+    sender_poll_busy: Arc<AtomicBool>,
     last_calibrated_gen: Arc<AtomicU32>,
     last_risk_calibrated_gen: Arc<AtomicU32>,
+    last_risk_shorts_rev: Arc<AtomicU64>,
 }
 
 pub struct PublisherService {
@@ -275,8 +278,10 @@ impl PublisherService {
                 taker_busy: Arc::new(AtomicBool::new(false)),
                 taker_depth_busy: Arc::new(AtomicBool::new(false)),
                 shadow_probe_busy: Arc::new(AtomicBool::new(false)),
+                sender_poll_busy: Arc::new(AtomicBool::new(false)),
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
+                last_risk_shorts_rev: Arc::new(AtomicU64::new(0)),
             },
             chain_feed: modules.chain_feed,
         })
@@ -369,6 +374,13 @@ impl PublisherService {
                     Vec::new()
                 },
                 allowed_strategy_ids: rt.cfg.monte.allowed_strategy_ids.clone(),
+                known_valuation_keys: rt
+                    .cfg
+                    .monte
+                    .tokens
+                    .iter()
+                    .filter_map(|t| t.monte_valuation_key.clone())
+                    .collect::<HashSet<_>>(),
                 accept_valuations: rt.accept_nats_valuations,
             },
             rt.valuations.clone(),
@@ -646,6 +658,7 @@ impl PublisherService {
             tokio::time::interval(Duration::from_secs(rt.cfg.shadow.probe_interval_secs.max(1)));
 
         let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
+        let mut last_hedge_risk_attempt = Instant::now() - Duration::from_secs(60);
 
         loop {
             tokio::select! {
@@ -826,7 +839,10 @@ impl PublisherService {
                 }
                 _ = sender_tick.tick() => {
                     if rt.shadow_mode != ShadowMode::Local {
-                        let _ = rt.poll_senders_rpc(head.block_number, false).await;
+                        // Never block the main event loop awaiting sequential RPC sender polls!
+                        rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, |rt_bg, head_bg, _snap_bg| async move {
+                            let _ = rt_bg.poll_senders_rpc(head_bg.block_number, false).await;
+                        });
                     }
                 }
                 _ = eval_tick.tick() => {
@@ -892,6 +908,13 @@ impl PublisherService {
                         rt.spawn_risk_publish(&head, &snap, "initial/generation");
                     } else if rt.pending_capital_risk_refresh.load(Ordering::Acquire) {
                         rt.spawn_risk_publish(&head, &snap, "post_capital_retry");
+                    } else if (snap.lambda_q > 0 || rt.cfg.risk.lambda > 0.0)
+                        && matches!(rt.cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)
+                        && rt.shorts.revision() != rt.last_risk_shorts_rev.load(Ordering::Acquire)
+                        && last_hedge_risk_attempt.elapsed() >= Duration::from_secs(1)
+                    {
+                        last_hedge_risk_attempt = Instant::now();
+                        rt.spawn_risk_publish(&head, &snap, "offchain_hedge_change");
                     }
 
                     // Non-blocking single-flight Maker price update so slow RPC broadcasts never stall block ingestion!
@@ -935,11 +958,12 @@ impl PublisherService {
                     }
                 }
                 _ = capital_tick.tick() => {
-                    // Pluggable CapitalManagementModule (default: Neverland/Euler lending) runs ONLY in live mode!
+                    // Pluggable CapitalManagementModule runs ONLY in live mode (`ShadowMode::Off`).
+                    // Even when `snap.paused == true`, allow the module to run so `DefaultCapitalManagementModule`
+                    // can still execute protective emergency repays & collateral top-ups (it skips new borrows when paused!).
                     if rt.shadow_mode == ShadowMode::Off
                         && rt.capital.is_enabled()
                         && snap.token_count > 0
-                        && !snap.paused
                     {
                         rt.spawn_single_flight(&rt.capital_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
                             let mod_name = rt_bg.capital.name();
@@ -1104,6 +1128,7 @@ impl SharedRuntime {
         &self,
         req: TxExecutionRequest,
         publication_lane: Option<u8>,
+        publication_seq: Option<u16>,
         taker_pair: Option<TakerPairMeta>,
     ) -> Result<TxSubmissionReceipt> {
         if self.shadow_mode == ShadowMode::Local {
@@ -1133,6 +1158,7 @@ impl SharedRuntime {
                     nonce: receipt.nonce,
                     nonce_released: false,
                     publication_lane,
+                    publication_seq,
                     is_fastlane: receipt.used_fastlane,
                     taker_pair,
                 },
@@ -1245,7 +1271,14 @@ impl SharedRuntime {
 
         let is_taker_composite = meta.taker_pair.is_some();
         if let Some(lane) = meta.publication_lane {
-            let apply_lane_backoff = !is_taker_composite;
+            // Benign supersede check: when a newer urgent price tx lands ahead of an older regular tx
+            // in the same block, the older tx reverts `maker: stale prices` — do NOT trigger backoff!
+            let benign_price_supersede = lane == tracker::LANE_PRICES
+                && meta.publication_seq.is_some_and(|tx_seq| {
+                    let canon_seq = self.latest_snap.read().expect("latest_snap lock").price_sequence;
+                    canon_seq != 0 && !sequence_advances(canon_seq, tx_seq)
+                });
+            let apply_lane_backoff = !is_taker_composite && !benign_price_supersede;
             let applied = {
                 let mut trk = self.tracker.lock().expect("tracker lock");
                 trk.on_tx_inclusion_with_backoff(lane, inc.tx_hash, &self.prop_amm, inc, apply_lane_backoff)
