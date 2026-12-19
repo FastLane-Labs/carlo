@@ -162,12 +162,28 @@ pub struct EulerVaultPosition {
 #[derive(Clone, Debug)]
 pub struct FactoryPoolStatus {
     pub is_valid: bool,
+    pub has_used_unsupported_impl: bool,
     pub beacon: [u8; 20],
     pub deployed_impl: [u8; 20],
     pub current_impl: [u8; 20],
+    pub current_impl_version: u64,
     pub latest_impl: [u8; 20],
+    pub latest_impl_version: u64,
     pub is_current_supported: bool,
     pub is_current_latest: bool,
+}
+
+impl FactoryPoolStatus {
+    /// Returns true iff an untainted pool has a known, strictly newer official implementation
+    /// available on `PropAMMFactory`. Refuses unknown/zero versions and factory rollbacks so
+    /// CLI tools never recommend a downgrade that would permanently set `hasUsedUnsupportedImpl`.
+    pub fn has_valid_forward_upgrade(&self) -> bool {
+        !self.has_used_unsupported_impl
+            && !self.is_current_latest
+            && self.latest_impl != [0u8; 20]
+            && self.current_impl_version > 0
+            && self.latest_impl_version > self.current_impl_version
+    }
 }
 
 #[derive(Clone)]
@@ -867,7 +883,8 @@ impl RpcClient {
         decode_bool_return(&ret)
     }
 
-    /// Reads canonical factory validation & beacon implementation status for `prop_amm`.
+    /// Reads canonical factory validation, permanent unsupported-upgrade flag, and beacon
+    /// implementation status for `prop_amm`.
     pub async fn read_factory_pool_status_at(
         &self,
         factory: [u8; 20],
@@ -875,16 +892,19 @@ impl RpcClient {
         block_tag: &str,
     ) -> Result<FactoryPoolStatus> {
         let valid_cd = encode_address_arg_call("isValidPropAMM(address)", prop_amm);
+        let tainted_cd = encode_address_arg_call("hasUsedUnsupportedImpl(address)", prop_amm);
         let beacon_cd = encode_address_arg_call("beaconOf(address)", prop_amm);
         let deployed_cd = encode_address_arg_call("deployedImplementationOf(address)", prop_amm);
         let latest_sel = function_selector("getLatestImpl()");
-        let (valid_ret, beacon_ret, deployed_ret, latest_ret) = tokio::try_join!(
+        let (valid_ret, tainted_ret, beacon_ret, deployed_ret, latest_ret) = tokio::try_join!(
             self.eth_call_at(factory, &valid_cd, block_tag),
+            self.eth_call_at(factory, &tainted_cd, block_tag),
             self.eth_call_at(factory, &beacon_cd, block_tag),
             self.eth_call_at(factory, &deployed_cd, block_tag),
             self.eth_call_at(factory, &latest_sel, block_tag),
         )?;
         let is_valid = decode_bool_return(&valid_ret)?;
+        let has_used_unsupported_impl = decode_bool_return(&tainted_ret)?;
         let beacon = decode_address_return(&beacon_ret)?;
         let deployed_impl = decode_address_return(&deployed_ret)?;
         let latest_impl = decode_address_return(&latest_ret)?;
@@ -895,23 +915,40 @@ impl RpcClient {
         } else {
             [0u8; 20]
         };
-        let (is_current_supported, is_current_latest) = if current_impl != [0u8; 20] {
-            let sup_cd = encode_address_arg_call("isSupportedImpl(address)", current_impl);
-            let lat_cd = encode_address_arg_call("isLatestImpl(address)", current_impl);
-            let (sup_ret, lat_ret) = tokio::try_join!(
-                self.eth_call_at(factory, &sup_cd, block_tag),
-                self.eth_call_at(factory, &lat_cd, block_tag),
-            )?;
-            (decode_bool_return(&sup_ret)?, decode_bool_return(&lat_ret)?)
-        } else {
-            (false, false)
-        };
+        let (is_current_supported, is_current_latest, current_impl_version, latest_impl_version) =
+            if current_impl != [0u8; 20] {
+                let sup_cd = encode_address_arg_call("isSupportedImpl(address)", current_impl);
+                let lat_cd = encode_address_arg_call("isLatestImpl(address)", current_impl);
+                let cur_ver_cd = encode_address_arg_call("implementationVersion(address)", current_impl);
+                let lat_ver_cd = encode_address_arg_call("implementationVersion(address)", latest_impl);
+                let (sup_ret, lat_ret, cur_ver_ret, lat_ver_ret) = tokio::try_join!(
+                    self.eth_call_at(factory, &sup_cd, block_tag),
+                    self.eth_call_at(factory, &lat_cd, block_tag),
+                    self.eth_call_at(factory, &cur_ver_cd, block_tag),
+                    self.eth_call_at(factory, &lat_ver_cd, block_tag),
+                )?;
+                let cur_ver = decode_u64_return(&cur_ver_ret)
+                    .context("malformed implementationVersion(currentImpl) response")?;
+                let lat_ver = decode_u64_return(&lat_ver_ret)
+                    .context("malformed implementationVersion(latestImpl) response")?;
+                (
+                    decode_bool_return(&sup_ret)?,
+                    decode_bool_return(&lat_ret)?,
+                    cur_ver,
+                    lat_ver,
+                )
+            } else {
+                (false, false, 0, 0)
+            };
         Ok(FactoryPoolStatus {
             is_valid,
+            has_used_unsupported_impl,
             beacon,
             deployed_impl,
             current_impl,
+            current_impl_version,
             latest_impl,
+            latest_impl_version,
             is_current_supported,
             is_current_latest,
         })
@@ -958,6 +995,18 @@ fn decode_logical_word(w: Word) -> Word {
     } else {
         w
     }
+}
+
+fn decode_u64_return(ret: &[u8]) -> Result<u64> {
+    if ret.len() < 32 {
+        bail!("short uint256 return ({} bytes)", ret.len());
+    }
+    if ret[0..24].iter().any(|&b| b != 0) {
+        bail!("uint256 return overflows u64");
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&ret[24..32]);
+    Ok(u64::from_be_bytes(b))
 }
 
 fn u128_from_word(word: &[u8]) -> u128 {
@@ -1053,5 +1102,60 @@ mod tests {
             Some(-32000),
             "already known"
         ));
+    }
+
+    #[test]
+    fn decode_u64_return_rejects_short_and_overflowing_words() {
+        assert!(decode_u64_return(&[]).is_err());
+        assert!(decode_u64_return(&[0u8; 31]).is_err());
+
+        let mut valid = [0u8; 32];
+        valid[31] = 3;
+        assert_eq!(decode_u64_return(&valid).unwrap(), 3);
+
+        let mut overflow = [0u8; 32];
+        overflow[23] = 1;
+        assert!(decode_u64_return(&overflow).is_err());
+    }
+
+    #[test]
+    fn factory_pool_status_only_recommends_strict_forward_upgrades() {
+        let base = FactoryPoolStatus {
+            is_valid: true,
+            has_used_unsupported_impl: false,
+            beacon: [0x11; 20],
+            deployed_impl: [0x01; 20],
+            current_impl: [0x02; 20],
+            current_impl_version: 2,
+            latest_impl: [0x03; 20],
+            latest_impl_version: 3,
+            is_current_supported: true,
+            is_current_latest: false,
+        };
+        assert!(base.has_valid_forward_upgrade());
+
+        // Factory rolled back latest to v1: must NOT recommend downgrade.
+        let mut rollback = base.clone();
+        rollback.latest_impl = [0x01; 20];
+        rollback.latest_impl_version = 1;
+        assert!(!rollback.has_valid_forward_upgrade());
+
+        // Unknown / unregistered current or latest version (0): must NOT recommend upgrade.
+        let mut unknown_cur = base.clone();
+        unknown_cur.current_impl_version = 0;
+        assert!(!unknown_cur.has_valid_forward_upgrade());
+
+        let mut unknown_latest = base.clone();
+        unknown_latest.latest_impl_version = 0;
+        assert!(!unknown_latest.has_valid_forward_upgrade());
+
+        // Already on latest or permanently tainted: must NOT recommend upgrade.
+        let mut already_latest = base.clone();
+        already_latest.is_current_latest = true;
+        assert!(!already_latest.has_valid_forward_upgrade());
+
+        let mut tainted = base;
+        tainted.has_used_unsupported_impl = true;
+        assert!(!tainted.has_valid_forward_upgrade());
     }
 }

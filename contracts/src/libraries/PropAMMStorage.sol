@@ -47,6 +47,10 @@ library PropAMMStorage {
     uint16 internal constant EULER_EVC = 107; // address:160 | lendingSequence:32
     uint16 internal constant NATIVE_WRAPPER = 108; // wmon:160 | wmonIndex:8 | hasWmon:1
     uint16 internal constant FASTLANE_AUCTION = 109; // fastlaneAuction:160
+    /// @notice Slot 127 (the 128th storage slot, 0-indexed 0..127) is owned exclusively by
+    ///         `PropAMMProxy` and holds the proxy's live implementation address so proxy dispatch
+    ///         shares MIP-8 Page 0 with all hot quote/swap state.
+    uint16 internal constant PROXY_IMPLEMENTATION = 127;
     uint16 internal constant LAST = 127;
 
     // -------------------------------------------------------------------------
@@ -140,7 +144,8 @@ library PropAMMStorage {
         uint256 eulerEvcAndSeq; // 107
         uint256 nativeWrapperConfig; // 108
         uint256 fastlaneAuction; // 109
-        uint256[18] pageReserved; // 110..127
+        uint256[17] pageReserved; // 110..126
+        uint256 proxyImplementation; // 127 (owned exclusively by PropAMMProxy)
     }
 
     function defaultDefenseConfig() internal pure returns (DefenseConfig memory cfg) {
@@ -233,6 +238,7 @@ library PropAMMStorage {
     }
 
     function _storeWord(uint16 slot, uint256 word) private {
+        require(slot < PROXY_IMPLEMENTATION, "propamm: reserved proxy slot");
         require(word != ZERO, "propamm: reserved zero encoding");
         if (word == 0) word = ZERO;
         assembly ("memory-safe") {
@@ -363,7 +369,7 @@ library PropAMMStorage {
     }
 
     function initializePage() internal {
-        for (uint16 slot; slot <= LAST; ++slot) {
+        for (uint16 slot; slot < PROXY_IMPLEMENTATION; ++slot) {
             if (read(slot) == 0) {
                 if (slot >= INVENTORY && slot < INVENTORY_ZERO) {
                     _writeInventorySlot(slot, 0);

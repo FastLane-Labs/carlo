@@ -41,6 +41,8 @@ pub const SLOT_NEVERLAND_COLLATERAL: u16 = 106;
 pub const SLOT_EULER_EVC: u16 = 107;
 pub const SLOT_NATIVE_WRAPPER: u16 = 108;
 pub const SLOT_FASTLANE_AUCTION: u16 = 109;
+/// Slot 127 (128th slot of MIP-8 Page 0): `PropAMMProxy`'s live implementation address.
+pub const SLOT_PROXY_IMPLEMENTATION: u16 = 127;
 pub const SLOT_LAST: u16 = 127;
 
 pub const COVARIANCE_PER_WORD: usize = 15;
@@ -304,6 +306,7 @@ pub mod topics {
             "MakerTokenAddedDetails(uint8,address,bool,uint256,uint64,uint16[],int16[],int64,uint16,uint128,uint128,uint256,uint256)",
         )
     });
+    pub static UPGRADED: LazyLock<[u8; 32]> = LazyLock::new(|| event_topic("Upgraded(address)"));
 }
 
 static SEL_PUSH_PRICES: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("pushPrices(bytes)"));

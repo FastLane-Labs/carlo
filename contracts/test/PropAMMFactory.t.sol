@@ -6,7 +6,7 @@ import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol"
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {UpgradeableBeacon} from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import {PropAMM} from "../src/PropAMM.sol";
-import {PropAMMFactory} from "../src/PropAMMFactory.sol";
+import {PropAMMFactory, PropAMMBeacon, PropAMMProxy} from "../src/PropAMMFactory.sol";
 import {MockWMON, MockFastLaneAuction} from "./Mocks.sol";
 
 contract PropAMMImplMock is PropAMM {
@@ -17,9 +17,27 @@ contract PropAMMImplMock is PropAMM {
     }
 }
 
+/// @dev Malicious implementation that tries to directly overwrite Page 0 slot 127 (`IMPLEMENTATION_SLOT`)
+///      to sneak back onto an official implementation after being upgraded into a PropAMM proxy.
+contract Slot127TamperImpl {
+    function tamperSlot127(address targetImpl) external {
+        assembly {
+            sstore(127, targetImpl)
+        }
+    }
+}
+
 contract PropAMMFactoryV2Mock is PropAMMFactory {
     function factoryVersion() external pure returns (uint256) {
         return 2;
+    }
+}
+
+/// @dev Simulates a broken or hostile factory upgrade whose `onPropAMMUpgrade` callback reverts,
+///      proving `PropAMMBeacon.emergencyUpgradeWithoutFactory` preserves pool-admin sovereignty.
+contract BrokenHookFactoryMock is PropAMMFactory {
+    function onPropAMMUpgrade(address, address, address) external pure override {
+        revert("factory: hook broken");
     }
 }
 
@@ -205,11 +223,13 @@ contract PropAMMFactoryTest is Test {
         (address pool1, address beacon1) = factory.deployPropAMM(admin1);
         (address pool2,) = factory.deployPropAMM(admin2);
 
-        // Admin1 upgrades beacon1 to an unofficial custom implementation -> invalid!
+        // Admin1 upgrades beacon1 to an unofficial custom implementation -> permanently tainted!
         vm.prank(admin1);
         UpgradeableBeacon(beacon1).upgradeTo(address(rogueImpl));
         assertEq(factory.getCurrentImpl(pool1), address(rogueImpl));
+        assertEq(vm.load(pool1, bytes32(uint256(127))), bytes32(uint256(uint160(address(rogueImpl)))));
         assertFalse(factory.isSupportedImpl(address(rogueImpl)));
+        assertTrue(factory.hasUsedUnsupportedImpl(pool1));
         assertFalse(factory.isValidPropAMM(pool1));
 
         // Someone deploys a fake BeaconProxy outside the factory pointing to a valid beacon/impl -> invalid!
@@ -231,10 +251,127 @@ contract PropAMMFactoryTest is Test {
         assertTrue(valid[1]);
         assertFalse(valid[2]);
 
-        // If admin1 upgrades back to official v1 -> becomes valid again.
+        // Even if admin1 upgrades pool1 BACK to official v1 OR forward to newly added official v2,
+        // `hasUsedUnsupportedImpl[pool1]` stays permanently true and `isValidPropAMM(pool1)` stays FALSE forever!
         vm.prank(admin1);
         UpgradeableBeacon(beacon1).upgradeTo(address(implV1));
-        assertTrue(factory.isValidPropAMM(pool1));
+        assertEq(factory.getCurrentImpl(pool1), address(implV1));
+        assertEq(vm.load(pool1, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV1)))));
+        assertTrue(factory.hasUsedUnsupportedImpl(pool1));
+        assertFalse(factory.isValidPropAMM(pool1));
+
+        vm.prank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        vm.prank(admin1);
+        UpgradeableBeacon(beacon1).upgradeTo(address(implV2));
+        assertEq(factory.getCurrentImpl(pool1), address(implV2));
+        assertEq(vm.load(pool1, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV2)))));
+        assertTrue(factory.isSupportedImpl(address(implV2)));
+        assertTrue(factory.hasUsedUnsupportedImpl(pool1));
+        assertFalse(factory.isValidPropAMM(pool1));
+    }
+
+    function testPageZeroSlot127AndDowngradeOrDeprecatedOrTamperPermanentTaint() public {
+        // Register v2 and v3 (v1=1, v2=2, v3=3 — all Supported initially).
+        vm.startPrank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        factory.addImplementation(address(implV3));
+        vm.stopPrank();
+        assertEq(factory.implementationVersion(address(implV1)), 1);
+        assertEq(factory.implementationVersion(address(implV2)), 2);
+        assertEq(factory.implementationVersion(address(implV3)), 3);
+
+        // 1. Deploy pool on v2 (after setting latest=v2 temporarily) and check Page 0 slot 127 directly!
+        vm.prank(factoryOwner);
+        factory.setLatestImplementation(address(implV2));
+        (address poolDowngrade, address beaconDowngrade) = factory.deployPropAMM(admin1);
+        assertEq(vm.load(poolDowngrade, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV2)))));
+        assertEq(factory.highestOfficialVersionOf(poolDowngrade), 2);
+        assertFalse(factory.hasUsedUnsupportedImpl(poolDowngrade));
+        assertTrue(factory.isValidPropAMM(poolDowngrade));
+
+        // 2. Downgrading v2 -> v1 (even though v1 is STILL Supported!) MUST permanently flag the pool!
+        vm.prank(admin1);
+        PropAMMBeacon(beaconDowngrade).upgradeTo(address(implV1));
+        assertEq(vm.load(poolDowngrade, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV1)))));
+        assertTrue(factory.isSupportedImpl(address(implV1)));
+        assertTrue(factory.hasUsedUnsupportedImpl(poolDowngrade));
+        assertFalse(factory.isValidPropAMM(poolDowngrade));
+
+        // Upgrading forward later (v1 -> v3, Supported) MUST STILL return isValidPropAMM == false forever!
+        vm.prank(admin1);
+        PropAMMBeacon(beaconDowngrade).upgradeTo(address(implV3));
+        assertEq(vm.load(poolDowngrade, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV3)))));
+        assertTrue(factory.hasUsedUnsupportedImpl(poolDowngrade));
+        assertFalse(factory.isValidPropAMM(poolDowngrade));
+
+        // 3. Deploy a clean pool on v1, deprecate v2 (latest=v3), then upgrade pool v1 -> deprecated v2 -> permanent taint!
+        vm.startPrank(factoryOwner);
+        factory.setLatestImplementation(address(implV1));
+        vm.stopPrank();
+        (address poolDepUpgrade, address beaconDepUpgrade) = factory.deployPropAMM(admin1);
+        (address poolCleanForward, address beaconCleanForward) = factory.deployPropAMM(admin2);
+
+        vm.startPrank(factoryOwner);
+        factory.setLatestImplementation(address(implV3));
+        factory.deprecateImplementation(address(implV1));
+        factory.deprecateImplementation(address(implV2));
+        vm.stopPrank();
+
+        // Both v1 pools are temporarily invalid while sitting on deprecated v1, NOT tainted!
+        assertFalse(factory.hasUsedUnsupportedImpl(poolDepUpgrade));
+        assertFalse(factory.hasUsedUnsupportedImpl(poolCleanForward));
+        assertFalse(factory.isValidPropAMM(poolDepUpgrade));
+        assertFalse(factory.isValidPropAMM(poolCleanForward));
+
+        // Upgrading v1 -> deprecated v2 permanently taints poolDepUpgrade (even if later upgraded to v3)!
+        vm.prank(admin1);
+        PropAMMBeacon(beaconDepUpgrade).upgradeTo(address(implV2));
+        assertTrue(factory.hasUsedUnsupportedImpl(poolDepUpgrade));
+        assertFalse(factory.isValidPropAMM(poolDepUpgrade));
+        vm.prank(admin1);
+        PropAMMBeacon(beaconDepUpgrade).upgradeTo(address(implV3));
+        assertTrue(factory.hasUsedUnsupportedImpl(poolDepUpgrade));
+        assertFalse(factory.isValidPropAMM(poolDepUpgrade));
+
+        // Upgrading cleanly from deprecated v1 -> supported v3 restores validity (never used unsupported/older)!
+        vm.prank(admin2);
+        PropAMMBeacon(beaconCleanForward).upgradeTo(address(implV3));
+        assertFalse(factory.hasUsedUnsupportedImpl(poolCleanForward));
+        assertTrue(factory.isValidPropAMM(poolCleanForward));
+        assertEq(vm.load(poolCleanForward, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV3)))));
+
+        // 4. Direct proxy syncImplementation spoof by admin or attacker cannot overwrite slot 127!
+        bytes memory syncCall = abi.encodeWithSignature("syncImplementation(address)", address(rogueImpl));
+        vm.prank(admin2);
+        (bool okAdmin,) = poolCleanForward.call(syncCall);
+        assertFalse(okAdmin, "admin cannot call syncImplementation directly on proxy");
+        vm.prank(attacker);
+        (bool okAttacker,) = poolCleanForward.call(syncCall);
+        assertFalse(okAttacker, "attacker cannot call syncImplementation directly on proxy");
+        assertEq(vm.load(poolCleanForward, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV3)))));
+
+        // 5. Attacker cannot spoof factory.onPropAMMUpgrade to poison a healthy pool!
+        vm.prank(attacker);
+        vm.expectRevert("factory: unauthorized beacon");
+        factory.onPropAMMUpgrade(poolCleanForward, address(implV3), address(rogueImpl));
+        assertFalse(factory.hasUsedUnsupportedImpl(poolCleanForward));
+        assertTrue(factory.isValidPropAMM(poolCleanForward));
+
+        // 6. Even if a pool upgrades to a malicious impl that directly writes `sstore(127, implV3)`
+        //    to try to sneak back onto official code, the factory ALREADY flagged it permanently!
+        (address poolTamper, address beaconTamper) = factory.deployPropAMM(admin1);
+        Slot127TamperImpl tamper = new Slot127TamperImpl();
+        vm.prank(admin1);
+        PropAMMBeacon(beaconTamper).upgradeTo(address(tamper));
+        assertTrue(factory.hasUsedUnsupportedImpl(poolTamper));
+        assertFalse(factory.isValidPropAMM(poolTamper));
+
+        // Malicious impl overwrites slot 127 back to official implV3 directly!
+        Slot127TamperImpl(poolTamper).tamperSlot127(address(implV3));
+        assertEq(vm.load(poolTamper, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV3)))));
+        assertTrue(factory.hasUsedUnsupportedImpl(poolTamper));
+        assertFalse(factory.isValidPropAMM(poolTamper), "direct slot 127 tamper must never restore validity");
     }
 
     function testUUPSFactoryUpgradeAndTwoStepOwnershipPreserveAllRegistryState() public {
@@ -288,5 +425,108 @@ contract PropAMMFactoryTest is Test {
         assertEq(upgraded.deployedImplementationOf(pool2), address(implV2));
         assertTrue(upgraded.isValidPropAMM(pool1));
         assertTrue(upgraded.isValidPropAMM(pool2));
+    }
+
+    function testEmergencyUpgradeWithoutFactoryPreservesAdminSovereigntyAndTaintsForever() public {
+        vm.startPrank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        factory.addImplementation(address(implV3));
+        factory.setLatestImplementation(address(implV1));
+        vm.stopPrank();
+
+        (address pool, address beacon) = factory.deployPropAMM(admin1);
+        assertEq(vm.load(pool, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV1)))));
+        assertTrue(factory.isValidPropAMM(pool));
+
+        // Simulate a broken or hostile factory upgrade where `onPropAMMUpgrade` reverts.
+        BrokenHookFactoryMock brokenImpl = new BrokenHookFactoryMock();
+        vm.prank(factoryOwner);
+        factory.upgradeToAndCall(address(brokenImpl), "");
+
+        // Standard `upgradeTo` reverts cleanly without accidentally tainting the beacon.
+        vm.prank(admin1);
+        vm.expectRevert("factory: hook broken");
+        PropAMMBeacon(beacon).upgradeTo(address(implV2));
+        assertFalse(PropAMMBeacon(beacon).hasUsedUnsupportedImpl());
+        assertEq(vm.load(pool, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV1)))));
+
+        // Non-owner cannot use the emergency escape hatch.
+        vm.prank(attacker);
+        vm.expectRevert();
+        PropAMMBeacon(beacon).emergencyUpgradeWithoutFactory(address(implV2));
+
+        // Pool admin CAN always upgrade independently via `emergencyUpgradeWithoutFactory`,
+        // updating both beacon and proxy Page 0 slot 127 while permanently flagging the beacon.
+        vm.expectEmit(true, true, true, true, beacon);
+        emit PropAMMBeacon.EmergencyUpgradeWithoutFactory(pool, address(implV1), address(implV2));
+        vm.prank(admin1);
+        PropAMMBeacon(beacon).emergencyUpgradeWithoutFactory(address(implV2));
+
+        assertEq(PropAMMBeacon(beacon).implementation(), address(implV2));
+        assertEq(vm.load(pool, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV2)))));
+        assertTrue(PropAMMBeacon(beacon).hasUsedUnsupportedImpl());
+
+        // Restore the normal factory implementation.
+        vm.prank(factoryOwner);
+        factory.upgradeToAndCall(address(factoryImpl), "");
+
+        // Factory permanently observes the beacon's taint and rejects canonical validity.
+        assertTrue(factory.hasUsedUnsupportedImpl(pool));
+        assertFalse(factory.isValidPropAMM(pool));
+
+        // Even a subsequent valid forward `upgradeTo(implV3)` can never clear the taint.
+        vm.prank(admin1);
+        PropAMMBeacon(beacon).upgradeTo(address(implV3));
+        assertEq(vm.load(pool, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV3)))));
+        assertTrue(PropAMMBeacon(beacon).hasUsedUnsupportedImpl());
+        assertTrue(factory.hasUsedUnsupportedImpl(pool));
+        assertFalse(factory.isValidPropAMM(pool));
+    }
+
+    function testUpgradeEventsReportActualPreviousVersionAndTrackDeprecatedOfficialMax() public {
+        vm.startPrank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        factory.addImplementation(address(implV3));
+        vm.stopPrank();
+
+        // Pool starts on v3.
+        (address poolA, address beaconA) = factory.deployPropAMM(admin1);
+        assertEq(factory.highestOfficialVersionOf(poolA), 3);
+
+        // Downgrade v3 -> v1 emits previousVersion=3, newVersion=1, isOlder=true.
+        vm.expectEmit(true, true, true, true, address(factory));
+        emit PropAMMFactory.PropAMMUnsupportedUpgrade(poolA, address(implV3), address(implV1), 3, 1, false, true);
+        vm.prank(admin1);
+        PropAMMBeacon(beaconA).upgradeTo(address(implV1));
+        assertEq(factory.highestOfficialVersionOf(poolA), 3);
+        assertTrue(factory.hasUsedUnsupportedImpl(poolA));
+
+        // Subsequent upgrade v1 -> v3 MUST report actual previousVersion=1 (not maxVer=3) and stay tainted.
+        vm.expectEmit(true, true, true, true, address(factory));
+        emit PropAMMFactory.PropAMMUpgraded(poolA, address(implV1), address(implV3), 1, 3);
+        vm.prank(admin1);
+        PropAMMBeacon(beaconA).upgradeTo(address(implV3));
+        assertEq(factory.highestOfficialVersionOf(poolA), 3);
+        assertTrue(factory.hasUsedUnsupportedImpl(poolA));
+        assertFalse(factory.isValidPropAMM(poolA));
+
+        // Separately, upgrading v1 -> deprecated official v3 must update highestOfficialVersionOf to 3
+        // while permanently flagging hasUsedUnsupportedImpl.
+        vm.prank(factoryOwner);
+        factory.setLatestImplementation(address(implV1));
+        (address poolB, address beaconB) = factory.deployPropAMM(admin2);
+
+        vm.startPrank(factoryOwner);
+        factory.setLatestImplementation(address(implV2));
+        factory.deprecateImplementation(address(implV3));
+        vm.stopPrank();
+
+        vm.expectEmit(true, true, true, true, address(factory));
+        emit PropAMMFactory.PropAMMUnsupportedUpgrade(poolB, address(implV1), address(implV3), 1, 3, true, false);
+        vm.prank(admin2);
+        PropAMMBeacon(beaconB).upgradeTo(address(implV3));
+        assertEq(factory.highestOfficialVersionOf(poolB), 3);
+        assertTrue(factory.hasUsedUnsupportedImpl(poolB));
+        assertFalse(factory.isValidPropAMM(poolB));
     }
 }

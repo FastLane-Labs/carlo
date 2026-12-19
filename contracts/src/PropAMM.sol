@@ -24,10 +24,11 @@ import {PropAMMLending as Lending} from "./libraries/PropAMMLending.sol";
 
 /// @title PropAMM
 /// @notice Configurable, Monte-fed Proprietary AMM implementation deployed behind a
-///         per-instance OpenZeppelin BeaconProxy via `PropAMMFactory`.
-/// @dev All hot quote and swap state resides strictly inside slots 0..127 (one Monad MIP-8 page).
-///      The factory retains zero authority after deployment; the user's `admin` key owns both
-///      the AMM configuration and its dedicated UpgradeableBeacon.
+///         per-instance Page-0-backed `PropAMMProxy` + `PropAMMBeacon` via `PropAMMFactory`.
+/// @dev All hot quote, swap, and proxy-dispatch state resides strictly inside slots 0..127
+///      (one Monad MIP-8 page, with slot 127 reserved exclusively for `PropAMMProxy`'s live
+///      implementation address). The factory retains zero authority over deployed pools; the
+///      user's `admin` key owns both the AMM configuration and its dedicated `PropAMMBeacon`.
 contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     // -------------------------------------------------------------------------
     // Constants
@@ -279,7 +280,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         S.write(S.CONTROL, 255);
     }
 
-    /// @notice Initializes a freshly deployed BeaconProxy. Called once atomically by PropAMMFactory.
+    /// @notice Initializes a freshly deployed PropAMMProxy. Called once atomically by PropAMMFactory.
     function initialize(address initialAdmin, address wmonAddress, address fastlaneAuctionAddress) external {
         require(S.read(S.CONTROL) == 0, "propamm: already initialized");
         require(initialAdmin != address(0), "propamm: zero admin");

@@ -538,7 +538,14 @@ contract PropAMMTest is Test {
         _bootstrapTwoTokenPool();
         _addSpyxAndPublish3Tokens(100);
 
-        // Record every storage access on `amm` during an ERC-20 swap AND an xStock swap!
+        // Proxy implementation address lives directly in MIP-8 Page 0 slot 127 (the 128th slot)!
+        assertEq(
+            vm.load(address(amm), bytes32(uint256(S.PROXY_IMPLEMENTATION))),
+            bytes32(uint256(uint160(address(impl)))),
+            "proxy implementation must be stored in Page 0 slot 127"
+        );
+
+        // Record every storage access on `amm` AND `beacon` during an ERC-20 swap AND an xStock swap!
         vm.record();
         vm.prank(trader);
         uint256 outEth = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
@@ -554,14 +561,22 @@ contract PropAMMTest is Test {
 
     function _assertOnlyPageZeroAccessed(address target) internal view {
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(target);
+        bool readImplSlot;
         for (uint256 i; i < reads.length; ++i) {
             uint256 slot = uint256(reads[i]);
             assertLe(slot, S.LAST, "MIP-8 violation: read slot >= 128 on hot path");
+            if (slot == S.PROXY_IMPLEMENTATION) readImplSlot = true;
         }
+        assertTrue(readImplSlot, "proxy must resolve implementation from Page 0 slot 127");
         for (uint256 i; i < writes.length; ++i) {
             uint256 slot = uint256(writes[i]);
             assertLe(slot, S.LAST, "MIP-8 violation: write slot >= 128 on hot path");
+            assertLt(slot, S.PROXY_IMPLEMENTATION, "hot path must never write proxy slot 127");
         }
+        // Beacon must NEVER be touched on the hot path (zero external STATICCALL)!
+        (bytes32[] memory beaconReads, bytes32[] memory beaconWrites) = vm.accesses(address(beacon));
+        assertEq(beaconReads.length, 0, "hot path must not read beacon storage");
+        assertEq(beaconWrites.length, 0, "hot path must not write beacon storage");
     }
 
     // -------------------------------------------------------------------------
@@ -821,6 +836,9 @@ contract PropAMMTest is Test {
         bytes memory pushCall = abi.encodeCall(PropAMM.pushPrices, (_packPrices(++priceSeq, true, 0x03, prices)));
 
         // Relay via FastLane with 0.5 MON bid and 0 msg.value -> AMM auto-unwraps WMON to pay bid!
+        // Note: `MockWMON.withdraw` uses Solidity's real 2,300-gas `transfer()` stipend back into
+        // `PropAMMProxy` (where Page 0 & implementation are already warm inside the active call),
+        // so this validates the real WMON callback path even under `--network monad --isolate`.
         (bool ok,) = auction.relay(address(amm), updater1, 0.5 ether, pushCall);
         assertTrue(ok);
         assertEq(address(auction).balance, 0.5 ether);

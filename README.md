@@ -6,7 +6,7 @@
 
 A clean, configurable, open-source starter stack for launching and operating your own **Proprietary AMM (Maker)** and **Moose Adaptive Taker** on **Monad**, powered by **[Monte](https://monte.trade)** valuations, onchain market-rate signals, and risk inputs.
 
-Every Prop AMM is deployed from a single permissionless, **UUPS-upgradeable** factory (`PropAMMFactory` behind `ERC1967Proxy`) as a self-owned **OpenZeppelin `BeaconProxy`** with its own **`PropAMMBeacon`** (2-step `Ownable2Step` `UpgradeableBeacon` with `renounceOwnership()` disabled) owned directly by your `admin` key — the factory retains **zero authority or upgrade privileges** over any deployed Prop AMM after deployment.
+Every Prop AMM is deployed from a single permissionless, **UUPS-upgradeable** factory (`PropAMMFactory` behind `ERC1967Proxy`) as a self-owned **Page-0-backed `PropAMMProxy`** (storing its live implementation in MIP-8 Page 0 slot 127 for zero hot-path beacon calls) paired with its own **`PropAMMBeacon`** (2-step `Ownable2Step` `UpgradeableBeacon` with `renounceOwnership()` disabled and mandatory factory upgrade attestation) owned directly by your `admin` key — the factory retains **zero authority or upgrade privileges** over any deployed Prop AMM after deployment, while permanently flagging `hasUsedUnsupportedImpl` if a pool ever upgrades to an unsupported, deprecated, or older implementation.
 
 ---
 
@@ -172,7 +172,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 ## Key Architecture & Properties
 
 - **Upgradeable Factory, Official Implementation Registry & Self-Owned Beacon Proxies:** `PropAMMFactory` (UUPS `ERC1967Proxy`) tracks official aggregator-supported `PropAMM` implementations in an append-only array + status map (`Supported` / `Deprecated`), deploys new pools with `latestImplementation` without ever touching existing pools, and exposes cold-start / live validation views (`isValidPropAMM`, `isValidPropAMMs`, `isSupportedImpl`, `isLatestImpl`, `getLatestImpl`) alongside `PropAMMDeployed(...)` events for zero-restart discovery by Takerbot and Moose.
-- **MIP-8 Single-Page Storage (`slots 0..127`):** All hot quoting and swapping state — including up to **20 dynamically registered tokens**, directed pair enablement masks, configurable execution defenses, onchain `SHADOW_MODE_BIT`, inventory accounting, and xStock multipliers — resides strictly inside the first 128 storage slots (one Monad MIP-8 page). See [docs/STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md).
+- **MIP-8 Single-Page Storage (`slots 0..127`):** All hot quoting, swapping, and proxy-dispatch state — including up to **20 dynamically registered tokens**, directed pair enablement masks, configurable execution defenses, onchain `SHADOW_MODE_BIT`, inventory accounting, xStock multipliers, and `PropAMMProxy`'s live implementation address in slot `127` — resides strictly inside the first 128 storage slots (one Monad MIP-8 page). See [docs/STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md).
 - **Documented End-to-End Risk & Quoting Model:** Categories vs. token wrappers (`wrapper_kind = 0/1/2`), portfolio Kelly covariance penalties, quadratic size fees, block-age spread widening, gross inventory caps, execution defenses, and automated Neverland/Euler health ladders are detailed in [docs/RISK_MODEL.md](docs/RISK_MODEL.md), with every parameter's bounds and warnings inline in [config/prop_amm.example.toml](config/prop_amm.example.toml).
 - **ThogAMM Interface & Event Parity:** Implements `IPropAMM` (`makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`), ERC-7815 (`price`, `swap`, `getLimits`, `getCapabilities`, `getTokens`, `getPoolIds`), and `IPropAMMRegistry` (`getPoolData`, `addNewToken`, `retireToken`, `replaceToken`).
 - **Pairs & Tokens Default to OFF; Caps Default to 0:** Newly listed tokens and pairs are disabled by default until enabled by `admin`.
@@ -189,7 +189,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 
 ## Building & Testing (Contributors / Factory Operators)
 
-> **Monad Foundry requirement (factory operators / contract contributors only):** `PropAMM` is ~105 KB (within Monad's 128 KiB limit, above Ethereum's 24 KiB EIP-170 limit). Install Monad's Foundry build (`foundryup-monad`) when compiling/testing `PropAMM` locally or deploying the singleton `PropAMMFactory` (`script/DeployFactory.s.sol --network monad`). Users deploying pools from an already-deployed factory do **not** need `foundryup-monad`.
+> **Monad Foundry requirement (factory operators / contract contributors only):** `PropAMM` is ~107 KB (within Monad's 128 KiB limit, above Ethereum's 24 KiB EIP-170 limit). Install Monad's Foundry build (`foundryup-monad`) when compiling/testing `PropAMM` locally or deploying the singleton `PropAMMFactory` (`script/DeployFactory.s.sol --network monad`). Users deploying pools from an already-deployed factory do **not** need `foundryup-monad`.
 
 ```sh
 # Smart contracts (Solc 0.8.28)
@@ -224,7 +224,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```text
 ├── contracts/                   # Foundry Solidity workspace (Solc 0.8.28)
 │   ├── src/
-│   │   ├── PropAMMFactory.sol   # UUPS-upgradeable singleton factory, PropAMMBeacon & official impl registry
+│   │   ├── PropAMMFactory.sol   # UUPS singleton factory, Page-0 PropAMMProxy, PropAMMBeacon & upgrade attestation registry
 │   │   ├── PropAMM.sol          # MIP-8 single-page PropAMM implementation (incl. onchain Shadow Mode)
 │   │   ├── PropAMMMooseTaker.sol # Optional Moose swapDirect taker using exact Maker risk formulae onchain
 │   │   ├── interfaces/          # IPropAMM, IERC7815, IPropAMMRegistry, IPropAMMTaker, IMooseAggregator, Neverland, Euler

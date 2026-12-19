@@ -370,7 +370,7 @@ pub fn apply_prop_amm_log(
         return PoolDeltaOutcome::NeedsResnapshot("malformed TakerContractSet");
     }
 
-    // 12. Structural / lending / admin changes -> trigger one clean pinned getPoolData(0, 20) resnapshot!
+    // 12. Structural / lending / admin / proxy-upgrade changes -> trigger one clean pinned getPoolData(0, 20) resnapshot!
     if t0 == *topics::MAKER_TOKEN_RETIRED
         || t0 == *topics::MAKER_LENDING_EXPOSURE_UPDATED
         || t0 == *topics::NEVERLAND_CONFIGURED
@@ -380,8 +380,9 @@ pub fn apply_prop_amm_log(
         || t0 == *topics::FASTLANE_AUCTION_SET
         || t0 == *topics::ADMIN_TRANSFERRED
         || t0 == *topics::MAKER_TOKEN_ADDED_DETAILS
+        || t0 == *topics::UPGRADED
     {
-        return PoolDeltaOutcome::NeedsResnapshot("structural or lending mutation");
+        return PoolDeltaOutcome::NeedsResnapshot("structural, lending, or proxy upgrade mutation");
     }
 
     PoolDeltaOutcome::Ignored
@@ -622,6 +623,19 @@ mod tests {
         };
         assert!(matches!(
             apply_prop_amm_log(&mut snap, prop_amm, &risk_log),
+            PoolDeltaOutcome::NeedsResnapshot(_)
+        ));
+
+        // 5. Proxy `Upgraded(address)` triggers NeedsResnapshot so Page 0 slot 127 refreshes immediately!
+        let mut new_impl_topic = [0u8; 32];
+        new_impl_topic[12..32].copy_from_slice(&[0x55; 20]);
+        let upgrade_log = ChainLog {
+            address: prop_amm,
+            topics: vec![event_topic("Upgraded(address)"), new_impl_topic],
+            data: Vec::new(),
+        };
+        assert!(matches!(
+            apply_prop_amm_log(&mut snap, prop_amm, &upgrade_log),
             PoolDeltaOutcome::NeedsResnapshot(_)
         ));
     }
