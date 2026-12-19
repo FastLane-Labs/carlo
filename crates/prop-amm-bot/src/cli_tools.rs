@@ -739,6 +739,12 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                 Vec::new()
             },
             allowed_strategy_ids: cfg.monte.allowed_strategy_ids.clone(),
+            known_valuation_keys: cfg
+                .monte
+                .tokens
+                .iter()
+                .filter_map(|t| t.monte_valuation_key.clone())
+                .collect(),
             accept_valuations: true,
         },
         valuations.clone(),
@@ -1286,21 +1292,27 @@ pub fn render_setup_plan(
     let mut cap_cat_ids = Vec::new();
     let mut cap_cat_limits = Vec::new();
 
+    let mut cap_headroom_warnings: Vec<String> = Vec::new();
     for tok in &cfg.monte.tokens {
         let addr = parse_address(&tok.address)?;
-        let needs_cap = match snap {
-            Some(s) => s
-                .tokens
-                .iter()
-                .find(|t| t.address == addr)
-                .map(|t| s.token_cap_raw(usize::from(t.index)) == 0)
-                .unwrap_or(true),
-            None => true,
-        };
+        let onchain_tok = snap.and_then(|s| s.tokens.iter().find(|t| t.address == addr));
+        let needs_cap = onchain_tok
+            .and_then(|t| snap.map(|s| s.token_cap_raw(usize::from(t.index)) == 0))
+            .unwrap_or(true);
         if needs_cap {
             if let Some(ref_px) = resolve_ref_price(tok, addr) {
                 let whole_units = (opts.token_cap_usd / ref_px).round().clamp(1.0, u64::MAX as f64) as u128;
                 let raw_limit = whole_units.saturating_mul(10u128.pow(u32::from(tok.decimals)));
+                if let Some(ot) = onchain_tok {
+                    let bal_usd =
+                        (ot.physical_balance as f64) / 10f64.powi(i32::from(tok.decimals)) * ref_px;
+                    if bal_usd >= opts.token_cap_usd * 0.90 {
+                        cap_headroom_warnings.push(format!(
+                            "{} holds ~${:.0} (>= 90% of proposed ${:.0} tokenCap; quotes enforce 90% and swaps 100%, so raise --token-cap-usd above funded inventory + buy headroom!)",
+                            tok.symbol, bal_usd, opts.token_cap_usd
+                        ));
+                    }
+                }
                 cap_tok_addrs.push(format_address(&addr));
                 cap_tok_limits.push(raw_limit.to_string());
             } else {
@@ -1339,6 +1351,11 @@ pub fn render_setup_plan(
                 out,
                 "#    Re-run `plan-setup` with `--price SYMBOL=USD` (e.g. `--price WMON=0.05`) or after initial `pushPrices` so raw token caps match your target USD notional!"
             )?;
+        }
+        if !cap_headroom_warnings.is_empty() {
+            for w in &cap_headroom_warnings {
+                writeln!(out, "#    WARNING: {w}")?;
+            }
         }
         if !cap_tok_addrs.is_empty() || !cap_cat_ids.is_empty() {
             writeln!(

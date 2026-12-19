@@ -32,12 +32,19 @@ pub(super) struct PendingPriceTx {
     pub(super) prices_usd: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ConfirmedRiskMeta {
+    pub(super) shorts_rev: Option<u64>,
+    pub(super) clears_capital_refresh: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PendingLaneTx {
     pub(super) tx_hash: [u8; 32],
     pub(super) sequence: u32,
     pub(super) registry_generation: u32,
     pub(super) submitted_at: Instant,
+    pub(super) risk_meta: Option<ConfirmedRiskMeta>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -71,6 +78,10 @@ pub(super) struct PublicationTracker {
     pub(super) pending_risk: Option<PendingLaneTx>,
     pub(super) pending_wrapper: Option<PendingLaneTx>,
     pub(super) last_seen_gen: u32,
+    /// Highest `LANE_PRICES` sequence confirmed applied via receipt OR canonical snapshot in the
+    /// current `registry_generation`. Prevents same-block superseded price txs from triggering
+    /// backoff when execution-event receipts arrive before the block's updated snapshot!
+    pub(super) highest_applied_price_seq: u16,
     pub(super) price_backoff: LaneBackoff,
     pub(super) risk_backoff: LaneBackoff,
     pub(super) wrapper_backoff: LaneBackoff,
@@ -104,15 +115,40 @@ impl PublicationTracker {
         }
     }
 
-    pub(super) fn reconcile_canonical(&mut self, snap: &DecodedPoolSnapshot, head_block: u64) {
+    pub(super) fn observe_applied_price_seq(&mut self, seq: u16) {
+        if seq != 0
+            && (self.highest_applied_price_seq == 0
+                || sequence_advances(self.highest_applied_price_seq, seq))
+        {
+            self.highest_applied_price_seq = seq;
+        }
+    }
+
+    pub(super) fn is_price_seq_superseded(&self, canon_seq: u16, tx_seq: u16) -> bool {
+        (canon_seq != 0 && !sequence_advances(canon_seq, tx_seq))
+            || (self.highest_applied_price_seq != 0
+                && !sequence_advances(self.highest_applied_price_seq, tx_seq))
+    }
+
+    /// Reconciles pending publications against the confirmed canonical onchain snapshot.
+    /// Returns `Some(ConfirmedRiskMeta)` when a pending `LANE_RISK` update is confirmed onchain
+    /// so the publisher only advances `last_risk_shorts_rev` / clears `pending_capital_risk_refresh`
+    /// after confirmed application (never on RPC broadcast alone!).
+    pub(super) fn reconcile_canonical(
+        &mut self,
+        snap: &DecodedPoolSnapshot,
+        head_block: u64,
+    ) -> Option<ConfirmedRiskMeta> {
         let reg_gen = snap.registry_generation;
         if reg_gen != self.last_seen_gen {
             self.last_seen_gen = reg_gen;
+            self.highest_applied_price_seq = 0;
             self.price_backoff.reset();
             self.risk_backoff.reset();
             self.wrapper_backoff.reset();
         }
         let canon_price_seq = snap.price_sequence;
+        self.observe_applied_price_seq(canon_price_seq);
         self.pending_prices.retain(|p| {
             // Keep active pre-broadcast reservations alive until explicitly committed or cancelled
             // unless the registry generation rolled underneath them.
@@ -124,8 +160,10 @@ impl PublicationTracker {
                 && sequence_advances(canon_price_seq, p.sequence)
         });
 
+        let mut confirmed_risk = None;
         if let Some(pr) = &self.pending_risk {
             if snap.risk_sequence >= pr.sequence && pr.registry_generation == reg_gen {
+                confirmed_risk = pr.risk_meta;
                 self.risk_backoff.reset();
                 self.pending_risk = None;
             } else if pr.registry_generation != reg_gen
@@ -143,6 +181,15 @@ impl PublicationTracker {
             {
                 self.pending_wrapper = None;
             }
+        }
+        confirmed_risk
+    }
+
+    pub(super) fn take_confirmed_risk_meta(&mut self, tx_hash: [u8; 32]) -> Option<ConfirmedRiskMeta> {
+        if self.pending_risk.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+            self.pending_risk.take().and_then(|p| p.risk_meta)
+        } else {
+            None
         }
     }
 
@@ -265,18 +312,31 @@ impl PublicationTracker {
 
     /// Returns `(baseline_block, baseline_prices, baseline_sides_mask)` using the latest viable
     /// pending tx if one is still in-flight, or falling back immediately to confirmed canonical state.
+    ///
+    /// Safety invariant: if a pending stop-quoting update (`(snap.sides_mask & !last.sides_mask) != 0`)
+    /// has not confirmed onchain by the next block (`head_block > last.submitted_block`), report the
+    /// canonical `snap.sides_mask` instead of the unconfirmed `last.sides_mask` so `evaluate_cadence`
+    /// immediately re-sends the quote pull rather than waiting until `valid_until_block` expires!
     pub(super) fn cadence_baseline(
         &self,
         snap: &DecodedPoolSnapshot,
+        head_block: u64,
     ) -> (Option<u64>, Option<Vec<f64>>, Option<u64>) {
         if let Some(last) = self.pending_prices.last()
             && last.registry_generation == snap.registry_generation
             && last.prices_usd.len() == snap.token_count
         {
+            let unconfirmed_side_pull =
+                (snap.sides_mask & !last.sides_mask) != 0 && head_block > last.submitted_block;
+            let sides = if unconfirmed_side_pull {
+                snap.sides_mask
+            } else {
+                last.sides_mask
+            };
             return (
                 Some(last.submitted_block),
                 Some(last.prices_usd.clone()),
-                Some(last.sides_mask),
+                Some(sides),
             );
         }
         if snap.posted_block > 0 {

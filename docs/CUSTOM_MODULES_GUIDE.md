@@ -817,6 +817,9 @@ Replace — or **compose** on top of — `CapitalManagementModule` when you want
 pub trait CapitalManagementModule: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn is_enabled(&self) -> bool;
+    /// Defaults to `false` so custom hedgers/treasury modules halt automatically when `PropAMM.paused()`.
+    /// `DefaultCapitalManagementModule` overrides `true` and runs protective-only emergency repays & collateral top-ups.
+    fn runs_when_paused(&self) -> bool { false }
     fn check_interval(&self) -> Duration;
     fn run_cycle<'a>(&'a self, ctx: &'a CapitalCycleContext<'a>) -> BoxFuture<'a, Result<CapitalCycleOutcome>>;
 }
@@ -824,10 +827,10 @@ pub trait CapitalManagementModule: Send + Sync + 'static {
 
 ### Runtime Guarantees
 
-- **Live-only execution:** `PublisherService` calls `run_cycle` **only** when `shadow_mode == ShadowMode::Off`, `is_enabled() == true`, `snap.token_count > 0`, and `!snap.paused`.
+- **Live-only execution:** `PublisherService` calls `run_cycle` **only** when `shadow_mode == ShadowMode::Off`, `is_enabled() == true`, `snap.token_count > 0`, and `(!snap.paused || self.runs_when_paused())`. Custom modules inherit `runs_when_paused() == false` so they halt automatically on pause.
 - **Single-flight non-blocking worker:** Long CEX/lending cycles never stall block ingestion, Maker price pushes, or Taker swaps.
-- **Guaranteed risk refresh (`trigger_risk_republish`):** If you return `CapitalCycleOutcome { trigger_risk_republish: true, .. }`, `PublisherService` latches `pending_capital_risk_refresh` and immediately triggers `pushRiskParams` (retrying on `eval_tick` if a periodic risk tx was already in flight!).
-- **Propagating new offchain shorts to Maker quotes:** If your CEX hedger changes an offchain short position (and you run with `borrows_mode = "offchain_shorts"` or `"both"`), call `ctx.shorts.update(instrument, new_net_position, self.name())` AND return `trigger_risk_republish: true` so `PropAMM`'s Kelly covariance exposure updates immediately!
+- **Confirmed risk refresh (`trigger_risk_republish`):** If you return `CapitalCycleOutcome { trigger_risk_republish: true, .. }`, `PublisherService` latches `pending_capital_risk_refresh` and submits `pushRiskParams`, clearing the latch only after confirmed onchain application (retrying automatically on revert or if a periodic risk tx was already in flight).
+- **Propagating new offchain shorts to Maker quotes:** If your CEX hedger changes an offchain short position (and you run with `borrows_mode = "offchain"` or `"both"`), call `ctx.shorts.update(instrument, new_net_position, self.name())` AND return `trigger_risk_republish: true` so `PropAMM`'s Kelly covariance exposure updates immediately!
 
 ### Concrete Example: Composing Neverland/Euler Lending + Custom CEX Hedger
 

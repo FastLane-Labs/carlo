@@ -41,7 +41,7 @@ use prop_amm_core::chain_feed::{
     ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
     PoolDeltaOutcome, apply_prop_amm_log,
 };
-use prop_amm_core::config::{BotConfig, ShadowMode};
+use prop_amm_core::config::{BorrowsMode, BotConfig, ShadowMode};
 use prop_amm_core::gas_scaler::GasScaler;
 use prop_amm_core::modules::{
     ExecutionPricingModule, SendTimingModule, SenderStatusMetric, TxExecutionRequest,
@@ -51,9 +51,9 @@ use prop_amm_core::sender_pool::SenderPool;
 use prop_amm_core::signer::LocalSigner;
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::wire::{format_address, parse_address};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -71,6 +71,8 @@ struct InFlightTxMeta {
     nonce: u64,
     nonce_released: bool,
     publication_lane: Option<u8>,
+    publication_seq: Option<u16>,
+    risk_meta: Option<tracker::ConfirmedRiskMeta>,
     is_fastlane: bool,
     taker_pair: Option<TakerPairMeta>,
 }
@@ -117,8 +119,10 @@ struct SharedRuntime {
     taker_busy: Arc<AtomicBool>,
     taker_depth_busy: Arc<AtomicBool>,
     shadow_probe_busy: Arc<AtomicBool>,
+    sender_poll_busy: Arc<AtomicBool>,
     last_calibrated_gen: Arc<AtomicU32>,
     last_risk_calibrated_gen: Arc<AtomicU32>,
+    last_risk_shorts_rev: Arc<AtomicU64>,
 }
 
 pub struct PublisherService {
@@ -275,8 +279,10 @@ impl PublisherService {
                 taker_busy: Arc::new(AtomicBool::new(false)),
                 taker_depth_busy: Arc::new(AtomicBool::new(false)),
                 shadow_probe_busy: Arc::new(AtomicBool::new(false)),
+                sender_poll_busy: Arc::new(AtomicBool::new(false)),
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
+                last_risk_shorts_rev: Arc::new(AtomicU64::new(0)),
             },
             chain_feed: modules.chain_feed,
         })
@@ -369,6 +375,13 @@ impl PublisherService {
                     Vec::new()
                 },
                 allowed_strategy_ids: rt.cfg.monte.allowed_strategy_ids.clone(),
+                known_valuation_keys: rt
+                    .cfg
+                    .monte
+                    .tokens
+                    .iter()
+                    .filter_map(|t| t.monte_valuation_key.clone())
+                    .collect::<HashSet<_>>(),
                 accept_valuations: rt.accept_nats_valuations,
             },
             rt.valuations.clone(),
@@ -646,6 +659,7 @@ impl PublisherService {
             tokio::time::interval(Duration::from_secs(rt.cfg.shadow.probe_interval_secs.max(1)));
 
         let mut last_calibration_attempt = Instant::now() - Duration::from_secs(60);
+        let mut last_hedge_risk_attempt = Instant::now() - Duration::from_secs(60);
 
         loop {
             tokio::select! {
@@ -826,7 +840,10 @@ impl PublisherService {
                 }
                 _ = sender_tick.tick() => {
                     if rt.shadow_mode != ShadowMode::Local {
-                        let _ = rt.poll_senders_rpc(head.block_number, false).await;
+                        // Never block the main event loop awaiting sequential RPC sender polls!
+                        rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, |rt_bg, head_bg, _snap_bg| async move {
+                            let _ = rt_bg.poll_senders_rpc(head_bg.block_number, false).await;
+                        });
                     }
                 }
                 _ = eval_tick.tick() => {
@@ -847,9 +864,12 @@ impl PublisherService {
                         continue;
                     }
 
-                    {
+                    let confirmed_risk = {
                         let mut trk = rt.tracker.lock().expect("tracker lock");
-                        trk.reconcile_canonical(&snap, head.block_number);
+                        trk.reconcile_canonical(&snap, head.block_number)
+                    };
+                    if let Some(rm) = confirmed_risk {
+                        rt.acknowledge_confirmed_risk(rm);
                     }
 
                     // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
@@ -892,6 +912,13 @@ impl PublisherService {
                         rt.spawn_risk_publish(&head, &snap, "initial/generation");
                     } else if rt.pending_capital_risk_refresh.load(Ordering::Acquire) {
                         rt.spawn_risk_publish(&head, &snap, "post_capital_retry");
+                    } else if (snap.lambda_q > 0 || rt.cfg.risk.lambda > 0.0)
+                        && matches!(rt.cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)
+                        && rt.shorts.revision() != rt.last_risk_shorts_rev.load(Ordering::Acquire)
+                        && last_hedge_risk_attempt.elapsed() >= Duration::from_secs(1)
+                        && rt.spawn_risk_publish(&head, &snap, "offchain_hedge_change")
+                    {
+                        last_hedge_risk_attempt = Instant::now();
                     }
 
                     // Non-blocking single-flight Maker price update so slow RPC broadcasts never stall block ingestion!
@@ -935,11 +962,14 @@ impl PublisherService {
                     }
                 }
                 _ = capital_tick.tick() => {
-                    // Pluggable CapitalManagementModule (default: Neverland/Euler lending) runs ONLY in live mode!
+                    // Pluggable CapitalManagementModule runs ONLY in live mode (`ShadowMode::Off`).
+                    // Custom modules halt automatically when `snap.paused == true` unless they
+                    // explicitly opt in via `runs_when_paused()` (like `DefaultCapitalManagementModule`,
+                    // which restricts itself to protective emergency repays & collateral top-ups).
                     if rt.shadow_mode == ShadowMode::Off
                         && rt.capital.is_enabled()
                         && snap.token_count > 0
-                        && !snap.paused
+                        && (!snap.paused || rt.capital.runs_when_paused())
                     {
                         rt.spawn_single_flight(&rt.capital_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
                             let mod_name = rt_bg.capital.name();
@@ -1043,14 +1073,24 @@ impl SharedRuntime {
     }
 
 
+    fn acknowledge_confirmed_risk(&self, rm: tracker::ConfirmedRiskMeta) {
+        if let Some(rev) = rm.shorts_rev {
+            self.last_risk_shorts_rev.fetch_max(rev, Ordering::AcqRel);
+        }
+        if rm.clears_capital_refresh {
+            self.pending_capital_risk_refresh.store(false, Ordering::Release);
+        }
+    }
+
     /// Launches a non-blocking single-flight background risk publication if not pending or backed off.
-    fn spawn_risk_publish(&self, head: &BlockHead, snap: &DecodedPoolSnapshot, reason: &'static str) {
+    /// Returns `true` if a background publication task was spawned.
+    fn spawn_risk_publish(&self, head: &BlockHead, snap: &DecodedPoolSnapshot, reason: &'static str) -> bool {
         let can_send = {
             let trk = self.tracker.lock().expect("tracker lock");
             trk.pending_risk.is_none() && !trk.is_backed_off(LANE_RISK)
         };
         if !can_send {
-            return;
+            return false;
         }
         self.spawn_single_flight(&self.risk_busy, head, snap, move |rt_bg, head_bg, snap_bg| async move {
             if let Err(err) = rt_bg.publish_risk(&head_bg, &snap_bg).await {
@@ -1058,7 +1098,7 @@ impl SharedRuntime {
                 let mut trk = rt_bg.tracker.lock().expect("tracker lock");
                 trk.record_failure(LANE_RISK);
             }
-        });
+        })
     }
 
     /// Polls senders needing RPC sync. Returns `true` only if EVERY requested sender snapshot succeeded.
@@ -1066,16 +1106,16 @@ impl SharedRuntime {
         let Some(pool_arc) = self.sender_pool.as_ref() else {
             return true;
         };
-        let addrs = {
+        let targets = {
             let pool = pool_arc.lock().expect("sender pool lock");
-            pool.addresses_needing_poll(head_block, force_all)
+            pool.poll_targets(head_block, force_all)
         };
         let mut all_ok = true;
-        for addr in addrs {
+        for (addr, observed_assignment_id) in targets {
             match self.rpc.get_account_snapshot(addr, head_block).await {
                 Ok(snap) => {
                     let mut pool = pool_arc.lock().expect("sender pool lock");
-                    pool.reconcile_rpc_snapshot(snap);
+                    pool.reconcile_rpc_snapshot_for_assignment(snap, Some(observed_assignment_id));
                 }
                 Err(err) => {
                     all_ok = false;
@@ -1104,6 +1144,8 @@ impl SharedRuntime {
         &self,
         req: TxExecutionRequest,
         publication_lane: Option<u8>,
+        publication_seq: Option<u16>,
+        risk_meta: Option<tracker::ConfirmedRiskMeta>,
         taker_pair: Option<TakerPairMeta>,
     ) -> Result<TxSubmissionReceipt> {
         if self.shadow_mode == ShadowMode::Local {
@@ -1133,6 +1175,8 @@ impl SharedRuntime {
                     nonce: receipt.nonce,
                     nonce_released: false,
                     publication_lane,
+                    publication_seq,
+                    risk_meta,
                     is_fastlane: receipt.used_fastlane,
                     taker_pair,
                 },
@@ -1245,11 +1289,39 @@ impl SharedRuntime {
 
         let is_taker_composite = meta.taker_pair.is_some();
         if let Some(lane) = meta.publication_lane {
-            let apply_lane_backoff = !is_taker_composite;
-            let applied = {
+            let canon_seq = self.latest_snap.read().expect("latest_snap lock").price_sequence;
+            let (applied, confirmed_risk) = {
                 let mut trk = self.tracker.lock().expect("tracker lock");
-                trk.on_tx_inclusion_with_backoff(lane, inc.tx_hash, &self.prop_amm, inc, apply_lane_backoff)
+                // Benign supersede check: when a newer urgent price tx lands ahead of an older regular tx
+                // in the same block, check BOTH the canonical snapshot AND the highest applied price sequence
+                // already confirmed in receipts (which arrive before the block snapshot on exec-event feeds!).
+                let benign_price_supersede = lane == tracker::LANE_PRICES
+                    && meta
+                        .publication_seq
+                        .is_some_and(|tx_seq| trk.is_price_seq_superseded(canon_seq, tx_seq));
+                let apply_lane_backoff = !is_taker_composite && !benign_price_supersede;
+                let applied = trk.on_tx_inclusion_with_backoff(
+                    lane,
+                    inc.tx_hash,
+                    &self.prop_amm,
+                    inc,
+                    apply_lane_backoff,
+                );
+                if applied && lane == tracker::LANE_PRICES
+                    && let Some(tx_seq) = meta.publication_seq
+                {
+                    trk.observe_applied_price_seq(tx_seq);
+                }
+                let confirmed_risk = if applied && lane == tracker::LANE_RISK {
+                    trk.take_confirmed_risk_meta(inc.tx_hash).or(meta.risk_meta)
+                } else {
+                    None
+                };
+                (applied, confirmed_risk)
             };
+            if let Some(rm) = confirmed_risk {
+                self.acknowledge_confirmed_risk(rm);
+            }
             // Avoid double-counting gas across Maker and Taker counters on composite `executeTakerWithPrices` txs!
             let (maker_gas_used, maker_gas_price) = if is_taker_composite {
                 (0, 0)

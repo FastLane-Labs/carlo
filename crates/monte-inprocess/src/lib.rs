@@ -34,7 +34,7 @@ use monte_market_data::live_consume::{
     EnvelopeMeta, NatsClient, ParsedEnvelope, market_data_subject_for_instrument,
     parse_market_data_envelope,
 };
-use monte_signals::SignalRegistry;
+use monte_signals::{BuildError, SignalGraph, SignalRegistry};
 use prop_amm_bot::BotModules;
 use prop_amm_bot::load_dotenv_file;
 use prop_amm_bot::publisher::PublisherService;
@@ -91,9 +91,11 @@ struct Cli {
     /// Seconds to listen to live Monte NATS feeds in `--doctor` mode (default: 5s).
     #[arg(long, default_value_t = 5)]
     listen_secs: u64,
-    /// Seconds of feed silence or packet age before marking an off-chain feed stale (default 30s, matching Monte).
-    #[arg(long, default_value_t = 30.0)]
-    max_feed_silence_secs: f64,
+    /// Override seconds of feed silence or packet age before marking an off-chain feed stale
+    /// (defaults to `[monte].max_feed_silence_secs` = 10s; per-instrument limits in Monte
+    /// `RuntimeConfig.max_feed_silence_seconds` take precedence).
+    #[arg(long)]
+    max_feed_silence_secs: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,29 +221,55 @@ struct WatchedSignal {
     required_feeds: Vec<InstrumentId>,
 }
 
-/// Computes each watched signal's transitive market-data feed dependencies from `strategy_cfg.signals`.
-/// Falls back conservatively to all configured `feed_instruments` for non-`Constant` signals whose
-/// dependencies cannot be statically isolated.
+/// Computes each watched signal's transitive market-data feed dependencies using BOTH the live
+/// constructed `SignalGraph::feed_subscriptions` (exact ground truth for built-in and custom Rust
+/// `Signal`s), authoritative transitive `Signal::dependencies()` edges discovered via
+/// `SignalGraph::from_configs` subset closure, and config-level JSON references. Falls back
+/// conservatively to all configured `feed_instruments` for non-`Constant` signals whose dependencies
+/// cannot be statically isolated.
 fn compute_signal_feed_dependencies(
     signals: &[SignalConfig],
     feed_instruments: &[InstrumentId],
+    signal_graph: &SignalGraph,
+    registry: &SignalRegistry,
 ) -> HashMap<SignalId, Vec<InstrumentId>> {
     let feed_set: HashSet<&str> = feed_instruments.iter().map(|i| i.as_str()).collect();
     let sig_set: HashSet<&str> = signals
         .iter()
         .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
         .collect();
+    let cfg_by_id: HashMap<SignalId, &SignalConfig> = signals
+        .iter()
+        .filter_map(|s| s.id.clone().map(|id| (id, s)))
+        .collect();
 
     let mut direct_feeds: HashMap<SignalId, BTreeSet<InstrumentId>> = HashMap::new();
-    let mut direct_sigs: HashMap<SignalId, Vec<SignalId>> = HashMap::new();
+    let mut direct_sigs: HashMap<SignalId, BTreeSet<SignalId>> = HashMap::new();
     let mut sig_types: HashMap<SignalId, String> = HashMap::new();
+    let mut fallback_all_feeds: HashSet<SignalId> = HashSet::new();
+
+    // 1. Authoritative feed subscriptions straight from the constructed SignalGraph
+    //    (covers custom Rust Signal types even when their JSON omits instrument strings!).
+    for inst in feed_instruments {
+        let subs = signal_graph.feed_subscriptions(inst);
+        for sig_id in subs
+            .book_update_subscribers()
+            .iter()
+            .chain(subs.trade_update_subscribers().iter())
+        {
+            direct_feeds
+                .entry(sig_id.clone())
+                .or_default()
+                .insert(inst.clone());
+        }
+    }
 
     for sig in signals {
         let Some(id) = sig.id.clone() else { continue };
         if let Some(st) = sig.signal_type.as_deref() {
             sig_types.insert(id.clone(), st.to_owned());
         }
-        let mut feeds = BTreeSet::new();
+        let mut feeds = direct_feeds.remove(&id).unwrap_or_default();
         let mut deps = Vec::new();
         collect_json_refs(
             &Value::Object(sig.params.clone()),
@@ -252,7 +280,65 @@ fn compute_signal_feed_dependencies(
             &mut deps,
         );
         direct_feeds.insert(id.clone(), feeds);
-        direct_sigs.insert(id, deps);
+        direct_sigs.entry(id).or_default().extend(deps);
+    }
+
+    // 2. Discover authoritative Rust `Signal::dependencies()` edges for custom Rust signals
+    //    (whose JSON may omit upstream signal IDs!) via startup-only `SignalGraph::from_configs` closure.
+    let builtin_types: HashSet<String> = SignalRegistry::with_builtins()
+        .signal_types()
+        .map(str::to_owned)
+        .collect();
+    for sig in signals {
+        let Some(id) = sig.id.clone() else { continue };
+        let is_custom = sig
+            .signal_type
+            .as_deref()
+            .is_none_or(|st| !builtin_types.contains(st));
+        if !is_custom {
+            continue;
+        }
+        let mut included: BTreeSet<SignalId> = BTreeSet::new();
+        let mut seed_stack = vec![id.clone()];
+        while let Some(cur) = seed_stack.pop() {
+            if !included.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(ds) = direct_sigs.get(&cur) {
+                for d in ds {
+                    if cfg_by_id.contains_key(d) && !included.contains(d) {
+                        seed_stack.push(d.clone());
+                    }
+                }
+            }
+        }
+        let max_iters = signals.len().saturating_add(1);
+        let mut resolved_cleanly = false;
+        for _ in 0..max_iters {
+            let subset: Vec<SignalConfig> = included
+                .iter()
+                .filter_map(|sid| cfg_by_id.get(sid).map(|c| (*c).clone()))
+                .collect();
+            match SignalGraph::from_configs(&subset, registry) {
+                Ok(_) => {
+                    resolved_cleanly = true;
+                    break;
+                }
+                Err(BuildError::UnknownDependency { signal, dependency }) => {
+                    direct_sigs
+                        .entry(signal)
+                        .or_default()
+                        .insert(dependency.clone());
+                    if !cfg_by_id.contains_key(&dependency) || !included.insert(dependency) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !resolved_cleanly {
+            fallback_all_feeds.insert(id);
+        }
     }
 
     let mut resolved = HashMap::new();
@@ -261,9 +347,14 @@ fn compute_signal_feed_dependencies(
         let mut visited_sigs: HashSet<SignalId> = HashSet::new();
         let mut stack = vec![id.clone()];
         let mut feeds: BTreeSet<InstrumentId> = BTreeSet::new();
+        let mut force_all = false;
         while let Some(cur) = stack.pop() {
             if !visited_sigs.insert(cur.clone()) {
                 continue;
+            }
+            if fallback_all_feeds.contains(&cur) {
+                force_all = true;
+                break;
             }
             if let Some(f) = direct_feeds.get(&cur) {
                 feeds.extend(f.iter().cloned());
@@ -279,7 +370,7 @@ fn compute_signal_feed_dependencies(
         let is_constant = sig_types
             .get(&id)
             .is_some_and(|t| t.eq_ignore_ascii_case("Constant"));
-        let final_feeds = if feeds.is_empty() && !is_constant {
+        let final_feeds = if force_all || (feeds.is_empty() && !is_constant) {
             feed_instruments.to_vec()
         } else {
             feeds.into_iter().collect()
@@ -351,6 +442,14 @@ struct FeedSequence {
 }
 
 impl FeedSequences {
+    /// Marks all feeds for book reseeding on NATS reconnect WITHOUT wiping tracked sequence numbers
+    /// or active gap holds, so messages dropped during the disconnect still trigger a real gap hold!
+    fn on_reconnect(&mut self, instruments: &[InstrumentId]) {
+        for inst in instruments {
+            self.reseeding.insert(inst.clone());
+        }
+    }
+
     fn observe(&mut self, engine: &mut MarketDataEngine, meta: &EnvelopeMeta, now_ns: u64) -> bool {
         let inst = &meta.instrument;
         if !engine.feeds.contains_key(inst) {
@@ -362,31 +461,42 @@ impl FeedSequences {
         let session = meta.publisher_session_id.as_deref();
         match self.feeds.get_mut(inst) {
             Some(entry) => {
-                if entry.session.as_deref() != session {
+                let restarted = entry.session.as_deref() != session;
+                let last_seq = entry.last_sequence;
+                if restarted {
                     entry.session = session.map(str::to_owned);
                     entry.last_sequence = seq;
-                    entry.hold_until_ns = None;
                     self.reseeding.insert(inst.clone());
-                    let cleared = engine.set_feed_gapped(inst, false);
-                    warn!(instrument = %inst, "Monte feed publisher session changed; reseeding book");
-                    return cleared;
-                }
-                if seq > entry.last_sequence.saturating_add(1) {
-                    let skipped = seq - entry.last_sequence - 1;
-                    entry.last_sequence = seq;
-                    entry.hold_until_ns = Some(now_ns.saturating_add(FEED_GAP_HOLD_NS));
-                    let changed = engine.set_feed_gapped(inst, true);
-                    warn!(
-                        instrument = %inst,
-                        skipped,
-                        "Monte NATS feed sequence gap detected; holding feed invalid for 10s"
-                    );
-                    return changed;
-                }
-                if seq > entry.last_sequence {
+                } else if seq > last_seq {
                     entry.last_sequence = seq;
                 }
-                false
+                // Match Monte's `crates/runtime/src/bot/mod.rs` exactly:
+                // - A new session starting at `seq > 0` missed `0..seq` (including its initial snapshot!)
+                //   -> hold gapped for 10s.
+                // - A new session starting cleanly at `seq == 0` does NOT prematurely clear an already-active gap hold!
+                let missing = if restarted {
+                    seq
+                } else if seq <= last_seq {
+                    return false;
+                } else {
+                    seq - last_seq - 1
+                };
+                if missing == 0 {
+                    if restarted {
+                        warn!(instrument = %inst, "Monte feed publisher session changed at seq 0; reseeding book");
+                    }
+                    return false;
+                }
+                entry.hold_until_ns = Some(now_ns.saturating_add(FEED_GAP_HOLD_NS));
+                let changed = engine.set_feed_gapped(inst, true);
+                warn!(
+                    instrument = %inst,
+                    restarted,
+                    missing,
+                    seq,
+                    "Monte NATS feed sequence gap detected; holding feed invalid for 10s"
+                );
+                changed
             }
             None => {
                 self.feeds.insert(
@@ -790,8 +900,8 @@ where
         "loaded Monte signal graph for in-process runner"
     );
 
-    // Map each watched SignalId -> deduplicated scoped/unscoped ValuationStore keys + transitive feed deps.
-    let feed_deps_map = compute_signal_feed_dependencies(&strategy_cfg.signals, &feed_instruments);
+    // Map each watched SignalId -> deduplicated scoped/unscoped ValuationStore keys.
+    // Feed dependencies are resolved inside the engine thread against the real constructed `SignalGraph`!
     let defined_signals: HashSet<&str> = strategy_cfg
         .signals
         .iter()
@@ -840,19 +950,9 @@ where
             }
         }
     }
-    let watched_signals: Vec<WatchedSignal> = keys_by_signal
+    let watched_signal_keys: Vec<(SignalId, Vec<String>)> = keys_by_signal
         .into_iter()
-        .map(|(signal_id, keys)| {
-            let required_feeds = feed_deps_map
-                .get(&signal_id)
-                .cloned()
-                .unwrap_or_else(|| feed_instruments.clone());
-            WatchedSignal {
-                signal_id,
-                valuation_keys: keys.into_iter().collect(),
-                required_feeds,
-            }
-        })
+        .map(|(signal_id, keys)| (signal_id, keys.into_iter().collect()))
         .collect();
 
     let valuations = ValuationStore::new();
@@ -877,7 +977,10 @@ where
     let stop_for_thread = stop_flag.clone();
     let nats_addr = cfg.monte.nats_addr.clone();
     let valuations_for_thread = valuations.clone();
-    let stale_feed_age_ns = (cli.max_feed_silence_secs.max(1.0) * 1e9) as u64;
+    let effective_silence_secs = cli
+        .max_feed_silence_secs
+        .unwrap_or(cfg.monte.max_feed_silence_secs);
+    let stale_feed_age_ns = (effective_silence_secs.max(1.0) * 1e9) as u64;
     let feed_health: Arc<std::sync::Mutex<BTreeMap<String, bool>>> =
         Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let feed_health_for_thread = feed_health.clone();
@@ -905,6 +1008,26 @@ where
                     return;
                 }
             };
+            let feed_deps_map = compute_signal_feed_dependencies(
+                &strategy_cfg.signals,
+                &feed_instruments,
+                &engine.signal_graph,
+                &registry,
+            );
+            let watched_signals: Vec<WatchedSignal> = watched_signal_keys
+                .into_iter()
+                .map(|(signal_id, valuation_keys)| {
+                    let required_feeds = feed_deps_map
+                        .get(&signal_id)
+                        .cloned()
+                        .unwrap_or_else(|| feed_instruments.clone());
+                    WatchedSignal {
+                        signal_id,
+                        valuation_keys,
+                        required_feeds,
+                    }
+                })
+                .collect();
             let _ = ready_tx.send(Ok(()));
 
             let mut event_loop = VenueEventLoop::live(clock_config);
@@ -1016,7 +1139,9 @@ where
                                             valuations_for_thread.invalidate(k.clone(), "monte-inprocess:disconnect");
                                         }
                                     }
-                                    sequences = FeedSequences::default();
+                                    // Preserve tracked sequences & active gap holds across NATS reconnect so
+                                    // any messages dropped during the outage still trigger a real 10s gap hold!
+                                    sequences.on_reconnect(&feed_instruments);
                                     silence = FeedSilence::new(stale_feed_age_ns, &per_instrument_silence);
                                     break;
                                 }
@@ -1190,6 +1315,174 @@ mod tests {
         assert_eq!(
             loaded.max_feed_silence_seconds.get(&InstrumentId::from("COINBASE.MONUSD")),
             Some(&45.0)
+        );
+    }
+
+    #[test]
+    fn feed_sequences_handles_session_restart_and_reconnect_gaps_like_monte() {
+        let cfg_json = r#"{
+            "feeds": [{ "instrument": "COINBASE.MONUSD" }],
+            "signals": [{ "id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD" }]
+        }"#;
+        let loaded = load_monte_config(cfg_json).unwrap();
+        let registry = SignalRegistry::with_builtins();
+        let mut engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &registry,
+        )
+        .unwrap();
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        let meta = |session: &str, seq: u64| EnvelopeMeta {
+            feed_id: "test-feed".to_owned(),
+            exchange: "COINBASE".to_owned(),
+            instrument: inst.clone(),
+            channel: "default".to_owned(),
+            publisher_session_id: Some(session.to_owned()),
+            publisher_sequence: Some(seq),
+            event_ts_ns: None,
+            received_ts_ns: None,
+            normalized_ts_ns: None,
+            published_ts_ns: None,
+        };
+
+        let mut seqs = FeedSequences::default();
+        // 1. Clean initial message on s1 seq=0 -> not gapped
+        seqs.observe(&mut engine, &meta("s1", 0), 1_000_000_000);
+        assert!(!engine.feed_is_gapped(&inst));
+
+        // 2. NATS reconnect MUST preserve sequence tracking and catch gap seq 0 -> 5!
+        seqs.on_reconnect(std::slice::from_ref(&inst));
+        seqs.observe(&mut engine, &meta("s1", 5), 2_000_000_000);
+        assert!(engine.feed_is_gapped(&inst), "gap across NATS reconnect must hold feed gapped");
+
+        // 3. Session change at seq=0 while inside 10s hold MUST NOT prematurely clear the gap hold!
+        seqs.observe(&mut engine, &meta("s2", 0), 3_000_000_000);
+        assert!(engine.feed_is_gapped(&inst), "session change at seq 0 must not clear active hold");
+
+        // 4. After 10s hold expires cleanly, a new session starting mid-stream at seq=3 (> 0)
+        //    MUST immediately re-enter the 10s gap hold!
+        seqs.release_expired_holds(&mut engine, 13_000_000_000);
+        assert!(!engine.feed_is_gapped(&inst));
+        seqs.observe(&mut engine, &meta("s3", 3), 14_000_000_000);
+        assert!(engine.feed_is_gapped(&inst), "new session starting at seq > 0 must hold gapped");
+    }
+
+    #[test]
+    fn signal_feed_dependencies_discovers_custom_rust_signal_subscriptions() {
+        use monte_signals::{BuildError, Signal, SignalValue, required_id};
+
+        struct HiddenFeedSignal {
+            id: SignalId,
+            feeds: Vec<InstrumentId>,
+        }
+        impl Signal for HiddenFeedSignal {
+            fn id(&self) -> &SignalId { &self.id }
+            fn dependencies(&self) -> &[SignalId] { &[] }
+            fn book_update_subscriptions(&self) -> &[InstrumentId] { &self.feeds }
+            fn value(&self) -> SignalValue { SignalValue::Number(1.0) }
+            fn is_valid(&self) -> bool { true }
+        }
+
+        let mut registry = SignalRegistry::with_builtins();
+        registry.register("HiddenFeed", |cfg| -> Result<Box<dyn Signal>, BuildError> {
+            Ok(Box::new(HiddenFeedSignal {
+                id: required_id(cfg)?,
+                // Hardcoded feed subscription absent from the signal JSON!
+                feeds: vec![InstrumentId::from("COINBASE.MONUSD")],
+            }))
+        });
+
+        let cfg_json = r#"{
+            "feeds": [
+                { "instrument": "COINBASE.MONUSD" },
+                { "instrument": "HYPERLIQUID.MONUSDCP" }
+            ],
+            "signals": [
+                { "id": "custom_px", "type": "HiddenFeed" }
+            ]
+        }"#;
+        let loaded = load_monte_config(cfg_json).unwrap();
+        let feed_instruments = extract_feed_instruments(&loaded.strategy);
+        let engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &registry,
+        )
+        .unwrap();
+        let deps = compute_signal_feed_dependencies(
+            &loaded.strategy.signals,
+            &feed_instruments,
+            &engine.signal_graph,
+            &registry,
+        );
+        assert_eq!(
+            deps.get(&SignalId::from("custom_px")),
+            Some(&vec![InstrumentId::from("COINBASE.MONUSD")]),
+            "SignalGraph::feed_subscriptions must capture custom Rust feed deps absent from JSON"
+        );
+    }
+
+    #[test]
+    fn custom_rust_signal_discovers_both_direct_and_transitive_signal_dependencies() {
+        use monte_signals::{BuildError, Signal, SignalValue, required_id};
+
+        struct CustomComposite {
+            id: SignalId,
+            feeds: Vec<InstrumentId>,
+            deps: Vec<SignalId>,
+        }
+        impl Signal for CustomComposite {
+            fn id(&self) -> &SignalId { &self.id }
+            fn dependencies(&self) -> &[SignalId] { &self.deps }
+            fn book_update_subscriptions(&self) -> &[InstrumentId] { &self.feeds }
+            fn value(&self) -> SignalValue { SignalValue::Number(1.0) }
+            fn is_valid(&self) -> bool { true }
+        }
+
+        let mut registry = SignalRegistry::with_builtins();
+        registry.register("CustomComposite", |cfg| -> Result<Box<dyn Signal>, BuildError> {
+            Ok(Box::new(CustomComposite {
+                id: required_id(cfg)?,
+                // Hardcoded direct feed AND hardcoded upstream signal dep, both absent from JSON!
+                feeds: vec![InstrumentId::from("COINBASE.MONUSD")],
+                deps: vec![SignalId::from("hl_mid")],
+            }))
+        });
+
+        let cfg_json = r#"{
+            "feeds": [
+                { "instrument": "COINBASE.MONUSD" },
+                { "instrument": "HYPERLIQUID.MONUSDCP" },
+                { "instrument": "KURU2.MONUSDC" }
+            ],
+            "signals": [
+                { "id": "hl_mid", "type": "Midpoint", "instrument": "HYPERLIQUID.MONUSDCP" },
+                { "id": "kuru_mid", "type": "Midpoint", "instrument": "KURU2.MONUSDC" },
+                { "id": "custom_blend", "type": "CustomComposite" }
+            ]
+        }"#;
+        let loaded = load_monte_config(cfg_json).unwrap();
+        let feed_instruments = extract_feed_instruments(&loaded.strategy);
+        let engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &registry,
+        )
+        .unwrap();
+        let deps = compute_signal_feed_dependencies(
+            &loaded.strategy.signals,
+            &feed_instruments,
+            &engine.signal_graph,
+            &registry,
+        );
+        assert_eq!(
+            deps.get(&SignalId::from("custom_blend")),
+            Some(&vec![
+                InstrumentId::from("COINBASE.MONUSD"),
+                InstrumentId::from("HYPERLIQUID.MONUSDCP"),
+            ]),
+            "custom signal must capture BOTH direct Rust feed subscriptions AND transitive Signal::dependencies() while excluding unrelated feeds"
         );
     }
 }

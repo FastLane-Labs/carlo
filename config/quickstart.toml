@@ -44,7 +44,10 @@ strategy_status_subjects = ["strategy.*.status"]
 valuation_subjects = ["prop_amm.valuation.*"]
 offchain_short_subjects = ["prop_amm.shorts.*"]
 # Points `monte-prop-amm-inprocess` at any Monte `runtime.json`, `strategy.json`, or `valuation.json`.
+# NOTE: `monte_signals.example.json` is a zero-API-key local sandbox demo (50/50 Coinbase spot +
+# Hyperliquid perp). Replace with your own fitted Monte valuation signal before live trading.
 monte_strategy_json = "config/monte_signals.example.json"
+max_feed_silence_secs = 10.0
 
 [monte.pair_spreads_bps]
 "USDC/WMON" = 5.0
@@ -85,6 +88,9 @@ covariance_row = [0.0, 0.0]
 
 [risk]
 borrows_mode = "offchain"
+# Blank-slate sandbox default (`lambda = 0.0`, zero covariance). Before trading real volatile
+# inventory live, configure non-zero `lambda`, `covariance_row`, and `volume_rate_bps_per_1000_usd`
+# (see docs/RISK_MODEL.md and config/prop_amm.example.toml).
 lambda = 0.0
 max_age_blocks = 20
 widen_per_block_bps = 0.50

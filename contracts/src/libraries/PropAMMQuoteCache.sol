@@ -221,6 +221,9 @@ library PropAMMQuoteCache {
             (ctx.tokenIn, inOk) = P.resolve(takerTokenOut);
             (ctx.tokenOut, outOk) = P.resolve(takerTokenIn);
             require(inOk && outOk, "taker: unknown token");
+            require(
+                S.isTokenEnabled(ctx.tokenIn.index) && S.isTokenEnabled(ctx.tokenOut.index), "taker: token disabled"
+            );
 
             require(
                 (control & (S.RISK_READY | S.WRAPPER_READY)) == (S.RISK_READY | S.WRAPPER_READY)

@@ -1736,7 +1736,6 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     }
 
     function neverlandSupplyCollateral(uint256 amount, bool useAsCollateral) external onlyLendingManager nonReentrant {
-        require(!S.isShadowMode(), "propamm: shadow mode");
         Lending.supplyNeverlandCollateral(amount, useAsCollateral);
     }
 
@@ -1753,6 +1752,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         onlyLendingManager
         nonReentrant
     {
+        require(!paused(), "propamm: paused");
         require(!S.isShadowMode(), "propamm: shadow mode");
         require(assets.length == amounts.length, "neverland length mismatch");
         for (uint256 j; j < assets.length; ++j) {
@@ -1766,9 +1766,15 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
     {
         require(assets.length == amounts.length, "neverland length mismatch");
+        bool requested;
+        uint256 totalRepaid;
         for (uint256 j; j < assets.length; ++j) {
-            if (amounts[j] != 0) Lending.repayNeverlandAsset(assets[j], amounts[j]);
+            if (amounts[j] != 0) {
+                requested = true;
+                totalRepaid += Lending.repayNeverlandAsset(assets[j], amounts[j]);
+            }
         }
+        if (requested) require(totalRepaid > 0, "lending: empty wallet");
     }
 
     function neverlandWithdrawCollateral(uint256 amount)
@@ -1827,6 +1833,27 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         }
     }
 
+    /// @notice Lightweight Euler debt & collateral balance view for risk publication.
+    ///         Never invokes `accountLiquidity` / Euler oracles, so unregistered controllers,
+    ///         multi-vault setups, or oracle hiccups never block `pushRiskParams`.
+    function getEulerVaultBalances(address liabilityVault)
+        external
+        view
+        returns (
+            address collateralVault,
+            address collateralAsset,
+            address debtAsset,
+            uint256 collateralAssets,
+            uint256 debtAssets
+        )
+    {
+        require(eulerLiabilityVaults[liabilityVault], "euler liability vault not allowed");
+        collateralVault = eulerCollateralVaultOfLiability[liabilityVault];
+        require(collateralVault != address(0), "euler collateral vault not configured");
+        (collateralAsset, debtAsset, collateralAssets, debtAssets) =
+            Lending.eulerBalances(liabilityVault, collateralVault);
+    }
+
     function getEulerVaultPositionV2(address liabilityVault)
         external
         view
@@ -1873,7 +1900,6 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint256 shares)
     {
-        require(!S.isShadowMode(), "propamm: shadow mode");
         return Lending.depositEulerCollateral(
             liabilityVault, amount, enableAccount, eulerLiabilityVaults, eulerCollateralVaultOfLiability
         );
@@ -1885,6 +1911,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         nonReentrant
         returns (uint256 debtShares)
     {
+        require(!paused(), "propamm: paused");
         require(!S.isShadowMode(), "propamm: shadow mode");
         return Lending.borrowEuler(
             liabilityVault, amount, eulerLiabilityVaults, eulerCollateralVaultOfLiability, eulerVaultBorrowPaused

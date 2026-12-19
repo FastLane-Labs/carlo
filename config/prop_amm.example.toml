@@ -182,6 +182,13 @@ strategy_status_subjects = ["strategy.*.status"]
 #   Decrease (1 ID): safest production choice on a shared NATS cluster — ignores stray strategies.
 allowed_strategy_ids = []
 
+# max_feed_silence_secs — Default maximum exchange feed silence (in seconds) before the
+#   in-process Monte runner marks a feed stale and stops publishing affected valuations.
+#   Can be overridden per-instrument in a Monte `RuntimeConfig` JSON (`max_feed_silence_seconds`)
+#   or via `--max-feed-silence-secs` on the CLI.
+#   Default: 10.0 (tighten to 2.0-5.0s for high-frequency liquid CEX feeds; raise for illiquid venues).
+max_feed_silence_secs = 10.0
+
 # valuation_subjects — Optional direct JSON valuation subjects (`{"symbol":..., "price_usd":...,
 #   "valid":true, "timestamp_ns":...}` or batch `{"prices":{...}}`), e.g. for custom price feeds
 #   or bridges alongside Monte.
@@ -552,9 +559,9 @@ anchor_symbol = "USDC"
 #   CRITICAL INTERACTION:
 #     1) On a SAME-CATEGORY swap (e.g. aUSD -> USDC, both cat 0), `category_spread_bps` is
 #        added TWICE (once for tokenIn's category, once for tokenOut's category)!
-#     2) `category_spread_bps` is NOT included in the `cadence.*.spread_move_pct` denominator
-#        (which uses only `bid_spread_bps + ask_spread_bps`). Putting your spread here instead of
-#        bid/ask keeps `spread_move_pct` hyper-sensitive to small moves!
+#     2) `category_spread_bps` IS included in each token's effective quote spread used by
+#        `cadence.*.spread_move_pct` (alongside `bid_spread_bps`/`ask_spread_bps`, counterparty
+#        spread, and `pair_spreads_bps`).
 #   Depends on: per-token `bid_spread_bps`/`ask_spread_bps` and `pair_spreads_bps`.
 #   Depended on by: onchain quote `spreadUnits` (Lane 2 `pushRiskParams`).
 #   Default: 0.0 (blank slate — put ordinary token spreads in bid/ask_spread_bps first).
@@ -866,20 +873,20 @@ max_blocks = 3
 price_move_bps = 6.0
 
 # spread_move_pct — Relative valuation move threshold as a percentage of each active token's
-#   effective round-trip spread `(bid_spread_bps + ask_spread_bps).max(1.0)`.
-#   Example: on a token with bid=2 bp + ask=2 bp (sum=4 bp), `30.0%` triggers at a 1.2 bp move;
-#   on a token with bid=20 + ask=20 (sum=40 bp), `30.0%` triggers at a 12 bp move (where
-#   `price_move_bps = 6.0` would fire first).
-#   Depends on: per-token `bid_spread_bps` + `ask_spread_bps` (NOT `category_spread_bps` or
-#   `pair_spreads_bps`!) and `cadence.fastlane.triggers.spread_move_pct`.
+#   tightest effective one-way quote spread across its enabled pairs (falling back to all pairs
+#   if none are enabled yet): `token_spread + counterparty_spread + category_spread + pair_spread`,
+#   floored at 1.0 bp.
+#   Example: on USDC (1 bp) / WMON (2 bp) with a 5 bp pair spread (effective spread = 8 bp),
+#   `30.0%` triggers at a 2.4 bp move; on a 40 bp pair, `30.0%` triggers at 12 bp (where
+#   `price_move_bps = 6.0` fires first).
+#   Depends on: `bid_spread_bps`, `ask_spread_bps`, `category_spread_bps`, `pair_spreads_bps`,
+#   enabled pairs, and `cadence.fastlane.triggers.spread_move_pct`.
 #   Depended on by: `evaluate_cadence` regular direct update trigger.
-#   Default: 30.0 (updates before a move eats more than ~30% of the round-trip spread / ~60% of
-#   one side's half-spread — good balance between toxicity protection and gas cost).
+#   Default: 30.0 (updates before a move eats more than ~30% of the effective one-way quote spread).
 #   Range: omit/None or > 0.0%. Practical: 15.0-50.0%.
 #   Increase (e.g. 60.0%): fewer updates on tight-spread tokens (saves gas), BUT lets market
-#   moves cross more of your half-spread before repricing (significantly higher toxic fills!).
-#   Decrease (e.g. 15.0%): very tight protection on tight-spread tokens (e.g. stablecoins/majors),
-#   at the cost of much more frequent updates and higher MON burn.
+#   moves cross more of your quote spread before repricing (higher toxic fills).
+#   Decrease (e.g. 15.0%): tighter protection on tight-spread pairs, at higher MON gas burn.
 spread_move_pct = 30.0
 
 # -----------------------------------------------------------------------------
@@ -998,17 +1005,18 @@ lookahead_blocks = 1
 #   Decrease (e.g. 5.0): wins landing order on smaller moves, at higher FastLane/PGA MON cost.
 price_move_bps = 10.0
 
-# spread_move_pct — Relative valuation move (% of token's `bid_spread_bps + ask_spread_bps`,
-#   floored at 1.0 bp) that triggers an URGENT update.
-#   Example: at `50.0%`, a move equal to an ENTIRE half-spread (50% of round-trip bid+ask) fires
-#   FastLane/PGA immediately — right before an arbitrageur can profitably cross your quote!
-#   Depends on: per-token `bid_spread_bps` + `ask_spread_bps` and `cadence.regular.spread_move_pct`.
+# spread_move_pct — Relative valuation move (% of each token's tightest effective one-way quote
+#   spread across enabled pairs, including `pair_spreads_bps` and `category_spread_bps`, floored
+#   at 1.0 bp) that triggers an URGENT update.
+#   Example: on an 8 bp effective-spread pair at `50.0%`, a 4 bp move fires FastLane/PGA
+#   immediately before fair value crosses your quote.
+#   Depends on: `bid_spread_bps`, `ask_spread_bps`, `category_spread_bps`, `pair_spreads_bps`,
+#   and `cadence.regular.spread_move_pct`.
 #   Depended on by: urgent route frequency on tight-spread tokens (e.g. majors / stables).
-#   Default: 50.0 (fires urgent protection right as fair value approaches crossing one side of
-#   your base spread).
+#   Default: 50.0 (fires urgent protection halfway through your effective one-way quote spread).
 #   Range: omit/None or > 0.0%. Practical: 35.0-80.0%.
-#   Increase (e.g. 80.0%): saves FastLane bids, BUT allows fair value to cross well past your
-#   half-spread before triggering urgent execution (high adverse-selection risk on tight pairs!).
+#   Increase (e.g. 80.0%): saves FastLane bids, BUT lets fair value get closer to crossing your
+#   quote before triggering urgent execution (higher adverse-selection risk on tight pairs).
 #   Decrease (e.g. 30.0%): fires urgent lane earlier on tight-spread tokens; increases MON burn.
 spread_move_pct = 50.0
 
@@ -1301,9 +1309,9 @@ check_interval_secs = 15
 #   any confirmed lending tx so updated debt propagates into Kelly quotes!).
 #   Default: false (blank slate — operators opt in explicitly after configuring venues onchain).
 #   Range: false | true.
-#   WARNING: When enabling, ALSO set `risk.borrows_mode = "onchain"` (or `"both"`) and enable
-#   `risk.neverland_enabled` / `risk.euler_enabled` if `risk.lambda > 0`, so automated borrows
-#   are reflected accurately in onchain Kelly `externalOffset`!
+#   ENFORCED BY `check-config`: When `lending.enabled = true`, you MUST set `risk.borrows_mode`
+#   to `"onchain"` or `"both"` AND enable matching `risk.neverland_enabled` / `risk.euler_enabled`
+#   flags so `pushRiskParams` never overwrites live onchain debt or posted collateral with zero!
 enabled = false
 
 # lending_manager_key_env — Environment variable name containing the dedicated least-privilege
@@ -1667,9 +1675,10 @@ extra_edge_bps = 0.0
 # allow_risk_credit / max_risk_credit_bps — Mirror of `PropAMMMooseTaker` risk policy.
 #   When `allow_risk_credit = true`, risk-reducing inventory unwinds receive negative Kelly risk
 #   delta (lowering `minAmountOut` up to `max_risk_credit_bps` bps below fair value).
-#   Defaults: allow_risk_credit = true, max_risk_credit_bps = 500 (5%).
-allow_risk_credit = true
-max_risk_credit_bps = 500
+#   Defaults: allow_risk_credit = false (safe zero floor matching Maker; opt in explicitly via
+#   `PropAMMMooseTaker.setRiskPolicy` only when external hedges are fresh), max_risk_credit_bps = 50 (0.5%).
+allow_risk_credit = false
+max_risk_credit_bps = 50
 
 # fastlane_bid_pct / pga_tip_pct / max_fastlane_bid_mon / max_pga_tip_mon — Share of net
 #   surplus spent on inclusion priority: FastLane bid when the upcoming leader runs FastLane,

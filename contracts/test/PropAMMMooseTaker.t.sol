@@ -302,7 +302,17 @@ contract PropAMMMooseTakerTest is Test {
         assertGt(buyReqUsd, 10_015e18);
         assertGt(buyMinWeth, 5.007e18);
 
-        // Direction B: Selling WETH to UNWIND long exposure (WETH -> USDC, 5 WETH = $10,000) REDUCES risk -> negative credit!
+        // Direction B: Default `allowRiskCredit == false` clamps negative risk lean to 0 (matching Maker)!
+        assertFalse(mooseTaker.allowRiskCredit());
+        assertEq(mooseTaker.maxRiskCreditBps(), 50);
+        (uint256 clampedMinUsdc,, int256 clampedRisk) =
+            mooseTaker.computeMinAmountOut(address(weth), address(usdc), 5e18, 0);
+        assertEq(clampedRisk, 0);
+        assertGe(clampedMinUsdc, 10_000e6);
+
+        // Explicitly opting into risk credit lets risk-reducing unwinds lower minAmountOut!
+        vm.prank(admin);
+        mooseTaker.setRiskPolicy(true, 500, 0);
         (uint256 sellMinUsdc, uint256 sellReqUsd, int256 sellRiskDelta) =
             mooseTaker.computeMinAmountOut(address(weth), address(usdc), 5e18, 0);
         // Exact variance delta: ((90k)^2 - (100k)^2) * 1e-6 = -1,900; * lambda(0.005) = -$9.50!
@@ -310,13 +320,13 @@ contract PropAMMMooseTakerTest is Test {
         assertLt(sellReqUsd, 9_991e18);
         assertLt(sellMinUsdc, 9_991e6);
 
-        // Disabling risk credit clamps negative lean to 0 (matching Maker's one-sided clamp)!
+        // Disabling a token blocks taker pricing/execution immediately!
         vm.prank(admin);
-        mooseTaker.setRiskPolicy(false, 500, 0);
-        (uint256 clampedMinUsdc,, int256 clampedRisk) =
-            mooseTaker.computeMinAmountOut(address(weth), address(usdc), 5e18, 0);
-        assertEq(clampedRisk, 0);
-        assertGe(clampedMinUsdc, 10_000e6);
+        amm.setTokenEnabled(address(weth), false);
+        vm.expectRevert("taker: token disabled");
+        mooseTaker.computeMinAmountOut(address(weth), address(usdc), 5e18, 0);
+        vm.prank(admin);
+        amm.setTokenEnabled(address(weth), true);
 
         // Wrapper fixed fee (kind = 1, 10 bps = 1e15 WAD on WETH) increases buy minAmountOut by ~10 bps!
         _publishAll(5_000, 0, 1_000, 50, 1, 1e15, 0);
@@ -526,6 +536,7 @@ contract PropAMMMooseTakerTest is Test {
         uint256[] memory xCapCatVals = new uint256[](1);
         xCapCatVals[0] = type(uint256).max;
         amm.setInventoryCaps(xCapToks, xCapVals, xCapCats, xCapCatVals);
+        amm.setTokenEnabled(address(spyx), true);
         vm.stopPrank();
 
         // Publish 3-token risk/wrappers/prices
@@ -711,6 +722,8 @@ contract PropAMMMooseTakerTest is Test {
         uint256[] memory cLimits = new uint256[](1);
         cLimits[0] = 200_000e18;
         amm.setInventoryCaps(toks, tLimits, cats, cLimits);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
         vm.stopPrank();
 
         uint32 gen = amm.registryGeneration();
@@ -805,6 +818,8 @@ contract PropAMMMooseTakerTest is Test {
             cLimits2[0] = type(uint256).max;
             cLimits2[1] = 1_001e18;
             amm2.setInventoryCaps(toks2, tLimits, cats2, cLimits2);
+            amm2.setTokenEnabled(address(usdc), true);
+            amm2.setTokenEnabled(address(wmon), true);
         }
         vm.stopPrank();
 
@@ -896,6 +911,7 @@ contract PropAMMMooseTakerTest is Test {
         uint256[] memory xCapCatVals = new uint256[](1);
         xCapCatVals[0] = type(uint256).max;
         amm.setInventoryCaps(xCapToks, xCapVals, xCapCats, xCapCatVals);
+        amm.setTokenEnabled(address(spyx), true);
         vm.stopPrank();
 
         uint32 gen = amm.registryGeneration();

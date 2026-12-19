@@ -697,22 +697,26 @@ contract PropAMMSecurityTest is Test {
         amm.setShadowMode(true);
         assertFalse(amm.isPairReady(address(usdc), address(weth)), "isPairReady MUST return false in shadowMode");
 
-        // Shadow mode blocks new collateral deposits & borrows...
+        // Shadow mode blocks new borrows while STILL allowing emergency collateral top-ups,
+        // debt repays (clamped to wallet balance if a concurrent swap shrunk wallet), and withdrawals!
         vm.startPrank(lendingMgr);
-        vm.expectRevert("propamm: shadow mode");
-        amm.neverlandSupplyCollateral(1_000e6, true);
         vm.expectRevert("propamm: shadow mode");
         amm.neverlandBorrowMany(borrowAssets, bAmts);
         vm.expectRevert("propamm: shadow mode");
-        amm.eulerDepositCollateral(address(debtVault), 1_000e6, false);
-        vm.expectRevert("propamm: shadow mode");
         amm.eulerBorrow(address(debtVault), 1e18);
 
-        // ...while STILL allowing emergency debt repay & collateral withdrawal!
+        // Emergency collateral top-up succeeds in shadowMode!
+        amm.neverlandSupplyCollateral(1_000e6, true);
+        amm.eulerDepositCollateral(address(debtVault), 1_000e6, false);
+
+        // Emergency debt repay (even with amount > wallet) clamps cleanly to available balance instead of reverting,
+        // and full collateral withdrawal via type(uint256).max redeems all Euler shares cleanly!
         amm.neverlandRepayMany(borrowAssets, maxAmts);
-        amm.neverlandWithdrawCollateral(10_000e6);
+        amm.neverlandWithdrawCollateral(11_000e6);
         amm.eulerRepay(address(debtVault), type(uint256).max);
-        amm.eulerWithdrawCollateral(address(debtVault), 10_000e6);
+        uint256 redeemedEuler = amm.eulerWithdrawCollateral(address(debtVault), type(uint256).max);
+        assertEq(redeemedEuler, 11_000e6);
+        assertEq(colVault.balanceOf(address(amm)), 0);
         vm.stopPrank();
 
         // Pause Euler vault, withdraw all WETH, pause pool, retire WETH -> eulerVaultBorrowPaused must clear!
@@ -724,5 +728,164 @@ contract PropAMMSecurityTest is Test {
         amm.retireToken(address(weth));
         assertFalse(amm.eulerVaultBorrowPaused(address(debtVault)), "retiring token must clear stale borrowPaused bit");
         vm.stopPrank();
+    }
+
+    function testCollateralPreservesKellyExposureAndRepayClampsToWallet() public {
+        _bootstrapTwoTokenPool();
+        vm.prank(admin);
+        amm.setPairEnabled(address(weth), address(usdc), true);
+
+        // Publish lambda > 0 with non-zero WETH variance so any Kelly exposure drift changes quotes!
+        _publishRisk(5_000);
+
+        // Quote BEFORE supplying WETH collateral
+        (uint256 quoteBefore,) = amm.makerQuoteExactInput(address(weth), address(usdc), 5e18);
+
+        // Configure Neverland with WETH as volatile collateral & USDC as borrow asset
+        MockNeverlandAToken aWeth = new MockNeverlandAToken();
+        MockNeverlandAToken aUsdc = new MockNeverlandAToken();
+        MockNeverlandPool nvPool = new MockNeverlandPool();
+        nvPool.registerAToken(address(weth), address(aWeth));
+        nvPool.registerAToken(address(usdc), address(aUsdc));
+        usdc.mint(address(nvPool), 100_000e6);
+
+        vm.startPrank(admin);
+        amm.configureNeverland(address(nvPool), address(nvPool), address(nvPool), address(weth));
+        address[] memory borrowAssets = new address[](1);
+        borrowAssets[0] = address(usdc);
+        bool[] memory allowed = new bool[](1);
+        allowed[0] = true;
+        amm.setNeverlandBorrowAssets(borrowAssets, allowed);
+        vm.stopPrank();
+
+        // Supply 50 WETH as collateral: wallet drops by 50 WETH, externalOffset rises by +50 WETH -> ZERO Kelly skew!
+        vm.prank(lendingMgr);
+        amm.neverlandSupplyCollateral(50e18, true);
+        (uint256 quoteAfterSupply,) = amm.makerQuoteExactInput(address(weth), address(usdc), 5e18);
+        assertEq(quoteAfterSupply, quoteBefore, "supplying volatile collateral must preserve exact Kelly quote");
+
+        // Borrow 10,000 USDC, then simulate a swap shrinking USDC wallet to 4,000 USDC before a 10,000 USDC repay lands!
+        uint256[] memory borrowAmts = new uint256[](1);
+        borrowAmts[0] = 10_000e6;
+        vm.prank(lendingMgr);
+        amm.neverlandBorrowMany(borrowAssets, borrowAmts);
+
+        uint256 drainTo4k = usdc.balanceOf(address(amm)) - 4_000e6;
+        vm.prank(admin);
+        amm.withdrawToken(address(usdc), drainTo4k);
+        assertEq(usdc.balanceOf(address(amm)), 4_000e6);
+
+        // Passing 10,000 USDC (exceeding 4,000 wallet) MUST clamp cleanly to 4,000 USDC instead of reverting!
+        vm.prank(lendingMgr);
+        amm.neverlandRepayMany(borrowAssets, borrowAmts);
+        assertEq(usdc.balanceOf(address(amm)), 0, "clamped repay must spend available wallet balance");
+        assertEq(nvPool.debt(address(amm), address(usdc)), 6_000e6, "remaining debt must reflect clamped partial repay");
+    }
+
+    function testEulerControllerViewPausedBorrowBlockAndPartialNeverlandRepayBatch() public {
+        _bootstrapTwoTokenPool();
+
+        // 1. Real Euler EVK enforces E_ControllerDisabled in accountLiquidity() when controller isn't enabled!
+        MockEulerEVC evc = new MockEulerEVC();
+        MockEulerVault colVault = new MockEulerVault(address(usdc));
+        MockEulerVault debtVault1 = new MockEulerVault(address(weth));
+        MockEulerVault debtVault2 = new MockEulerVault(address(usdc));
+        debtVault1.setEvc(address(evc));
+        debtVault2.setEvc(address(evc));
+        weth.mint(address(debtVault1), 50e18);
+        usdc.mint(address(debtVault2), 50_000e6);
+
+        vm.startPrank(admin);
+        amm.configureEuler(address(evc));
+        amm.setEulerVault(address(debtVault1), address(colVault), true);
+        amm.setEulerVault(address(debtVault2), address(colVault), true);
+        vm.stopPrank();
+
+        // Direct accountLiquidity reverts E_ControllerDisabled before enabling controller!
+        vm.expectRevert("E_ControllerDisabled");
+        debtVault1.accountLiquidity(address(amm), false);
+
+        // Both getEulerVaultBalances() AND getEulerVaultPositionV2() MUST succeed cleanly!
+        {
+            (address cv1, address ca1, address da1, uint256 colA1, uint256 debtA1) =
+                amm.getEulerVaultBalances(address(debtVault1));
+            assertEq(cv1, address(colVault));
+            assertEq(ca1, address(usdc));
+            assertEq(da1, address(weth));
+            assertEq(colA1, 0);
+            assertEq(debtA1, 0);
+
+            (,,,,,, uint256 colVal1, uint256 liabVal1,,,) = amm.getEulerVaultPositionV2(address(debtVault1));
+            assertEq(colVal1, 0);
+            assertEq(liabVal1, 0);
+        }
+
+        // 2. Configure Neverland with 2 borrowable assets (USDC + WETH)
+        MockNeverlandPool nvPool = new MockNeverlandPool();
+        nvPool.registerAToken(address(usdc), address(new MockNeverlandAToken()));
+        nvPool.registerAToken(address(weth), address(new MockNeverlandAToken()));
+        usdc.mint(address(nvPool), 50_000e6);
+        weth.mint(address(nvPool), 50e18);
+
+        address[] memory nvAssets = new address[](2);
+        nvAssets[0] = address(usdc);
+        nvAssets[1] = address(weth);
+        bool[] memory nvAllowed = new bool[](2);
+        nvAllowed[0] = true;
+        nvAllowed[1] = true;
+
+        vm.startPrank(admin);
+        amm.configureNeverland(address(nvPool), address(nvPool), address(nvPool), address(usdc));
+        amm.setNeverlandBorrowAssets(nvAssets, nvAllowed);
+        vm.stopPrank();
+
+        // Borrow both assets while live
+        uint256[] memory nvAmts = new uint256[](2);
+        nvAmts[0] = 5_000e6;
+        nvAmts[1] = 2e18;
+        vm.startPrank(lendingMgr);
+        amm.neverlandSupplyCollateral(50_000e6, true);
+        amm.neverlandBorrowMany(nvAssets, nvAmts);
+        amm.eulerDepositCollateral(address(debtVault1), 10_000e6, true);
+        amm.eulerBorrow(address(debtVault1), 1e18);
+        vm.stopPrank();
+
+        // 3. Pause the pool: BOTH neverlandBorrowMany & eulerBorrow MUST revert "propamm: paused",
+        //    while emergency collateral top-ups & repays MUST STILL SUCCEED!
+        vm.prank(admin);
+        amm.setPaused(true);
+
+        vm.startPrank(lendingMgr);
+        vm.expectRevert("propamm: paused");
+        amm.neverlandBorrowMany(nvAssets, nvAmts);
+        vm.expectRevert("propamm: paused");
+        amm.eulerBorrow(address(debtVault1), 1e18);
+
+        // Collateral top-ups still succeed while paused
+        amm.neverlandSupplyCollateral(1_000e6, true);
+        amm.eulerDepositCollateral(address(debtVault1), 1_000e6, true);
+        amm.eulerRepay(address(debtVault1), 0.5e18);
+        vm.stopPrank();
+
+        // 4. Empty USDC wallet while WETH wallet stays funded -> neverlandRepayMany([USDC, WETH])
+        //    MUST skip empty USDC and still repay WETH instead of reverting the entire batch!
+        uint256 usdcBal = usdc.balanceOf(address(amm));
+        vm.prank(admin);
+        amm.withdrawToken(address(usdc), usdcBal);
+        assertEq(usdc.balanceOf(address(amm)), 0);
+        assertGt(weth.balanceOf(address(amm)), 2e18);
+
+        vm.prank(lendingMgr);
+        amm.neverlandRepayMany(nvAssets, nvAmts);
+        assertEq(nvPool.debt(address(amm), address(weth)), 0, "funded WETH asset must still repay in mixed batch");
+        assertEq(nvPool.debt(address(amm), address(usdc)), 5_000e6, "empty USDC asset skipped cleanly");
+
+        // All-empty batch MUST still revert cleanly!
+        uint256 wethBal = weth.balanceOf(address(amm));
+        vm.prank(admin);
+        amm.withdrawToken(address(weth), wethBal);
+        vm.prank(lendingMgr);
+        vm.expectRevert("lending: empty wallet");
+        amm.neverlandRepayMany(nvAssets, nvAmts);
     }
 }

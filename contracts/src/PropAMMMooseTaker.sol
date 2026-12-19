@@ -73,10 +73,11 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
     address public pendingAdmin;
 
     /// @notice When true, risk-reducing unwinds lower `minAmountOut` (up to `maxRiskCreditBps`);
-    ///         when false, negative risk deltas are clamped to 0 (matching Maker's one-sided clamp).
+    ///         when false (default), negative risk deltas are clamped to 0 (matching Maker's one-sided
+    ///         clamp so a stale hedge offset cannot push taker execution below fair value).
     bool public allowRiskCredit;
     /// @notice Safety floor capping how far below fair value a negative inventory risk lean may push
-    ///         `minAmountOut` (default 500 bps = 5%).
+    ///         `minAmountOut` when `allowRiskCredit` is explicitly enabled (default 50 bps = 0.5%).
     uint16 public maxRiskCreditBps;
     /// @notice Default extra edge in 0.01 bp units added to `minAmountOut` when caller passes 0 (default 0:
     ///         on Monad gas is sunk once executing, so onchain `minAmountOut` checks trade profitability only).
@@ -111,8 +112,8 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
         PROP_AMM = propAmm_;
         MOOSE_AGGREGATOR = mooseAggregator_;
         admin = admin_;
-        allowRiskCredit = true;
-        maxRiskCreditBps = 500;
+        allowRiskCredit = false;
+        maxRiskCreditBps = 50;
         defaultExtraSpreadUnits = 0;
     }
 

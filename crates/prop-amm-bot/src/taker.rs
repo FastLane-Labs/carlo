@@ -315,6 +315,10 @@ pub async fn refresh_taker_depths(
         if in_idx == out_idx {
             continue;
         }
+        // Admin token kill-switch (`setTokenEnabled(tok, false)`) blocks taker swaps too.
+        if !snap.tokens[in_idx].enabled || !snap.tokens[out_idx].enabled {
+            continue;
+        }
         let tok_in = &snap.tokens[in_idx];
         let tok_out = &snap.tokens[out_idx];
         let Some(price_in) = live_prices[in_idx]
@@ -465,6 +469,10 @@ pub async fn plan_best_taker_submission(
             continue;
         };
         if in_idx == out_idx {
+            continue;
+        }
+        // Admin token kill-switch (`setTokenEnabled(tok, false)`) blocks taker swaps too.
+        if !snap.tokens[in_idx].enabled || !snap.tokens[out_idx].enabled {
             continue;
         }
         // Require fresh Monte fair values for BOTH endpoints AND non-compromised risk categories
@@ -721,6 +729,8 @@ pub async fn plan_best_taker_submission(
         || cand.out_idx >= fresh_snap.tokens.len()
         || fresh_snap.tokens[cand.in_idx].address != cand.addr_in
         || fresh_snap.tokens[cand.out_idx].address != cand.addr_out
+        || !fresh_snap.tokens[cand.in_idx].enabled
+        || !fresh_snap.tokens[cand.out_idx].enabled
     {
         debug!(
             token_in = %cand.pair.token_in,
@@ -1078,6 +1088,7 @@ mod tests {
                 side_control_subjects: vec![],
                 allowed_strategy_ids: vec![],
                 monte_strategy_json: None,
+                max_feed_silence_secs: 10.0,
                 tokens: vec![
                     TokenConfig {
                         symbol: "USDC".into(),

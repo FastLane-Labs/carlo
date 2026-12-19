@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -224,11 +225,19 @@ impl ValuationStore {
 #[derive(Clone, Default)]
 pub struct OffchainShortStore {
     inner: Arc<RwLock<HashMap<String, OffchainPositionPoint>>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl OffchainShortStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonic counter incremented whenever any offchain position value or validity changes.
+    /// Lets `PublisherService` trigger an immediate `pushRiskParams` on hedge fills instead of
+    /// waiting for the periodic 15s risk timer.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// Record an offchain position for an instrument (e.g. from Monte's `StrategyStatusSnapshot.positions`).
@@ -251,7 +260,11 @@ impl OffchainShortStore {
         let stored_pos = if is_valid { position_units } else { 0.0 };
         let now = Instant::now();
         let mut guard = self.inner.write().expect("offchain position lock poisoned");
+        let mut changed = false;
         if let Some(existing) = guard.get_mut(inst_str) {
+            if existing.valid != is_valid || (existing.position_units - stored_pos).abs() > 1e-12 {
+                changed = true;
+            }
             existing.position_units = stored_pos;
             existing.valid = is_valid;
             existing.updated_at = now;
@@ -261,6 +274,7 @@ impl OffchainShortStore {
                 existing.source.push_str(src_str);
             }
         } else {
+            changed = true;
             guard.insert(
                 inst_str.to_owned(),
                 OffchainPositionPoint {
@@ -271,6 +285,9 @@ impl OffchainShortStore {
                     source: src_str.to_owned(),
                 },
             );
+        }
+        if changed {
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
