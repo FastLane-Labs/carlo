@@ -18,6 +18,10 @@ interface IPropAMMProxy {
     function syncImplementation(address newImplementation) external;
 }
 
+interface IPropAMMBeaconStatus {
+    function hasUsedUnsupportedImpl() external view returns (bool);
+}
+
 /// @title PropAMMProxy
 /// @notice MIP-8 Page-0-optimized upgradable proxy deployed by `PropAMMFactory`.
 /// @dev Stores the live implementation address directly in storage slot 127 (the 128th slot,
@@ -108,6 +112,16 @@ contract PropAMMProxy {
 contract PropAMMBeacon is UpgradeableBeacon, Ownable2Step {
     address public immutable FACTORY;
     address public propAMM;
+    /// @notice Permanent one-way flag set to `true` if the owner ever uses
+    ///         `emergencyUpgradeWithoutFactory` to upgrade independently of `FACTORY`.
+    ///         Checked by `PropAMMFactory.hasUsedUnsupportedImpl` and `isValidPropAMM` so
+    ///         even a bricked/malicious factory can never block upgrades while still
+    ///         preventing any unattested upgrade from retaining canonical validity.
+    bool public hasUsedUnsupportedImpl;
+
+    event EmergencyUpgradeWithoutFactory(
+        address indexed propAMM, address indexed previousImplementation, address indexed newImplementation
+    );
 
     constructor(address implementation_, address initialOwner, address factory_)
         UpgradeableBeacon(implementation_, initialOwner)
@@ -125,11 +139,11 @@ contract PropAMMBeacon is UpgradeableBeacon, Ownable2Step {
         propAMM = proxy_;
     }
 
-    /// @notice Upgrades the bound `PropAMMProxy` to `newImplementation`, atomically notifying
-    ///         `PropAMMFactory` and updating the proxy's MIP-8 Page 0 slot 127.
-    /// @dev The factory NEVER blocks an owner from upgrading their own pool. Instead, if
-    ///      `newImplementation` is not `Supported` or is an older official version than the pool
-    ///      previously used, `PropAMMFactory` permanently flags `hasUsedUnsupportedImpl[propAMM] = true`.
+    /// @notice Standard upgrade path: upgrades the bound `PropAMMProxy` to `newImplementation`,
+    ///         atomically notifying `PropAMMFactory` and updating the proxy's MIP-8 Page 0 slot 127.
+    /// @dev Strict factory notification (no `try/catch`) prevents accidental low-gas tainting on
+    ///      legitimate upgrades. If `FACTORY` is ever unavailable or hostile, the owner can still
+    ///      upgrade unconditionally via `emergencyUpgradeWithoutFactory`.
     function upgradeTo(address newImplementation) public override onlyOwner {
         address proxy = propAMM;
         require(proxy != address(0), "beacon: proxy not bound");
@@ -138,6 +152,22 @@ contract PropAMMBeacon is UpgradeableBeacon, Ownable2Step {
         super.upgradeTo(newImplementation);
         IPropAMMFactoryUpgradeHook(FACTORY).onPropAMMUpgrade(proxy, previousImplementation, newImplementation);
         IPropAMMProxy(proxy).syncImplementation(newImplementation);
+    }
+
+    /// @notice Sovereignty escape hatch: upgrades the bound `PropAMMProxy` directly WITHOUT calling
+    ///         `FACTORY`, guaranteeing that even a bricked or maliciously upgraded factory can never
+    ///         block a pool admin from upgrading their own PropAMM.
+    /// @dev Permanently sets `hasUsedUnsupportedImpl = true` on this immutable beacon so
+    ///      `PropAMMFactory.isValidPropAMM(propAMM)` returns `false` forever.
+    function emergencyUpgradeWithoutFactory(address newImplementation) external onlyOwner {
+        address proxy = propAMM;
+        require(proxy != address(0), "beacon: proxy not bound");
+        require(newImplementation != proxy && newImplementation != address(this), "beacon: invalid implementation");
+        address previousImplementation = implementation();
+        hasUsedUnsupportedImpl = true;
+        super.upgradeTo(newImplementation);
+        IPropAMMProxy(proxy).syncImplementation(newImplementation);
+        emit EmergencyUpgradeWithoutFactory(proxy, previousImplementation, newImplementation);
     }
 
     function transferOwnership(address newOwner) public override(Ownable, Ownable2Step) onlyOwner {
@@ -217,14 +247,13 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
     mapping(address => address) public currentImplementationOf;
 
     /// @notice Highest 1-based official implementation version ever used by a factory-deployed
-    ///         PropAMM proxy (enforces monotonic forward-only upgrades).
+    ///         PropAMM proxy (including deprecated official versions; enforces monotonic forward-only upgrades).
     mapping(address => uint256) public highestOfficialVersionOf;
 
-    /// @notice Permanent one-way taint flag set to `true` if a factory-deployed PropAMM EVER
-    ///         upgrades to a non-`Supported` (unknown or deprecated) implementation OR to an
-    ///         older official version than it previously used. Once `true`, `isValidPropAMM`
-    ///         returns `false` forever even if the pool later upgrades to a `Supported` version.
-    mapping(address => bool) public hasUsedUnsupportedImpl;
+    /// @dev Factory-side permanent taint flag; exposed via `hasUsedUnsupportedImpl(address)` which
+    ///      ORs this flag with `PropAMMBeacon.hasUsedUnsupportedImpl()`.
+    ///      Note: Intended for fresh pre-launch `PropAMMFactory` deployments (no mainnet factory exists yet).
+    mapping(address => bool) private _hasUsedUnsupportedImpl;
 
     /// @dev Reserved storage gap for future UUPS upgrades of `PropAMMFactory`.
     uint256[36] private __gap;
@@ -491,30 +520,31 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
     ///      `hasUsedUnsupportedImpl[propAMM] = true`.
     function onPropAMMUpgrade(address propAMM, address previousImplementation, address newImplementation)
         external
+        virtual
         override
     {
         require(propAMM != address(0) && msg.sender == beaconOf[propAMM], "factory: unauthorized beacon");
         require(newImplementation != address(0), "factory: zero impl");
 
-        uint256 recordedCurVer = implementationVersion[currentImplementationOf[propAMM]];
-        uint256 prevVer = highestOfficialVersionOf[propAMM];
-        if (recordedCurVer > prevVer) prevVer = recordedCurVer;
+        uint256 prevVer = implementationVersion[previousImplementation];
+        uint256 maxVer = highestOfficialVersionOf[propAMM];
+        if (prevVer > maxVer) maxVer = prevVer;
 
         uint256 newVer = implementationVersion[newImplementation];
         bool isSupported = implementationStatus[newImplementation] == ImplementationStatus.Supported;
-        bool isOlder = newVer < prevVer;
+        bool isOlder = newVer < maxVer;
 
         currentImplementationOf[propAMM] = newImplementation;
+        if (newVer > highestOfficialVersionOf[propAMM]) {
+            highestOfficialVersionOf[propAMM] = newVer;
+        }
 
         if (!isSupported || isOlder) {
-            hasUsedUnsupportedImpl[propAMM] = true;
+            _hasUsedUnsupportedImpl[propAMM] = true;
             emit PropAMMUnsupportedUpgrade(
                 propAMM, previousImplementation, newImplementation, prevVer, newVer, !isSupported, isOlder
             );
         } else {
-            if (newVer > highestOfficialVersionOf[propAMM]) {
-                highestOfficialVersionOf[propAMM] = newVer;
-            }
             emit PropAMMUpgraded(propAMM, previousImplementation, newImplementation, prevVer, newVer);
         }
     }
@@ -566,17 +596,31 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
         }
     }
 
+    /// @notice Returns true iff `propAMMAddress` has EVER upgraded to an unsupported/deprecated/older
+    ///         implementation (via factory attestation) OR bypassed the factory via
+    ///         `PropAMMBeacon.emergencyUpgradeWithoutFactory`.
+    function hasUsedUnsupportedImpl(address propAMMAddress) public view returns (bool) {
+        if (_hasUsedUnsupportedImpl[propAMMAddress]) return true;
+        address beacon = beaconOf[propAMMAddress];
+        if (beacon == address(0)) return false;
+        try IPropAMMBeaconStatus(beacon).hasUsedUnsupportedImpl() returns (bool flagged) {
+            return flagged;
+        } catch {
+            return true;
+        }
+    }
+
     /// @notice Returns true iff:
     ///         1. `propAMMAddress` was canonically deployed by this factory with a valid historical
     ///            (or current) official implementation,
     ///         2. `propAMMAddress` has NEVER upgraded to an unsupported, deprecated, or older
-    ///            implementation (`!hasUsedUnsupportedImpl[propAMMAddress]`), AND
+    ///            implementation or bypassed factory attestation (`!hasUsedUnsupportedImpl(propAMMAddress)`), AND
     ///         3. Its beacon's current live implementation matches the factory's recorded current
     ///            implementation and is currently `Supported`.
     function isValidPropAMM(address propAMMAddress) public view returns (bool) {
         address initialImpl = deployedImplementationOf[propAMMAddress];
         if (initialImpl == address(0)) return false;
-        if (hasUsedUnsupportedImpl[propAMMAddress]) return false;
+        if (hasUsedUnsupportedImpl(propAMMAddress)) return false;
         if (implementationStatus[initialImpl] == ImplementationStatus.Unknown) return false;
         address currentImpl = getCurrentImpl(propAMMAddress);
         if (currentImpl == address(0) || currentImpl != currentImplementationOf[propAMMAddress]) return false;

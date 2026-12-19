@@ -306,6 +306,7 @@ pub mod topics {
             "MakerTokenAddedDetails(uint8,address,bool,uint256,uint64,uint16[],int16[],int64,uint16,uint128,uint128,uint256,uint256)",
         )
     });
+    pub static UPGRADED: LazyLock<[u8; 32]> = LazyLock::new(|| event_topic("Upgraded(address)"));
 }
 
 static SEL_PUSH_PRICES: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("pushPrices(bytes)"));

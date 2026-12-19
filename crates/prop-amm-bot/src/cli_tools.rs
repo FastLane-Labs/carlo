@@ -171,9 +171,11 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
                     fs.is_current_supported,
                     fs.is_current_latest,
                 );
-                if !fs.is_current_latest && fs.latest_impl != [0u8; 20] {
+                if fs.has_valid_forward_upgrade() {
                     println!(
-                        "  [INFO] Official upgrade available -> run `prop-amm-bot plan-upgrade --config {}`",
+                        "  [INFO] Official upgrade available (v{} -> v{}) -> run `prop-amm-bot plan-upgrade --config {}`",
+                        fs.current_impl_version,
+                        fs.latest_impl_version,
                         config.display()
                     );
                 }
@@ -401,11 +403,13 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                             format_address(&fs.beacon)
                         ));
                     }
-                    if !fs.is_current_latest && fs.latest_impl != [0u8; 20] {
+                    if fs.has_valid_forward_upgrade() {
                         rep.warn(format!(
-                            "Newer official implementation available ({} -> {}); run `prop-amm-bot plan-upgrade`",
+                            "Newer official implementation available ({} v{} -> {} v{}); run `prop-amm-bot plan-upgrade`",
                             format_address(&fs.current_impl),
-                            format_address(&fs.latest_impl)
+                            fs.current_impl_version,
+                            format_address(&fs.latest_impl),
+                            fs.latest_impl_version
                         ));
                     }
                 }
@@ -1604,9 +1608,15 @@ pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> 
         );
     } else if fs.is_current_latest {
         println!("\nUp to date! Your beacon already points to the latest official implementation.");
-    } else if fs.latest_impl_version < fs.current_impl_version {
+    } else if fs.current_impl_version == 0 || fs.latest_impl_version == 0 {
         println!(
-            "\nWARNING: Factory `latestImplementation` (v{}) is older than your current implementation (v{}).\n\
+            "\nWARNING: Could not verify monotonic official versions (current=v{}, latest=v{}).\n\
+             Refusing to suggest an upgrade command until both implementations have valid factory versions.",
+            fs.current_impl_version, fs.latest_impl_version
+        );
+    } else if !fs.has_valid_forward_upgrade() {
+        println!(
+            "\nWARNING: Factory `latestImplementation` (v{}) is not newer than your current implementation (v{}).\n\
              DO NOT downgrade — upgrading to an older version permanently sets `hasUsedUnsupportedImpl = true`!\n\
              Wait for a newer official implementation (v > {}) before upgrading.",
             fs.latest_impl_version, fs.current_impl_version, fs.current_impl_version
