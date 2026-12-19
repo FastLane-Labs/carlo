@@ -8,7 +8,7 @@ import {PropAMMMooseTaker} from "../src/PropAMMMooseTaker.sol";
 ///         proxy and the verified `MooseAggregator` proxy on Monad mainnet.
 ///
 /// Environment variables:
-///   PROP_AMM_ADDRESS        - Your deployed PropAMM BeaconProxy address (required)
+///   PROP_AMM_ADDRESS        - Your deployed PropAMM proxy address (required)
 ///   PROP_AMM_ADMIN          - Your cold admin address owning PropAMMMooseTaker (required)
 ///   MOOSE_AGGREGATOR        - Optional override (defaults to Monad mainnet 0xd1b844a2443704bcb2f737a7434513437438b65e)
 ///

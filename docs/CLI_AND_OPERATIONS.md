@@ -16,7 +16,7 @@ This guide covers every CLI command across `prop-amm-bot` and `monte-prop-amm-in
 | `doctor` | End-to-end pre-flight check: RPC, Factory validity, Page 0 token/cap/pair parity, `.env` updater approvals & MON balances, FastLane API, Moose `/v1/config`, live Monte NATS feeds | Reads `.env` public addrs only | Yes |
 | `inspect` | Atomic `getPoolData(0, 20)` dump: tokens, prices, balances, caps, wrappers, covariance, roles, factory beacon status, pair matrix, updater balances | Optional (`.env` balances) | Yes |
 | `shadow-swap` | Calls `PropAMM.shadowSimulateSwap` via `eth_call` for any pair & size (works in both shadow mode and live mode) | No | Yes |
-| `plan-upgrade` | Compares your pool's `PropAMMBeacon.implementation()` against `PropAMMFactory.getLatestImpl()` and prints the voluntary admin `upgradeTo` command | No | Yes |
+| `plan-upgrade` | Compares your pool's `PropAMMBeacon.implementation()`, `implementationVersion`, and `hasUsedUnsupportedImpl` against `PropAMMFactory.getLatestImpl()` and prints the voluntary forward-only admin `upgradeTo` command (refusing to suggest downgrades, which permanently taint `isValidPropAMM`) | No | Yes |
 | `run` | Runs the live (or `--shadow-mode local` / `--shadow-mode onchain`) Maker + Taker daemon connected to Monte NATS | Local: **No**; Onchain/Live: **Yes** | Local: Optional; Onchain/Live: **Yes** |
 
 ### Common Command Examples

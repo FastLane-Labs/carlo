@@ -3,7 +3,6 @@ pragma solidity 0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 import {IBeacon} from "@openzeppelin/contracts/proxy/beacon/IBeacon.sol";
 import {UpgradeableBeacon} from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
@@ -11,14 +10,135 @@ import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeab
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {PropAMM} from "./PropAMM.sol";
 
+interface IPropAMMFactoryUpgradeHook {
+    function onPropAMMUpgrade(address propAMM, address previousImplementation, address newImplementation) external;
+}
+
+interface IPropAMMProxy {
+    function syncImplementation(address newImplementation) external;
+}
+
+/// @title PropAMMProxy
+/// @notice MIP-8 Page-0-optimized upgradable proxy deployed by `PropAMMFactory`.
+/// @dev Stores the live implementation address directly in storage slot 127 (the 128th slot,
+///      0-indexed `0..127`, inside MIP-8 Page 0). Every quote, swap, price update, taker call, and
+///      native transfer resolves the implementation with a single `SLOAD(127)` on the exact same
+///      storage page already read by `PropAMM` — eliminating the external `STATICCALL` and cold
+///      beacon account/storage load of a standard `BeaconProxy` on the hot path.
+///      Slot 127 can ONLY be updated by the immutable per-pool `PropAMMBeacon` (via
+///      `syncImplementation`), which enforces 2-step `admin` ownership and mandatory atomic
+///      factory upgrade attestation before updating the proxy.
+contract PropAMMProxy {
+    /// @dev MIP-8 Page 0 slot 127 (the 128th storage slot, 0-indexed `0..127`).
+    uint256 internal constant IMPLEMENTATION_SLOT = 127;
+
+    /// @dev Standard EIP-1967 beacon slot, written ONCE in the constructor for block-explorer
+    ///      discovery and NEVER read on the hot path.
+    bytes32 internal constant ERC1967_BEACON_SLOT =
+        0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50;
+
+    /// @dev Selector for `syncImplementation(address)`, honored ONLY when `msg.sender == _BEACON`.
+    bytes4 internal constant SYNC_IMPLEMENTATION_SELECTOR = bytes4(keccak256("syncImplementation(address)"));
+
+    address internal immutable _BEACON;
+
+    event Upgraded(address indexed implementation);
+    event BeaconUpgraded(address indexed beacon);
+
+    constructor(address beacon_, address implementation_, bytes memory data_) payable {
+        require(beacon_.code.length > 0, "proxy: invalid beacon");
+        require(implementation_.code.length > 0 && implementation_ != address(this), "proxy: invalid implementation");
+        _BEACON = beacon_;
+        assembly ("memory-safe") {
+            sstore(IMPLEMENTATION_SLOT, implementation_)
+            sstore(ERC1967_BEACON_SLOT, beacon_)
+        }
+        emit BeaconUpgraded(beacon_);
+        emit Upgraded(implementation_);
+        if (data_.length > 0) {
+            (bool ok, bytes memory ret) = implementation_.delegatecall(data_);
+            if (!ok) {
+                assembly ("memory-safe") {
+                    revert(add(ret, 32), mload(ret))
+                }
+            }
+        }
+    }
+
+    /// @dev Dispatches all non-beacon calls (including empty-calldata native ETH/MON receives)
+    ///      directly via `SLOAD(127)` -> `DELEGATECALL`. Only `_BEACON` can invoke
+    ///      `syncImplementation(address)` to update Page 0 slot 127.
+    fallback() external payable {
+        address beacon = _BEACON;
+        if (msg.sender == beacon) {
+            require(msg.value == 0, "proxy: nonzero value");
+            require(msg.data.length == 36, "proxy: bad sync calldata");
+            bytes4 sel;
+            assembly ("memory-safe") {
+                sel := calldataload(0)
+            }
+            require(sel == SYNC_IMPLEMENTATION_SELECTOR, "proxy: bad sync selector");
+            address newImplementation = abi.decode(msg.data[4:], (address));
+            require(
+                newImplementation.code.length > 0 && newImplementation != address(this) && newImplementation != beacon,
+                "proxy: invalid implementation"
+            );
+            assembly ("memory-safe") {
+                sstore(IMPLEMENTATION_SLOT, newImplementation)
+            }
+            emit Upgraded(newImplementation);
+            return;
+        }
+        assembly ("memory-safe") {
+            let impl := and(sload(IMPLEMENTATION_SLOT), 0xffffffffffffffffffffffffffffffffffffffff)
+            calldatacopy(0, 0, calldatasize())
+            let result := delegatecall(gas(), impl, 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            switch result
+            case 0 { revert(0, returndatasize()) }
+            default { return(0, returndatasize()) }
+        }
+    }
+}
+
 /// @title PropAMMBeacon
-/// @notice Per-pool `UpgradeableBeacon` with safe 2-step ownership transfer (`Ownable2Step`)
-///         and disabled `renounceOwnership()` so a typo can never accidentally brick or hijack
-///         upgrade authority over a deployed PropAMM proxy.
+/// @notice Per-pool `UpgradeableBeacon` with safe 2-step ownership transfer (`Ownable2Step`),
+///         disabled `renounceOwnership()`, mandatory atomic `PropAMMFactory` upgrade attestation,
+///         and direct Page 0 slot 127 synchronization on its bound `PropAMMProxy`.
 contract PropAMMBeacon is UpgradeableBeacon, Ownable2Step {
-    constructor(address implementation_, address initialOwner)
+    address public immutable FACTORY;
+    address public propAMM;
+
+    constructor(address implementation_, address initialOwner, address factory_)
         UpgradeableBeacon(implementation_, initialOwner)
-    {}
+    {
+        require(factory_.code.length > 0, "beacon: invalid factory");
+        FACTORY = factory_;
+    }
+
+    /// @notice One-time binding called atomically by `PropAMMFactory._deploy()` right after
+    ///         deploying the paired `PropAMMProxy`.
+    function bindProxy(address proxy_) external {
+        require(msg.sender == FACTORY, "beacon: not factory");
+        require(propAMM == address(0), "beacon: already bound");
+        require(proxy_.code.length > 0 && proxy_ != address(this), "beacon: invalid proxy");
+        propAMM = proxy_;
+    }
+
+    /// @notice Upgrades the bound `PropAMMProxy` to `newImplementation`, atomically notifying
+    ///         `PropAMMFactory` and updating the proxy's MIP-8 Page 0 slot 127.
+    /// @dev The factory NEVER blocks an owner from upgrading their own pool. Instead, if
+    ///      `newImplementation` is not `Supported` or is an older official version than the pool
+    ///      previously used, `PropAMMFactory` permanently flags `hasUsedUnsupportedImpl[propAMM] = true`.
+    function upgradeTo(address newImplementation) public override onlyOwner {
+        address proxy = propAMM;
+        require(proxy != address(0), "beacon: proxy not bound");
+        require(newImplementation != proxy && newImplementation != address(this), "beacon: invalid implementation");
+        address previousImplementation = implementation();
+        super.upgradeTo(newImplementation);
+        IPropAMMFactoryUpgradeHook(FACTORY).onPropAMMUpgrade(proxy, previousImplementation, newImplementation);
+        IPropAMMProxy(proxy).syncImplementation(newImplementation);
+    }
 
     function transferOwnership(address newOwner) public override(Ownable, Ownable2Step) onlyOwner {
         Ownable2Step.transferOwnership(newOwner);
@@ -35,29 +155,30 @@ contract PropAMMBeacon is UpgradeableBeacon, Ownable2Step {
 }
 
 /// @title PropAMMFactory
-/// @notice UUPS-upgradeable singleton factory that deploys isolated, self-owned PropAMM
-///         `BeaconProxy` instances and maintains an onchain registry of official, aggregator-
-///         supported `PropAMM` implementations.
+/// @notice UUPS-upgradeable singleton factory that deploys isolated, self-owned Page-0-backed
+///         `PropAMMProxy` + `PropAMMBeacon` instances and maintains an onchain registry of
+///         official, aggregator-supported `PropAMM` implementations with permanent upgrade
+///         compliance attestation.
 /// @dev Design guarantees:
 ///      1. **Zero post-deploy authority over PropAMMs:** Each deployed PropAMM receives its own
-///         `UpgradeableBeacon` whose owner is set directly to the caller-specified `admin` inside
+///         `PropAMMBeacon` whose owner is set directly to the caller-specified `admin` inside
 ///         the beacon constructor. This factory NEVER owns any deployed PropAMM or beacon, and
-///         CANNOT upgrade existing PropAMMs when new official implementations are added.
-///      2. **Official implementation registry:** Tracks every official implementation in both an
-///         append-only array (`implementations`) and a status mapping (`implementationStatus`:
-///         `Unknown -> Supported -> Deprecated`, one-way). Adding a new implementation sets it as
+///         CANNOT block or perform upgrades on existing PropAMMs.
+///      2. **Official implementation registry with monotonic versioning:** Tracks every official
+///         implementation in an append-only array (`implementations`), a one-way status mapping
+///         (`implementationStatus`: `Unknown -> Supported -> Deprecated`), and a 1-based monotonic
+///         version index (`implementationVersion`). Adding a new implementation sets it as
 ///         `latestImplementation` for future deploys without touching existing pools.
-///      3. **Cold-start & live aggregator validation:** Stores deployed PropAMMs in mappings ONLY
-///         (`beaconOf`, `deployedImplementationOf`, plus a `propAMMCount` counter — no unbounded
-///         onchain PropAMM array). Offchain consumers index `PropAMMDeployed` events and validate
-///         any pool on cold start via `isValidPropAMM` / `isValidPropAMMs`, and verify live beacon
-///         `Upgraded` events via `isSupportedImpl` / `isLatestImpl`.
-///      4. **Immutable beacon binding:** OpenZeppelin v5 `BeaconProxy` stores its beacon address
-///         as an `immutable` in bytecode (in addition to writing the ERC-1967 beacon slot for
-///         explorer tooling), so no rogue implementation can detach a deployed proxy from its
-///         factory-recorded beacon. After any beacon `Upgraded` event, offchain consumers should
-///         still re-verify quote/swap invariants before re-enabling routing.
-contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransient {
+///      3. **Mandatory upgrade attestation & permanent tainting:** Every upgrade of a deployed
+///         PropAMM goes through its immutable `PropAMMBeacon`, which unconditionally calls
+///         `onPropAMMUpgrade`. If the target implementation is not currently `Supported` OR is an
+///         older version than the pool's current/highest official version, the factory permanently
+///         sets `hasUsedUnsupportedImpl[propAMM] = true`. Once flagged, `isValidPropAMM(propAMM)`
+///         returns `false` forever — even if the pool later upgrades to a `Supported` version.
+///      4. **Single-page MIP-8 proxy dispatch:** `PropAMMProxy` stores its live implementation in
+///         slot 127 (Page 0, `slots 0..127`), updated exclusively by its immutable `PropAMMBeacon`,
+///         so quotes, swaps, and price pushes execute with zero external beacon calls.
+contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransient, IPropAMMFactoryUpgradeHook {
     enum ImplementationStatus {
         Unknown,
         Supported,
@@ -80,19 +201,38 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
     /// @notice Total number of PropAMMs deployed via this factory (monotonic counter, not an array).
     uint256 public propAMMCount;
 
-    /// @notice Maps each factory-deployed PropAMM proxy -> its dedicated admin-owned `UpgradeableBeacon`.
+    /// @notice Maps each factory-deployed PropAMM proxy -> its dedicated admin-owned `PropAMMBeacon`.
     mapping(address => address) public beaconOf;
 
     /// @notice Maps each factory-deployed PropAMM proxy -> the official implementation it was
     ///         originally deployed with (`address(0)` if not canonically deployed by this factory).
     mapping(address => address) public deployedImplementationOf;
 
+    /// @notice 1-based monotonic chronological version for every registered official implementation
+    ///         (`implementations[i] => i + 1`; `0` for unregistered addresses).
+    mapping(address => uint256) public implementationVersion;
+
+    /// @notice Maps each factory-deployed PropAMM proxy -> the latest implementation reported by
+    ///         its canonical `PropAMMBeacon`.
+    mapping(address => address) public currentImplementationOf;
+
+    /// @notice Highest 1-based official implementation version ever used by a factory-deployed
+    ///         PropAMM proxy (enforces monotonic forward-only upgrades).
+    mapping(address => uint256) public highestOfficialVersionOf;
+
+    /// @notice Permanent one-way taint flag set to `true` if a factory-deployed PropAMM EVER
+    ///         upgrades to a non-`Supported` (unknown or deprecated) implementation OR to an
+    ///         older official version than it previously used. Once `true`, `isValidPropAMM`
+    ///         returns `false` forever even if the pool later upgrades to a `Supported` version.
+    mapping(address => bool) public hasUsedUnsupportedImpl;
+
     /// @dev Reserved storage gap for future UUPS upgrades of `PropAMMFactory`.
-    uint256[40] private __gap;
+    uint256[36] private __gap;
 
     /// @notice Emitted on every new PropAMM deployment for event-driven discovery.
-    /// @dev Consumers such as Takerbot and Moose should also subscribe to `UpgradeableBeacon.Upgraded`
-    ///      on `beacon` and check `isSupportedImpl(newImplementation)` (plus quote/swap verification).
+    /// @dev Consumers such as Takerbot and Moose can subscribe to `PropAMMDeployed`,
+    ///      `PropAMMUpgraded`, and `PropAMMUnsupportedUpgrade` on the factory (plus `Upgraded` on
+    ///      each pool's proxy/beacon) for zero-restart universe tracking.
     event PropAMMDeployed(
         address indexed propAMM,
         address indexed beacon,
@@ -102,6 +242,28 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
         address fastlaneAuction,
         bytes32 poolId,
         uint256 index
+    );
+
+    /// @notice Emitted when a factory-deployed PropAMM completes a valid (supported, non-downgrade) upgrade.
+    event PropAMMUpgraded(
+        address indexed propAMM,
+        address indexed previousImplementation,
+        address indexed newImplementation,
+        uint256 previousVersion,
+        uint256 newVersion
+    );
+
+    /// @notice Emitted when a factory-deployed PropAMM upgrades to an unsupported/deprecated
+    ///         implementation or downgrades to an older official version, permanently flagging
+    ///         `hasUsedUnsupportedImpl[propAMM] = true`.
+    event PropAMMUnsupportedUpgrade(
+        address indexed propAMM,
+        address indexed previousImplementation,
+        address indexed newImplementation,
+        uint256 previousVersion,
+        uint256 newVersion,
+        bool unsupportedImpl,
+        bool olderVersion
     );
 
     /// @notice Emitted when a new official PropAMM implementation is added to the registry.
@@ -151,6 +313,7 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
 
         implementations.push(initialImplementation);
         implementationStatus[initialImplementation] = ImplementationStatus.Supported;
+        implementationVersion[initialImplementation] = 1;
         latestImplementation = initialImplementation;
 
         emit OwnershipTransferred(address(0), factoryOwner);
@@ -208,6 +371,7 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
         uint256 versionIndex = implementations.length;
         implementations.push(newImplementation);
         implementationStatus[newImplementation] = ImplementationStatus.Supported;
+        implementationVersion[newImplementation] = versionIndex + 1;
 
         address previous = latestImplementation;
         latestImplementation = newImplementation;
@@ -255,19 +419,19 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
     }
 
     // -------------------------------------------------------------------------
-    // Permissionless PropAMM Deployment
+    // Permissionless PropAMM Deployment & Mandatory Upgrade Attestation
     // -------------------------------------------------------------------------
 
-    /// @notice Deploys a new PropAMM (dedicated UpgradeableBeacon + BeaconProxy) using `latestImplementation`
-    ///         and factory default WMON / FastLane addresses.
-    /// @param admin The user-chosen admin who will own both the PropAMM and its UpgradeableBeacon.
+    /// @notice Deploys a new PropAMM (dedicated `PropAMMBeacon` + Page-0-backed `PropAMMProxy`)
+    ///         using `latestImplementation` and factory default WMON / FastLane addresses.
+    /// @param admin The user-chosen admin who will own both the PropAMM and its `PropAMMBeacon`.
     function deployPropAMM(address admin) external returns (address propAMM, address beacon) {
         return _deploy(admin, latestImplementation, defaultWmon, defaultFastlaneAuction, bytes32(0));
     }
 
     /// @notice Deploys a new PropAMM using `latestImplementation` with custom WMON, FastLane auction,
     ///         or optional CREATE2 salt.
-    /// @param admin The user-chosen admin who will own both the PropAMM and its UpgradeableBeacon.
+    /// @param admin The user-chosen admin who will own both the PropAMM and its `PropAMMBeacon`.
     /// @param wmon Wrapped native token address (or `address(0)` if unused).
     /// @param fastlaneAuction FastLane AuctionHandler address (or `address(0)` if unused).
     /// @param salt Optional CREATE2 salt (`bytes32(0)` for standard CREATE).
@@ -295,22 +459,64 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
         // Deploy a dedicated 2-step-ownable PropAMMBeacon owned DIRECTLY by `admin`.
         // The factory is never the owner, even transiently.
         PropAMMBeacon deployedBeacon = scopedSalt == bytes32(0)
-            ? new PropAMMBeacon(implementation, admin)
-            : new PropAMMBeacon{salt: scopedSalt}(implementation, admin);
+            ? new PropAMMBeacon(implementation, admin, address(this))
+            : new PropAMMBeacon{salt: scopedSalt}(implementation, admin, address(this));
         beacon = address(deployedBeacon);
 
         bytes memory initData = abi.encodeCall(PropAMM.initialize, (admin, wmon, fastlaneAuction));
-        BeaconProxy deployedProxy = scopedSalt == bytes32(0)
-            ? new BeaconProxy(beacon, initData)
-            : new BeaconProxy{salt: scopedSalt}(beacon, initData);
+        PropAMMProxy deployedProxy = scopedSalt == bytes32(0)
+            ? new PropAMMProxy(beacon, implementation, initData)
+            : new PropAMMProxy{salt: scopedSalt}(beacon, implementation, initData);
         propAMM = address(deployedProxy);
 
         uint256 index = propAMMCount++;
         beaconOf[propAMM] = beacon;
         deployedImplementationOf[propAMM] = implementation;
+        currentImplementationOf[propAMM] = implementation;
+        highestOfficialVersionOf[propAMM] = implementationVersion[implementation];
+
+        // Atomically bind beacon -> proxy before returning so every future upgrade notifies this factory
+        // and updates slot 127 on the proxy in the same transaction.
+        deployedBeacon.bindProxy(propAMM);
 
         bytes32 poolId = PropAMM(payable(propAMM)).PROP_AMM_POOL_ID();
         emit PropAMMDeployed(propAMM, beacon, admin, implementation, wmon, fastlaneAuction, poolId, index);
+    }
+
+    /// @notice Mandatory upgrade hook invoked atomically by a canonical `PropAMMBeacon` on every
+    ///         `upgradeTo(newImplementation)`.
+    /// @dev Never reverts for an authorized canonical beacon so the pool admin keeps full upgrade
+    ///      sovereignty. If `newImplementation` is not `Supported` or has a strictly lower official
+    ///      version than the pool's current/highest official version, permanently sets
+    ///      `hasUsedUnsupportedImpl[propAMM] = true`.
+    function onPropAMMUpgrade(address propAMM, address previousImplementation, address newImplementation)
+        external
+        override
+    {
+        require(propAMM != address(0) && msg.sender == beaconOf[propAMM], "factory: unauthorized beacon");
+        require(newImplementation != address(0), "factory: zero impl");
+
+        uint256 recordedCurVer = implementationVersion[currentImplementationOf[propAMM]];
+        uint256 prevVer = highestOfficialVersionOf[propAMM];
+        if (recordedCurVer > prevVer) prevVer = recordedCurVer;
+
+        uint256 newVer = implementationVersion[newImplementation];
+        bool isSupported = implementationStatus[newImplementation] == ImplementationStatus.Supported;
+        bool isOlder = newVer < prevVer;
+
+        currentImplementationOf[propAMM] = newImplementation;
+
+        if (!isSupported || isOlder) {
+            hasUsedUnsupportedImpl[propAMM] = true;
+            emit PropAMMUnsupportedUpgrade(
+                propAMM, previousImplementation, newImplementation, prevVer, newVer, !isSupported, isOlder
+            );
+        } else {
+            if (newVer > highestOfficialVersionOf[propAMM]) {
+                highestOfficialVersionOf[propAMM] = newVer;
+            }
+            emit PropAMMUpgraded(propAMM, previousImplementation, newImplementation, prevVer, newVer);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -362,13 +568,18 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
 
     /// @notice Returns true iff:
     ///         1. `propAMMAddress` was canonically deployed by this factory with a valid historical
-    ///            (or current) official implementation, AND
-    ///         2. Its beacon's current live implementation is currently `Supported`.
+    ///            (or current) official implementation,
+    ///         2. `propAMMAddress` has NEVER upgraded to an unsupported, deprecated, or older
+    ///            implementation (`!hasUsedUnsupportedImpl[propAMMAddress]`), AND
+    ///         3. Its beacon's current live implementation matches the factory's recorded current
+    ///            implementation and is currently `Supported`.
     function isValidPropAMM(address propAMMAddress) public view returns (bool) {
         address initialImpl = deployedImplementationOf[propAMMAddress];
         if (initialImpl == address(0)) return false;
+        if (hasUsedUnsupportedImpl[propAMMAddress]) return false;
         if (implementationStatus[initialImpl] == ImplementationStatus.Unknown) return false;
         address currentImpl = getCurrentImpl(propAMMAddress);
+        if (currentImpl == address(0) || currentImpl != currentImplementationOf[propAMMAddress]) return false;
         return implementationStatus[currentImpl] == ImplementationStatus.Supported;
     }
 

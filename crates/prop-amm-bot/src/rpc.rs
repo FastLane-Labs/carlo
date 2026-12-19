@@ -162,10 +162,13 @@ pub struct EulerVaultPosition {
 #[derive(Clone, Debug)]
 pub struct FactoryPoolStatus {
     pub is_valid: bool,
+    pub has_used_unsupported_impl: bool,
     pub beacon: [u8; 20],
     pub deployed_impl: [u8; 20],
     pub current_impl: [u8; 20],
+    pub current_impl_version: u64,
     pub latest_impl: [u8; 20],
+    pub latest_impl_version: u64,
     pub is_current_supported: bool,
     pub is_current_latest: bool,
 }
@@ -867,7 +870,8 @@ impl RpcClient {
         decode_bool_return(&ret)
     }
 
-    /// Reads canonical factory validation & beacon implementation status for `prop_amm`.
+    /// Reads canonical factory validation, permanent unsupported-upgrade flag, and beacon
+    /// implementation status for `prop_amm`.
     pub async fn read_factory_pool_status_at(
         &self,
         factory: [u8; 20],
@@ -875,16 +879,19 @@ impl RpcClient {
         block_tag: &str,
     ) -> Result<FactoryPoolStatus> {
         let valid_cd = encode_address_arg_call("isValidPropAMM(address)", prop_amm);
+        let tainted_cd = encode_address_arg_call("hasUsedUnsupportedImpl(address)", prop_amm);
         let beacon_cd = encode_address_arg_call("beaconOf(address)", prop_amm);
         let deployed_cd = encode_address_arg_call("deployedImplementationOf(address)", prop_amm);
         let latest_sel = function_selector("getLatestImpl()");
-        let (valid_ret, beacon_ret, deployed_ret, latest_ret) = tokio::try_join!(
+        let (valid_ret, tainted_ret, beacon_ret, deployed_ret, latest_ret) = tokio::try_join!(
             self.eth_call_at(factory, &valid_cd, block_tag),
+            self.eth_call_at(factory, &tainted_cd, block_tag),
             self.eth_call_at(factory, &beacon_cd, block_tag),
             self.eth_call_at(factory, &deployed_cd, block_tag),
             self.eth_call_at(factory, &latest_sel, block_tag),
         )?;
         let is_valid = decode_bool_return(&valid_ret)?;
+        let has_used_unsupported_impl = decode_bool_return(&tainted_ret)?;
         let beacon = decode_address_return(&beacon_ret)?;
         let deployed_impl = decode_address_return(&deployed_ret)?;
         let latest_impl = decode_address_return(&latest_ret)?;
@@ -895,23 +902,46 @@ impl RpcClient {
         } else {
             [0u8; 20]
         };
-        let (is_current_supported, is_current_latest) = if current_impl != [0u8; 20] {
-            let sup_cd = encode_address_arg_call("isSupportedImpl(address)", current_impl);
-            let lat_cd = encode_address_arg_call("isLatestImpl(address)", current_impl);
-            let (sup_ret, lat_ret) = tokio::try_join!(
-                self.eth_call_at(factory, &sup_cd, block_tag),
-                self.eth_call_at(factory, &lat_cd, block_tag),
-            )?;
-            (decode_bool_return(&sup_ret)?, decode_bool_return(&lat_ret)?)
-        } else {
-            (false, false)
-        };
+        let (is_current_supported, is_current_latest, current_impl_version, latest_impl_version) =
+            if current_impl != [0u8; 20] {
+                let sup_cd = encode_address_arg_call("isSupportedImpl(address)", current_impl);
+                let lat_cd = encode_address_arg_call("isLatestImpl(address)", current_impl);
+                let cur_ver_cd = encode_address_arg_call("implementationVersion(address)", current_impl);
+                let lat_ver_cd = encode_address_arg_call("implementationVersion(address)", latest_impl);
+                let (sup_ret, lat_ret, cur_ver_ret, lat_ver_ret) = tokio::try_join!(
+                    self.eth_call_at(factory, &sup_cd, block_tag),
+                    self.eth_call_at(factory, &lat_cd, block_tag),
+                    self.eth_call_at(factory, &cur_ver_cd, block_tag),
+                    self.eth_call_at(factory, &lat_ver_cd, block_tag),
+                )?;
+                let cur_ver = if cur_ver_ret.len() >= 32 {
+                    u128_from_word(&cur_ver_ret[0..32]) as u64
+                } else {
+                    0
+                };
+                let lat_ver = if lat_ver_ret.len() >= 32 {
+                    u128_from_word(&lat_ver_ret[0..32]) as u64
+                } else {
+                    0
+                };
+                (
+                    decode_bool_return(&sup_ret)?,
+                    decode_bool_return(&lat_ret)?,
+                    cur_ver,
+                    lat_ver,
+                )
+            } else {
+                (false, false, 0, 0)
+            };
         Ok(FactoryPoolStatus {
             is_valid,
+            has_used_unsupported_impl,
             beacon,
             deployed_impl,
             current_impl,
+            current_impl_version,
             latest_impl,
+            latest_impl_version,
             is_current_supported,
             is_current_latest,
         })

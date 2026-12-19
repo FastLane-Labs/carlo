@@ -5,7 +5,7 @@ import {Script, console} from "forge-std/Script.sol";
 import {PropAMMFactory} from "../src/PropAMMFactory.sol";
 import {PropAMMMooseTaker} from "../src/PropAMMMooseTaker.sol";
 
-/// @notice Deploys a new self-owned PropAMM (dedicated UpgradeableBeacon + BeaconProxy)
+/// @notice Deploys a new self-owned PropAMM (dedicated PropAMMBeacon + Page-0 PropAMMProxy)
 ///         from the singleton PropAMMFactory, and optionally deploys a dedicated
 ///         `PropAMMMooseTaker` bound to that proxy in the same broadcast.
 /// @dev Env vars:
@@ -30,8 +30,8 @@ contract DeployPropAMMScript is Script {
         }
         vm.stopBroadcast();
 
-        console.log("Deployed PropAMM (BeaconProxy):", propAMM);
-        console.log("Dedicated UpgradeableBeacon:   ", beacon);
+        console.log("Deployed PropAMM (PropAMMProxy):", propAMM);
+        console.log("Dedicated PropAMMBeacon:        ", beacon);
         console.log("Admin (AMM + Beacon owner):    ", admin);
         if (mooseTaker != address(0)) {
             console.log("Deployed PropAMMMooseTaker:    ", mooseTaker);

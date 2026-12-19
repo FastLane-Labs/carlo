@@ -12,9 +12,10 @@ For exact Page 0 slot and bit encodings, see [`STORAGE_LAYOUT.md`](./STORAGE_LAY
                     ┌────────────────────────────────────────┐
                     │  PropAMMFactory (ERC1967 UUPS Proxy)   │
                     │  • Owned by factoryOwner (2-step)      │
-                    │  • Tracks official implementations     │
-                    │    (Supported / Deprecated + latest)   │
-                    │  • Emits PropAMMDeployed(...)          │
+                    │  • Official impl registry + monotonic  │
+                    │    versions (Supported / Deprecated)   │
+                    │  • Permanent `hasUsedUnsupportedImpl`  │
+                    │    attestation via `onPropAMMUpgrade`  │
                     │  • Retains ZERO control after deploy!  │
                     └───────────────────┬────────────────────┘
                                         │ deployPropAMM(admin) /
@@ -22,27 +23,30 @@ For exact Page 0 slot and bit encodings, see [`STORAGE_LAYOUT.md`](./STORAGE_LAY
                    ┌────────────────────┴────────────────────┐
                    ▼                                         ▼
   ┌──────────────────────────────────┐     ┌──────────────────────────────────┐
-  │  PropAMMBeacon (Dedicated)       │     │  BeaconProxy (User's PropAMM)    │
-  │  • Inherits UpgradeableBeacon    │◄────│  • `_beacon` stored immutable in │
-  │    + Ownable2Step                │     │    bytecode (OZ v5.2.0)          │
-  │  • Owned directly by `admin`     │     │  • Unique deterministic `poolId` │
-  │  • `renounceOwnership` disabled  │     │  • Single MIP-8 Page 0 hot state │
-  └────────────────┬─────────────────┘     └─────────────────┬────────────────┘
-                   │ implementation()                        │ optional `setTakerContract`
-                   ▼                                         ▼
-  ┌──────────────────────────────────┐     ┌──────────────────────────────────┐
-  │  PropAMM Implementation          │     │  PropAMMMooseTaker (Optional)    │
-  │  • ~105 KB (Monad 128 KiB limit) │     │  • Dedicated per-pool instance   │
-  │  • Constructor locks impl        │     │  • Strict `onlyPropAMM` swaps    │
-  │  • Stateless logic; all state    │     │  • 2-step admin (`transferAdmin` │
-  │    lives on each user's proxy    │     │    / `acceptAdmin`)              │
-  └──────────────────────────────────┘     └──────────────────────────────────┘
+  │  PropAMMBeacon (Dedicated)       │     │  PropAMMProxy (User's PropAMM)   │
+  │  • Inherits UpgradeableBeacon    │────►│  • Live `impl` in Page 0 slot 127│
+  │    + Ownable2Step                │sync │    (zero beacon call on hot path)│
+  │  • Owned directly by `admin`     │     │  • `_BEACON` immutable bytecode  │
+  │  • `renounceOwnership` disabled  │     │  • Unique deterministic `poolId` │
+  │  • Every `upgradeTo` notifies    │     │  • Single MIP-8 Page 0 hot state │
+  │    Factory & syncs slot 127      │     └─────────────────┬────────────────┘
+  └────────────────┬─────────────────┘                       │ optional `setTakerContract`
+                   │ delegatecall via SLOAD(127)             ▼
+                   ▼                       ┌──────────────────────────────────┐
+  ┌──────────────────────────────────┐     │  PropAMMMooseTaker (Optional)    │
+  │  PropAMM Implementation          │     │  • Dedicated per-pool instance   │
+  │  • ~107 KB (Monad 128 KiB limit) │     │  • Strict `onlyPropAMM` swaps    │
+  │  • Constructor locks impl        │     │  • 2-step admin (`transferAdmin` │
+  │  • Stateless logic; slots 0..126 │     │    / `acceptAdmin`)              │
+  │    state + slot 127 proxy impl   │     └──────────────────────────────────┘
+  └──────────────────────────────────┘
 ```
 
-### Why Dedicated Per-Pool `PropAMMBeacon` Proxies?
+### Why Dedicated Per-Pool `PropAMMBeacon` + Page-0 `PropAMMProxy`?
 
-- **Self-sovereign voluntary upgrades:** Each deployed pool owns its own `PropAMMBeacon` (owned directly by the user's `admin` key). Neither `PropAMMFactory` nor `factoryOwner` can ever upgrade, pause, or mutate an existing user's `PropAMM`.
-- **Unforgeable beacon binding:** OpenZeppelin v5.2.0 `BeaconProxy` stores `_beacon` as an `immutable` in bytecode, so the proxy cannot be detached from its factory-recorded beacon.
+- **Self-sovereign voluntary upgrades:** Each deployed pool owns its own `PropAMMBeacon` (owned directly by the user's `admin` key). Neither `PropAMMFactory` nor `factoryOwner` can ever upgrade, block an upgrade, pause, or mutate an existing user's `PropAMM`.
+- **Single-page MIP-8 proxy dispatch (zero hot-path beacon call):** `PropAMMProxy` stores its live implementation address directly in **storage slot 127** (the 128th slot, inside MIP-8 Page 0 `slots 0..127`). Every quote, swap, price push, and native transfer resolves `impl` via a single `SLOAD(127)` on the exact same storage page already loaded by `PropAMM` — eliminating the external `STATICCALL` and cold beacon account/storage read of a standard `BeaconProxy`. `ERC1967_BEACON_SLOT` is written once in the constructor solely for explorer compatibility and is never read on the hot path.
+- **Unforgeable beacon binding & tamper-proof upgrade attestation:** `_BEACON` is stored as a bytecode `immutable` in `PropAMMProxy`, and only `_BEACON` can invoke `syncImplementation(address)` to update slot 127 (while official `PropAMM` storage helpers explicitly forbid writes to slot 127). Every `PropAMMBeacon.upgradeTo(newImpl)` mandatorily calls `PropAMMFactory.onPropAMMUpgrade(propAMM, prevImpl, newImpl)` before syncing slot 127 — there is no path for a canonical proxy to run an unsupported, deprecated, or downgraded implementation without the factory permanently recording it.
 - **2-step beacon ownership with renounce disabled:** `PropAMMBeacon` inherits `UpgradeableBeacon` + `Ownable2Step` and overrides `renounceOwnership()` to always revert (`"beacon: renounce disabled"`), preventing accidental permanent lockouts or bricked proxies from a typo in `transferOwnership`.
 
 ---
@@ -85,22 +89,27 @@ All contracts use OpenZeppelin's EIP-1153 transient storage guard (`ReentrancyGu
 
 ---
 
-## 4. Official Implementation Registry & Aggregator Cold-Start Verification
+## 4. Official Implementation Registry, Upgrade Attestation & Aggregator Verification
 
-`PropAMMFactory` maintains an append-only `implementations` array and an `implementationStatus` map (`Unknown`, `Supported`, `Deprecated`):
+`PropAMMFactory` maintains an append-only `implementations` array, a one-way `implementationStatus` map (`Unknown -> Supported -> Deprecated`), a 1-based monotonic `implementationVersion` map (`implementations[i] => i + 1`), and per-pool compliance state (`currentImplementationOf`, `highestOfficialVersionOf`, and permanent `hasUsedUnsupportedImpl`):
 
-- **Adding a version (`addImplementation(impl)`):** Validates `impl` has code (`impl.code.length != 0`, `impl != address(this)`), is not already registered, marks it `Supported`, promotes it to `latestImplementation`, and emits `ImplementationAdded` + `LatestImplementationUpdated`.
-- **Rolling back `latestImplementation` (`setLatestImplementation(impl)`):** Lets `factoryOwner` revert `latestImplementation` to an earlier `Supported` implementation before deprecating a faulty version.
-- **Deprecating a version (`deprecateImplementation(impl)`):** One-way transition `Supported -> Deprecated`. Cannot deprecate the current `latestImplementation` (must switch `latestImplementation` first).
+- **Adding a version (`addImplementation(impl)`):** Validates `impl` has code (`impl.code.length != 0`, `impl != address(this)`), is not already registered, marks it `Supported`, assigns the next monotonic 1-based `implementationVersion`, promotes it to `latestImplementation`, and emits `ImplementationAdded` + `LatestImplementationUpdated`.
+- **Rolling back `latestImplementation` (`setLatestImplementation(impl)`):** Lets `factoryOwner` revert `latestImplementation` for *new* deployments to an earlier `Supported` implementation before deprecating a faulty version.
+- **Deprecating a version (`deprecateImplementation(impl)`):** One-way transition `Supported -> Deprecated`. Cannot deprecate the current `latestImplementation` (must switch `latestImplementation` first). Existing pools sitting on a newly deprecated version temporarily fail `isValidPropAMM` until their admin voluntarily upgrades forward to a `Supported` version (without setting `hasUsedUnsupportedImpl`).
+- **Mandatory upgrade attestation & permanent tainting (`onPropAMMUpgrade`):**
+  - Every `PropAMMBeacon.upgradeTo(newImpl)` atomically calls `PropAMMFactory.onPropAMMUpgrade(propAMM, prevImpl, newImpl)` (reverts if called by anyone other than `beaconOf[propAMM]`) before updating proxy slot 127.
+  - The factory never blocks an admin from upgrading their own pool. Instead, if `newImpl` is **not `Supported`** (unknown/custom or deprecated) **OR** has a **strictly lower `implementationVersion`** than the pool's current/highest official version (`newVer < highestOfficialVersionOf[propAMM]`), the factory permanently sets `hasUsedUnsupportedImpl[propAMM] = true` and emits `PropAMMUnsupportedUpgrade(...)`.
+  - **Irreversible once tainted:** Even if a tainted pool later upgrades back to (or forward to) a `Supported` official implementation — or if a rogue implementation directly tampers with slot 127 — `hasUsedUnsupportedImpl[propAMM]` stays `true` and `isValidPropAMM(propAMM)` returns `false` forever.
 - **Cold-start discovery for Takerbot / Moose / aggregators:**
   - Maintain the offchain list of deployed `PropAMM` addresses from `PropAMMDeployed` events.
   - On cold start, call `factory.isValidPropAMM(propAMM)` (or batch `factory.isValidPropAMMs(list)` in one `eth_call`). Returns `true` iff:
-    1. `propAMM` was canonically deployed by the factory (`beaconOf[propAMM] != address(0)`),
-    2. Its deployment implementation was a valid historical/current official version (`isHistoricalImpl(deployedImplementationOf[propAMM])`), AND
-    3. Its beacon's **current** implementation (`IBeacon(beacon).implementation()`) is currently `Supported`.
+    1. `propAMM` was canonically deployed by the factory (`deployedImplementationOf[propAMM] != address(0)`),
+    2. `propAMM` has **never** upgraded to an unsupported, deprecated, or older implementation (`!hasUsedUnsupportedImpl[propAMM]`),
+    3. Its deployment implementation was a valid historical/current official version (`isHistoricalImpl(deployedImplementationOf[propAMM])`), AND
+    4. Its beacon's live implementation matches `currentImplementationOf[propAMM]` and is currently `Supported`.
 - **Live upgrade monitoring:**
-  - Watch `UpgradeableBeacon.Upgraded(implementation)` on every tracked pool's `beacon`, plus `ImplementationAdded` / `ImplementationDeprecated` / `LatestImplementationUpdated` on `PropAMMFactory`.
-  - If a pool upgrades to an unsupported implementation (or its current implementation is deprecated), immediately remove it from live routing until datagen verifies all quote/swap paths or the admin upgrades to a `Supported` version.
+  - Watch `PropAMMFactory.PropAMMUpgraded` and `PropAMMFactory.PropAMMUnsupportedUpgrade` (plus `UpgradeableBeacon.Upgraded` on each pool's `beacon` and `ImplementationAdded` / `ImplementationDeprecated` / `LatestImplementationUpdated` on `PropAMMFactory`).
+  - On `PropAMMUnsupportedUpgrade`, permanently remove the pool from the canonical routing universe. On valid `PropAMMUpgraded`, pause routing until datagen confirms quote/swap parity on the new official version.
 
 ---
 
@@ -125,6 +134,6 @@ cd contracts && ./script/check_monad_size.sh
 
 | Contract | Limit | Typical Size | Notes |
 | --- | ---: | ---: | --- |
-| `PropAMM` | `131,072` bytes (Monad) | ~`107,212` bytes | Deployed once by factory operator with `foundryup-monad` (`--network monad`) |
-| `PropAMMFactory` | `24,576` bytes (EIP-170) | ~`11,972` bytes | Deployable behind standard `ERC1967Proxy` |
+| `PropAMM` | `131,072` bytes (Monad) | ~`107,289` bytes | Deployed once by factory operator with `foundryup-monad` (`--network monad`) |
+| `PropAMMFactory` | `24,576` bytes (EIP-170) | ~`14,693` bytes | Deployable behind standard `ERC1967Proxy` (embeds `PropAMMBeacon` + `PropAMMProxy`) |
 | `PropAMMMooseTaker` | `24,576` bytes (EIP-170) | ~`15,381` bytes | Deployable by any user with standard `forge` / `cast` |

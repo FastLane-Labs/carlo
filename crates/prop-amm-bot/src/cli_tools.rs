@@ -159,12 +159,15 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
         match rpc.read_factory_pool_status_at(factory, prop_amm, &tag).await {
             Ok(fs) => {
                 println!(
-                    "Factory ({}): isValidPropAMM={} beacon={} currentImpl={} latestImpl={} supported={} latest={}",
+                    "Factory ({}): isValidPropAMM={} usedUnsupported={} beacon={} currentImpl={}(v{}) latestImpl={}(v{}) supported={} latest={}",
                     format_address(&factory),
                     fs.is_valid,
+                    fs.has_used_unsupported_impl,
                     format_address(&fs.beacon),
                     format_address(&fs.current_impl),
+                    fs.current_impl_version,
                     format_address(&fs.latest_impl),
+                    fs.latest_impl_version,
                     fs.is_current_supported,
                     fs.is_current_latest,
                 );
@@ -385,6 +388,11 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                             "Factory.isValidPropAMM == true (beacon={}, impl={})",
                             format_address(&fs.beacon),
                             format_address(&fs.current_impl)
+                        ));
+                    } else if fs.has_used_unsupported_impl {
+                        rep.fail(format!(
+                            "Factory.hasUsedUnsupportedImpl == true (beacon={}) — this proxy permanently lost canonical status after an unsupported/downgraded upgrade and must be redeployed from PropAMMFactory for aggregator routing!",
+                            format_address(&fs.beacon)
                         ));
                     } else {
                         rep.fail(format!(
@@ -1114,7 +1122,7 @@ pub fn render_setup_plan(
             .factory_address
             .as_deref()
             .unwrap_or("<DEPLOYED_PROP_AMM_FACTORY>");
-        writeln!(out, "# 1. Deploy your own isolated BeaconProxy PropAMM from the singleton factory")?;
+        writeln!(out, "# 1. Deploy your own isolated Page-0 PropAMMProxy + PropAMMBeacon from the singleton factory")?;
         writeln!(out, "#    (Factory has ZERO post-deploy authority over your pool or beacon.)")?;
         writeln!(
             out,
@@ -1569,15 +1577,40 @@ pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> 
     println!("PropAMM Proxy:  {}", format_address(&prop_amm));
     println!("Beacon:         {}", format_address(&fs.beacon));
     println!("Deployed Impl:  {}", format_address(&fs.deployed_impl));
-    println!("Current Impl:   {} (supported={}, latest={})", format_address(&fs.current_impl), fs.is_current_supported, fs.is_current_latest);
-    println!("Latest Impl:    {}", format_address(&fs.latest_impl));
+    println!(
+        "Current Impl:   {} (v{}, supported={}, latest={})",
+        format_address(&fs.current_impl),
+        fs.current_impl_version,
+        fs.is_current_supported,
+        fs.is_current_latest
+    );
+    println!(
+        "Latest Impl:    {} (v{})",
+        format_address(&fs.latest_impl),
+        fs.latest_impl_version
+    );
+    println!("Used Unsupp.:   {}", fs.has_used_unsupported_impl);
     println!("isValidPropAMM: {}", fs.is_valid);
 
     if fs.beacon == [0u8; 20] {
         bail!("PropAMM is not registered in factory {}", format_address(&factory));
     }
-    if fs.is_current_latest {
+    if fs.has_used_unsupported_impl {
+        println!(
+            "\nWARNING: This PropAMM previously upgraded to an unsupported, deprecated, or older implementation.\n\
+             PropAMMFactory permanently marks `hasUsedUnsupportedImpl == true`, so `isValidPropAMM` will remain\n\
+             `false` even if you upgrade to the latest official implementation. Deploy a fresh PropAMM from\n\
+             PropAMMFactory if you want canonical aggregator routing."
+        );
+    } else if fs.is_current_latest {
         println!("\nUp to date! Your beacon already points to the latest official implementation.");
+    } else if fs.latest_impl_version < fs.current_impl_version {
+        println!(
+            "\nWARNING: Factory `latestImplementation` (v{}) is older than your current implementation (v{}).\n\
+             DO NOT downgrade — upgrading to an older version permanently sets `hasUsedUnsupportedImpl = true`!\n\
+             Wait for a newer official implementation (v > {}) before upgrading.",
+            fs.latest_impl_version, fs.current_impl_version, fs.current_impl_version
+        );
     } else {
         let rpc_url = cfg.chain.rpc_urls.first().map(|s| s.as_str()).unwrap_or("https://rpc.monad.xyz");
         println!(

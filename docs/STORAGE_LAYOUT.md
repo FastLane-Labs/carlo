@@ -50,7 +50,8 @@ To avoid cold `0 -> nonzero` `SSTORE` penalties on Monad:
 | `107` | `EULER_EVC` | 1 | `eulerEVC:160` (0..159), `lendingSequence:32` (160..191) |
 | `108` | `NATIVE_WRAPPER` | 1 | `wmon:160` (0..159), `wmonTokenIndex:8` (160..167), `hasWmon:1` (168) |
 | `109` | `FASTLANE_AUCTION` | 1 | `fastlaneAuction:160` |
-| `110..127` | `__pageReserved` | 18 | Reserved Page 0 slots for future upgrades |
+| `110..126` | `__pageReserved` | 17 | Reserved Page 0 slots for future upgrades |
+| `127` | `PROXY_IMPLEMENTATION` | 1 | `implementation:160` — owned exclusively by `PropAMMProxy` (`SLOAD(127)` on every proxy call; `PropAMMStorage._storeWord` forbids writes to slot 127) |
 
 ## Wire v9 Publication Headers (Replay & Reordering Guards)
 
@@ -68,7 +69,7 @@ These slots are **never** touched by read-only quotes or external swaps (`makerQ
 - Least-privilege operational roles: `gasRefiller` (slot `137`), `lendingManager` (slot `138`), and `maxUpdaterRefillBalance` (slot `139`, default `250 ether`)
 - `__adminGap` (`uint256[36]`, slots `140..175`) for future cold admin state
 
-The OpenZeppelin `BeaconProxy` stores its `_beacon` address as bytecode `immutable` (zero storage reads on delegatecall).
+`PropAMMProxy` stores its live implementation address directly in **Page 0 slot `127`** (the 128th slot, read via `SLOAD(127)` inside the same MIP-8 page as all hot quote/swap state with zero external beacon `STATICCALL`), keeps `_BEACON` as a bytecode `immutable`, and writes `ERC1967_BEACON_SLOT` once in the constructor strictly for explorer compatibility (never read on the hot path).
 
 ## Event-Driven Aggregator / Takerbot Discovery & Beacon Upgrade Safety
 
@@ -89,7 +90,8 @@ External systems (such as Takerbot and Moose) can discover and reconstruct every
    - `DefenseConfigUpdated(packedConfig)` and `FastLaneAuctionSet(previousAuction, newAuction)`
    - `TakerContractSet(previousTaker, newTaker)`, `ShadowModeSet(enabled)`, and `Paused(paused)`
    - `GasRefillerSet(previousRefiller, newRefiller)`, `LendingManagerSet(previousManager, newManager)`, `UpdatersRefilled(...)`, `NativeReserveMaintained(...)`
-4. **Official Implementation Registry & Cold-Start Universe Validation (`PropAMMFactory`):**
-   - `PropAMMFactory` (UUPS `ERC1967Proxy`) maintains an append-only `implementations` array and `implementationStatus` map (`Unknown`, `Supported`, `Deprecated` — one-way deprecation, cannot deprecate `latestImplementation`), plus `beaconOf[propAMM]` and `deployedImplementationOf[propAMM]` mappings (no unbounded onchain PropAMM array).
-   - **Cold start:** Given an offchain list of historically deployed `PropAMM` addresses, aggregators and Takerbot call `factory.isValidPropAMM(propAMM)` (or batch `factory.isValidPropAMMs(list)` in one `eth_call`), which checks both that the pool was canonically deployed by the factory with a valid historical/current implementation AND that its beacon's current implementation is `Supported`. For full defense-in-depth on cold start, also verify `eth_getStorageAt(propAMM, ERC1967_BEACON_SLOT) == factory.beaconOf(propAMM)`.
-   - **Live beacon upgrades (`PropAMMBeacon` / `UpgradeableBeacon.Upgraded`):** Every pool deploys a dedicated `PropAMMBeacon` (inheriting `UpgradeableBeacon` + `Ownable2Step` with `renounceOwnership()` permanently disabled, preserving exact `IBeacon` & `Upgraded` event parity). Watch `UpgradeableBeacon.Upgraded(implementation)` on every tracked pool's `beacon` address, and watch `ImplementationAdded`, `ImplementationDeprecated`, and `LatestImplementationUpdated` on `PropAMMFactory`. Upon observing a beacon `Upgraded` event, check `factory.isSupportedImpl(implementation)` (and `isLatestImpl(implementation)`); immediately remove the pool from the live routing universe if unsupported (or until datagen re-verifies all quote and swap paths on the new implementation). Similarly, if a previously supported implementation is marked `Deprecated`, exclude pools still pointing to it until their admin upgrades to a `Supported` version.
+4. **Official Implementation Registry, Upgrade Attestation & Cold-Start Universe Validation (`PropAMMFactory`):**
+   - `PropAMMFactory` (UUPS `ERC1967Proxy`) maintains an append-only `implementations` array, a one-way `implementationStatus` map (`Unknown -> Supported -> Deprecated`, cannot deprecate `latestImplementation`), a 1-based monotonic `implementationVersion` map, and per-pool mappings (`beaconOf`, `deployedImplementationOf`, `currentImplementationOf`, `highestOfficialVersionOf`, and permanent `hasUsedUnsupportedImpl` — no unbounded onchain PropAMM array).
+   - **Mandatory upgrade attestation & permanent tainting:** Every `PropAMMBeacon.upgradeTo(newImpl)` atomically invokes `PropAMMFactory.onPropAMMUpgrade(propAMM, prevImpl, newImpl)` before syncing `PropAMMProxy` slot 127. If `newImpl` is not currently `Supported` OR has a strictly lower `implementationVersion` than `highestOfficialVersionOf[propAMM]`, the factory permanently sets `hasUsedUnsupportedImpl[propAMM] = true` and emits `PropAMMUnsupportedUpgrade`. Once flagged, `isValidPropAMM(propAMM)` returns `false` forever even if the pool later upgrades to a `Supported` version.
+   - **Cold start:** Given an offchain list of historically deployed `PropAMM` addresses, aggregators and Takerbot call `factory.isValidPropAMM(propAMM)` (or batch `factory.isValidPropAMMs(list)` in one `eth_call`), which checks canonical deployment, `!hasUsedUnsupportedImpl[propAMM]`, historical validity of `deployedImplementationOf`, beacon-to-factory `currentImplementationOf` parity, and `Supported` status of the current implementation.
+   - **Live upgrade monitoring:** Watch `PropAMMFactory.PropAMMUpgraded` and `PropAMMFactory.PropAMMUnsupportedUpgrade` (plus `UpgradeableBeacon.Upgraded` on each pool's `beacon` and `ImplementationAdded` / `ImplementationDeprecated` / `LatestImplementationUpdated` on `PropAMMFactory`). Permanently exclude any pool emitting `PropAMMUnsupportedUpgrade`; on valid forward `PropAMMUpgraded`, hold routing until datagen re-verifies quote/swap parity on the new official version. Similarly, if a previously supported implementation is marked `Deprecated`, exclude pools still pointing to it until their admin voluntarily upgrades forward to a `Supported` version.
