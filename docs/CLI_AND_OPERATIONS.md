@@ -73,7 +73,7 @@ cargo run --release -p monte-prop-amm-inprocess -- \
   --config config/my_pool.toml \
   --monte-strategy path/to/runtime.json \
   --channel default \
-  --max-feed-silence-secs 30
+  --max-feed-silence-secs 10
 ```
 
 Supported Monte JSON formats (auto-detected by `--monte-strategy` / `monte.monte_strategy_json`):

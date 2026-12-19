@@ -125,6 +125,6 @@ cd contracts && ./script/check_monad_size.sh
 
 | Contract | Limit | Typical Size | Notes |
 | --- | ---: | ---: | --- |
-| `PropAMM` | `131,072` bytes (Monad) | ~`105,267` bytes | Deployed once by factory operator with `foundryup-monad` (`--network monad`) |
+| `PropAMM` | `131,072` bytes (Monad) | ~`107,212` bytes | Deployed once by factory operator with `foundryup-monad` (`--network monad`) |
 | `PropAMMFactory` | `24,576` bytes (EIP-170) | ~`11,972` bytes | Deployable behind standard `ERC1967Proxy` |
 | `PropAMMMooseTaker` | `24,576` bytes (EIP-170) | ~`15,381` bytes | Deployable by any user with standard `forge` / `cast` |
