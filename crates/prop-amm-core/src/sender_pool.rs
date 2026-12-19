@@ -74,6 +74,10 @@ struct SenderSlot {
     pending_nonce: u64,
     balance_wei: u128,
     in_use: bool,
+    /// True between `acquire_for_tx*` and `mark_submitted` (tx is still being signed / broadcast).
+    /// Prevents concurrent background RPC polls from expiring an in-progress submission based on
+    /// the sender's previous `last_target_block`!
+    broadcast_pending: bool,
     needs_resync: bool,
     initialized: bool,
     assignment_id: u64,
@@ -124,6 +128,7 @@ impl SenderPool {
                 pending_nonce: 0,
                 balance_wei: 0,
                 in_use: false,
+                broadcast_pending: false,
                 needs_resync: true,
                 initialized: false,
                 assignment_id: 0,
@@ -181,17 +186,29 @@ impl SenderPool {
     /// - idle senders whose last sync is at least `idle_poll_interval_blocks` old (discovers external top-ups!)
     /// - all addresses on periodic sweep when `include_all == true`
     pub fn addresses_needing_poll(&self, head_block: u64, include_all: bool) -> Vec<[u8; 20]> {
+        self.poll_targets(head_block, include_all)
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .collect()
+    }
+
+    /// Returns `(address, observed_assignment_id)` pairs needing an RPC nonce/balance poll.
+    /// Passing `observed_assignment_id` back to [`reconcile_rpc_snapshot_for_assignment`] prevents
+    /// an asynchronous RPC poll started before a new acquisition from expiring that newer submission.
+    pub fn poll_targets(&self, head_block: u64, include_all: bool) -> Vec<([u8; 20], u64)> {
         self.slots
             .iter()
             .filter(|s| {
                 include_all
                     || !s.initialized
                     || s.needs_resync
-                    || (s.in_use && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
+                    || (s.in_use
+                        && !s.broadcast_pending
+                        && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
                     || (!s.in_use
                         && head_block >= s.last_synced_block.saturating_add(self.idle_poll_interval_blocks))
             })
-            .map(|s| s.address)
+            .map(|s| (s.address, s.assignment_id))
             .collect()
     }
 
@@ -199,6 +216,17 @@ impl SenderPool {
     /// Handles startup seeding, mined confirmations, external/displaced nonce jumps, and
     /// stale unmined transaction reuse!
     pub fn reconcile_rpc_snapshot(&mut self, snap: SenderAccountSnapshot) {
+        self.reconcile_rpc_snapshot_for_assignment(snap, None);
+    }
+
+    /// Same as [`reconcile_rpc_snapshot`], scoped to the `observed_assignment_id` that was active
+    /// when the asynchronous RPC poll began so a stale pre-acquisition poll can never release a
+    /// freshly acquired or newly broadcast sender assignment!
+    pub fn reconcile_rpc_snapshot_for_assignment(
+        &mut self,
+        snap: SenderAccountSnapshot,
+        observed_assignment_id: Option<u64>,
+    ) {
         let Some(&idx) = self.by_address.get(&snap.address) else {
             return;
         };
@@ -219,6 +247,7 @@ impl SenderPool {
             slot.confirmed_nonce = snap.latest_nonce;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.in_use = false;
+            slot.broadcast_pending = false;
             return;
         }
 
@@ -230,6 +259,7 @@ impl SenderPool {
             slot.nonce = snap.latest_nonce;
             slot.confirmed_nonce = slot.confirmed_nonce.max(snap.latest_nonce);
             slot.in_use = false;
+            slot.broadcast_pending = false;
             slot.needs_resync = false;
             slot.was_last_mined = true;
             slot.last_tx_hash = None;
@@ -249,6 +279,7 @@ impl SenderPool {
             slot.nonce = snap.latest_nonce;
             slot.confirmed_nonce = snap.latest_nonce;
             slot.in_use = false;
+            slot.broadcast_pending = false;
             slot.needs_resync = false;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.desync_recoveries += 1;
@@ -259,14 +290,19 @@ impl SenderPool {
         if slot.needs_resync {
             slot.needs_resync = false;
             slot.in_use = false;
+            slot.broadcast_pending = false;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.desync_recoveries += 1;
             return;
         }
 
-        // If an in-flight tx has NOT landed after `reuse_after_blocks`, release the EOA
-        // to reuse/replace this nonce with bumped gas fees!
-        if slot.in_use && snap.block_number >= slot.last_target_block.saturating_add(self.reuse_after_blocks) {
+        // Only expire a confirmed-broadcast assignment that matches the generation observed when
+        // this poll started; NEVER release a `broadcast_pending` slot or a newer acquisition!
+        if slot.in_use
+            && !slot.broadcast_pending
+            && observed_assignment_id.is_none_or(|obs| obs == slot.assignment_id)
+            && snap.block_number >= slot.last_target_block.saturating_add(self.reuse_after_blocks)
+        {
             slot.in_use = false;
             slot.was_last_mined = false;
         }
@@ -342,6 +378,7 @@ impl SenderPool {
             let assignment_id = self.next_assignment_id;
             self.next_assignment_id += 1;
             slot.in_use = true;
+            slot.broadcast_pending = true;
             slot.assignment_id = assignment_id;
             self.next_cursor = (idx + 1) % len;
 
@@ -385,6 +422,7 @@ impl SenderPool {
         if let Some(&idx) = self.by_address.get(&assignment.address) {
             let slot = &mut self.slots[idx];
             if slot.assignment_id == assignment.assignment_id {
+                slot.broadcast_pending = false;
                 slot.last_tx_hash = Some(tx_hash);
                 slot.last_target_block = target_block;
                 slot.last_fee_cap = fee_cap;
@@ -404,6 +442,7 @@ impl SenderPool {
                 slot.pending_nonce = slot.pending_nonce.max(slot.nonce);
                 slot.balance_wei = slot.balance_wei.saturating_sub(gas_spent_wei);
                 slot.in_use = false;
+                slot.broadcast_pending = false;
                 slot.needs_resync = false;
                 slot.was_last_mined = true;
                 slot.last_tx_hash = None;
@@ -420,6 +459,7 @@ impl SenderPool {
             let slot = &mut self.slots[idx];
             if slot.assignment_id == assignment.assignment_id {
                 slot.in_use = false;
+                slot.broadcast_pending = false;
             }
         }
     }
@@ -448,8 +488,10 @@ impl SenderPool {
             || lower.contains("already have transaction")
             || lower.contains("already in mempool")
         {
+            slot.broadcast_pending = false;
             return RpcErrorAction::AlreadyKnown;
         }
+        slot.broadcast_pending = false;
         if lower.contains("nonce too low")
             || lower.contains("nonce too high")
             || lower.contains("future nonce")
@@ -723,5 +765,85 @@ mod tests {
         let maker = pool.acquire_for_tx_capped(10_000, 200, 50, 0, None).unwrap();
         assert_eq!(maker.address, a0_addr);
         assert!(maker.effective_tip_cap >= 1150);
+    }
+
+    #[test]
+    fn background_rpc_poll_never_releases_acquired_broadcast_pending_nonce() {
+        let signers = vec![test_signers().remove(0)];
+        let addr = signers[0].address();
+        let mut pool = SenderPool::new(signers, 3).unwrap();
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 10,
+            pending_nonce: 10,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 1_000,
+        });
+
+        // 1. Background poller snapshots idle sender (observed_assignment_id == 0) before acquisition.
+        let targets = pool.poll_targets(1_000, true);
+        assert_eq!(targets, vec![(addr, 0)]);
+
+        // 2. Publisher acquires sender (nonce 10, broadcast_pending == true, last_target_block == 0).
+        let a1 = pool.acquire_for_tx(100_000, 100, 10, 0).unwrap();
+        assert_eq!(a1.nonce, 10);
+
+        // 3. Earlier background RPC poll returns BEFORE mark_submitted() runs!
+        //    MUST NOT expire `in_use` (neither with observed_assignment_id nor with None)!
+        pool.reconcile_rpc_snapshot_for_assignment(
+            SenderAccountSnapshot {
+                address: addr,
+                latest_nonce: 10,
+                pending_nonce: 10,
+                balance_wei: 100_000_000_000_000_000_000,
+                block_number: 1_000,
+            },
+            Some(0),
+        );
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 10,
+            pending_nonce: 10,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 1_001,
+        });
+        assert!(
+            pool.acquire_for_tx(100_000, 100, 10, 0).is_err(),
+            "in-flight broadcast_pending sender must never hand out duplicate nonce 10"
+        );
+
+        // 4. After mark_submitted(target_block = 1002), a stale pre-acquisition poll
+        //    (observed_assignment_id == 0) arriving at block 1010 STILL must not release assignment 1!
+        pool.mark_submitted(&a1, [0xaa; 32], 1_002, 100, 10);
+        pool.reconcile_rpc_snapshot_for_assignment(
+            SenderAccountSnapshot {
+                address: addr,
+                latest_nonce: 10,
+                pending_nonce: 10,
+                balance_wei: 100_000_000_000_000_000_000,
+                block_number: 1_010,
+            },
+            Some(0),
+        );
+        assert!(
+            pool.acquire_for_tx(100_000, 100, 10, 0).is_err(),
+            "stale poll from prior assignment_id must never release newer broadcast assignment"
+        );
+
+        // 5. A fresh poll observing assignment_id == a1.assignment_id at block >= 1005 DOES release!
+        let fresh_targets = pool.poll_targets(1_010, false);
+        assert_eq!(fresh_targets, vec![(addr, a1.assignment_id)]);
+        pool.reconcile_rpc_snapshot_for_assignment(
+            SenderAccountSnapshot {
+                address: addr,
+                latest_nonce: 10,
+                pending_nonce: 10,
+                balance_wei: 100_000_000_000_000_000_000,
+                block_number: 1_010,
+            },
+            Some(a1.assignment_id),
+        );
+        let a2 = pool.acquire_for_tx(100_000, 100, 10, 0).unwrap();
+        assert_eq!(a2.nonce, 10);
     }
 }

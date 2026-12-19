@@ -2,7 +2,7 @@
 //! and pluggable Taker execution dispatch off `SharedRuntime`.
 
 use super::planning::{build_price_plan, build_risk_input, build_wrapper_input, PricePlan};
-use super::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS, PendingLaneTx};
+use super::tracker::{ConfirmedRiskMeta, LANE_PRICES, LANE_RISK, LANE_WRAPPERS, PendingLaneTx};
 use super::{SharedRuntime, TakerPairMeta};
 use crate::modules::TakerPlanContext;
 use crate::rpc::BlockHead;
@@ -304,7 +304,7 @@ impl SharedRuntime {
         };
 
         match self
-            .submit_updater_tx(exec_req, Some(LANE_PRICES), Some(seq), None)
+            .submit_updater_tx(exec_req, Some(LANE_PRICES), Some(seq), None, None)
             .await
         {
             Ok(rcpt) => {
@@ -601,6 +601,7 @@ impl SharedRuntime {
                 exec_req,
                 pub_lane,
                 bundled_price_seq,
+                None,
                 Some(TakerPairMeta {
                     key: plan.pair_key,
                     label: plan.pair_label.clone(),
@@ -653,6 +654,7 @@ impl SharedRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit_maintenance_tx(
         &self,
         head: &BlockHead,
@@ -661,6 +663,7 @@ impl SharedRuntime {
         calldata: Vec<u8>,
         gas_limit: u64,
         publication_lane: Option<u8>,
+        risk_meta: Option<ConfirmedRiskMeta>,
     ) -> Result<TxSubmissionReceipt> {
         let fee = self.pricing.price_maintenance_tx(&MaintenancePricingContext {
             kind: maint_kind,
@@ -685,6 +688,7 @@ impl SharedRuntime {
             },
             publication_lane,
             None,
+            risk_meta,
             None,
         )
         .await
@@ -693,6 +697,7 @@ impl SharedRuntime {
     pub(super) async fn publish_risk(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
         let block_tag = head.block_tag();
         let shorts_rev_snapshot = self.shorts.revision();
+        let clears_capital_refresh = self.pending_capital_risk_refresh.load(Ordering::Acquire);
 
         // Read all configured onchain lending liabilities AND posted collateral concurrently pinned
         // to the EXACT same block_tag so net Kelly exposure (`wallet + collateral - debt`) is exact!
@@ -775,46 +780,48 @@ impl SharedRuntime {
                     .read_euler_vaults_at(self.prop_amm, &block_tag)
                     .await
                     .context("Euler getEulerVaults() RPC failed")?;
-                type EulerPosTask = Result<([u8; 20], crate::rpc::EulerVaultPosition)>;
-                let mut set: JoinSet<EulerPosTask> = JoinSet::new();
+                // Use lightweight `getEulerVaultBalances()` (no `accountLiquidity` / Euler oracle call!)
+                // so unregistered controllers, multi-vault setups, or oracle hiccups never block `pushRiskParams`.
+                type EulerBalTask = Result<([u8; 20], crate::rpc::EulerVaultBalances)>;
+                let mut set: JoinSet<EulerBalTask> = JoinSet::new();
                 for vault in vaults {
                     let rpc = self.rpc.clone();
                     let prop_amm = self.prop_amm;
                     let tag = block_tag.clone();
                     set.spawn(async move {
-                        let pos = rpc
-                            .read_euler_vault_position_at(prop_amm, vault, &tag)
+                        let bal = rpc
+                            .read_euler_vault_balances_at(prop_amm, vault, &tag)
                             .await
                             .with_context(|| {
                                 format!(
-                                    "Euler position RPC failed for vault {}",
+                                    "Euler balances RPC failed for vault {}",
                                     format_address(&vault)
                                 )
                             })?;
-                        Ok((vault, pos))
+                        Ok((vault, bal))
                     });
                 }
                 let mut seen_euler_col_vaults: HashSet<[u8; 20]> = HashSet::new();
                 while let Some(joined) = set.join_next().await {
-                    let (vault, pos) = joined.context("Euler position task panicked")??;
-                    let debt_tok = snap.tokens.iter().find(|t| t.address == pos.debt_asset).ok_or_else(|| {
+                    let (vault, bal) = joined.context("Euler balances task panicked")??;
+                    let debt_tok = snap.tokens.iter().find(|t| t.address == bal.debt_asset).ok_or_else(|| {
                         anyhow!(
                             "Euler vault {} debt asset {} is not in active registry",
                             format_address(&vault),
-                            format_address(&pos.debt_asset)
+                            format_address(&bal.debt_asset)
                         )
                     })?;
-                    if pos.debt_assets > 0 {
-                        let units = (pos.debt_assets as f64) / 10f64.powi(i32::from(debt_tok.decimals));
-                        *onchain_debt_by_addr.entry(pos.debt_asset).or_default() += units;
+                    if bal.debt_assets > 0 {
+                        let units = (bal.debt_assets as f64) / 10f64.powi(i32::from(debt_tok.decimals));
+                        *onchain_debt_by_addr.entry(bal.debt_asset).or_default() += units;
                     }
                     // Deduplicate by `collateral_vault` in case multiple liability vaults share one collateral vault!
-                    if pos.collateral_assets > 0
-                        && seen_euler_col_vaults.insert(pos.collateral_vault)
-                        && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == pos.collateral_asset)
+                    if bal.collateral_assets > 0
+                        && seen_euler_col_vaults.insert(bal.collateral_vault)
+                        && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == bal.collateral_asset)
                     {
-                        let units = (pos.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
-                        *onchain_collateral_by_addr.entry(pos.collateral_asset).or_default() += units;
+                        let units = (bal.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
+                        *onchain_collateral_by_addr.entry(bal.collateral_asset).or_default() += units;
                     }
                 }
             }
@@ -851,6 +858,10 @@ impl SharedRuntime {
                 .compute(snap.registry_generation, snap.token_count, snap.category_count)
                 .risk_push
         };
+        let risk_meta = ConfirmedRiskMeta {
+            shorts_rev: Some(shorts_rev_snapshot),
+            clears_capital_refresh,
+        };
         let rcpt = self
             .submit_maintenance_tx(
                 head,
@@ -859,6 +870,7 @@ impl SharedRuntime {
                 calldata,
                 gas_limit,
                 Some(LANE_RISK),
+                Some(risk_meta),
             )
             .await?;
         {
@@ -868,12 +880,9 @@ impl SharedRuntime {
                 sequence: risk_seq,
                 registry_generation: snap.registry_generation,
                 submitted_at: Instant::now(),
+                risk_meta: Some(risk_meta),
             });
         }
-        self.pending_capital_risk_refresh
-            .store(false, Ordering::Release);
-        self.last_risk_shorts_rev
-            .store(shorts_rev_snapshot, Ordering::Release);
         info!(
             tokens = snap.token_count,
             categories = snap.category_count,
@@ -912,6 +921,7 @@ impl SharedRuntime {
                 calldata,
                 gas_limit,
                 Some(LANE_WRAPPERS),
+                None,
             )
             .await?;
         {
@@ -921,6 +931,7 @@ impl SharedRuntime {
                 sequence: wrapper_seq,
                 registry_generation: snap.registry_generation,
                 submitted_at: Instant::now(),
+                risk_meta: None,
             });
         }
         info!(
@@ -986,6 +997,7 @@ impl SharedRuntime {
                 TxKind::XStockMultiplierSync,
                 calldata,
                 gas_limit,
+                None,
                 None,
             )
             .await?;

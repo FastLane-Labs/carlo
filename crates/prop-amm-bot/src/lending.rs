@@ -79,8 +79,11 @@ pub async fn run_lending_cycle(
     let mut executed_any = false;
 
     for phase in 0..MAX_PHASES_PER_CYCLE {
+        // Re-evaluate protective mode against the freshly synced snapshot on EVERY phase so a
+        // mid-cycle pause or shadow-mode switch can never allow a Phase 4 borrow!
+        let phase_protective_only = protective_only || snap.paused || snap.shadow_mode;
         let lending_snap = read_lending_snapshot(cfg, rpc, prop_amm, valuations, &head, &snap).await?;
-        let plan = if protective_only {
+        let plan = if phase_protective_only {
             plan_lending_protective_step(&cfg.lending, &lending_snap)
         } else {
             plan_lending_step(&cfg.lending, &lending_snap)
@@ -130,6 +133,14 @@ pub async fn run_lending_cycle(
                 }
                 Err(err) => {
                     warn!(phase, action = ?action, error = %err, "lending maintenance action failed");
+                    // Refresh snapshot if an earlier action in this phase already mutated lendingSequence!
+                    if phase_executed
+                        && let Ok(next_head) = rpc.latest_block_head().await
+                        && let Ok(next_snap) = rpc.read_prop_amm_state_at(prop_amm, &next_head.block_tag()).await
+                    {
+                        head = next_head;
+                        snap = next_snap;
+                    }
                     // Stop this cycle safely; next tick re-reads canonical state from scratch.
                     return Ok(LendingCycleOutcome {
                         executed_any,
@@ -140,13 +151,18 @@ pub async fn run_lending_cycle(
             }
         }
 
-        if !phase_executed || !plan.needs_resync_followup {
+        if !phase_executed {
             break;
         }
 
-        // Re-read canonical head + atomic Page 0 snapshot before computing any follow-up phase!
+        // Always re-read canonical head + atomic Page 0 snapshot after any confirmed lending
+        // mutation (including terminal Phase 5 collateral withdrawals!) so `latest_snapshot`
+        // carries the updated `lendingSequence` for the immediate post-capital `pushRiskParams`.
         head = rpc.latest_block_head().await?;
         snap = rpc.read_prop_amm_state_at(prop_amm, &head.block_tag()).await?;
+        if !plan.needs_resync_followup {
+            break;
+        }
     }
 
     Ok(LendingCycleOutcome {

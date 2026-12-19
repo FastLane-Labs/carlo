@@ -34,7 +34,7 @@ use monte_market_data::live_consume::{
     EnvelopeMeta, NatsClient, ParsedEnvelope, market_data_subject_for_instrument,
     parse_market_data_envelope,
 };
-use monte_signals::SignalRegistry;
+use monte_signals::{BuildError, SignalGraph, SignalRegistry};
 use prop_amm_bot::BotModules;
 use prop_amm_bot::load_dotenv_file;
 use prop_amm_bot::publisher::PublisherService;
@@ -223,22 +223,30 @@ struct WatchedSignal {
 
 /// Computes each watched signal's transitive market-data feed dependencies using BOTH the live
 /// constructed `SignalGraph::feed_subscriptions` (exact ground truth for built-in and custom Rust
-/// `Signal`s) and config-level signal dependency edges. Falls back conservatively to all configured
-/// `feed_instruments` for non-`Constant` signals whose dependencies cannot be statically isolated.
+/// `Signal`s), authoritative transitive `Signal::dependencies()` edges discovered via
+/// `SignalGraph::from_configs` subset closure, and config-level JSON references. Falls back
+/// conservatively to all configured `feed_instruments` for non-`Constant` signals whose dependencies
+/// cannot be statically isolated.
 fn compute_signal_feed_dependencies(
     signals: &[SignalConfig],
     feed_instruments: &[InstrumentId],
-    signal_graph: &monte_signals::SignalGraph,
+    signal_graph: &SignalGraph,
+    registry: &SignalRegistry,
 ) -> HashMap<SignalId, Vec<InstrumentId>> {
     let feed_set: HashSet<&str> = feed_instruments.iter().map(|i| i.as_str()).collect();
     let sig_set: HashSet<&str> = signals
         .iter()
         .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
         .collect();
+    let cfg_by_id: HashMap<SignalId, &SignalConfig> = signals
+        .iter()
+        .filter_map(|s| s.id.clone().map(|id| (id, s)))
+        .collect();
 
     let mut direct_feeds: HashMap<SignalId, BTreeSet<InstrumentId>> = HashMap::new();
-    let mut direct_sigs: HashMap<SignalId, Vec<SignalId>> = HashMap::new();
+    let mut direct_sigs: HashMap<SignalId, BTreeSet<SignalId>> = HashMap::new();
     let mut sig_types: HashMap<SignalId, String> = HashMap::new();
+    let mut fallback_all_feeds: HashSet<SignalId> = HashSet::new();
 
     // 1. Authoritative feed subscriptions straight from the constructed SignalGraph
     //    (covers custom Rust Signal types even when their JSON omits instrument strings!).
@@ -272,7 +280,65 @@ fn compute_signal_feed_dependencies(
             &mut deps,
         );
         direct_feeds.insert(id.clone(), feeds);
-        direct_sigs.insert(id, deps);
+        direct_sigs.entry(id).or_default().extend(deps);
+    }
+
+    // 2. Discover authoritative Rust `Signal::dependencies()` edges for custom Rust signals
+    //    (whose JSON may omit upstream signal IDs!) via startup-only `SignalGraph::from_configs` closure.
+    let builtin_types: HashSet<String> = SignalRegistry::with_builtins()
+        .signal_types()
+        .map(str::to_owned)
+        .collect();
+    for sig in signals {
+        let Some(id) = sig.id.clone() else { continue };
+        let is_custom = sig
+            .signal_type
+            .as_deref()
+            .is_none_or(|st| !builtin_types.contains(st));
+        if !is_custom {
+            continue;
+        }
+        let mut included: BTreeSet<SignalId> = BTreeSet::new();
+        let mut seed_stack = vec![id.clone()];
+        while let Some(cur) = seed_stack.pop() {
+            if !included.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(ds) = direct_sigs.get(&cur) {
+                for d in ds {
+                    if cfg_by_id.contains_key(d) && !included.contains(d) {
+                        seed_stack.push(d.clone());
+                    }
+                }
+            }
+        }
+        let max_iters = signals.len().saturating_add(1);
+        let mut resolved_cleanly = false;
+        for _ in 0..max_iters {
+            let subset: Vec<SignalConfig> = included
+                .iter()
+                .filter_map(|sid| cfg_by_id.get(sid).map(|c| (*c).clone()))
+                .collect();
+            match SignalGraph::from_configs(&subset, registry) {
+                Ok(_) => {
+                    resolved_cleanly = true;
+                    break;
+                }
+                Err(BuildError::UnknownDependency { signal, dependency }) => {
+                    direct_sigs
+                        .entry(signal)
+                        .or_default()
+                        .insert(dependency.clone());
+                    if !cfg_by_id.contains_key(&dependency) || !included.insert(dependency) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !resolved_cleanly {
+            fallback_all_feeds.insert(id);
+        }
     }
 
     let mut resolved = HashMap::new();
@@ -281,9 +347,14 @@ fn compute_signal_feed_dependencies(
         let mut visited_sigs: HashSet<SignalId> = HashSet::new();
         let mut stack = vec![id.clone()];
         let mut feeds: BTreeSet<InstrumentId> = BTreeSet::new();
+        let mut force_all = false;
         while let Some(cur) = stack.pop() {
             if !visited_sigs.insert(cur.clone()) {
                 continue;
+            }
+            if fallback_all_feeds.contains(&cur) {
+                force_all = true;
+                break;
             }
             if let Some(f) = direct_feeds.get(&cur) {
                 feeds.extend(f.iter().cloned());
@@ -299,7 +370,7 @@ fn compute_signal_feed_dependencies(
         let is_constant = sig_types
             .get(&id)
             .is_some_and(|t| t.eq_ignore_ascii_case("Constant"));
-        let final_feeds = if feeds.is_empty() && !is_constant {
+        let final_feeds = if force_all || (feeds.is_empty() && !is_constant) {
             feed_instruments.to_vec()
         } else {
             feeds.into_iter().collect()
@@ -941,6 +1012,7 @@ where
                 &strategy_cfg.signals,
                 &feed_instruments,
                 &engine.signal_graph,
+                &registry,
             );
             let watched_signals: Vec<WatchedSignal> = watched_signal_keys
                 .into_iter()
@@ -1342,11 +1414,75 @@ mod tests {
             &loaded.strategy.signals,
             &feed_instruments,
             &engine.signal_graph,
+            &registry,
         );
         assert_eq!(
             deps.get(&SignalId::from("custom_px")),
             Some(&vec![InstrumentId::from("COINBASE.MONUSD")]),
             "SignalGraph::feed_subscriptions must capture custom Rust feed deps absent from JSON"
+        );
+    }
+
+    #[test]
+    fn custom_rust_signal_discovers_both_direct_and_transitive_signal_dependencies() {
+        use monte_signals::{BuildError, Signal, SignalValue, required_id};
+
+        struct CustomComposite {
+            id: SignalId,
+            feeds: Vec<InstrumentId>,
+            deps: Vec<SignalId>,
+        }
+        impl Signal for CustomComposite {
+            fn id(&self) -> &SignalId { &self.id }
+            fn dependencies(&self) -> &[SignalId] { &self.deps }
+            fn book_update_subscriptions(&self) -> &[InstrumentId] { &self.feeds }
+            fn value(&self) -> SignalValue { SignalValue::Number(1.0) }
+            fn is_valid(&self) -> bool { true }
+        }
+
+        let mut registry = SignalRegistry::with_builtins();
+        registry.register("CustomComposite", |cfg| -> Result<Box<dyn Signal>, BuildError> {
+            Ok(Box::new(CustomComposite {
+                id: required_id(cfg)?,
+                // Hardcoded direct feed AND hardcoded upstream signal dep, both absent from JSON!
+                feeds: vec![InstrumentId::from("COINBASE.MONUSD")],
+                deps: vec![SignalId::from("hl_mid")],
+            }))
+        });
+
+        let cfg_json = r#"{
+            "feeds": [
+                { "instrument": "COINBASE.MONUSD" },
+                { "instrument": "HYPERLIQUID.MONUSDCP" },
+                { "instrument": "KURU2.MONUSDC" }
+            ],
+            "signals": [
+                { "id": "hl_mid", "type": "Midpoint", "instrument": "HYPERLIQUID.MONUSDCP" },
+                { "id": "kuru_mid", "type": "Midpoint", "instrument": "KURU2.MONUSDC" },
+                { "id": "custom_blend", "type": "CustomComposite" }
+            ]
+        }"#;
+        let loaded = load_monte_config(cfg_json).unwrap();
+        let feed_instruments = extract_feed_instruments(&loaded.strategy);
+        let engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &registry,
+        )
+        .unwrap();
+        let deps = compute_signal_feed_dependencies(
+            &loaded.strategy.signals,
+            &feed_instruments,
+            &engine.signal_graph,
+            &registry,
+        );
+        assert_eq!(
+            deps.get(&SignalId::from("custom_blend")),
+            Some(&vec![
+                InstrumentId::from("COINBASE.MONUSD"),
+                InstrumentId::from("HYPERLIQUID.MONUSDCP"),
+            ]),
+            "custom signal must capture BOTH direct Rust feed subscriptions AND transitive Signal::dependencies() while excluding unrelated feeds"
         );
     }
 }

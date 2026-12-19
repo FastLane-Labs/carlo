@@ -288,6 +288,7 @@ contract MockNeverlandPool {
 contract MockEulerEVC {
     mapping(address => address[]) internal _collaterals;
     mapping(address => address[]) internal _controllers;
+    mapping(address => mapping(address => bool)) internal _controllerEnabled;
 
     function enableCollateral(address account, address vault) external {
         _collaterals[account].push(vault);
@@ -295,6 +296,11 @@ contract MockEulerEVC {
 
     function enableController(address account, address vault) external {
         _controllers[account].push(vault);
+        _controllerEnabled[account][vault] = true;
+    }
+
+    function isControllerEnabled(address account, address vault) external view returns (bool) {
+        return _controllerEnabled[account][vault];
     }
 
     function getCollaterals(address account) external view returns (address[] memory) {
@@ -309,11 +315,16 @@ contract MockEulerEVC {
 contract MockEulerVault {
     address public immutable asset;
     address public constant unitOfAccount = address(840);
+    address public evc;
     mapping(address => uint256) public balanceOf;
     mapping(address => uint256) public debtOf;
 
     constructor(address _asset) {
         asset = _asset;
+    }
+
+    function setEvc(address _evc) external {
+        evc = _evc;
     }
 
     function convertToAssets(uint256 shares) external pure returns (uint256) {
@@ -361,6 +372,9 @@ contract MockEulerVault {
     }
 
     function accountLiquidity(address account, bool) external view returns (uint256, uint256) {
+        if (evc != address(0)) {
+            require(MockEulerEVC(evc).isControllerEnabled(account, address(this)), "E_ControllerDisabled");
+        }
         return (balanceOf[account], debtOf[account]);
     }
 }

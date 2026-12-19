@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 interface IEthereumVaultConnector {
     function enableCollateral(address account, address vault) external;
     function enableController(address account, address vault) external;
+    function isControllerEnabled(address account, address vault) external view returns (bool);
     function getCollaterals(address account) external view returns (address[] memory);
     function getControllers(address account) external view returns (address[] memory);
 }

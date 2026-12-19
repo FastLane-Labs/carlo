@@ -782,6 +782,7 @@ fn custom_chain_feed_plugs_in_and_deduplicates_exec_event_vs_rpc_tx_settlement()
             nonce_released: false,
             publication_lane: Some(LANE_PRICES),
             publication_seq: None,
+            risk_meta: None,
             is_fastlane: false,
             taker_pair: None,
         },
@@ -1131,6 +1132,7 @@ async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness
             nonce_released: false,
             publication_lane: Some(LANE_PRICES),
             publication_seq: None,
+            risk_meta: None,
             is_fastlane: false,
             taker_pair: Some(TakerPairMeta {
                 key: ([0x01; 20], [0x02; 20]),
@@ -1480,6 +1482,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
             nonce_released: false,
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(5),
+            risk_meta: None,
             is_fastlane: false,
             taker_pair: None,
         },
@@ -1512,6 +1515,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
             nonce_released: false,
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(7),
+            risk_meta: None,
             is_fastlane: false,
             taker_pair: None,
         },
@@ -1673,4 +1677,202 @@ fn risk_input_credits_onchain_collateral_and_short_store_bumps_revision() {
     assert!(r2 > r1);
     shorts.invalidate("HYPERLIQUID.ETHUSDCP", "test");
     assert!(shorts.revision() > r2);
+}
+
+#[test]
+fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_receipt_skips_backoff() {
+    use super::tracker::{ConfirmedRiskMeta, PendingLaneTx};
+    use crate::modules::{CapitalManagementModule, NoopCapitalManagementModule};
+
+    // 1. Custom CapitalManagementModule defaults to halting on pause (`runs_when_paused() == false`).
+    let noop = NoopCapitalManagementModule;
+    assert!(!noop.runs_when_paused());
+
+    let mut snap = dummy_snapshot(
+        vec![
+            make_tok(0, 0x01, 6, 0, 1.0, 500_000_000_000),
+            make_tok(1, 0x02, 18, 1, 2000.0, 100_000_000_000_000_000_000),
+        ],
+        vec![
+            DecodedCategoryRecord { category: 0, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 0, wrapper_target_micro_usd: 0 },
+            DecodedCategoryRecord { category: 1, external_offset_micro: 0, category_spread_units: 0, anchor_token_index: 1, wrapper_target_micro_usd: 0 },
+        ],
+    );
+    snap.price_sequence = 4; // Previous block's canonical sequence!
+
+    let mut cfg = base_cfg(vec![], vec![]);
+    cfg.senders.refill.enabled = false;
+    cfg.taker.enabled = false;
+    cfg.shadow.mode = ShadowMode::Local;
+    let shorts = OffchainShortStore::new();
+    shorts.update("HYPERLIQUID.ETHUSDCP", -5.0, "test");
+    let rev1 = shorts.revision();
+    assert_eq!(rev1, 1);
+
+    let svc = PublisherService::new(cfg, ValuationStore::new(), shorts).unwrap();
+    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+    svc.rt.pending_capital_risk_refresh.store(true, Ordering::Release);
+
+    // 2. A reverted LANE_RISK tx MUST NOT advance `last_risk_shorts_rev` or clear `pending_capital_risk_refresh`!
+    let risk_meta = ConfirmedRiskMeta {
+        shorts_rev: Some(rev1),
+        clears_capital_refresh: true,
+    };
+    let tx_risk_fail = [0x41; 32];
+    svc.rt.tracker.lock().unwrap().pending_risk = Some(PendingLaneTx {
+        tx_hash: tx_risk_fail,
+        sequence: 2,
+        registry_generation: snap.registry_generation,
+        submitted_at: Instant::now(),
+        risk_meta: Some(risk_meta),
+    });
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_risk_fail,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 1,
+            nonce_released: false,
+            publication_lane: Some(LANE_RISK),
+            publication_seq: None,
+            risk_meta: Some(risk_meta),
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_risk_fail,
+            sender: [0x22; 20],
+            nonce: 1,
+            status: false,
+            block_number: 1001,
+            gas_used: 90_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![],
+        },
+        false,
+    );
+    assert_eq!(
+        svc.rt.last_risk_shorts_rev.load(Ordering::Acquire),
+        0,
+        "reverted risk tx must NOT mark offchain short revision acknowledged"
+    );
+    assert!(
+        svc.rt.pending_capital_risk_refresh.load(Ordering::Acquire),
+        "reverted risk tx must NOT clear pending_capital_risk_refresh"
+    );
+    assert!(svc.rt.tracker.lock().unwrap().pending_risk.is_none());
+
+    // 3. A confirmed LANE_RISK receipt (emitting MakerPageUpdated(LANE_RISK)) DOES acknowledge both!
+    let tx_risk_ok = [0x42; 32];
+    svc.rt.tracker.lock().unwrap().pending_risk = Some(PendingLaneTx {
+        tx_hash: tx_risk_ok,
+        sequence: 2,
+        registry_generation: snap.registry_generation,
+        submitted_at: Instant::now(),
+        risk_meta: Some(risk_meta),
+    });
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_risk_ok,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 2,
+            nonce_released: false,
+            publication_lane: Some(LANE_RISK),
+            publication_seq: None,
+            risk_meta: Some(risk_meta),
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    let mut lane_risk_topic = [0u8; 32];
+    lane_risk_topic[31] = LANE_RISK;
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_risk_ok,
+            sender: [0x22; 20],
+            nonce: 2,
+            status: true,
+            block_number: 1002,
+            gas_used: 90_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![prop_amm_core::chain_feed::ChainLog {
+                address: [0xaa; 20],
+                topics: vec![*prop_amm_core::wire::topics::MAKER_PAGE_UPDATED, lane_risk_topic],
+                data: vec![],
+            }],
+        },
+        false,
+    );
+    assert_eq!(svc.rt.last_risk_shorts_rev.load(Ordering::Acquire), rev1);
+    assert!(!svc.rt.pending_capital_risk_refresh.load(Ordering::Acquire));
+
+    // 4. Same-block exec-event receipt race: `latest_snap.price_sequence` is STILL 4 (prior block),
+    //    seq=6 succeeds via receipt, then seq=5 reverts BEFORE the new block snapshot arrives!
+    //    LANE_PRICES MUST NOT back off because `highest_applied_price_seq` already observed seq=6!
+    let tx_p6 = [0x51; 32];
+    let tx_p5 = [0x52; 32];
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_p6,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 3,
+            nonce_released: false,
+            publication_lane: Some(LANE_PRICES),
+            publication_seq: Some(6),
+            risk_meta: None,
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_p5,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 4,
+            nonce_released: false,
+            publication_lane: Some(LANE_PRICES),
+            publication_seq: Some(5),
+            risk_meta: None,
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    let mut lane_price_topic = [0u8; 32];
+    lane_price_topic[31] = LANE_PRICES;
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_p6,
+            sender: [0x22; 20],
+            nonce: 3,
+            status: true,
+            block_number: 1003,
+            gas_used: 85_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![prop_amm_core::chain_feed::ChainLog {
+                address: [0xaa; 20],
+                topics: vec![*prop_amm_core::wire::topics::MAKER_PAGE_UPDATED, lane_price_topic],
+                data: vec![],
+            }],
+        },
+        true,
+    );
+    // Notice `latest_snap.price_sequence` is STILL 4! Now seq=5 reverts in the same block:
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_p5,
+            sender: [0x22; 20],
+            nonce: 4,
+            status: false,
+            block_number: 1003,
+            gas_used: 80_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![],
+        },
+        true,
+    );
+    assert!(
+        !svc.rt.tracker.lock().unwrap().is_backed_off(LANE_PRICES),
+        "same-block superseded seq=5 receipt arriving before block snapshot must not back off LANE_PRICES"
+    );
 }

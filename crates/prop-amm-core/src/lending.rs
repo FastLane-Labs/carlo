@@ -420,10 +420,11 @@ fn plan_neverland_emergency(
             });
         }
         // 3. Emergency cross-venue reallocation from an over-collateralized Euler vault!
+        //    Phase 1 emergencies bypass routine `min_collateral_delta_usd` (`0.0`).
         if cfg.allow_cross_venue_reallocation && cap_headroom > 0 {
             let need_donor = want_raw.min(cap_headroom);
             if let Some(donor_act) =
-                find_euler_collateral_donor(cfg, euler_vaults, None, nv.collateral.asset, need_donor)
+                find_euler_collateral_donor(cfg, euler_vaults, None, nv.collateral.asset, need_donor, 0.0)
             {
                 return Some(LendingPlan {
                     actions: vec![donor_act],
@@ -565,7 +566,14 @@ fn plan_neverland_collateral_topup(
     // sharing the exact same collateral asset!
     if cfg.allow_cross_venue_reallocation && cap_headroom > 0 {
         let shortfall_raw = want_raw.saturating_sub(idle_spendable).min(cap_headroom);
-        if let Some(donor_act) = find_euler_collateral_donor(cfg, euler_vaults, None, nv.collateral.asset, shortfall_raw) {
+        if let Some(donor_act) = find_euler_collateral_donor(
+            cfg,
+            euler_vaults,
+            None,
+            nv.collateral.asset,
+            shortfall_raw,
+            cfg.min_collateral_delta_usd,
+        ) {
             return Some(LendingPlan {
                 actions: vec![donor_act],
                 needs_resync_followup: true,
@@ -837,7 +845,7 @@ fn plan_euler_emergency(
             }
         }
         if let Some(donor_act) =
-            find_euler_collateral_donor(cfg, &snap.euler, Some(vault_idx), v.collateral_asset, want_raw)
+            find_euler_collateral_donor(cfg, &snap.euler, Some(vault_idx), v.collateral_asset, want_raw, 0.0)
         {
             return Some(LendingPlan {
                 actions: vec![donor_act],
@@ -965,9 +973,14 @@ fn plan_euler_collateral_topup(
                         });
                     }
                 }
-        if let Some(donor_act) =
-            find_euler_collateral_donor(cfg, &snap.euler, Some(vault_idx), v.collateral_asset, shortfall_raw)
-        {
+        if let Some(donor_act) = find_euler_collateral_donor(
+            cfg,
+            &snap.euler,
+            Some(vault_idx),
+            v.collateral_asset,
+            shortfall_raw,
+            cfg.min_collateral_delta_usd,
+        ) {
             return Some(LendingPlan {
                 actions: vec![donor_act],
                 needs_resync_followup: true,
@@ -1075,6 +1088,7 @@ fn find_euler_collateral_donor(
     exclude_idx: Option<usize>,
     collateral_asset: [u8; 20],
     need_raw: u128,
+    min_delta_usd: f64,
 ) -> Option<LendingAction> {
     if need_raw == 0 {
         return None;
@@ -1086,7 +1100,7 @@ fn find_euler_collateral_donor(
         let excess = euler_excess_collateral_raw(cfg, donor);
         let take = need_raw.min(excess);
         let take_usd = raw_to_usd_f64(take, donor.collateral_decimals, donor.collateral_price_usd);
-        if take > 0 && take_usd >= cfg.min_collateral_delta_usd {
+        if take > 0 && take_usd >= min_delta_usd {
             let amt = if donor.debt_assets == 0 && donor.target_borrow_usd <= 0.0 && take >= donor.collateral_assets {
                 LendingAmount::Max
             } else {
@@ -1516,12 +1530,36 @@ mod tests {
 
         let prot_crit = plan_lending_protective_step(
             &cfg,
-            &LendingSnapshot { neverland: Some(crit_nv), euler: vec![donor_euler] },
+            &LendingSnapshot { neverland: Some(crit_nv), euler: vec![donor_euler.clone()] },
         );
         assert!(prot_crit.needs_resync_followup);
         assert!(matches!(
             prot_crit.actions.as_slice(),
             [LendingAction::EulerWithdrawCollateral { reason: "cross_venue_reallocate_from_euler", .. }]
         ));
+
+        // 3. Phase 1 emergency Euler donor MUST bypass routine `min_collateral_delta_usd` ($250)!
+        //    With $100 debt and $140 collateral (HF = 140 * 0.85 / 100 = 1.19 <= 1.30),
+        //    needed top-up to target HF 1.60 is only ~$48.24 (< $250), yet MUST still trigger donor!
+        let mut small_crit_nv = base_neverland();
+        small_crit_nv.total_collateral_base = 140 * BASE_UNIT_8;
+        small_crit_nv.total_debt_base = 100 * BASE_UNIT_8;
+        small_crit_nv.current_lt_bps = 8500;
+        small_crit_nv.account_ltv_bps = 8000;
+        small_crit_nv.health_factor_wad = 1_190_000_000_000_000_000; // 1.19 <= 1.30
+        small_crit_nv.collateral.wallet_balance = 0;
+        small_crit_nv.reserves[0].current_variable_debt = 50_000_000_000_000_000; // 0.05 WETH = $100
+        small_crit_nv.reserves[0].wallet_balance = 0;
+        let small_crit = plan_lending_protective_step(
+            &cfg,
+            &LendingSnapshot { neverland: Some(small_crit_nv), euler: vec![donor_euler] },
+        );
+        assert!(
+            matches!(
+                small_crit.actions.as_slice(),
+                [LendingAction::EulerWithdrawCollateral { reason: "cross_venue_reallocate_from_euler", .. }]
+            ),
+            "Phase 1 emergency donor must bypass routine $250 min_collateral_delta_usd"
+        );
     }
 }

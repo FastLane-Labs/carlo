@@ -43,6 +43,8 @@ static SEL_GET_RESERVE_CAPS: LazyLock<[u8; 4]> =
     LazyLock::new(|| function_selector("getReserveCaps(address)"));
 static SEL_GET_EULER_VAULT_POS: LazyLock<[u8; 4]> =
     LazyLock::new(|| function_selector("getEulerVaultPositionV2(address)"));
+static SEL_GET_EULER_VAULT_BALANCES: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getEulerVaultBalances(address)"));
 static SEL_EULER_BORROW_PAUSED: LazyLock<[u8; 4]> =
     LazyLock::new(|| function_selector("eulerVaultBorrowPaused(address)"));
 
@@ -92,6 +94,15 @@ pub struct TxReceipt {
     pub gas_used: u64,
     pub effective_gas_price: u128,
     pub logs: Vec<ReceiptLog>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EulerVaultBalances {
+    pub collateral_vault: [u8; 20],
+    pub collateral_asset: [u8; 20],
+    pub debt_asset: [u8; 20],
+    pub collateral_assets: u128,
+    pub debt_assets: u128,
 }
 
 #[derive(Clone, Debug)]
@@ -736,6 +747,34 @@ impl RpcClient {
         Ok(NeverlandReserveCaps {
             borrow_cap_whole: u128_from_word(&ret[0..32]),
             supply_cap_whole: u128_from_word(&ret[32..64]),
+        })
+    }
+
+    /// Reads lightweight `PropAMM.getEulerVaultBalances(liabilityVault)` at `block_tag` without
+    /// invoking `accountLiquidity` or Euler oracles (safe for `publish_risk` even on un-enabled
+    /// controllers or multi-vault setups).
+    pub async fn read_euler_vault_balances_at(
+        &self,
+        prop_amm: [u8; 20],
+        liability_vault: [u8; 20],
+        block_tag: &str,
+    ) -> Result<EulerVaultBalances> {
+        let data = encode_sel_addr(*SEL_GET_EULER_VAULT_BALANCES, liability_vault);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 5 * 32 {
+            bail!("short getEulerVaultBalances response ({} bytes)", ret.len());
+        }
+        let addr_at = |idx: usize| -> [u8; 20] {
+            let mut a = [0u8; 20];
+            a.copy_from_slice(&ret[idx * 32 + 12..idx * 32 + 32]);
+            a
+        };
+        Ok(EulerVaultBalances {
+            collateral_vault: addr_at(0),
+            collateral_asset: addr_at(1),
+            debt_asset: addr_at(2),
+            collateral_assets: u128_from_word(&ret[3 * 32..4 * 32]),
+            debt_assets: u128_from_word(&ret[4 * 32..5 * 32]),
         })
     }
 

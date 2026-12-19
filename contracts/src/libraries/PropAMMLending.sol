@@ -136,7 +136,7 @@ library PropAMMLending {
         require(known, "maker: unregistered debt asset");
         Inventory.reconcile(asset);
         uint256 avail = ERC20(asset).balanceOf(address(this));
-        require(avail > 0, "lending: empty wallet");
+        if (avail == 0) return 0;
         if (amount == type(uint256).max) {
             (, uint256 owed,,,) = neverlandReservePosition(asset);
             if (avail < owed) amount = avail;
@@ -374,6 +374,18 @@ library PropAMMLending {
         _updateCollateralExposure(collateralAsset, withdrawn, false, 1);
     }
 
+    function eulerBalances(address liabilityVault, address collateralVault)
+        internal
+        view
+        returns (address collateralAsset, address debtAsset, uint256 collateralAssets, uint256 debtAssets)
+    {
+        collateralAsset = IEVault(collateralVault).asset();
+        debtAsset = IEVault(liabilityVault).asset();
+        uint256 shares = IEVault(collateralVault).balanceOf(address(this));
+        collateralAssets = IEVault(collateralVault).convertToAssets(shares);
+        debtAssets = IEVault(liabilityVault).debtOf(address(this));
+    }
+
     function eulerPosition(address liabilityVault, address collateralVault)
         internal
         view
@@ -388,7 +400,12 @@ library PropAMMLending {
         p.debtAssets = IEVault(liabilityVault).debtOf(address(this));
         p.debtExact = IEVault(liabilityVault).debtOfExact(address(this));
         p.debtInterestAccumulator = IEVault(liabilityVault).interestAccumulator();
-        (p.collateralValue, p.liabilityValue) = IEVault(liabilityVault).accountLiquidity(address(this), false);
+        // Real Euler EVK `accountLiquidity` reverts `E_ControllerDisabled` unless `liabilityVault`
+        // is currently enabled as the account's controller on the EVC (e.g. cold-start or multi-vault).
+        address evc = S.addressAt(S.EULER_EVC);
+        if (evc != address(0) && IEthereumVaultConnector(evc).isControllerEnabled(address(this), liabilityVault)) {
+            (p.collateralValue, p.liabilityValue) = IEVault(liabilityVault).accountLiquidity(address(this), false);
+        }
     }
 
     /// @dev Supplying collateral reduces onchain wallet balance while preserving economic ownership

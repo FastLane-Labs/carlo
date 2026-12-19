@@ -51,6 +51,14 @@ pub trait CapitalManagementModule: Send + Sync + 'static {
 
     fn is_enabled(&self) -> bool;
 
+    /// Whether `PublisherService` should still invoke this module when `PropAMM.paused() == true`.
+    /// Defaults to `false` so custom hedgers/treasury modules halt automatically on pause.
+    /// [`DefaultCapitalManagementModule`] opts in (`true`) and restricts itself to protective
+    /// emergency repays and collateral top-ups while paused.
+    fn runs_when_paused(&self) -> bool {
+        false
+    }
+
     fn check_interval(&self) -> Duration;
 
     fn run_cycle<'a>(
@@ -106,6 +114,10 @@ impl CapitalManagementModule for DefaultCapitalManagementModule {
 
     fn is_enabled(&self) -> bool {
         self.enabled && self.lending_manager_signer.is_some()
+    }
+
+    fn runs_when_paused(&self) -> bool {
+        true
     }
 
     fn check_interval(&self) -> Duration {
