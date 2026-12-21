@@ -1,24 +1,101 @@
 # CLI Reference & Operations Runbook
 
-This guide covers everything you need to go from a local sandbox to a live `PropAMM` pool on Monad, operate it day to day, monitor it, and handle emergencies.
+[← Back to README](../README.md) · [All Docs](./README.md) · [How It Works](./HOW_IT_WORKS.md)
 
-> New to how Carlo, Monte, and Moose work? Read [`HOW_IT_WORKS.md`](./HOW_IT_WORKS.md) first.
+This reference covers Carlo's CLI commands, local diagnostics, configuration validation, and *(for advanced operators reviewing pre-release deployment workflows)* pool setup, day-2 maintenance, and emergency stops.
+
+> **Pre-release notice:** Carlo is currently unaudited. Do not deploy or risk real funds on mainnet. Start with offline config validation, tests, and local replay first.
 
 ---
 
-## 1. Step-by-Step Mainnet Onboarding (Existing Factory)
+## 1. CLI Quick Reference & Local Diagnostics
 
-Assuming `PropAMMFactory` is already deployed on Monad, you can deploy and launch your own self-custodied pool with standard `cast` / `forge` (you do **not** need `foundryup-monad` unless deploying the factory itself).
+### Two Binaries, One Engine
+
+| Binary | When to Use It |
+| --- | --- |
+| **`carlo-inprocess`** *(Recommended)* | Runs Monte's `MarketDataEngine` + `SignalGraph` **inline** on Carlo's core thread. Accepts Monte `runtime.json`, `strategy.json`, or `valuation.json`. |
+| **`carlo-bot`** | Subscribes to valuations published over NATS by an external Monte daemon (`strategy.*.status` / `prop_amm.*`), and hosts all operator subcommands below. |
+
+### `carlo-bot` Subcommands
+
+| Command | Purpose | Signing Keys? | Live RPC? |
+| --- | --- | --- | --- |
+| `check-config` | Validates TOML bounds, PSD covariance, and prints auto-scaled gas limits | No | No |
+| `plan-setup` | Prints copy-paste cold-admin `cast send` commands (`--offline` works without RPC) | Public addrs only | Optional |
+| `init-keys` | Generates hot `.env` keys (`chmod 0600`) and prints only public addresses | Writes `.env` | No |
+| `doctor` | Checks RPC, Factory validity, Page 0 parity, `.env` updater balances, FastLane, Moose `/v1/config`, and **externally published** Monte NATS subjects | Public addrs only | Yes |
+| `inspect` | Dumps atomic `getPoolData(0, 20)`: tokens, prices, balances, caps, wrappers, covariance, roles, beacon status, pair matrix | Optional | Yes |
+| `shadow-swap` | Calls `PropAMM.shadowSimulateSwap` via `eth_call` (works in shadow or live mode) | No | Yes |
+| `plan-upgrade` | Compares your `PropAMMBeacon` against `PropAMMFactory.getLatestImpl()` and prints forward-only upgrade commands | No | Yes |
+| `run` | Runs the NATS-fed Maker + Taker daemon (`--shadow-mode local\|onchain\|off`) | Local: No; Onchain/Live: Yes | Local: Optional; Onchain/Live: Yes |
+
+### Choosing the Right `doctor` Command
+
+The two binaries run **different** readiness checks:
+
+| Command | What It Verifies |
+| --- | --- |
+| **`carlo-inprocess --config ... --doctor --listen-secs 5`** | Verifies your **inline** Monte `SignalGraph`, raw `md.*` feeds (or direct feeds), `@root` / configured token valuations, taker rates, and required auxiliary signals. Use this whenever you run `carlo-inprocess`. |
+| **`carlo-bot doctor --config ... --listen-secs 5`** | Verifies Monad RPC, `PropAMMFactory`, onchain Page 0 parity, `.env` updater balances, FastLane API, Moose `/v1/config`, and **externally published** Monte NATS subjects (`strategy.*.status`, `prop_amm.valuation.*`). Do **not** expect external valuations here if you only run `carlo-inprocess`. |
+
+### Offline Validation & Local Sandbox Commands
+
+```sh
+# Validate the starter or blank-slate config offline (zero RPC, zero keys)
+cargo run -p carlo-bot -- check-config --config config/quickstart.toml --allow-template
+cargo run -p carlo-bot -- check-config --config config/prop_amm.example.toml --allow-template
+
+# Preview offline admin setup commands for a template config
+cargo run -p carlo-bot -- plan-setup --config config/quickstart.toml --offline --allow-template
+
+# Local shadow sandbox with sibling ../monte Docker market-data feeds (zero keys, zero onchain txs)
+cd ../monte && docker compose -f docker/docker-compose.yml up -d
+cd ../carlo
+cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --doctor --listen-secs 5
+cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --shadow-mode local
+```
+
+### Runtime Flags (`carlo-inprocess` & `carlo-bot run`)
+
+```sh
+cargo run --release -p carlo-inprocess -- \
+  --config config/my_pool.toml \
+  --monte-strategy path/to/runtime.json \
+  --channel default \
+  --max-feed-silence-secs 10 \
+  --pin-cpu 2 \
+  --busy-poll
+```
+
+- **Auto-detected Monte JSON formats:** `runtime.json` (`RuntimeConfig`), `strategy.json` (`StrategyConfig`), and `valuation.json` (`monte.fitting.save_signal()`).
+- **`--pin-cpu <CORE>` / `--busy-poll`:** Pins Core's single OS thread on Linux (`sched_setaffinity`) and enables spin-polling (also configurable under `[runtime]` in TOML).
+
+### Three Progressive Modes (`--shadow-mode`)
+
+| Mode | Keys Needed? | What Runs Onchain? |
+| --- | --- | --- |
+| **`local`** | No | Nothing — simulates Maker pushes, quotes, and Moose taker fills locally. |
+| **`onchain`** | Hot updaters | Real price/risk/wrapper pushes to a deployed `PropAMM` with `shadowMode == true` (all real external swaps and taker trades revert onchain). |
+| **`off`** *(default)* | Hot updaters | Full live Maker quoting and optional Moose Taker execution (requires cold `admin` to call `setShadowMode(false)`). |
+
+---
+
+## 2. Advanced Reference — Pool Deployment & Onboarding
+
+> **Unaudited warning:** Do not execute these commands with mainnet funds until the contracts and bot have been audited.
+
+Assuming `PropAMMFactory` is already deployed on Monad (you do **not** need `foundryup-monad` to deploy a pool or `PropAMMMooseTaker` from an existing factory):
 
 ### Step 1 — Generate Least-Privilege Hot Keys
 
-Keep your cold `admin` / beacon-owner key offline (hardware wallet or multisig). Generate only hot operational keys for the bot server:
+Keep your cold `admin` / beacon-owner key offline (hardware wallet or multisig). From the repository root:
 
 ```sh
 cargo run --release -p carlo-bot -- init-keys --updaters 3
 ```
 
-This creates `.env` (`chmod 0600`) with `PROP_AMM_UPDATER_KEYS` and `PROP_AMM_GAS_REFILLER_KEY` (add `--with-lending` if using Neverland/Euler) and prints **only** their public addresses.
+Creates `.env` (`chmod 0600`) with `PROP_AMM_UPDATER_KEYS` and `PROP_AMM_GAS_REFILLER_KEY` (add `--with-lending` for Neverland/Euler) and prints only public addresses.
 
 ### Step 2 — Configure & Deploy Your Pool (+ Optional Moose Taker)
 
@@ -36,39 +113,47 @@ cast send "$FACTORY_ADDRESS" \
   --rpc-url "$MONAD_RPC_URL" --private-key "$ADMIN_KEY"
 
 # Option B: Foundry script deploying PropAMM + dedicated PropAMMMooseTaker together
-cd contracts
-FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN DEPLOY_MOOSE_TAKER=true \
-  forge script script/DeployPropAMM.s.sol \
-  --rpc-url "$MONAD_RPC_URL" --private-key "$DEPLOYER_PRIVATE_KEY" --broadcast
+(
+  cd contracts
+  FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN DEPLOY_MOOSE_TAKER=true \
+    forge script script/DeployPropAMM.s.sol \
+    --rpc-url "$MONAD_RPC_URL" --private-key "$DEPLOYER_PRIVATE_KEY" --broadcast
+)
 ```
 
 Paste the emitted `propAMM` address into `contract.prop_amm_address` in `config/my_pool.toml`.
 
+> **Before attaching `takerContract`:** Read **[`TAKER_SECURITY.md`](./TAKER_SECURITY.md)**. Only attach a dedicated `PropAMMMooseTaker` (or your own audited taker contract) that you exclusively control.
+
 ### Step 3 — Generate & Run Cold-Admin Setup Commands
 
-`plan-setup` diffs `config/my_pool.toml` and `.env` public addresses against chain state and prints exact `cast send` commands (encoded prices, PSD covariance, pair spreads, `setShadowMode(true)`, caps, updaters, `gasRefiller`, `takerContract`, and token/pair enablement):
+From the repository root, run `plan-setup` (pass `--taker-address 0xYOUR_MOOSE_TAKER` if you deployed `PropAMMMooseTaker` in Step 2; omitting it leaves `setTakerContract` commented as a placeholder):
 
 ```sh
 cargo run --release -p carlo-bot -- plan-setup \
   --config config/my_pool.toml \
-  --price WMON=0.05 --token-cap-usd 100000 --category-cap-usd 100000
+  --price WMON=0.05 \
+  --token-cap-usd 100000 \
+  --category-cap-usd 100000 \
+  --taker-address 0xYOUR_MOOSE_TAKER
 ```
 
 Run the printed commands from your offline/hardware admin shell, fund each updater EOA with MON (e.g., 50 MON), and deposit initial token inventory via `PropAMM.depositToken(token, amount)`.
 
-### Step 4 — Pre-Flight Check & Onchain Shadow Mode
+### Step 4 — Verify & Run Onchain Shadow Mode
 
 ```sh
-# 1. Verify RPC, Factory validity, Page 0 parity, updater balances, FastLane, Moose & Monte feeds
+# 1. Verify chain/contract parity, updater balances, FastLane & Moose /v1/config
 cargo run --release -p carlo-bot -- doctor --config config/my_pool.toml --listen-secs 5
 
-# 2. Run Onchain Shadow Mode (real price/risk/wrapper txs; ALL real swaps & taker trades blocked onchain!)
+# 2. Verify inline Monte signal graph & feeds (when running carlo-inprocess)
+cargo run --release -p carlo-inprocess -- --config config/my_pool.toml --doctor --listen-secs 5
+
+# 3. Start Onchain Shadow Mode (refuses to run unless PropAMM.shadowMode() == true onchain)
 cargo run --release -p carlo-inprocess -- --config config/my_pool.toml --shadow-mode onchain
 ```
 
-> **Fail-closed gate:** `--shadow-mode onchain` refuses to start (and exits immediately if flipped) unless `PropAMM.shadowMode() == true` onchain.
-
-Test live quotes against your updated onchain prices anytime with zero gas:
+Simulate live Maker swaps and inspect full Page 0 state anytime:
 
 ```sh
 cargo run --release -p carlo-bot -- shadow-swap \
@@ -77,55 +162,16 @@ cargo run --release -p carlo-bot -- shadow-swap \
 cargo run --release -p carlo-bot -- inspect --config config/my_pool.toml
 ```
 
-### Step 5 — Go Live
-
-Once update cadence, gas costs, `shadow-swap` quotes, and simulated Moose taker fills look right:
+### Step 5 — Transition Out of Shadow Mode
 
 ```sh
-# 1. Unlock live trading from your cold admin key
+# 1. Disable shadow mode with your cold admin key
 cast send "$PROP_AMM" "setShadowMode(bool)" false \
   --rpc-url "$MONAD_RPC_URL" --private-key "$ADMIN_KEY"
 
-# 2. Launch live (--shadow-mode off is the default)
+# 2. Run with --shadow-mode off (default)
 cargo run --release -p carlo-inprocess -- --config config/my_pool.toml
-# (or NATS-only mode: cargo run --release -p carlo-bot -- run --config config/my_pool.toml)
 ```
-
----
-
-## 2. CLI Quick Reference
-
-### `carlo-bot` Subcommands
-
-| Command | Purpose | Signing Keys? | Live RPC? |
-| --- | --- | --- | --- |
-| `init-keys` | Generates hot `.env` keys (`chmod 0600`) and prints only public addresses | Writes `.env` | No |
-| `check-config` | Validates TOML bounds, PSD covariance, and prints auto-scaled gas limits | No | No |
-| `plan-setup` | Prints copy-paste cold-admin `cast send` commands to match config (`--offline` supported) | Public addrs only | Optional |
-| `doctor` | Checks RPC, Factory validity, Page 0 parity, updater balances, FastLane, Moose `/v1/config`, and Monte NATS feeds | Public addrs only | Yes |
-| `inspect` | Dumps atomic `getPoolData(0, 20)`: tokens, prices, balances, caps, wrappers, covariance, roles, beacon status, pair matrix | Optional | Yes |
-| `shadow-swap` | Calls `PropAMM.shadowSimulateSwap` via `eth_call` (works in shadow or live mode) | No | Yes |
-| `plan-upgrade` | Checks your `PropAMMBeacon` against `PropAMMFactory.getLatestImpl()` and prints voluntary forward-only upgrade commands | No | Yes |
-| `run` | Runs the live or shadow bot connected to Monte NATS | Local: No; Onchain/Live: Yes | Local: Optional; Onchain/Live: Yes |
-
-### `carlo-inprocess` & Runtime Flags
-
-```sh
-# Check Monte feeds + required valuations & auxiliary signals
-cargo run --release -p carlo-inprocess -- --config config/my_pool.toml --doctor --listen-secs 5
-
-# Run live with optional JSON override, channel, silence timeout, CPU pinning & busy-polling
-cargo run --release -p carlo-inprocess -- \
-  --config config/my_pool.toml \
-  --monte-strategy path/to/runtime.json \
-  --channel default \
-  --max-feed-silence-secs 10 \
-  --pin-cpu 2 \
-  --busy-poll
-```
-
-- **Auto-detected Monte JSON formats:** `runtime.json` (`RuntimeConfig`), `strategy.json` (`StrategyConfig`), and `valuation.json` (`monte.fitting.save_signal()`).
-- **`--pin-cpu <CORE>` / `--busy-poll`:** Pins Core's single OS thread on Linux (`sched_setaffinity`) and enables spin-polling for lowest wakeup latency (also available on `carlo-bot run` and under `[runtime]` in TOML).
 
 ---
 
@@ -133,16 +179,16 @@ cargo run --release -p carlo-inprocess -- \
 
 ### Funding & Withdrawing Inventory
 
-- **Depositing:** Always prefer `PropAMM.depositToken(token, amount)` — it updates Page 0 accounted inventory atomically and emits `MakerInventoryUpdated`.
+- **Depositing:** Prefer `PropAMM.depositToken(token, amount)` so Page 0 accounted inventory updates atomically and emits `MakerInventoryUpdated`.
 - **Direct ERC-20 transfers:** If you sent tokens directly with `transfer(...)`, immediately call `PropAMM.syncInventory([token, ...])` (`admin` or `updater`) so shared-category Kelly risk and `CATEGORY_CAP` see the new balance.
-- **Withdrawing:** Use `PropAMM.withdrawToken(token, amount)` or `PropAMM.withdrawNative(amount)` (`onlyAdmin`).
+- **Withdrawing:** Use `PropAMM.withdrawToken(token, amount)` for ERC-20s or `PropAMM.withdrawEth(amount)` for native MON (`onlyAdmin`; `withdrawEth` enforces `nativeBidReserveFloor`, leaving at least the configured floor in the contract).
 
 ### Adding a New Token (Zero Downtime)
 
 1. Add the token, category, caps, and Monte valuation key to `config/my_pool.toml` and run `check-config`.
 2. Run `plan-setup --config config/my_pool.toml --price NEWTOK=<USD>`.
-3. Call `addNewToken(...)` (or `addNewTokenWithRebasing(...)` for xStocks) and `setInventoryCaps(...)` with your cold `admin` key. New tokens start disabled, so existing pairs keep quoting uninterrupted.
-4. Restart the bot. On seeing the incremented `registryGeneration`, it automatically recalibrates gas limits, pushes updated risk/wrapper lanes, and publishes fresh valuations.
+3. Call `addNewToken(...)` (or `addNewTokenWithRebasing(...)` for xStocks) and `setInventoryCaps(...)` with your cold `admin` key. New tokens start disabled so existing pairs keep quoting uninterrupted.
+4. Restart the bot; on seeing the incremented `registryGeneration`, it automatically recalibrates gas limits, pushes updated risk/wrapper lanes, and publishes fresh valuations.
 5. Call `depositToken(newToken, amount)`, then enable the token and pairs (`setTokenEnabled`, `setPairEnabled`).
 
 ### Retiring a Token
@@ -156,17 +202,15 @@ cargo run --release -p carlo-inprocess -- \
 
 - `gasRefiller` tops up approved updaters in one atomic `PropAMM.refillUpdaters(...)` call (waterfall: `gasRefiller` spare MON → `PropAMM` excess MON above `nativeBidReserveFloor` → exact WMON unwrap).
 - **Balance cap:** `maxUpdaterRefillBalance` defaults to `250 MON`. Raise it onchain (`setMaxUpdaterRefillBalance`) before setting `senders.refill.target_mon` above `250`.
-- **Idempotency file (`.runtime/refill_state.json`):** Persisted before broadcast so restarts fee-bump instead of double-paying. **Never delete this file while a refill tx is still pending.**
+- **Idempotency file (`.runtime/refill_state.json`):** Persisted before broadcast so restarts fee-bump instead of double-paying. **Never delete this file while a refill tx is pending.**
 
 ### Voluntary Beacon Upgrades
-
-Check anytime whether `PropAMMFactory` has a newer official implementation:
 
 ```sh
 cargo run --release -p carlo-bot -- plan-upgrade --config config/my_pool.toml
 ```
 
-`plan-upgrade` refuses to recommend downgrades (which permanently taint `isValidPropAMM`).
+`plan-upgrade` refuses to suggest downgrades (which permanently taint `isValidPropAMM`).
 
 ### Dynamic Side Controls Over NATS (Reduce-Only Guard)
 
@@ -191,7 +235,7 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 
 ## 4. Monitoring & Recommended Alerts
 
-`PrometheusTelemetry` serves `http://127.0.0.1:9108/metrics` and `/healthz` by default (full metric list in [`MODULES.md`](./MODULES.md#built-in-prometheus-metrics-metrics)).
+`PrometheusTelemetry` serves `http://127.0.0.1:9108/metrics` and `/healthz` by default (metric list in [`MODULES.md`](./MODULES.md#built-in-prometheus-metrics-metrics)).
 
 | Alert | Prometheus Condition | Likely Cause |
 | --- | --- | --- |
@@ -206,14 +250,14 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 
 ## 5. Emergency Incident Playbook
 
-All emergency stops run directly from your **cold `admin` key** (no bot server access required):
+All emergency stops execute directly from your **cold `admin` key** (no bot server access needed):
 
 | Situation | Admin Command | Effect |
 | --- | --- | --- |
 | **Halt everything immediately** | `cast send "$PROP_AMM" "setPaused(bool)" true` | Reverts all swaps, quotes, taker hooks, and updates; keeps inspection and admin withdrawals open |
 | **Block swaps while keeping prices updating** | `cast send "$PROP_AMM" "setShadowMode(bool)" true` | Blocks real swaps, taker calls, and new borrows; keeps `pushPrices`, `shadowSimulateSwap`, and debt repays / collateral top-ups working |
 | **Revoke `takerContract`** | `cast send "$PROP_AMM" "setTakerContract(address)" 0x0000000000000000000000000000000000000000` | Immediately disables all taker hooks and `executeTaker*` |
-| **Revoke an updater EOA** | `cast send "$PROP_AMM" "setUpdaters(address[],bool)" "[0xBAD_EOA]" false` | Strips price, risk, and taker-trigger permissions |
+| **Revoke one updater EOA** | `cast send "$PROP_AMM" "setUpdater(address,bool)" 0xBAD_EOA false` | Strips price, risk, and taker-trigger permissions (or batch: `setUpdaters(address[],bool[]) "[0xA,0xB]" "[false,false]"`) |
 | **Revoke `gasRefiller` or `lendingManager`** | `cast send "$PROP_AMM" "setGasRefiller(address)" 0x0...0` / `setLendingManager(0x0...0)` | Disables delegated refills or lending maintenance |
 | **Cancel accidental 2-step ownership transfer** | `PropAMM.cancelAdminTransfer()` / `PropAMMBeacon.transferOwnership(address(0))` / `PropAMMFactory.cancelOwnershipTransfer()` | Aborts pending transfer before acceptance |
 | **Unwind lending debt while paused/shadow** | `neverlandRepayMany`, `eulerRepay`, collateral supply/withdraw (`lendingManager` or `admin`) | Protects health factor and unwinds positions even while trading is halted |

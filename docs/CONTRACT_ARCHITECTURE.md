@@ -1,5 +1,7 @@
 # Smart Contract Architecture & Security Model
 
+[← Back to README](../README.md) · [All Docs](./README.md)
+
 This guide explains how Carlo's Solidity contracts are wired, who controls what, how reentrancy is blocked, and how official upgrades stay verifiable without giving the factory any power over deployed pools.
 
 For exact storage slots see [`STORAGE_LAYOUT.md`](./STORAGE_LAYOUT.md). For pricing math see [`RISK_MODEL.md`](./RISK_MODEL.md). For taker custody rules see [`TAKER_SECURITY.md`](./TAKER_SECURITY.md).

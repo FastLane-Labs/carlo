@@ -4,104 +4,99 @@
 
 # Carlo
 
-**Carlo** is an open-source, low-latency **Maker + Taker** trading engine and onchain **Proprietary AMM (`PropAMM`)** on **Monad**, powered by **[Monte](https://monte.trade)** pricing signals and **[Moose](https://moose.trade)** onchain routing.
+Carlo helps an algorithmic trading strategy make two decisions about the **same pool of tokens** on Monad:
 
-### How the Pieces Fit Together
+- **Make a price.** If someone wants to trade with your pool, what price should you offer?
+- **Take a price.** If another pool offers a better price, is trading there still worthwhile after costs?
+
+Four pieces work together:
+
+- **Monte** estimates what each token is worth from market data.
+- **Carlo** decides which quotes to offer and which external trades to take or skip.
+- **PropAMM** holds the tokens onchain and enforces your pool's pricing and risk rules.
+- **Moose** finds a route through external pools on Monad when Carlo wants to take a price elsewhere.
 
 ```text
-  CEX / DEX Feeds ──► Monte (Fair Values & Signals)
-                              │
-                              ▼
-                     Carlo Trading Engine
-                    ┌─────────┴─────────┐
-                    ▼                   ▼
-        Maker (PropAMM Pool)    Taker (Moose Router)
-        • Pushes fair prices    • Spots mispriced external pools
-          & risk rules onchain  • Sizes & fetches signed Moose quotes
-        • Earns spread when     • Swaps atomically using the SAME
-          traders swap with you   pool inventory & updates quotes
+  Market Data ──► Monte (fair-value estimates & signals)
+                         │
+                         ▼
+                 Carlo Engine (make/take decisions)
+                  ┌──────┴──────┐
+                  ▼             ▼
+        PropAMM (Maker)    Moose (Taker routing)
+        Holds pool tokens  Routes swaps against other
+        & quotes incoming  DEXs using the same pool
+        swaps onchain      inventory & updates balances
 ```
 
-- **Monte** reads live market data (e.g., Coinbase, Hyperliquid, Kuru2) and computes fair prices and auxiliary signals.
-- **Maker (`PropAMM`)** is your own onchain liquidity pool on Monad. Carlo updates its fair prices and risk/spread rules onchain; aggregators and traders swap against your pool and pay your spread.
-- **Taker (`Moose` / `PropAMMMooseTaker`)** actively arbitrages and rebalances using that **same pool inventory**. When an external DEX routed through Moose offers a profitable price after inventory risk and gas, Carlo executes the swap atomically and reconciles your pool balances in the same transaction.
-- **Self-custodied & modular:** Every pool is deployed from `PropAMMFactory` with its own beacon owned strictly by your cold `admin` key (the factory never controls deployed pools). Every trading decision in Rust is swappable without forking.
-
-> **New here?** Read **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** first for a short, plain-English walkthrough of how Monte, Maker (`PropAMM`), and Taker (`Moose`) work together.
+> **Note on the warning above:** This codebase is unaudited and pre-release — **do not deploy it or risk real funds.** To learn how Carlo works right now, read the worked examples directly on the page below, or inspect and run the offline unit tests and synthetic replay fixtures locally.
 
 ---
 
-## Try It in 2 Minutes (Zero Keys, Zero MON, Zero Deploy)
+## Start Here (Recommended Learning Path)
 
-### Path A — Run the Zero-Dependency Custom Policy Example
+Follow these steps in order if you are new to Carlo, Monte, or Moose:
 
-No Docker, no RPC node, and no wallet needed. This runs a custom Rust risk policy against balanced and skewed order books in deterministic replay and local shadow mode:
+1. **Understand one real decision (no install needed):** Read **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — walks through a single concrete USDC/WMON trade showing how Maker quotes work and why Carlo accepts or skips a Moose Taker opportunity.
+2. **See a rule change quoting permissions:** Read **[`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md)** — explains a simulated balanced → imbalanced → balanced order book (`[15, 3, 15]`) and lets you predict what happens when you change the valuation formula vs. the risk threshold.
+3. **Choose your next step:**
+   - **Strategy author (customize signals, risk, or taking):** [`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md#which-hook-should-i-customize) · [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md#tldr-for-beginners)
+   - **Engine / infrastructure integrator:** [`docs/MODULES.md`](docs/MODULES.md) · [`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md)
+   - **Contract / operations reference (advanced / unaudited):** [`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md) · [`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md) · [`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md)
+
+---
+
+## Local Development Prerequisites
+
+Building the Rust workspace (including `carlo-inprocess` and the starter example) requires a **sibling `monte` checkout** next to `carlo`, because `carlo-inprocess` links directly against the local Monte crates (`../monte/crates/*`):
+
+```text
+your-projects/
+├── carlo/
+└── monte/
+```
+
+| Requirement | Offline tests & embedded starter example | Custom Python signal export | Local shadow with live feeds |
+| --- | --- | --- | --- |
+| Rust toolchain (see `rust-toolchain.toml`) & Cargo | Yes | Yes | Yes |
+| `carlo` checkout | Yes | Yes | Yes |
+| Sibling `../monte` checkout | **Yes** | **Yes** | **Yes** |
+| Python 3.10+ | No | Yes | No (for supplied graph) |
+| Docker (Monte sandbox) | No | No | Yes (for local sandbox) |
+| Wallet / signing keys | No | No | No |
+
+### Offline Verification & Synthetic Replay
+
+With `carlo/` and `monte/` checked out side by side:
 
 ```sh
+# Run the full offline Rust test suite and examples (zero RPC, zero keys, zero network)
+cargo test --workspace
+cargo test --workspace --examples
+
+# Run the Maker custom-policy starter (deterministic replay + synthetic local shadow)
 cargo run -p carlo-inprocess --example custom_policy
 ```
 
-See [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) to export your own Python Monte signal expression and plug it in with zero Rust or TOML edits.
-
-### Path B — Watch Live Market Data in Local Shadow Mode
-
-If you have a sibling `../monte` checkout, you can watch live Monte prices, simulated Maker price pushes, and simulated Moose taker fills against live order books before deploying anything:
-
-```sh
-# 1. Start Monte's built-in zero-API-key MON market-data sandbox
-cd ../monte && docker compose -f docker/docker-compose.yml up -d
-
-# 2. Check that live in-process Monte feeds and signals are healthy
-cd ../carlo
-cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --doctor --listen-secs 5
-
-# 3. Run Local Shadow Mode (zero onchain transactions, no .env keys required)
-cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --shadow-mode local
-```
+See [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) for the expected output, what `[15, 3, 15]` means, and the threshold prediction exercise.
 
 ---
 
-## Choosing a Binary & Rollout Stage
+## Reference Index
 
-### Two Binaries, One Engine
+Every guide in [`docs/`](docs/README.md) answers one focused question:
 
-| Binary | When to Use It |
+| If you want to… | Read |
 | --- | --- |
-| **`carlo-inprocess`** *(Recommended)* | Runs Monte's `MarketDataEngine` + `SignalGraph` **inline** on Carlo's core thread for lowest latency, custom Rust/Python signals, and direct WebSocket feeds. Accepts Monte `runtime.json`, `strategy.json`, or `valuation.json`. |
-| **`carlo-bot`** | Runs the same engine subscribing to an external Monte NATS publisher (`strategy.*.status` or `prop_amm.*`), and provides all operator CLI tools (`init-keys`, `check-config`, `plan-setup`, `doctor`, `inspect`, `shadow-swap`, `plan-upgrade`). |
-
-### Three Safe Rollout Stages
-
-| Stage | Flag | Keys Needed? | What Runs Onchain? |
-| --- | --- | --- | --- |
-| **1. Local Shadow** | `--shadow-mode local` | No | Nothing — simulates Maker pushes, Maker quotes, and Moose taker fills locally. |
-| **2. Onchain Shadow** | `--shadow-mode onchain` | Hot updaters | Real price/risk/wrapper pushes to your deployed `PropAMM` while `shadowMode == true` **blocks all real swaps and taker trades onchain**. Test quotes live with `shadow-swap`. |
-| **3. Live** | `--shadow-mode off` *(default)* | Hot updaters | Full live Maker quoting and optional Moose Taker execution (requires cold `admin` to call `setShadowMode(false)`). |
-
----
-
-## Learning Path & Documentation Map
-
-Follow the guides in order based on what you want to do:
-
-### 1. Understand the System
-- **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — Beginner-friendly overview of Monte signals, Maker (`PropAMM`), Moose Taker, spreads, inventory skew, and the execution loop.
-- **[`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)** — How quotes are priced: spreads, categories vs. token wrappers, Kelly inventory risk, hard caps, execution defenses, and lending health ladders.
-
-### 2. Customize Strategies, Signals & Infrastructure
-- **[`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md)** — Shortest hands-on tutorial: Python Monte signal → custom Rust `RiskPolicy` → offline replay & local shadow.
-- **[`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md)** — Cookbook for swapping `RiskPolicy`, `ExecutionPricer`, `SendScheduler`, `TakerPlanner`, full `Strategy`, `TxTransport`, `ChainFeed`, `CapitalManager`, and bespoke Solidity `takerContract`.
-- **[`docs/MODULES.md`](docs/MODULES.md)** — 4-layer deterministic Core architecture and built-in Prometheus `/metrics` reference.
-
-### 3. Deploy & Operate a Pool
-- **[`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md)** — Step-by-step mainnet onboarding (`init-keys`, deploy, `plan-setup`, `doctor`, shadow-to-live), CLI reference, day-2 runbooks, alerts, and emergency stops.
-- **[`config/prop_amm.example.toml`](config/prop_amm.example.toml)** — Annotated reference of every TOML setting, default, range, and warning.
-
-### 4. Deep Dives (Contracts, Security & Low-Level Specs)
-- **[`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md)** — **Read before setting `takerContract`**: custody boundaries, caller auth rules, and how `PropAMMMooseTaker` stays safe.
-- **[`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md)** — `PropAMMFactory`, self-owned `PropAMMBeacon` + `PropAMMProxy`, role matrix, reentrancy guards, and upgrade attestation.
-- **[`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md)** — Running on hosted RPC vs. plugging in a Monad execution-events listener (`ChainFeed` / NATS JSON) with `ProposalTree` rollback.
-- **[`docs/STORAGE_LAYOUT.md`](docs/STORAGE_LAYOUT.md)** — MIP-8 single-page storage layout (`slots 0..127`), Wire v9 headers, and event indexing spec.
+| Understand Monte, Carlo, PropAMM, and Moose on one worked trade | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) |
+| Walk through and modify a simulated quoting decision | [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) |
+| Pick which Rust hook or adapter to replace | [`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md#which-hook-should-i-customize) |
+| Understand spreads, inventory skew, caps, and wrappers | [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md) |
+| See the 4-layer engine architecture and Prometheus metrics | [`docs/MODULES.md`](docs/MODULES.md) |
+| Connect an execution-events feed or HTTP RPC | [`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md) |
+| Review CLI diagnostics, shadow modes, and operator runbooks *(advanced)* | [`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md) |
+| Review every TOML setting, default, and bound | [`config/prop_amm.example.toml`](config/prop_amm.example.toml) |
+| Review Solidity custody boundaries, contracts, and storage layout | [`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md) · [`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md) · [`docs/STORAGE_LAYOUT.md`](docs/STORAGE_LAYOUT.md) |
 
 ---
 
@@ -112,21 +107,21 @@ Follow the guides in order based on what you want to do:
 ├── crates/
 │   ├── carlo-core/       Wire v9 codec, ProposalTree DAG, gas scaler, signer, EOA pool, taker/risk math
 │   ├── carlo-bot/        Single-threaded EngineCore, Strategy/StandardStrategy, TxBroadcaster, ReplayRunner, CLI
-│   └── carlo-inprocess/  Inline Monte engine (InProcessApp, MontePlan, InProcessReplayRunner) & starter examples
-├── config/          quickstart.toml, monte_signals.example.json, and full prop_amm.example.toml reference
-├── examples/        Python Monte + Rust custom policy starter walkthrough
-└── docs/            Guides, operations runbooks, risk math, and low-level specs
+│   └── carlo-inprocess/  Inline Monte runner (InProcessApp, MontePlan, InProcessReplayRunner) & starter examples
+├── config/          quickstart.toml, monte_signals.example.json, and prop_amm.example.toml reference
+├── examples/        Python Monte + Rust custom policy starter tutorial
+└── docs/            Guides, operations reference, risk math, and low-level specs
 ```
 
-## Building & Testing
+## Build & Lint Checks
 
 ```sh
-# Rust workspace (Rust 1.95 pinned in rust-toolchain.toml; expects sibling ../monte checkout)
+# Rust workspace (requires sibling ../monte checkout)
 cargo test --workspace
 cargo test --workspace --examples
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Smart contracts (Solc 0.8.28; Monad Foundry `foundryup-monad` required only for PropAMM bytecode tests / factory deploy)
+# Smart contracts (Solc 0.8.28; foundryup-monad required for PropAMM bytecode tests / factory deploy)
 cd contracts
 forge test -vv
 ./script/check_monad_size.sh

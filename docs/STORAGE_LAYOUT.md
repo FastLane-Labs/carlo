@@ -1,5 +1,7 @@
 # MIP-8 Single-Page Storage Layout (`Layout v9 / Wire v9 / Model v4`)
 
+[← Back to README](../README.md) · [All Docs](./README.md) · [Contract Architecture](./CONTRACT_ARCHITECTURE.md)
+
 Every `PropAMM` keeps **100% of its hot quoting and swapping state inside the first 128 storage slots (`slots 0..127`, one Monad MIP-8 page)** — including up to `MAX_TOKENS = 20` dynamically registered tokens, directed pair masks, execution defenses, inventory accounting, xStock multipliers, and `PropAMMProxy`'s live implementation address in slot `127`.
 
 Use the v9 `PoolData` decoder in [`crates/carlo-core/src/snapshot.rs`](../crates/carlo-core/src/snapshot.rs) (`getPoolData(0, 20)`) when indexing pools.

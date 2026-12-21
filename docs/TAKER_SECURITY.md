@@ -1,5 +1,7 @@
 # Taker Contract Security Guide
 
+[← Back to README](../README.md) · [All Docs](./README.md) · [How It Works](./HOW_IT_WORKS.md)
+
 > **CRITICAL SECURITY WARNING**
 >
 > **ONLY register a `takerContract` that is 100% owned and callable exclusively by YOU.**

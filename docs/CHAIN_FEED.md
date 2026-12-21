@@ -1,5 +1,7 @@
 # Pluggable Chain Ingestion (`ChainFeed`): RPC or Execution Events
 
+[← Back to README](../README.md) · [All Docs](./README.md) · [Customizing Carlo](./CUSTOM_MODULES_GUIDE.md)
+
 Carlo works out of the box with standard HTTP JSON-RPC (`RpcPollingChainFeed`), and lets you plug in a low-latency Monad execution-events listener — either in-process in Rust or over NATS JSON — with automatic HTTP RPC failover if the feed disconnects or goes silent.
 
 ---
@@ -44,31 +46,35 @@ Optional early-consensus events (`BlockStart`, `BlockQc`, `StorageUpdated`) and 
 ## Option A — In-Process Rust Listener (`ChannelChainFeed`)
 
 ```rust
+use anyhow::Result;
 use carlo_bot::chain_feed::ChannelChainFeed;
 use carlo_bot::runtime::RuntimeBuilder;
 use carlo_core::chain_feed::{ChainEvent, ChainFeedCapabilities};
 use carlo_core::config::{BotConfig, ShadowMode};
+use tokio::sync::watch;
 
-let cfg = BotConfig::load("config/my_pool.toml".as_ref())?;
-let (tx, feed) = ChannelChainFeed::new(
-    "my-monad-exec-events",
-    ChainFeedCapabilities::full_exec_events(),
-    256,
-);
+async fn run_with_exec_events(shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+    let cfg = BotConfig::load("config/my_pool.toml".as_ref())?;
+    let (tx, feed) = ChannelChainFeed::new(
+        "my-monad-exec-events",
+        ChainFeedCapabilities::full_exec_events(),
+        256,
+    );
 
-tokio::spawn(async move {
-    // Push ChainEvent::Block, TxIncluded, AccountUpdated, ProposalRejected,
-    // BlockFinalized, BlockStart, BlockQc, StorageUpdated, or ResyncRequired into `tx`.
-    let _ = tx;
-});
+    tokio::spawn(async move {
+        // Push ChainEvent::Block, TxIncluded, AccountUpdated, ProposalRejected,
+        // BlockFinalized, BlockStart, BlockQc, StorageUpdated, or ResyncRequired into `tx`.
+        let _ = tx;
+    });
 
-RuntimeBuilder::standard(cfg, ShadowMode::Off)
-    .with_chain_feed(Box::new(feed))
-    .run(shutdown_rx)
-    .await?;
+    RuntimeBuilder::standard(cfg, Some(ShadowMode::Local))
+        .with_chain_feed(Box::new(feed))
+        .run(shutdown_rx)
+        .await
+}
 ```
 
-Implement the 3-method `ChainFeed` trait directly if you want automatic startup context (`ctx.prop_amm`, `ctx.tracked_senders`).
+Pass `None` instead of `Some(ShadowMode::Local)` to use `cfg.shadow.mode`. Implement the 3-method `ChainFeed` trait directly if you want automatic startup context (`ctx.prop_amm`, `ctx.tracked_senders`).
 
 ---
 

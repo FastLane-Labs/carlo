@@ -137,7 +137,7 @@ pub trait ChainFeed: Send + 'static {
 ///     256,
 /// );
 /// // Spawn your listener pushing `ChainEvent::Block` / `ChainEvent::TxIncluded` into `tx`...
-/// RuntimeBuilder::standard(cfg, ShadowMode::Off)
+/// RuntimeBuilder::standard(cfg, Some(ShadowMode::Local))
 ///     .with_chain_feed(Box::new(feed))
 ///     .run(shutdown_rx)
 ///     .await?;

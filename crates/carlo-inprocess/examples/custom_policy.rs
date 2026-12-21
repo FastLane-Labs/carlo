@@ -264,12 +264,13 @@ fn synthetic_two_token_snap(block_number: u64) -> DecodedPoolSnapshot {
     snap
 }
 
-fn run_offline_replay(cfg: &BotConfig, raw_json: &str) -> Result<Vec<u64>> {
+fn run_offline_replay(cfg: &BotConfig, raw_json: &str, max_tilt_bps: f64) -> Result<Vec<u64>> {
     let plan = build_plan_from_json(cfg, raw_json)?;
     let feed_inst = single_feed_instrument(&plan)?;
     let t0 = Instant::now();
     let base_ns = 1_750_000_000_000_000_000u64;
-    let strategy = StandardStrategy::defaults(cfg).with_risk_policy(BookImbalanceGuard::new(30.0));
+    let strategy =
+        StandardStrategy::defaults(cfg).with_risk_policy(BookImbalanceGuard::new(max_tilt_bps));
     let mut runner = InProcessReplayRunner::new(
         cfg.clone(),
         plan,
@@ -372,8 +373,17 @@ async fn main() -> Result<()> {
         SAMPLE_VALUATION_JSON.to_owned()
     };
 
+    let max_tilt_bps: f64 = if let Some(pos) = args.iter().position(|a| a == "--max-tilt-bps") {
+        let raw = args
+            .get(pos + 1)
+            .ok_or_else(|| anyhow::anyhow!("--max-tilt-bps requires a numeric value in bps"))?;
+        raw.parse::<f64>()?
+    } else {
+        30.0
+    };
+
     let cfg = load_example_config()?;
-    let replay_masks = run_offline_replay(&cfg, &raw_json)?;
+    let replay_masks = run_offline_replay(&cfg, &raw_json, max_tilt_bps)?;
     println!("Offline deterministic packet replay masks: {replay_masks:?}");
 
     // Programmatic local shadow run inside our own Tokio runtime with explicit shutdown.
@@ -384,8 +394,8 @@ async fn main() -> Result<()> {
     let (sd_tx, sd_rx) = watch::channel(false);
     let sd_tx_feed = sd_tx.clone();
 
-    let app = InProcessApp::from_plan(plan, |c, _| {
-        Ok(StandardStrategy::defaults(c).with_risk_policy(BookImbalanceGuard::new(30.0)))
+    let app = InProcessApp::from_plan(plan, move |c, _| {
+        Ok(StandardStrategy::defaults(c).with_risk_policy(BookImbalanceGuard::new(max_tilt_bps)))
     })
     .with_disable_nats_market_data(true)
     .with_disable_control_nats(true)
@@ -428,9 +438,14 @@ async fn main() -> Result<()> {
     app.run(cfg, ShadowMode::Local, sd_rx).await?;
     let observed = shadow_masks.lock().expect("shadow_masks mutex").clone();
     println!("Local shadow mask transitions: {observed:?}");
+    let expected = if max_tilt_bps < 80.0 {
+        vec![15, 3, 15]
+    } else {
+        vec![15]
+    };
     anyhow::ensure!(
-        observed == vec![15, 3, 15],
-        "expected local shadow mask sequence [15, 3, 15], got {observed:?}"
+        observed == expected,
+        "expected local shadow mask sequence {expected:?} for max_tilt_bps={max_tilt_bps}, got {observed:?}"
     );
     Ok(())
 }
@@ -442,14 +457,18 @@ mod tests {
     #[test]
     fn custom_policy_example_replays_and_passes_doctor_without_hardcoded_ids() {
         let cfg = load_example_config().unwrap();
-        let masks = run_offline_replay(&cfg, SAMPLE_VALUATION_JSON).unwrap();
+        let masks = run_offline_replay(&cfg, SAMPLE_VALUATION_JSON, 30.0).unwrap();
         assert_eq!(masks, vec![15, 3, 15]);
+
+        // Raising the imbalance threshold above the 80 bps middle-snapshot tilt keeps quotes open.
+        let relaxed_masks = run_offline_replay(&cfg, SAMPLE_VALUATION_JSON, 90.0).unwrap();
+        assert_eq!(relaxed_masks, vec![15]);
 
         // Swap the generated root `valuation_id` AND instrument cleanly — zero Rust or TOML edits!
         let edited_json = SAMPLE_VALUATION_JSON
             .replace("mon_fair_root", "expr_v2_deadbeef")
             .replace("COINBASE.MONUSD", "COINBASE.BTCUSD");
-        let masks_v2 = run_offline_replay(&cfg, &edited_json).unwrap();
+        let masks_v2 = run_offline_replay(&cfg, &edited_json, 30.0).unwrap();
         assert_eq!(masks_v2, vec![15, 3, 15]);
 
         // Missing required alias in metadata must fail loudly instead of silently holding all ticks.

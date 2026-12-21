@@ -1,29 +1,41 @@
 # Customizing Carlo: Engineering Cookbook
 
+[← Back to README](../README.md) · [All Docs](./README.md) · [How It Works](./HOW_IT_WORKS.md)
+
 This cookbook shows how to plug your own signals, risk rules, pricing, scheduling, taker venues, transaction relays, chain feeds, or custom Solidity taker contracts into Carlo — **without forking the repo**.
 
-> **Start small:** If this is your first customization, run [`examples/monte_custom_policy/README.md`](../examples/monte_custom_policy/README.md) (`cargo run -p carlo-inprocess --example custom_policy`) before diving into the full trait catalog below.
+> **First time customizing?** Start with [`examples/monte_custom_policy/README.md`](../examples/monte_custom_policy/README.md) (`cargo run -p carlo-inprocess --example custom_policy`) before picking from the full catalog below.
 
 ---
 
 ## Which Hook Should I Customize?
 
-| Goal | What to Implement | Where to Attach |
+| I want to… | Start here | Difficulty |
 | --- | --- | --- |
-| Custom pricing formula / extra signals | Monte Python `save_signal()` or Rust `Signal` | `MontePlan` + `InProcessApp` |
-| Custom quote halts, spreads, or risk rules | `RiskPolicy` | `StandardStrategy::defaults(&cfg).with_risk_policy(...)` |
-| Custom MEV bids or priority fees | `ExecutionPricer` | `.with_pricer(...)` |
-| Custom Maker cadence, `send_at`, or timers | `SendScheduler` | `.with_scheduler(...)` |
-| Custom Taker sizing or non-Moose venues | `TakerPlanner` (+ optional Solidity `takerContract`) | `.with_taker_planner(...)` |
-| Full bespoke HFT / multi-leg trading loop | `Strategy` (1 synchronous trait) | `RuntimeBuilder::with_strategy(...)` or `InProcessApp::from_plan(...)` |
-| Custom relay, socket, or multi-RPC broadcast | `TxTransport` (+ optional `TxJournalSink`) | `RuntimeBuilder::with_transport(...)` |
-| Custom execution-events feed | `ChainFeed` / `ChannelChainFeed` | `RuntimeBuilder::with_chain_feed(...)` |
-| Custom CEX hedger / lending manager | `CapitalManager` | `RuntimeBuilder::with_capital_manager(...)` |
-| Custom metrics or off-thread async work | `TelemetrySink` / `EffectHandler` | `RuntimeBuilder::with_telemetry(...)` / `.with_effect_handler(...)` |
+| Change the fair-price formula | [Python Monte starter](../examples/monte_custom_policy/README.md) | Beginner |
+| Stop quoting under custom conditions | [`RiskPolicy` (`compute_compromised_categories`)](#riskpolicy) | Beginner |
+| Change spreads, wrappers, or inventory behavior | [Risk model](./RISK_MODEL.md#tldr-for-beginners) & [`RiskPolicy`](#riskpolicy) | Intermediate |
+| Change how frequently prices are pushed or schedule `send_at` | [`SendScheduler`](#sendscheduler) | Intermediate |
+| Change which external trades are considered or add a venue | [`TakerPlanner`](#takerplanner) | Intermediate |
+| Change FastLane bids, priority tips, or taker gas economics | [`ExecutionPricer`](#executionpricer) | Advanced |
+| Connect a custom market-data source or embed Carlo in Rust | [Programmatic embedding (`carlo-inprocess`)](#5-programmatic-embedding-and-monte-signal-plans-carlo-inprocess) | Advanced |
+| Replace the entire trading decision loop | [`Strategy` (single trait)](#4-option-b-implement-strategy-directly-full-control) | Advanced |
+| Change transaction delivery or add crash journaling | [`TxTransport` & `TxJournalSink`](#6-swapping-async-io-adapters-runtimebuilder) | Advanced |
+| Connect a Monad execution-events feed | [Chain feed guide](./CHAIN_FEED.md) | Advanced |
+| Implement a different onchain taker contract | [Taker security](./TAKER_SECURITY.md) & [Solidity blueprint](#7-companion-solidity-blueprint-custom-takercontract) | Advanced |
 
 ---
 
-## 1. Zero-Fork Cargo Setup
+## 1. Local Zero-Fork Cargo Setup
+
+Because `carlo-inprocess` links directly against local path dependencies in a sibling `monte/` checkout, place your downstream project alongside `carlo/` and `monte/`:
+
+```text
+your-projects/
+├── my-carlo-bot/
+├── carlo/
+└── monte/
+```
 
 ```toml
 [package]
@@ -34,29 +46,31 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-carlo-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
-carlo-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
-# Add carlo-inprocess + monte-signals when running Monte inline on Core's thread:
-carlo-inprocess = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
-monte-signals = { git = "https://github.com/FastLane-Labs/monte.git", branch = "main" }
+carlo-core = { path = "../carlo/crates/carlo-core" }
+carlo-bot = { path = "../carlo/crates/carlo-bot" }
+# Include these two crates when running Monte inline on Core's thread:
+carlo-inprocess = { path = "../carlo/crates/carlo-inprocess" }
+monte-signals = { path = "../monte/crates/signals" }
 ```
+
+*(If you only subscribe to an external Monte NATS publisher via `carlo-bot`, you only need `carlo-core` and `carlo-bot`.)*
 
 ---
 
 ## 2. Core Guarantees You Get Automatically
 
-Every `Event` enters Core's single OS thread over a lock-free two-lane priority queue (reorgs/receipts ahead of normal bursts):
+Every `Event` enters Core's single OS thread over a lock-free two-lane priority queue (chain/reorg/receipt events ahead of normal bursts):
 
 1. **Consistent single-owner `WorldState`:** Signals, `ProposalTree`, `SenderPool`, and `InFlightTracker` live on one thread with zero locks and zero torn reads.
-2. **Stale-plan protection:** Off-loop async results (`ResnapshotLoaded`, `MooseQuoteReady`, `RiskPayloadReady`) carry their `epoch` and are dropped synchronously if the chain head changed.
-3. **Race-free receipts & rollbacks:** `(sender, nonce)` is registered before broadcast; active-branch rejections roll back pool state, publication tracking, and reverted nonces in O(1) from `ProposalTree`.
-4. **Fail-closed safety:** `ShadowMode::Local` never submits txs; `ShadowMode::Onchain` halts if `PropAMM.shadowMode()` turns off; uncached gaps suspend trading until resnapshotted.
+2. **Stale-plan protection:** Off-loop async results (`ResnapshotLoaded`, `MooseQuoteReady`, `RiskPayloadReady`) carry their `epoch` and are discarded synchronously if the chain head changed.
+3. **Race-free receipts & rollbacks:** `(sender, nonce)` is registered before broadcast; active-branch rejections roll back pool state, publication tracking, and reverted nonces from `ProposalTree`.
+4. **Fail-closed safety gates:** `ShadowMode::Local` never submits txs; `ShadowMode::Onchain` halts if `PropAMM.shadowMode()` turns off; uncached chain gaps suspend trading until a resnapshot lands.
 
 ---
 
-## 3. Option A — Swap Pieces of `StandardStrategy`
+## 3. Option A: Swap Pieces of `StandardStrategy`
 
-Start with Carlo's battle-tested defaults and replace only the piece(s) you want:
+Start from Carlo's default Maker + Moose Taker implementation and replace only the component(s) you want:
 
 ```rust
 let strategy = StandardStrategy::defaults(&cfg)
@@ -68,31 +82,36 @@ let strategy = StandardStrategy::defaults(&cfg)
 
 All four sub-traits take `&mut self` (no `Mutex` needed) and `&WorldState`:
 
-### `RiskPolicy` ([`strategy/risk.rs`](../crates/carlo-bot/src/strategy/risk.rs))
-- `compute_compromised_categories(&mut self, world) -> Vec<bool>` — Authoritative category-halt mask honored by **both** Maker quotes (closes sides to `0`) and Taker planning.
-- `evaluate_maker_prices(&mut self, world) -> Result<PricePlan>` — Maker prices, spreads, and `sides_mask`.
-- `evaluate_taker_policy(&mut self, world) -> TakerPolicyOverlay` — `halt_all_taking`, `blocked_categories`, `extra_edge_bps`, side overrides, and valuation overlays.
+### `RiskPolicy`
+Defined in [`crates/carlo-bot/src/strategy/risk.rs`](../crates/carlo-bot/src/strategy/risk.rs):
+- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` — Authoritative category-halt mask honored by **both** Maker quotes (closes sides to `0`) and Taker planning.
+- `evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan>` — Maker prices, spreads, and `sides_mask`.
+- `evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay` — `halt_all_taking`, `blocked_categories`, `extra_edge_bps`, `allow_risk_credit`, side overrides, and valuation overlays.
 - `should_push_risk`, `needs_rpc_lending_for_risk`, `build_risk_input_sync` — Lane 2 (`pushRiskParams`) control (return `false` from `needs_rpc_lending_for_risk` for zero-RPC synchronous builds).
 - `should_push_wrappers`, `build_wrapper_input` — Lane 4 (`pushWrapperParams`) control (proposal-keyed caching in `DefaultRiskPolicy`).
 
-### `ExecutionPricer` ([`strategy/pricer.rs`](../crates/carlo-bot/src/strategy/pricer.rs))
+### `ExecutionPricer`
+Defined in [`crates/carlo-bot/src/strategy/pricer.rs`](../crates/carlo-bot/src/strategy/pricer.rs):
 - `price_maker(...) -> MakerExecutionPrice`, `price_maintenance(...) -> TxFeeQuote`, `price_taker(...) -> TakerFireDecision`.
-- **Monad gas rule:** Monad charges `gas_limit`, **not** `gas_used`. Always price gas against exact `gas_limit` and respect `max_effective_tip_cap`.
+- **Monad gas rule:** Monad bills `gas_limit`, **not** `gas_used`. Always price gas against exact `gas_limit` and respect `max_effective_tip_cap`.
 
-### `SendScheduler` ([`strategy/scheduler.rs`](../crates/carlo-bot/src/strategy/scheduler.rs))
+### `SendScheduler`
+Defined in [`crates/carlo-bot/src/strategy/scheduler.rs`](../crates/carlo-bot/src/strategy/scheduler.rs):
 - `decide_maker(...) -> MakerScheduleDecision` (supports `send_at: Option<Instant>` precision release), `decide_taker(...) -> TakerScheduleDecision`.
 - `next_wake_at(&self, world)`, `is_quiet_window(&self, world)` (defers background RPC maintenance), `is_fastlane_enabled(&self, world, target_block)`.
-- Sync lifecycle callbacks: `on_block`, `on_proposal_rejected`, `on_tx_broadcast` (true pre-send `sent_at`), `on_tx_included`.
+- Sync lifecycle hooks: `on_block`, `on_proposal_rejected`, `on_tx_broadcast` (pre-send `sent_at`), `on_tx_included`.
 
-### `TakerPlanner` ([`strategy/planner.rs`](../crates/carlo-bot/src/strategy/planner.rs))
-- `plan(&mut self, world, risk, pricer, scheduler, maker_plan, out) -> bool` — Emit `Action::ExecuteTaker`, `Action::ExecuteTakerBatch`, or `Action::RequestMooseQuote`. Return `true` when a price-bundled taker tx suppresses a standalone Maker push.
-- `on_moose_quote(...)` and dispatch/confirm lifecycle hooks.
+### `TakerPlanner`
+Defined in [`crates/carlo-bot/src/strategy/planner.rs`](../crates/carlo-bot/src/strategy/planner.rs):
+- `plan(&mut self, world, risk, pricer, scheduler, out: &mut ActionBuf)` — Emits `Action::ExecuteTaker`, `Action::ExecuteTakerBatch`, or async `Action::RequestMooseQuote`.
+- `on_moose_quote_ready(&mut self, world, resp, risk, pricer, scheduler, out: &mut ActionBuf)` — Handles completed Moose quotes.
+- Lifecycle hooks: `on_attempt_dispatched`, `on_dispatch_error`, `on_tx_confirmed`.
 
 ---
 
-## 4. Option B — Implement `Strategy` Directly (Full Control)
+## 4. Option B: Implement `Strategy` Directly (Full Control)
 
-For fully custom trading systems, implement [`Strategy`](../crates/carlo-bot/src/strategy/mod.rs) directly:
+For fully bespoke trading loops, implement [`Strategy`](../crates/carlo-bot/src/strategy/mod.rs) directly and pass it to `RuntimeBuilder::with_strategy_factory(...)` or `InProcessApp::from_plan(...)`:
 
 ```rust
 pub trait Strategy: 'static {
@@ -106,7 +125,7 @@ pub trait Strategy: 'static {
 ```
 
 **Read from `&WorldState` (zero locks):**
-- `world.chain` (`ProposalTree`), `world.pool()` (`&Arc<DecodedPoolSnapshot>`), `world.signal_bindings()` (pre-resolved ~6 ns `ValSlot`/`RateSlot` lookups), `world.signals` (`AuxSlot`, shorts, side controls), `world.senders` (including `preview_acquire_tiered` & `SenderTier::Specific`), `world.in_flight`, `world.publications`, `world.leader` (full `LeaderBlockInfo`), and `world.extensions` (`TypeMap`).
+- `world.chain` (`ProposalTree`), `world.pool()` (`Option<&Arc<DecodedPoolSnapshot>>`), `world.signal_bindings()` (pre-resolved `ValSlot`/`RateSlot` lookups), `world.signals` (`AuxSlot`, shorts, side controls), `world.senders` (including `preview_acquire_tiered` & `SenderTier::Specific`), `world.in_flight`, `world.publications`, `world.leader` (full `LeaderBlockInfo`), and `world.extensions` (`TypeMap`).
 
 **Emit any [`Action`](../crates/carlo-bot/src/protocol.rs) variants in one pass:**
 - `PushPrices`, `PushRisk`, `PushWrappers`, `SyncXStocks`
@@ -120,41 +139,69 @@ See [`crates/carlo-bot/examples/custom_strategy.rs`](../crates/carlo-bot/example
 
 ---
 
-## 5. Programmatic Embedding & Monte Signal Plans (`carlo-inprocess`)
+## 5. Programmatic Embedding and Monte Signal Plans (`carlo-inprocess`)
 
-Embed Carlo directly inside your own Rust/Tokio application without CLI takeover:
+Embed Carlo directly inside your own Rust/Tokio application without CLI takeover. Both `run_doctor` and `run` consume `self`, so construct separate `InProcessApp` instances if you run a readiness check before launching:
 
 ```rust
-let plan = MontePlan::from_file(&cfg, Path::new("mon_valuation.json"), registry)?
-    .require_aux("micro", micro_signal_id, None)
-    .require_aux("mid", mid_signal_id, None)
+use anyhow::Result;
+use carlo_bot::{DefaultRiskPolicy, StandardStrategy};
+use carlo_core::config::{BotConfig, ShadowMode};
+use carlo_inprocess::{InProcessApp, MontePlan};
+use monte_signals::SignalRegistry;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+// Skeleton showing programmatic plan validation, optional doctor check, and host-owned run().
+// Supply either Monte NATS (leave NATS enabled) or push DirectMarketPacket in `with_feed_starter`.
+async fn run_embedded(cfg: BotConfig, shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+    let plan = MontePlan::from_file(
+        &cfg,
+        Path::new("mon_valuation.json"),
+        SignalRegistry::with_builtins(),
+    )?
+    .require_aux("micro", "mon_microprice", None)
+    .require_aux("mid", "mon_midpoint", None)
     .validate()?;
 
-let app = InProcessApp::from_plan(plan, |c, _| {
-    Ok(StandardStrategy::defaults(c).with_risk_policy(MyRiskPolicy::new()))
-})
-.with_disable_nats_market_data(true) // optional: direct feeds only
-.with_feed_starter(|cfg, handles| {
-    // Push DirectMarketPacket straight into Core's zero-alloc ring (`handles.direct_packets`)
-    // Runs in BOTH run_doctor() and live run()!
-    Ok(())
-})
-.with_batch_observer(Arc::new(|world, gen, now_ns| {
-    // Optional inline hook on Core's thread after each signal micro-batch commits
-}));
+    let app = InProcessApp::from_plan(plan, |c, _| {
+        Ok(StandardStrategy::defaults(c).with_risk_policy(DefaultRiskPolicy::new()))
+    })
+    .with_feed_starter(|_cfg, _handles| {
+        // Optional: spawn a direct feed thread pushing into `_handles.direct_packets`
+        // (runs in both run_doctor() and run()).
+        Ok(())
+    })
+    .with_batch_observer(Arc::new(|_world, _generation, _now_ns| {
+        // Optional inline hook on Core's thread after each signal micro-batch commits.
+    }));
 
-// Check readiness programmatically (feeds + @root valuations + required aux signals):
-// let report = app.run_doctor(cfg.clone(), Duration::from_secs(2))?;
+    app.run(cfg, ShadowMode::Local, shutdown_rx).await
+}
 
-// Run inside your own Tokio runtime with host-owned shutdown watch:
-app.run(cfg, ShadowMode::Local, shutdown_rx).await?;
+fn check_readiness(cfg: BotConfig) -> Result<bool> {
+    let plan = MontePlan::from_file(
+        &cfg,
+        Path::new("mon_valuation.json"),
+        SignalRegistry::with_builtins(),
+    )?
+    .require_aux("micro", "mon_microprice", None)
+    .require_aux("mid", "mon_midpoint", None)
+    .validate()?;
+
+    let report = InProcessApp::standard_from_plan(plan)
+        .run_doctor(cfg, Duration::from_secs(2))?;
+    Ok(report.is_healthy())
+}
 ```
 
 Key `carlo-inprocess` capabilities:
 - **`@root` auto-binding:** Set `monte_valuation_key = "@root"` (`ROOT_VALUATION_SENTINEL`) in TOML to bind automatically to an exported artifact's `valuation_id`.
-- **Validated namespace:** `MontePlan::validate()` checks destination-key uniqueness across assets, rejects unused `bind_valuation` typos, and validates `BotConfig` compatibility when launched via `from_plan`.
+- **Validated namespace:** `MontePlan::validate()` enforces destination-key uniqueness across assets, rejects unused `bind_valuation` typos, and checks `BotConfig` compatibility when launched via `from_plan`.
 - **Custom Rust `Signal` types:** Register constructors on `SignalRegistry` before calling `MontePlan::from_json` (see [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs)).
-- **Clean multi-instance lifecycle:** Multiple `InProcessApp` instances can run under one Tokio runtime with independent shutdown watches; normal shutdown, closed watches, and aborted futures cleanly stop Core and reader threads.
+- **Clean multi-instance lifecycle:** Multiple `InProcessApp` instances can coexist under one Tokio runtime with independent shutdown watches; normal shutdown, closed watches, and aborted futures cleanly stop Core and reader threads.
 
 ---
 
@@ -238,10 +285,10 @@ Inside an active `executeTaker*` session, your contract can call `PropAMM.takerP
 
 ---
 
-## 8. Deterministic Offline Testing & Safe Rollout
+## 8. Deterministic Offline Testing & Validation Ladder
 
-1. **Deterministic Replay (ms, zero network):**
+1. **Deterministic Replay (offline, zero network):**
    - Core events: [`ReplayRunner`](../crates/carlo-bot/src/replay.rs) (see [`core_tests.rs`](../crates/carlo-bot/src/core_tests.rs)).
    - Raw Monte packets + strategy: [`InProcessReplayRunner`](../crates/carlo-inprocess/src/replay.rs) (see [`custom_policy.rs`](../crates/carlo-inprocess/examples/custom_policy.rs)).
 2. **Transport & Broadcaster Tests:** Use an in-memory recording `TxTransport` to verify signing, `send_at` timing, cancellation, and `active_epoch` aborts.
-3. **Local Shadow → Onchain Shadow → Live:** Validate in `--shadow-mode local`, then `--shadow-mode onchain` with `shadow-swap`, before flipping `setShadowMode(false)` with tight initial caps.
+3. **Local Shadow → Onchain Shadow → Live:** Validate offline in `--shadow-mode local`, then in `--shadow-mode onchain` with `shadow-swap`, before ever considering live execution with tight caps.

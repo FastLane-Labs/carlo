@@ -1,5 +1,7 @@
 # Engine Architecture & Metrics Reference
 
+[← Back to README](../README.md) · [All Docs](./README.md) · [Customizing Carlo](./CUSTOM_MODULES_GUIDE.md)
+
 Carlo separates **pure trading decisions** from **async network I/O** so you can customize strategies, risk rules, execution pricing, feeds, or relays without forking the repo — and with zero locks on the hot decision path.
 
 > **Want copy-paste recipes?** See [`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md).

@@ -1,5 +1,7 @@
 # Risk & Quoting Model
 
+[← Back to README](../README.md) · [All Docs](./README.md) · [How It Works](./HOW_IT_WORKS.md)
+
 This guide explains how `PropAMM` prices swaps, manages inventory risk, enforces caps, applies execution defenses, and maintains lending positions.
 
 > **New to how Carlo & Moose work?** Read [`HOW_IT_WORKS.md`](./HOW_IT_WORKS.md) first.
