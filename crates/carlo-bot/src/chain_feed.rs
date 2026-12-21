@@ -7,8 +7,8 @@
 //!    `[chain.exec_events]`) using a simple tagged JSON envelope so any Go/Rust/C++ sidecar works.
 //!
 //! Any capability not supplied by a custom `ChainFeed` (or whenever an external feed disconnects
-//! or goes silent past `fallback_timeout_ms`) is fulfilled automatically by `PublisherService`'s
-//! built-in HTTP JSON-RPC client.
+//! or goes silent past `fallback_timeout_ms`) is fulfilled automatically by Carlo's
+//! built-in HTTP JSON-RPC fallback path.
 
 use crate::rpc::RpcClient;
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-/// Runtime context supplied when `PublisherService` spawns a `ChainFeed`.
+/// Runtime context supplied when [`crate::runtime::RuntimeBuilder`] spawns a `ChainFeed`.
 #[derive(Clone, Debug)]
 pub struct ChainFeedContext {
     pub chain_id: u64,
@@ -39,7 +39,7 @@ pub struct ChainFeedContext {
     pub block_time_ms: u64,
 }
 
-/// Pluggable chain-event source for `PublisherService`.
+/// Pluggable chain-event source for Carlo's deterministic runtime.
 ///
 /// Implement this trait (or wrap a channel with [`ChannelChainFeed`]) to plug any execution-events
 /// listener into `carlo-bot` or `carlo-inprocess`.
@@ -65,7 +65,7 @@ pub trait ChainFeed: Send + 'static {
 
 /// Ready-made `ChainFeed` backed by a `tokio::sync::mpsc` channel.
 ///
-/// Ideal for embedding `PublisherService` alongside any custom in-process Rust execution-events
+/// Ideal for embedding Carlo alongside any custom in-process Rust execution-events
 /// listener (such as `monad-event-ring` / `monad-exec-events` or a custom WebSocket consumer):
 ///
 /// ```ignore
@@ -75,8 +75,10 @@ pub trait ChainFeed: Send + 'static {
 ///     256,
 /// );
 /// // Spawn your listener pushing `ChainEvent::Block` / `ChainEvent::TxIncluded` into `tx`...
-/// let service = PublisherService::new(cfg, valuations, shorts)?
-///     .with_chain_feed(Box::new(feed));
+/// RuntimeBuilder::standard(cfg, ShadowMode::Off)
+///     .with_chain_feed(Box::new(feed))
+///     .run(shutdown_rx)
+///     .await?;
 /// ```
 pub struct ChannelChainFeed {
     name: &'static str,
@@ -331,6 +333,13 @@ enum WireExecEvent {
         #[serde(default)]
         reason: String,
     },
+    BlockFinalized {
+        block_number: u64,
+        #[serde(default)]
+        block_hash: Option<String>,
+        #[serde(default)]
+        proposal_id: Option<String>,
+    },
     Tx {
         tx_hash: String,
         sender: String,
@@ -445,6 +454,25 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 } else {
                     reason
                 },
+            })
+        }
+        WireExecEvent::BlockFinalized {
+            block_number,
+            block_hash,
+            proposal_id,
+        } => {
+            let block_hash = match block_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => parse_hex_32(h)?,
+                _ => [0u8; 32],
+            };
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            Ok(ChainEvent::BlockFinalized {
+                block_number,
+                block_hash,
+                proposal_id,
             })
         }
         WireExecEvent::Tx {

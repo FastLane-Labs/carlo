@@ -7,10 +7,11 @@
 //! - Automatic detection and canonical RPC recovery of desynced nonces
 //! - Monad-compatible fee bumps (>= 115%) when replacing an unmined nonce
 
-use crate::modules::SenderTier;
+use crate::execution::SenderTier;
+use crate::proposal_tree::SenderProposalOverlay;
 use crate::signer::LocalSigner;
 use anyhow::{Result, bail};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const DEFAULT_REPLACEMENT_BUMP_PCT: u128 = 15;
 
@@ -189,7 +190,7 @@ impl SenderPool {
         self.slots.len()
     }
 
-    /// Returns a cloned [`LocalSigner`] for `address`, enabling custom `TxExecutionModule`s to
+    /// Returns a cloned [`LocalSigner`] for `address`, enabling custom transports or tooling to
     /// initialize per-EOA signing scratch state at startup.
     pub fn signer_for(&self, address: [u8; 20]) -> Option<LocalSigner> {
         self.by_address
@@ -201,6 +202,14 @@ impl SenderPool {
     #[inline]
     pub fn contains_address(&self, address: &[u8; 20]) -> bool {
         self.by_address.contains_key(address)
+    }
+
+    /// O(1) lookup of an EOA's current cached native balance (wei) with zero allocation.
+    #[inline]
+    pub fn balance_of(&self, address: [u8; 20]) -> Option<u128> {
+        self.by_address
+            .get(&address)
+            .map(|&idx| self.slots[idx].balance_wei)
     }
 
     /// Flag an EOA so the next poll refreshes its canonical RPC balance/nonce
@@ -634,6 +643,74 @@ impl SenderPool {
             }
         }
         flagged
+    }
+
+    /// Captures all initialized senders into a [`ProposalTree`] overlay map (used when seeding a
+    /// canonical root or updating finalized baseline state).
+    pub fn overlay_snapshot(&self) -> BTreeMap<[u8; 20], SenderProposalOverlay> {
+        self.slots
+            .iter()
+            .filter(|s| s.initialized)
+            .map(|s| {
+                (
+                    s.address,
+                    SenderProposalOverlay {
+                        next_nonce: s.confirmed_nonce,
+                        balance_wei: Some(s.balance_wei),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Restores reverted senders directly from a surviving ancestor's [`ProposalTree`] overlay
+    /// after an active-branch rollback — reverting speculative nonce advances in O(1) with ZERO
+    /// RPC calls whenever the ancestor baseline is known, and flagging `needs_resync` only for
+    /// senders lacking an ancestor baseline.
+    pub fn restore_from_proposal_rollback(
+        &mut self,
+        ancestor_overlays: &BTreeMap<[u8; 20], SenderProposalOverlay>,
+        finalized_overlays: &BTreeMap<[u8; 20], SenderProposalOverlay>,
+        reverted_senders: &[[u8; 20]],
+        ancestor_block: u64,
+    ) -> usize {
+        let mut resync_needed = 0usize;
+        for addr in reverted_senders {
+            let Some(&idx) = self.by_address.get(addr) else {
+                continue;
+            };
+            let slot = &mut self.slots[idx];
+            if !slot.initialized {
+                continue;
+            }
+            if let Some(ov) = ancestor_overlays
+                .get(addr)
+                .or_else(|| finalized_overlays.get(addr))
+            {
+                slot.nonce = ov.next_nonce;
+                slot.confirmed_nonce = ov.next_nonce;
+                slot.pending_nonce = ov.next_nonce;
+                if let Some(bal) = ov.balance_wei {
+                    slot.balance_wei = bal;
+                }
+                slot.in_use = false;
+                slot.broadcast_pending = false;
+                slot.needs_resync = false;
+                slot.was_last_mined = true;
+                slot.last_tx_hash = None;
+                slot.last_mined_proposal_id = None;
+                slot.last_fee_cap = 0;
+                slot.last_tip_cap = 0;
+                slot.last_synced_block = ancestor_block;
+            } else {
+                slot.in_use = false;
+                slot.broadcast_pending = false;
+                slot.needs_resync = true;
+                slot.last_mined_proposal_id = None;
+                resync_needed += 1;
+            }
+        }
+        resync_needed
     }
 
     /// Release an assignment if building/signing failed before broadcast.

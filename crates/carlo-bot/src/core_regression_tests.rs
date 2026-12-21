@@ -1,0 +1,2177 @@
+//! Comprehensive permanent regression suite covering Taker safety & bounds, Maker urgent
+//! withdrawal retry, fail-closed lending risk builds, wall-clock signal freshness, atomic Monte
+//! NATS batching, ProposalTree lineage/isolation/finality/recovery, receipt & replacement
+//! identity, TxBroadcaster pressure & shutdown fencing, gas configuration, and deterministic
+//! ReplayRunner ordering.
+
+use crate::core::EngineCore;
+use crate::monte_nats::{StrategyStreamTracker, SubjectKind, parse_nats_payload};
+use crate::protocol::{
+    Action, ActionBuf, Command, Event, MooseQuoteData, MooseQuoteResponse, SignedTxEnvelope,
+    TxDispatch,
+};
+use crate::replay::ReplayRunner;
+use crate::runtime::{TxBroadcaster, TxTransport, event_channel};
+use crate::signals::SignalDelta;
+use crate::strategy::{
+    DefaultExecutionPricer, ExecutionPricer, RiskPolicy, StandardStrategy, Strategy,
+    TakerPolicyOverlay,
+};
+use crate::world::{CachedPairDepth, WorldState};
+use carlo_core::cadence::UpdateRoute;
+use carlo_core::chain_feed::{
+    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
+};
+use carlo_core::config::{BorrowsMode, BotConfig, ShadowMode, TakerPairConfig};
+use carlo_core::sender_pool::{SenderAccountSnapshot, SenderPool};
+use carlo_core::signer::LocalSigner;
+use carlo_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
+use carlo_core::taker::MooseLaneDepth;
+use carlo_core::wire::{
+    encode_moose_taker_swap_calldata, encode_price_usd, function_selector, parse_address, topics,
+};
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+fn base_config() -> BotConfig {
+    let mut cfg = BotConfig::load_with_options(
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/quickstart.toml"
+        )),
+        true,
+    )
+    .expect("load quickstart.toml");
+    cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+    cfg.contract.fastlane_auction_address =
+        "0x2222222222222222222222222222222222222222".to_owned();
+    cfg.cadence.regular.price_move_bps = Some(1.0);
+    cfg.cadence.regular.max_blocks = Some(20);
+    cfg
+}
+
+fn two_token_snap(block_number: u64, price_seq: u16) -> DecodedPoolSnapshot {
+    let mut snap = DecodedPoolSnapshot::empty_placeholder(block_number);
+    snap.paused = false;
+    snap.enabled = true;
+    snap.risk_ready = true;
+    snap.wrapper_ready = true;
+    snap.shadow_mode = false;
+    snap.token_count = 2;
+    snap.category_count = 2;
+    snap.price_sequence = price_seq;
+    snap.posted_block = block_number as u32;
+    snap.sides_mask = 0b1111;
+    snap.max_age = 20;
+    snap.registry_generation = 1;
+    snap.risk_sequence = 1;
+    snap.wrapper_sequence = 1;
+    snap.token_enabled_mask = 0b11;
+    snap.token_risk_ready_mask = 0b11;
+    snap.token_wrapper_ready_mask = 0b11;
+    snap.base_fee_per_gas = 50_000_000_000;
+    snap.taker_contract = [0x33; 20];
+    let usdc_addr = parse_address("0x754704Bc059F8C67012fEd69BC8A327a5aafb603").unwrap();
+    let wmon_addr = parse_address("0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A").unwrap();
+    snap.tokens = vec![
+        DecodedTokenRecord {
+            index: 0,
+            address: usdc_addr,
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            bid_spread_units: 10,
+            ask_spread_units: 10,
+            volume_rate_units: 0,
+            wrapper_kind: 0,
+            wrapper_refund_permille: 0,
+            wrapper_coeff_wad: 0,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            packed_price: encode_price_usd(1.0).unwrap(),
+            price_usd: Some(1.0),
+            accounted_units: 50_000_000_000, // 50,000 USDC
+            physical_balance: 50_000_000_000,
+            stored_multiplier: 1_000_000_000_000_000_000,
+        },
+        DecodedTokenRecord {
+            index: 1,
+            address: wmon_addr,
+            decimals: 18,
+            category: 1,
+            is_rebasing: false,
+            bid_spread_units: 10,
+            ask_spread_units: 10,
+            volume_rate_units: 0,
+            wrapper_kind: 0,
+            wrapper_refund_permille: 0,
+            wrapper_coeff_wad: 0,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            packed_price: encode_price_usd(0.05).unwrap(),
+            price_usd: Some(0.05),
+            accounted_units: 1_000_000_000_000_000_000_000_000, // 1,000,000 WMON
+            physical_balance: 1_000_000_000_000_000_000_000_000,
+            stored_multiplier: 1_000_000_000_000_000_000,
+        },
+    ];
+    snap.categories = vec![
+        DecodedCategoryRecord {
+            category: 0,
+            external_offset_micro: 0,
+            category_spread_units: 0,
+            anchor_token_index: 0,
+            wrapper_target_micro_usd: 0,
+        },
+        DecodedCategoryRecord {
+            category: 1,
+            external_offset_micro: 0,
+            category_spread_units: 0,
+            anchor_token_index: 1,
+            wrapper_target_micro_usd: 0,
+        },
+    ];
+    snap.covariance_ticks = vec![vec![0, 0], vec![0, 0]];
+    // Uncapped token & category inventory caps (packed 24-bit 0xFFFFFF = infinity).
+    for slot in [
+        carlo_core::wire::SLOT_TOKEN_CAP,
+        carlo_core::wire::SLOT_TOKEN_CAP + 1,
+        carlo_core::wire::SLOT_CATEGORY_CAP,
+        carlo_core::wire::SLOT_CATEGORY_CAP + 1,
+    ] {
+        snap.page_words[usize::from(slot)] = carlo_core::wire::Word([0xff; 32]);
+    }
+    snap
+}
+
+fn head_id(block_number: u64, id_byte: u8, parent_byte: u8, now: Instant) -> ChainBlockHead {
+    ChainBlockHead {
+        block_number,
+        block_hash: [id_byte; 32],
+        parent_hash: Some([parent_byte; 32]),
+        proposal_id: Some([id_byte; 32]),
+        base_fee_wei: 50_000_000_000,
+        round: Some(block_number),
+        proposer: Some([0xee; 32]),
+        proposal_epoch_ns: Some(block_number * 1_000_000_000),
+        received_at: Some(now),
+    }
+}
+
+fn sender_pool(count: usize, initial_nonce: u64, block_number: u64) -> (SenderPool, Vec<[u8; 20]>) {
+    let keys = [
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "0x0000000000000000000000000000000000000000000000000000000000000002",
+        "0x0000000000000000000000000000000000000000000000000000000000000003",
+        "0x0000000000000000000000000000000000000000000000000000000000000004",
+        "0x0000000000000000000000000000000000000000000000000000000000000005",
+        "0x0000000000000000000000000000000000000000000000000000000000000006",
+        "0x0000000000000000000000000000000000000000000000000000000000000007",
+        "0x0000000000000000000000000000000000000000000000000000000000000008",
+    ];
+    let signers: Vec<LocalSigner> = keys[..count]
+        .iter()
+        .map(|k| LocalSigner::from_hex(k).unwrap())
+        .collect();
+    let addrs: Vec<[u8; 20]> = signers.iter().map(LocalSigner::address).collect();
+    let mut pool = SenderPool::new(signers, 3).unwrap();
+    for &addr in &addrs {
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: initial_nonce,
+            pending_nonce: initial_nonce,
+            balance_wei: 100_000_000_000_000_000_000u128,
+            block_number,
+        });
+    }
+    (pool, addrs)
+}
+
+fn seed_mon_val(world: &mut WorldState, mon_usd: f64, now: Instant, now_ns: u64) {
+    let slot = world
+        .signals
+        .register_valuation_slot("mon_fair_usd".to_owned());
+    world
+        .signals
+        .set_valuation_slot(slot, mon_usd, true, now, Some(now_ns));
+    world.signals.advance_generation();
+}
+
+fn setup_taker_world(
+    mut cfg: BotConfig,
+    pair: TakerPairConfig,
+    t0: Instant,
+    now_ns: u64,
+    market_rate: f64,
+) -> (WorldState, ([u8; 20], [u8; 20])) {
+    cfg.taker.enabled = true;
+    cfg.taker.min_trade_usd = 10.0;
+    cfg.taker.max_trade_usd = 5_000.0;
+    cfg.taker.pairs = vec![pair];
+    let (pool, _) = sender_pool(2, 0, 100);
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let snap = two_token_snap(100, 1);
+    let usdc = snap.tokens[0].address;
+    let wmon = snap.tokens[1].address;
+    world
+        .chain
+        .seed_canonical(head_id(100, 0x10, 0x09, t0), Arc::new(snap), None, false)
+        .unwrap();
+    seed_mon_val(&mut world, 0.05, t0, now_ns);
+    world.signals.apply_delta(
+        SignalDelta::MarketRate {
+            key: "usdc_wmon_rate".to_owned(),
+            rate: market_rate,
+            valid: true,
+            source_timestamp_ns: Some(now_ns),
+        },
+        t0,
+    );
+    // Deep, zero-impact lane with $5,000 max input so trade limits dictate requested volume!
+    world.moose_depths.insert(
+        (usdc, wmon),
+        CachedPairDepth {
+            lanes: vec![MooseLaneDepth {
+                max_input_raw: 5_000_000_000, // 5,000 USDC
+                start_offset_wad: 0,
+                slope_wad_per_input: 100_000, // ~1 bps per $1,000 USDC
+                quad_wad_per_input2: 0,
+            }],
+            est_tx_gas: 250_000,
+            est_execution_gas: 180_000,
+            updated_at: t0,
+        },
+    );
+    (world, (usdc, wmon))
+}
+
+fn lane1_log(prop_amm: [u8; 20]) -> ChainLog {
+    let mut lane1_topic = [0u8; 32];
+    lane1_topic[31] = 1;
+    ChainLog {
+        address: prop_amm,
+        topics: vec![*topics::MAKER_PAGE_UPDATED, lane1_topic],
+        data: vec![],
+    }
+}
+
+// =============================================================================
+// 1. Per-pair max_trade_usd & RiskPolicy max_trade_notional_scale bounds
+// =============================================================================
+
+#[test]
+fn taker_pair_max_trade_usd_and_policy_scale_bound_quote_request() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+        depth_probe_usd: None,
+    };
+
+    // Part A: Pair max_trade_usd = $100 must cap request (global max is $5,000!).
+    let (world, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let req = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::FetchMooseQuote(r) => Some(r),
+            _ => None,
+        })
+        .expect("must emit FetchMooseQuote");
+    assert!(
+        req.amount_in_raw <= 100_000_000,
+        "pair max_trade_usd ($100) ignored: got {} raw USDC",
+        req.amount_in_raw
+    );
+    assert!(
+        (req.max_trade_usd - 100.0).abs() < 1e-6,
+        "req.max_trade_usd should be 100.0, got {}",
+        req.max_trade_usd
+    );
+
+    // Part B: RiskPolicy scale 0.1 shrinks effective max to $10 < pair min $25 -> must NOT fire!
+    struct TightScalePolicy;
+    impl RiskPolicy for TightScalePolicy {
+        fn name(&self) -> &'static str {
+            "tight-scale"
+        }
+        fn evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay {
+            let mut ov = TakerPolicyOverlay::from_config(&world.cfg);
+            ov.max_trade_notional_scale = 0.1;
+            ov
+        }
+    }
+    let (world2, _) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+    let mut core2 = EngineCore::new(
+        world2,
+        StandardStrategy::defaults(&cfg).with_risk_policy(TightScalePolicy),
+    );
+    let cmds2 = core2.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        !cmds2
+            .iter()
+            .any(|c| matches!(c, Command::FetchMooseQuote(_))),
+        "policy-scaled max ($10) below pair min ($25) must suppress quote instead of clamping up"
+    );
+}
+
+// =============================================================================
+// 2. Market rate invalidation while quote is in flight blocks SubmitTx
+// =============================================================================
+
+#[test]
+fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+        depth_probe_usd: None,
+    };
+    let (world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let req = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::FetchMooseQuote(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("must request Moose quote");
+
+    // Invalidate the required market rate while quote is outstanding!
+    let _ = core.step(
+        Event::SignalDelta(SignalDelta::MarketRate {
+            key: "usdc_wmon_rate".to_owned(),
+            rate: 0.0,
+            valid: false,
+            source_timestamp_ns: Some(now_ns + 10_000_000),
+        }),
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+
+    let inner_call = encode_moose_taker_swap_calldata(&[0xaa; 64], 0, 0);
+    let cmds2 = core.step(
+        Event::MooseQuoteReady(MooseQuoteResponse {
+            request_id: req.request_id,
+            epoch: req.epoch,
+            pair_label: req.pair_label,
+            pair_key,
+            in_idx: 0,
+            out_idx: 1,
+            result: Ok(MooseQuoteData {
+                amount_in_raw: req.amount_in_raw,
+                planned_min_amount_out_raw: 0,
+                expected_gross_out_human: 2_200.0,
+                expected_net_out_human: 2_199.0,
+                protocol_fee_usd: 0.01,
+                taker_calldata: inner_call,
+                est_tx_gas: 250_000,
+                est_execution_gas: 180_000,
+                used_onchain_sizing: false,
+                refreshed_lanes: None,
+            }),
+        }),
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    assert!(
+        !cmds2
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
+        "invalidated market rate must block TakerSwap submission when quote returns"
+    );
+}
+
+// =============================================================================
+// 3. Recomputed min_amount_out + policy extra_edge_bps reach encoded calldata
+// =============================================================================
+
+#[test]
+fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.taker.bundle_fresh_prices = false;
+    cfg.taker.use_onchain_sizing_call = false;
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+        depth_probe_usd: None,
+    };
+
+    struct ExtraEdgePolicy;
+    impl RiskPolicy for ExtraEdgePolicy {
+        fn name(&self) -> &'static str {
+            "extra-edge"
+        }
+        fn evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay {
+            let mut ov = TakerPolicyOverlay::from_config(&world.cfg);
+            ov.extra_edge_bps = 15.0; // 1500 spread units
+            ov
+        }
+    }
+
+    let (world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+    let mut core = EngineCore::new(
+        world,
+        StandardStrategy::defaults(&cfg).with_risk_policy(ExtraEdgePolicy),
+    );
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let req = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::FetchMooseQuote(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("must emit FetchMooseQuote");
+    assert!(
+        !req.use_onchain_sizing,
+        "use_onchain_sizing_call = false must propagate to FetchMooseQuote"
+    );
+
+    // Worker returns calldata whose initial min_amount_out is 0 and spread is 0.
+    let raw_taker_calldata = encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 0);
+    let cmds2 = core.step(
+        Event::MooseQuoteReady(MooseQuoteResponse {
+            request_id: req.request_id,
+            epoch: req.epoch,
+            pair_label: req.pair_label,
+            pair_key,
+            in_idx: 0,
+            out_idx: 1,
+            result: Ok(MooseQuoteData {
+                amount_in_raw: req.amount_in_raw,
+                planned_min_amount_out_raw: 0,
+                expected_gross_out_human: 2_200.0,
+                expected_net_out_human: 2_199.0,
+                protocol_fee_usd: 0.01,
+                taker_calldata: raw_taker_calldata,
+                est_tx_gas: 250_000,
+                est_execution_gas: 180_000,
+                used_onchain_sizing: false,
+                refreshed_lanes: None,
+            }),
+        }),
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    let tx = cmds2
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.as_ref()),
+            Command::SubmitBatch(b) => b.first(),
+            _ => None,
+        })
+        .expect("must emit TakerSwap SubmitTx");
+
+    // Verify bundle_fresh_prices = false used executeTaker (not executeTakerWithPrices).
+    let sel_plain = function_selector("executeTaker(address[],bytes)");
+    assert_eq!(
+        &tx.calldata[..4],
+        &sel_plain[..],
+        "bundle_fresh_prices = false must use executeTaker instead of executeTakerWithPrices"
+    );
+
+    // Decode inner bytes from executeTaker(address[] tokensTouched, bytes takerData):
+    // 4 (sel) + 32 (off_tokens) + 32 (off_data) + 32 (len=2) + 64 (2 addrs) = 164 -> len at 164..196, bytes at 196..
+    let inner_len = u64::from_be_bytes(tx.calldata[188..196].try_into().unwrap()) as usize;
+    let inner = &tx.calldata[196..196 + inner_len];
+    // Inner `executeMooseSwapCalldata(bytes,uint256,uint256)`:
+    // bytes [36..68] = extra_spread_units, bytes [68..100] = min_amount_out_floor!
+    let encoded_spread = u64::from_be_bytes(inner[60..68].try_into().unwrap());
+    let encoded_min_out = u128::from_be_bytes(inner[84..100].try_into().unwrap());
+    assert_eq!(
+        encoded_spread, 1500,
+        "policy extra_edge_bps (15 bps = 1500 units) must be patched into inner calldata"
+    );
+    assert!(
+        encoded_min_out > 0,
+        "post-quote computed min_amount_out floor must reach encoded inner calldata (got 0)"
+    );
+}
+
+// =============================================================================
+// 4. resolve_pair_market_rate honors invert_rate and monte_strategy_id scope
+// =============================================================================
+
+#[test]
+fn resolve_pair_market_rate_honors_invert_rate_and_strategy_scope() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let _snap = two_token_snap(100, 1);
+
+    // Write scoped market rate "strat_a::wmon_usd" = 0.05 (USD/WMON).
+    world.signals.apply_delta(
+        SignalDelta::MarketRate {
+            key: crate::signals::scoped_key(Some("strat_a"), "wmon_usd"),
+            rate: 0.05,
+            valid: true,
+            source_timestamp_ns: Some(now_ns),
+        },
+        t0,
+    );
+
+    let pair_a = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("wmon_usd".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: true,
+        monte_strategy_id: Some("strat_a".to_owned()),
+        taker_volume_buffer: None,
+        min_trade_usd: None,
+        max_trade_usd: None,
+        depth_probe_usd: None,
+    };
+    let rate_a = world
+        .resolve_pair_market_rate(&pair_a)
+        .expect("scoped rate for strat_a must resolve");
+    assert!(
+        (rate_a - 20.0).abs() < 1e-9,
+        "invert_rate = true on 0.05 must yield 20.0, got {rate_a}"
+    );
+
+    let mut pair_b = pair_a;
+    pair_b.monte_strategy_id = Some("strat_b".to_owned());
+    assert!(
+        world.resolve_pair_market_rate(&pair_b).is_none(),
+        "different strategy_id scope must not read strat_a's scoped signal"
+    );
+}
+
+// =============================================================================
+// 5. Missing required hedge fails closed on Lane 2 RiskBuild and recovers cleanly
+// =============================================================================
+
+#[test]
+fn missing_required_hedge_aborts_risk_build_and_recovers_on_hedge_arrival() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.lending.enabled = true;
+    cfg.risk.borrows_mode = BorrowsMode::Both;
+    cfg.risk.neverland_enabled = true;
+    // Require offchain short keys on BOTH tokens (USDC + WMON).
+    cfg.monte.tokens[0].monte_position_instrument = Some("usdc_short".to_owned());
+    cfg.monte.tokens[1].monte_position_instrument = Some("wmon_short".to_owned());
+
+    let (pool, _) = sender_pool(2, 0, 100);
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut snap = two_token_snap(100, 1);
+    snap.risk_ready = false; // Force immediate Lane 2 risk push
+    snap.token_risk_ready_mask = 0;
+    snap.neverland_provider = [0x44; 20];
+    world
+        .chain
+        .seed_canonical(head_id(100, 0x10, 0x09, t0), Arc::new(snap), None, false)
+        .unwrap();
+    seed_mon_val(&mut world, 0.05, t0, now_ns);
+    // Provide ONLY ONE of the two required offchain shorts!
+    world.signals.apply_delta(
+        SignalDelta::Short {
+            key: "usdc_short".to_owned(),
+            position: -10.0,
+            valid: true,
+            source_timestamp_ns: Some(now_ns),
+        },
+        t0,
+    );
+
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Command::BuildRiskPayload { .. })),
+        "missing second required hedge must fail closed (NEVER pack zeroed exposure)"
+    );
+
+    // Once the missing hedge arrives, strategy must recover cleanly and emit BuildRiskPayload!
+    let cmds2 = core.step(
+        Event::SignalDelta(SignalDelta::Short {
+            key: "wmon_short".to_owned(),
+            position: -500.0,
+            valid: true,
+            source_timestamp_ns: Some(now_ns + 5_000_000),
+        }),
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert!(
+        cmds2
+            .iter()
+            .any(|c| matches!(c, Command::BuildRiskPayload { .. })),
+        "strategy must release risk_build_in_flight and emit BuildRiskPayload once all hedges are fresh"
+    );
+}
+
+// =============================================================================
+// 6. Unconfirmed urgent side pull retries on next block & bypasses Lane 1 backoff
+// =============================================================================
+
+#[test]
+fn unconfirmed_urgent_side_pull_retries_next_block_and_bypasses_backoff() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(4, 0, 100);
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    // Seed with NO valid MON valuation -> category 1 compromised -> sides must close!
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+
+    // Block 100: all 4 sides currently open onchain -> emits urgent side-pull push (seq 2).
+    let cmds1 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(100, 0x10, 0x09, t0),
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(100, 1))),
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns,
+    );
+    let first_tx = cmds1
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .expect("block 100 must emit urgent side pull");
+
+    // Block 101 arrives with sides STILL open onchain (previous pull unconfirmed!) -> MUST retry!
+    let cmds2 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(400)),
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(101, 1))),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    assert!(
+        cmds2.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices
+        )),
+        "unconfirmed side pull on block 100 must retry immediately on block 101"
+    );
+
+    // Engage Lane 1 failure backoff, then confirm urgent side pull still bypasses ordinary backoff!
+    let _ = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: first_tx.dispatch_id,
+            sender: first_tx.assignment.address,
+            nonce: first_tx.assignment.nonce,
+            aborted_by_epoch: false,
+            error: "transient rpc error".to_owned(),
+            fee_cap: first_tx.assignment.effective_fee_cap,
+            tip_cap: first_tx.assignment.effective_tip_cap,
+            tx_hash: None,
+            sent_at: None,
+        },
+        t0 + Duration::from_millis(500),
+        now_ns + 500_000_000,
+    );
+    let cmds3 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(102, 0x12, 0x11, t0 + Duration::from_millis(600)),
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(102, 1))),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(600),
+        now_ns + 600_000_000,
+    );
+    assert!(
+        cmds3.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices
+        )),
+        "urgent side pull must bypass ordinary Lane 1 failure backoff"
+    );
+}
+
+// =============================================================================
+// 7. Stale source_timestamp_ns fails freshness threshold on arrival
+// =============================================================================
+
+#[test]
+fn stale_source_timestamp_fails_freshness_on_arrival() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64; // 100s
+    let stale_ns = 40_000_000_000u64; // 60s earlier (> 5s stale threshold!)
+    let fresh_ns = 99_000_000_000u64; // 1s earlier
+    let max_age = Duration::from_secs(5);
+    let mut signals = crate::signals::SignalState::new();
+    signals.set_clock_unix_ns(now_ns);
+
+    let val_slot = signals.register_valuation_slot("mon_fair_usd".to_owned());
+    let aux_slot = signals.register_aux_slot("spread_adj".to_owned());
+    signals.set_valuation_slot(val_slot, 0.05, true, t0, Some(stale_ns));
+    signals.set_aux_slot(aux_slot, 1.5, true, t0, Some(stale_ns));
+    assert!(
+        signals
+            .get_valuation_scoped(None, "mon_fair_usd", t0, max_age)
+            .is_none(),
+        "60s stale source_timestamp_ns must fail 5s freshness check on arrival"
+    );
+    assert!(
+        signals.get_aux("spread_adj", t0, max_age).is_none(),
+        "60s stale aux signal must fail 5s freshness check on arrival"
+    );
+
+    // Fresh source_timestamp_ns passes immediately.
+    signals.set_valuation_slot(val_slot, 0.051, true, t0, Some(fresh_ns));
+    signals.set_aux_slot(aux_slot, 2.5, true, t0, Some(fresh_ns));
+    assert_eq!(
+        signals.get_valuation_scoped(None, "mon_fair_usd", t0, max_age),
+        Some(0.051)
+    );
+    assert_eq!(signals.get_aux("spread_adj", t0, max_age), Some(2.5));
+
+    // Stale SideControl (60s old) must FAIL CLOSED (0) even if payload says bid=true, ask=true!
+    signals.apply_delta(
+        SignalDelta::SideControl {
+            key: "mon_fair_usd".to_owned(),
+            bid: true,
+            ask: true,
+            valid: true,
+            source_timestamp_ns: Some(stale_ns),
+        },
+        t0,
+    );
+    assert_eq!(
+        signals.allowed_sides_scoped(None, "mon_fair_usd", t0, max_age),
+        0,
+        "stale SideControl timestamp must fail closed to 0"
+    );
+    // Fresh SideControl opens the requested side cleanly.
+    signals.apply_delta(
+        SignalDelta::SideControl {
+            key: "mon_fair_usd".to_owned(),
+            bid: true,
+            ask: false,
+            valid: true,
+            source_timestamp_ns: Some(fresh_ns),
+        },
+        t0,
+    );
+    assert_eq!(
+        signals.allowed_sides_scoped(None, "mon_fair_usd", t0, max_age),
+        crate::signals::SIDE_BID
+    );
+}
+
+// =============================================================================
+// 8. Atomic Monte NATS strategy.*.status and multi-token side_control updates
+// =============================================================================
+
+#[test]
+fn monte_nats_status_and_two_token_side_control_apply_atomically() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let tracker = StrategyStreamTracker::new_with_known_keys(
+        &["strat1".to_owned()],
+        ["mon_fair_usd".to_owned(), "usdc_fair_usd".to_owned()]
+            .into_iter()
+            .collect(),
+        true,
+    );
+
+    // Part A: strategy.*.status with valuation + short collapses into ONE SignalDelta::Batch!
+    let status_json = format!(
+        r#"{{"strategy_id":"strat1","session_id":"s1","sequence":1,"feeds_valid":true,"timestamp_ns":{now_ns},"actors":[{{"actor_id":"mon_fair_usd","valuation":"mon_fair_usd","instrument":"WMON","fair_value_number":0.06,"fair_value_is_valid":true}}],"positions":[{{"instrument":"WMON-PERP","position":-42.5}}]}}"#
+    );
+    let deltas = parse_nats_payload(
+        SubjectKind::StrategyStatus,
+        "strategy.strat1.status",
+        status_json.as_bytes(),
+        &tracker,
+    );
+    assert_eq!(
+        deltas.len(),
+        1,
+        "multi-field status message must emit ONE atomic SignalDelta::Batch"
+    );
+    assert!(matches!(deltas[0], SignalDelta::Batch(_)));
+
+    // Verify Strategy sees BOTH the new valuation AND the new hedge position in the SAME step!
+    struct CoherenceObserver {
+        observed_val: Option<f64>,
+        observed_short: Option<f64>,
+    }
+    impl Strategy for CoherenceObserver {
+        fn name(&self) -> &'static str {
+            "coherence-observer"
+        }
+        fn on_event(&mut self, world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            let max_age = Duration::from_secs(5);
+            self.observed_val = world
+                .signals
+                .get_valuation_scoped(None, "mon_fair_usd", world.now, max_age);
+            self.observed_short = world
+                .signals
+                .get_short_scoped(None, "WMON-PERP", world.now, max_age);
+        }
+    }
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut obs_core = EngineCore::new(
+        world,
+        CoherenceObserver {
+            observed_val: None,
+            observed_short: None,
+        },
+    );
+    obs_core.world.chain.seed_canonical(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+        None,
+        false,
+    ).unwrap();
+    let _ = obs_core.step(Event::SignalDelta(deltas[0].clone()), t0, now_ns);
+    assert_eq!(obs_core.strategy.observed_val, Some(0.06));
+    assert_eq!(obs_core.strategy.observed_short, Some(-42.5));
+
+    // Part B: Two-token side_control halting both tokens produces ONE single sides_mask == 0 push!
+    let sc_json = format!(
+        r#"{{"valid":true,"timestamp_ns":{now_ns},"sides":{{"usdc_fair_usd":{{"bid":false,"ask":false}},"mon_fair_usd":{{"bid":false,"ask":false}}}}}}"#
+    );
+    let sc_deltas = parse_nats_payload(
+        SubjectKind::DirectSideControl,
+        "prop_amm.side_control",
+        sc_json.as_bytes(),
+        &tracker,
+    );
+    assert_eq!(sc_deltas.len(), 1, "two-token side_control must emit ONE batch");
+    let (pool, _) = sender_pool(2, 0, 100);
+    let mut cfg2 = cfg;
+    cfg2.monte.tokens[0].fixed_price_usd = None;
+    cfg2.monte.tokens[0].monte_valuation_key = Some("usdc_fair_usd".to_owned());
+    let mut world2 = WorldState::new(
+        Arc::new(cfg2.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world2
+        .chain
+        .seed_canonical(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+            None,
+            false,
+        )
+        .unwrap();
+    let s_usdc = world2
+        .signals
+        .register_valuation_slot("usdc_fair_usd".to_owned());
+    world2
+        .signals
+        .set_valuation_slot(s_usdc, 1.0, true, t0, Some(now_ns));
+    seed_mon_val(&mut world2, 0.05, t0, now_ns);
+    let mut core2 = EngineCore::new(world2, StandardStrategy::defaults(&cfg2));
+    let cmds = core2.step(Event::SignalDelta(sc_deltas[0].clone()), t0, now_ns);
+    let txs: Vec<&TxDispatch> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices => {
+                Some(d.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(txs.len(), 1, "must emit exactly one full close tx (zero partial close)");
+    let payload_offset = 4 + 32 + 32;
+    let sides = u64::from_be_bytes(
+        txs[0].calldata[payload_offset + 4..payload_offset + 12]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(sides, 0, "atomic two-token halt must close all sides to 0");
+}
+
+// =============================================================================
+// 9. Heads-only feed suspends trading and emits pinned Resnapshot
+// =============================================================================
+
+#[test]
+fn heads_only_feed_suspends_trading_and_requests_pinned_resnapshot() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let caps = ChainFeedCapabilities {
+        provides_heads: true,
+        provides_pool_events: false,
+        provides_tx_receipts: false,
+        provides_account_updates: false,
+    };
+    let (pool, _) = sender_pool(1, 0, 100);
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        caps,
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+    let old_epoch = core.world.chain.chain_epoch();
+
+    // Heads-only block 101 (snapshot = None): must suspend trading & request pinned Resnapshot!
+    let cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(400)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    assert!(!core.world.is_chain_ready());
+    assert!(core.world.chain.chain_epoch() > old_epoch);
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Command::SubmitTx(_))),
+        "must not trade against stale pool snapshot on heads-only block"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Resnapshot {
+                target_head: Some(h),
+                ..
+            } if h.block_number == 101
+        )),
+        "must emit pinned Command::Resnapshot for block 101"
+    );
+}
+
+// =============================================================================
+// 10. ResnapshotFailed retries automatically on subsequent blocks and ticks
+// =============================================================================
+
+#[test]
+fn failed_resnapshot_retries_and_recovers_on_subsequent_blocks_and_ticks() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Feed requests ResyncRequired -> first Command::Resnapshot emitted.
+    let cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::ResyncRequired {
+                reason: "ring overflow".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns,
+    );
+    let epoch = core.world.chain.chain_epoch();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Resnapshot { .. })));
+
+    // First resnapshot RPC fails!
+    let _ = core.step(
+        Event::ResnapshotFailed {
+            epoch,
+            reason: "rpc timeout".to_owned(),
+        },
+        t0 + Duration::from_millis(50),
+        now_ns + 50_000_000,
+    );
+    assert!(!core.world.is_chain_ready());
+
+    // Subsequent contiguous block 101 after backoff MUST trigger a fresh Command::Resnapshot!
+    let cmds_retry = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_secs(1)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_secs(1),
+        now_ns + 1_000_000_000,
+    );
+    assert!(
+        cmds_retry
+            .iter()
+            .any(|c| matches!(c, Command::Resnapshot { .. })),
+        "unsynced core must retry recovery resnapshot after ResnapshotFailed instead of stalling"
+    );
+}
+
+// =============================================================================
+// 11. Pre-proposal TxnEnd isolates rejection AND reconciles cleanly on acceptance
+// =============================================================================
+
+#[test]
+fn pre_proposal_tx_inclusion_isolates_rejection_and_reconciles_on_acceptance() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+
+    // Case A: TxIncluded for unseen proposal 0xaa arrives BEFORE Block(101, 0xaa), then 0xaa is rejected!
+    let (pool, addrs) = sender_pool(1, 4, 100);
+    let sender = addrs[0];
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xaa; 32],
+                sender,
+                nonce: 4,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0xaa; 32]),
+                gas_used: 90_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![lane1_log(core.world.prop_amm)],
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    // Active parent 0x10 and SenderPool MUST remain at nonce 4!
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 4);
+    assert_eq!(
+        core.world.chain.active().unwrap().senders[&sender].next_nonce,
+        4
+    );
+
+    // Reject 0xaa -> parent nonce remains cleanly 4!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: [0xaa; 32],
+                proposal_id: Some([0xaa; 32]),
+                reason: "timeout".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 4);
+    assert_eq!(
+        core.world.chain.active().unwrap().senders[&sender].next_nonce,
+        4
+    );
+
+    // Case B: TxIncluded for unseen proposal 0xbb arrives BEFORE Block(101, 0xbb), then 0xbb lands!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xbb; 32],
+                sender,
+                nonce: 4,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0xbb; 32]),
+                gas_used: 90_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![lane1_log(core.world.prop_amm)],
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(15),
+        now_ns + 15_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xbb, 0x10, t0 + Duration::from_millis(20)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    assert_eq!(
+        core.world.senders.as_ref().unwrap().statuses()[0].nonce,
+        5,
+        "accepted proposal 0xbb must drain buffered pre-proposal receipt and advance nonce to 5"
+    );
+}
+
+// =============================================================================
+// 12. Delayed BlockEnd for old inactive sibling never regresses active tip
+// =============================================================================
+
+#[test]
+fn delayed_old_sibling_block_end_never_regresses_active_tip() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 4, 100);
+    let sender = addrs[0];
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // 101A arrives with nonce 4 -> 5, then sibling 101B -> 102B becomes active (nonce still 4).
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0 + Duration::from_millis(10)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x99; 32],
+                sender,
+                nonce: 4,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0xaa; 32]),
+                gas_used: 90_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![],
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(15),
+        now_ns + 15_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xbb, 0x10, t0 + Duration::from_millis(20)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(102, 0xcc, 0xbb, t0 + Duration::from_millis(30)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(30),
+        now_ns + 30_000_000,
+    );
+    let epoch_at_102 = core.world.chain.chain_epoch();
+    assert_eq!(core.world.head().unwrap().block_number, 102);
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 4);
+
+    // Delayed BlockEnd arrives for stale sibling 101A -> MUST NOT regress active tip or epoch!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0 + Duration::from_millis(40)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(40),
+        now_ns + 40_000_000,
+    );
+    assert_eq!(core.world.head().unwrap().block_number, 102);
+    assert_eq!(core.world.chain.chain_epoch(), epoch_at_102);
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 4);
+}
+
+// =============================================================================
+// 13. Conflicting BlockFinalized switches branch atomically or suspends trading
+// =============================================================================
+
+#[test]
+fn conflicting_block_finalized_switches_atomically_or_suspends_trading() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+
+    // Case A: Cached sibling 101A is finalized while 101B (nonce 5) is active -> switch atomically!
+    let (pool, addrs) = sender_pool(1, 4, 100);
+    let sender = addrs[0];
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // 101A (nonce 4), then 101B (nonce 5, active).
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0 + Duration::from_millis(10)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xbb, 0x10, t0 + Duration::from_millis(20)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xbb; 32],
+                sender,
+                nonce: 4,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0xbb; 32]),
+                gas_used: 90_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![],
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(25),
+        now_ns + 25_000_000,
+    );
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 5);
+    let epoch_before = core.world.chain.chain_epoch();
+
+    // BlockFinalized arrives for conflicting sibling 101A!
+    let cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockFinalized {
+                block_number: 101,
+                block_hash: [0xaa; 32],
+                proposal_id: Some([0xaa; 32]),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(30),
+        now_ns + 30_000_000,
+    );
+    assert_eq!(core.world.head().unwrap().block_hash, [0xaa; 32]);
+    assert!(core.world.chain.chain_epoch() > epoch_before);
+    assert!(cmds.iter().any(|c| matches!(c, Command::BumpEpoch(_))));
+    assert_eq!(
+        core.world.senders.as_ref().unwrap().statuses()[0].nonce,
+        4,
+        "switching to finalized sibling 101A must restore EOA nonce to 4"
+    );
+
+    // Case B: Conflicting BlockFinalized for uncached 102 (0xfa) while on 102 (0xfb) -> suspend!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(102, 0xfb, 0xaa, t0 + Duration::from_millis(40)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(40),
+        now_ns + 40_000_000,
+    );
+    let cmds2 = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockFinalized {
+                block_number: 102,
+                block_hash: [0xfa; 32],
+                proposal_id: Some([0xfa; 32]),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(50),
+        now_ns + 50_000_000,
+    );
+    assert!(!core.world.is_chain_ready());
+    assert!(cmds2.iter().any(|c| matches!(c, Command::Resnapshot { .. })));
+}
+
+// =============================================================================
+// 14. Rejecting unrelated proposal preserves untouched pending sender reservation
+// =============================================================================
+
+#[test]
+fn rejecting_unrelated_proposal_preserves_pending_sender_reservation() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(2, 4, 100);
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns); // +20% move -> dispatches Lane 1 tx on sender 0!
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Reserve sender 0 via a real Lane 1 dispatch.
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let dispatch = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.clone()),
+            _ => None,
+        })
+        .expect("must emit Lane 1 SubmitTx");
+    let busy_sender = dispatch.assignment.address;
+    assert!(
+        core.world
+            .senders
+            .as_ref()
+            .unwrap()
+            .statuses()
+            .iter()
+            .find(|s| s.address == busy_sender)
+            .unwrap()
+            .in_use
+    );
+
+    // Proposal 101A arrives with NO tx from busy_sender, then is rejected!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0 + Duration::from_millis(10)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: [0xaa; 32],
+                proposal_id: Some([0xaa; 32]),
+                reason: "empty proposal rejected".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+
+    let status_after = core
+        .world
+        .senders
+        .as_ref()
+        .unwrap()
+        .statuses()
+        .into_iter()
+        .find(|s| s.address == busy_sender)
+        .unwrap();
+    assert!(
+        status_after.in_use,
+        "rejecting an unrelated proposal must NEVER clear in_use reservation on untouched pending sender"
+    );
+    let _ = addrs;
+}
+
+// =============================================================================
+// 15. Startup seed preserves pending pre-first-block Lane 1 publication & seq
+// =============================================================================
+
+#[test]
+fn startup_seed_preserves_pending_publication_across_first_live_block() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(2, 0, 100);
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    // Deliberately seed via raw `world.chain.seed_canonical` (without calling seed_initial_state)
+    // to verify BOTH direct WorldState setups and RuntimeBuilder startup preserve pending prices!
+    world
+        .chain
+        .seed_canonical(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+            None,
+            false,
+        )
+        .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+
+    // Pre-first-block timer tick dispatches Lane 1 (seq 2).
+    let cmds1 = core.step(Event::TimerTick, t0, now_ns);
+    assert_eq!(
+        cmds1
+            .iter()
+            .filter(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices
+            ))
+            .count(),
+        1
+    );
+
+    // First live block 101 arrives (price_seq still 1, same fair price 0.06) -> must NOT duplicate seq 2!
+    let cmds2 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(300)),
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(101, 1))),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(300),
+        now_ns + 300_000_000,
+    );
+    assert!(
+        !cmds2.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices
+        )),
+        "first live block must not wipe pre-first-block pending_prices and emit a duplicate seq 2"
+    );
+}
+
+// =============================================================================
+// 16. Stale RPC receipt timeout preserves replacement tx on same (sender, nonce)
+// =============================================================================
+
+#[test]
+fn stale_rpc_receipt_timeout_preserves_replacement_tx_on_same_sender_nonce() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 7, 100);
+    let sender = addrs[0];
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Dispatch tx A (nonce 7) and attach replacement tx hash B to the same (sender, nonce 7).
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let d1 = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let hash_a = [0xaa; 32];
+    let hash_b = [0xbb; 32];
+    let _ = core.step(
+        Event::TxBroadcast {
+            dispatch_id: d1.dispatch_id,
+            sender,
+            nonce: 7,
+            tx_hash: hash_b,
+            sent_at: t0 + Duration::from_millis(5),
+            effective_fee_cap: d1.assignment.effective_fee_cap,
+            effective_tip_cap: d1.assignment.effective_tip_cap,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert_eq!(core.world.in_flight.len(), 1);
+
+    // Stale RPC receipt timeout arrives for OLD hash A on the same (sender, nonce 7)!
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash: hash_a,
+            sender,
+            nonce: 7,
+            inclusion: None,
+            timed_out: true,
+        },
+        t0 + Duration::from_secs(20),
+        now_ns + 20_000_000_000,
+    );
+    assert_eq!(
+        core.world.in_flight.len(),
+        1,
+        "stale timeout for hash A must NEVER delete active replacement hash B on same (sender, nonce)"
+    );
+    assert_eq!(
+        core.world.in_flight.get_by_id(d1.dispatch_id).unwrap().tx_hash,
+        Some(hash_b)
+    );
+}
+
+// =============================================================================
+// 17. RpcErrorAction::AlreadyKnown preserves tracking and attaches signed tx_hash
+// =============================================================================
+
+#[test]
+fn already_known_broadcast_error_preserves_tracking_and_attaches_hash() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 3, 100);
+    let sender = addrs[0];
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let d = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let known_hash = [0x77; 32];
+
+    let _ = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: d.dispatch_id,
+            sender,
+            nonce: 3,
+            aborted_by_epoch: false,
+            error: "RPC error: already known".to_owned(),
+            fee_cap: d.assignment.effective_fee_cap,
+            tip_cap: d.assignment.effective_tip_cap,
+            tx_hash: Some(known_hash),
+            sent_at: Some(t0 + Duration::from_millis(5)),
+        },
+        t0 + Duration::from_millis(6),
+        now_ns + 6_000_000,
+    );
+    let tracked = core
+        .world
+        .in_flight
+        .get_by_id(d.dispatch_id)
+        .expect("AlreadyKnown must preserve in_flight entry");
+    assert_eq!(
+        tracked.tx_hash,
+        Some(known_hash),
+        "AlreadyKnown must attach locally signed tx_hash for receipt sweeping"
+    );
+    assert_eq!(
+        core.world.publications.pending_prices.len(),
+        1,
+        "AlreadyKnown must preserve pending Lane 1 publication"
+    );
+}
+
+// =============================================================================
+// 18. Header-only TxIncluded releases nonce immediately and emits CheckReceipt
+// =============================================================================
+
+#[test]
+fn header_only_tx_inclusion_releases_nonce_and_checks_rpc_receipt() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 10, 100);
+    let sender = addrs[0];
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let d = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let tx_hash = [0x55; 32];
+
+    // Header-only TxIncluded (status = true, logs = empty): releases nonce immediately AND emits CheckReceipt!
+    let cmds2 = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash,
+                sender,
+                nonce: 10,
+                status: true,
+                block_number: 100,
+                proposal_id: Some([0x10; 32]),
+                gas_used: 95_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![],
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 11);
+    assert_eq!(core.world.in_flight.len(), 1);
+    assert!(
+        cmds2.iter().any(|c| matches!(
+            c,
+            Command::CheckReceipt {
+                tx_hash: h,
+                timed_out: false,
+                ..
+            } if *h == tx_hash
+        )),
+        "header-only TxIncluded must request CheckReceipt for log evidence"
+    );
+
+    // Full RPC receipt arrives -> reconciles in_flight & publications cleanly with nonce still 11!
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash,
+            sender,
+            nonce: 10,
+            inclusion: Some(ChainTxInclusion {
+                tx_hash,
+                sender,
+                nonce: 10,
+                status: true,
+                block_number: 100,
+                proposal_id: None,
+                gas_used: 95_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![lane1_log(core.world.prop_amm)],
+            }),
+            timed_out: false,
+        },
+        t0 + Duration::from_millis(25),
+        now_ns + 25_000_000,
+    );
+    assert!(core.world.in_flight.is_empty());
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 11);
+    let _ = d;
+}
+
+// =============================================================================
+// 19. TxBroadcaster reports 160/160 outcomes under pressure & shutdown cancels send_at
+// =============================================================================
+
+struct DelayedTransport {
+    delay: Duration,
+    sent: AtomicUsize,
+}
+impl TxTransport for DelayedTransport {
+    fn name(&self) -> &'static str {
+        "delayed-transport"
+    }
+    fn send_raw_tx<'a>(
+        &'a self,
+        _env: &'a SignedTxEnvelope,
+    ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+        Box::pin(async move {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+}
+
+fn dummy_dispatch(id: u64, epoch: u64, send_at: Option<Instant>, signer: &LocalSigner) -> TxDispatch {
+    let mut pool = SenderPool::new(vec![signer.clone()], 3).unwrap();
+    pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+        address: signer.address(),
+        latest_nonce: id,
+        pending_nonce: id,
+        balance_wei: 100_000_000_000_000_000_000,
+        block_number: 100,
+    });
+    let assignment = pool
+        .acquire_for_tx(200_000, 60_000_000_000, 1_000_000_000, 0)
+        .unwrap();
+    TxDispatch {
+        dispatch_id: id,
+        epoch,
+        kind: carlo_core::execution::TxKind::MakerPrices,
+        label: "test".to_owned(),
+        assignment,
+        chain_id: 143,
+        to: [0x11; 20],
+        calldata: vec![0xaa, 0xbb],
+        value_wei: 0,
+        gas_limit: 200_000,
+        route: carlo_core::execution::TxRouteIntent::DirectPga,
+        access_list: vec![],
+        head_block: 100,
+        target_block: 101,
+        send_at,
+    }
+}
+
+#[test]
+fn broadcaster_reports_all_outcomes_under_pressure_and_shutdown_cancels_scheduled_txs() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let signer = LocalSigner::from_hex(
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+    )
+    .unwrap();
+
+    // Part A: 1 worker + delayed transport + 160 submissions -> all 160 MUST produce an outcome!
+    let epoch = Arc::new(AtomicU64::new(1));
+    let transport = Arc::new(DelayedTransport {
+        delay: Duration::from_millis(5),
+        sent: AtomicUsize::new(0),
+    });
+    let (ev_tx, mut ev_rx) = event_channel(512);
+    let mut b1 = TxBroadcaster::spawn(
+        1,
+        Duration::from_micros(200),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+    for id in 1..=160u64 {
+        b1.submit(dummy_dispatch(id, 1, None, &signer));
+    }
+    b1.shutdown();
+    let mut seen = HashSet::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            Event::TxBroadcast { dispatch_id, .. }
+            | Event::TxBroadcastFailed { dispatch_id, .. } => {
+                seen.insert(dispatch_id);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        160,
+        "every submitted tx under saturation must produce an explicit outcome (saw {})",
+        seen.len()
+    );
+
+    // Part B: Scheduled tx (send_at = now + 150ms) MUST NOT broadcast when shutdown() is called!
+    let epoch2 = Arc::new(AtomicU64::new(1));
+    let transport2 = Arc::new(DelayedTransport {
+        delay: Duration::ZERO,
+        sent: AtomicUsize::new(0),
+    });
+    let (ev_tx2, _ev_rx2) = event_channel(64);
+    let mut b2 = TxBroadcaster::spawn(
+        2,
+        Duration::from_micros(200),
+        Arc::clone(&epoch2),
+        Arc::clone(&transport2) as Arc<dyn TxTransport>,
+        ev_tx2,
+        rt.handle().clone(),
+    );
+    b2.submit(dummy_dispatch(
+        1,
+        1,
+        Some(Instant::now() + Duration::from_millis(150)),
+        &signer,
+    ));
+    b2.shutdown();
+    std::thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        transport2.sent.load(Ordering::Relaxed),
+        0,
+        "shutdown() must abort send_at-held transactions with zero broadcasts"
+    );
+}
+
+// =============================================================================
+// 20. UrgentPgaFallback uses gas.pga_priority_fee_pct_of_base_fee
+// =============================================================================
+
+#[test]
+fn urgent_pga_fallback_uses_configured_pga_priority_fee_pct() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.gas.pga_priority_fee_pct_of_base_fee = 55.0; // 55% of 50 gwei = 27.5 gwei!
+    cfg.gas.priority_fee_pct_of_base_fee = 10.0;
+    cfg.gas.min_pga_priority_fee_gwei = 0.0;
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world
+        .chain
+        .seed_canonical(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+            None,
+            false,
+        )
+        .unwrap();
+    let mut pricer = DefaultExecutionPricer;
+    let quote = pricer.price_maker(
+        &world,
+        &UpdateRoute::UrgentPgaFallback {
+            reason: carlo_core::cadence::TriggerReason::InitialBootstrap,
+        },
+        101,
+        105,
+        200_000,
+        Some(false),
+    );
+    assert_eq!(
+        quote.priority_fee_wei, 27_500_000_000,
+        "UrgentPgaFallback must use pga_priority_fee_pct_of_base_fee (27.5 gwei)"
+    );
+}
+
+// =============================================================================
+// 21. Deterministic ReplayRunner receipt-poll ordering across 8 in-flight txs
+// =============================================================================
+
+#[test]
+fn replay_runner_receipt_poll_ordering_is_strictly_deterministic() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+
+    struct BurstRawStrategy {
+        fired: bool,
+    }
+    impl Strategy for BurstRawStrategy {
+        fn name(&self) -> &'static str {
+            "burst-raw"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if self.fired || !matches!(event, Event::TimerTick) || !world.is_chain_ready() {
+                return;
+            }
+            self.fired = true;
+            for i in 0..8u8 {
+                out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    label: "raw-burst",
+                    to: [0x22; 20],
+                    calldata: vec![i, 0x01, 0x02],
+                    value_wei: 0,
+                    gas_limit: 100_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    max_effective_tip_cap: None,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: vec![],
+                    sender_tier: carlo_core::execution::SenderTier::Any,
+                    send_at: None,
+                    target_block: 101,
+                }));
+            }
+        }
+    }
+
+    let run_once = || -> Vec<[u8; 32]> {
+        let (pool, _) = sender_pool(8, 0, 100);
+        let world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(world, BurstRawStrategy { fired: false });
+        core.seed_initial_state(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+        let mut runner = ReplayRunner::new(core);
+        let mut events = VecDeque::new();
+        events.push_back((t0, now_ns, Event::TimerTick));
+        // Run step 0 to capture dispatch ids, then attach broadcast hashes and tick past defer.
+        let cmds0 = runner.core.step(Event::TimerTick, t0, now_ns);
+        let mut broadcast_events = Vec::new();
+        for (idx, cmd) in cmds0.into_iter().enumerate() {
+            if let Command::SubmitTx(d) = cmd {
+                broadcast_events.push((
+                    t0 + Duration::from_millis(5),
+                    now_ns + 5_000_000,
+                    Event::TxBroadcast {
+                        dispatch_id: d.dispatch_id,
+                        sender: d.assignment.address,
+                        nonce: d.assignment.nonce,
+                        tx_hash: [idx as u8 + 1; 32],
+                        sent_at: t0 + Duration::from_millis(5),
+                        effective_fee_cap: d.assignment.effective_fee_cap,
+                        effective_tip_cap: d.assignment.effective_tip_cap,
+                    },
+                ));
+            }
+        }
+        broadcast_events.push((
+            t0 + Duration::from_secs(2),
+            now_ns + 2_000_000_000,
+            Event::TimerTick,
+        ));
+        runner.run_all(broadcast_events);
+        let mut polled = Vec::new();
+        for step in &runner.steps {
+            for cmd in &step.commands {
+                if let Command::CheckReceipt { tx_hash, .. } = cmd {
+                    polled.push(*tx_hash);
+                }
+            }
+        }
+        polled
+    };
+
+    let baseline = run_once();
+    assert_eq!(baseline.len(), 8, "all 8 overdue txs must emit CheckReceipt");
+    for _ in 0..9 {
+        assert_eq!(
+            run_once(),
+            baseline,
+            "CheckReceipt ordering across 8 in-flight txs must be strictly deterministic"
+        );
+    }
+}

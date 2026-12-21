@@ -80,6 +80,22 @@ impl BlockHead {
     }
 }
 
+impl From<BlockHead> for carlo_core::chain_feed::ChainBlockHead {
+    fn from(h: BlockHead) -> Self {
+        Self::new(h.block_number, h.block_hash, None, h.base_fee_wei)
+    }
+}
+
+impl From<&carlo_core::chain_feed::ChainBlockHead> for BlockHead {
+    fn from(h: &carlo_core::chain_feed::ChainBlockHead) -> Self {
+        Self {
+            block_number: h.block_number,
+            block_hash: h.block_hash,
+            base_fee_wei: h.base_fee_wei,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReceiptLog {
     pub address: [u8; 20],

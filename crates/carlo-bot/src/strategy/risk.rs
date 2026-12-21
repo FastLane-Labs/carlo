@@ -1,0 +1,265 @@
+//! Pure synchronous unified Maker + Taker [`RiskPolicy`] sub-trait for [`super::StandardStrategy`].
+//!
+//! Runs directly on the single-threaded Core with `&mut self` (zero locks, zero atomics, zero
+//! `.await`). Every method except `name()` has a production-safe default matching
+//! [`DefaultRiskPolicy`].
+
+use crate::planning::{
+    PricePlan, allowed_side_bits, build_price_plan_with_compromised, build_risk_input,
+    build_wrapper_input, compute_compromised_categories, wrappers_need_publish,
+};
+use crate::signals::{SIDE_ASK, SIDE_BID, SIDES_BOTH};
+use crate::world::WorldState;
+use anyhow::Result;
+use carlo_core::config::{BorrowsMode, BotConfig};
+use carlo_core::proposal_tree::ProposalKey;
+use carlo_core::snapshot::DecodedPoolSnapshot;
+use carlo_core::wire::{RiskParamsInput, WrapperParamsInput};
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// Dynamic risk & pricing overlay returned by [`RiskPolicy::evaluate_taker_policy`].
+#[derive(Clone, Debug)]
+pub struct TakerPolicyOverlay {
+    pub halt_all_taking: bool,
+    pub blocked_categories: Vec<bool>,
+    pub allowed_sides_override: Option<Vec<u64>>,
+    pub extra_edge_bps: f64,
+    pub allow_risk_credit: bool,
+    pub max_risk_credit_bps: u16,
+    pub valuation_overrides_usd: Option<Vec<Option<f64>>>,
+    pub max_trade_notional_scale: f64,
+}
+
+impl TakerPolicyOverlay {
+    #[inline]
+    pub fn from_config(cfg: &BotConfig) -> Self {
+        Self {
+            halt_all_taking: false,
+            blocked_categories: Vec::new(),
+            allowed_sides_override: None,
+            extra_edge_bps: cfg.taker.extra_edge_bps,
+            allow_risk_credit: cfg.taker.allow_risk_credit,
+            max_risk_credit_bps: cfg.taker.max_risk_credit_bps,
+            valuation_overrides_usd: None,
+            max_trade_notional_scale: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn is_category_blocked(&self, cat: usize) -> bool {
+        self.blocked_categories.get(cat).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn allowed_sides_for_token(
+        &self,
+        world: &WorldState,
+        snap: &DecodedPoolSnapshot,
+        idx: usize,
+    ) -> u64 {
+        let max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
+        let base = allowed_side_bits(
+            world.cfg.find_token_by_address(&snap.tokens[idx].address),
+            &world.signals,
+            world.now,
+            max_age,
+        );
+        match self.allowed_sides_override.as_ref().and_then(|v| v.get(idx)) {
+            Some(&override_bits) => base & (override_bits & SIDES_BOTH),
+            None => base,
+        }
+    }
+
+    #[inline]
+    pub fn taker_sides_allowed(
+        &self,
+        world: &WorldState,
+        snap: &DecodedPoolSnapshot,
+        in_idx: usize,
+        out_idx: usize,
+    ) -> bool {
+        let in_bits = self.allowed_sides_for_token(world, snap, in_idx);
+        let out_bits = self.allowed_sides_for_token(world, snap, out_idx);
+        (in_bits & SIDE_ASK) != 0 && (out_bits & SIDE_BID) != 0
+    }
+}
+
+/// Decision returned by [`RiskPolicy::should_push_risk`] for Maker Lane 2 (`pushRiskParams`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskPushDecision {
+    Skip,
+    Push { reason: &'static str },
+}
+
+/// Unified Maker + Taker policy, risk, and wrapper sub-trait.
+pub trait RiskPolicy: 'static {
+    fn name(&self) -> &'static str;
+
+    /// Computes compromised category flags (propagated across nonzero Kelly covariance entries).
+    fn compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool> {
+        let Some(snap) = world.pool() else {
+            return Vec::new();
+        };
+        compute_compromised_categories(&world.cfg, snap, &world.signals, world.now)
+    }
+
+    /// Evaluates Maker Lane 1 prices, active flags, effective spreads, and side-enable bitmask.
+    /// Automatically honors [`Self::compute_compromised_categories`] so custom category halts
+    /// govern BOTH Maker quotes and Taker execution.
+    fn evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan> {
+        let snap = world
+            .pool()
+            .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
+        let compromised = self.compute_compromised_categories(world);
+        build_price_plan_with_compromised(&world.cfg, snap, &world.signals, world.now, &compromised)
+    }
+
+    /// Evaluates Taker-side risk/edge/valuation/side controls from the same unified `&WorldState`.
+    fn evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay {
+        TakerPolicyOverlay::from_config(&world.cfg)
+    }
+
+    /// Decides whether Lane 2 (`pushRiskParams`) should be dispatched right now.
+    fn should_push_risk(&mut self, world: &WorldState, periodic_due: bool) -> RiskPushDecision {
+        default_should_push_risk(world, periodic_due)
+    }
+
+    /// Returns `true` if Lane 2 needs the async maintenance worker to read Neverland/Euler lending
+    /// balances over RPC before building the payload. Custom policies tracking lending via
+    /// execution events can return `false` for zero-RPC synchronous Lane 2 publication!
+    fn needs_rpc_lending_for_risk(&self, world: &WorldState) -> bool {
+        let Some(snap) = world.pool() else {
+            return false;
+        };
+        matches!(
+            world.cfg.risk.borrows_mode,
+            BorrowsMode::Onchain | BorrowsMode::Both
+        ) && ((world.cfg.risk.neverland_enabled && snap.neverland_provider != [0u8; 20])
+            || (world.cfg.risk.euler_enabled && snap.euler_evc != [0u8; 20]))
+    }
+
+    /// Synchronous Lane 2 `RiskParamsInput` builder used when `needs_rpc_lending_for_risk` is false.
+    fn build_risk_input_sync(
+        &mut self,
+        world: &WorldState,
+        risk_sequence: u32,
+    ) -> Result<RiskParamsInput> {
+        let snap = world
+            .pool()
+            .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
+        let empty = HashMap::new();
+        build_risk_input(
+            &world.cfg,
+            snap,
+            &world.signals,
+            world.now,
+            &empty,
+            &empty,
+            risk_sequence,
+        )
+    }
+
+    /// Returns `true` when Lane 4 (`pushWrapperParams`) should be published.
+    fn should_push_wrappers(&mut self, world: &WorldState) -> Result<bool> {
+        let Some(snap) = world.pool() else {
+            return Ok(false);
+        };
+        wrappers_need_publish(&world.cfg, snap)
+    }
+
+    /// Builds the Lane 4 `WrapperParamsInput` payload.
+    fn build_wrapper_input(
+        &mut self,
+        world: &WorldState,
+        wrapper_sequence: u32,
+    ) -> Result<WrapperParamsInput> {
+        let snap = world
+            .pool()
+            .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
+        build_wrapper_input(&world.cfg, snap, wrapper_sequence)
+    }
+
+    /// Optional lifecycle feedback hooks (~ns, `&mut self`).
+    fn on_block(&mut self, _world: &WorldState) {}
+    fn on_risk_confirmed(&mut self, _risk_seq: u32, _block_number: u64) {}
+    fn on_wrappers_confirmed(&mut self, _wrapper_seq: u32, _block_number: u64) {}
+}
+
+/// Default Lane 2 push trigger rules (initial/generation readiness, post-capital refresh, offchain
+/// hedge change, and periodic timer).
+#[inline]
+pub fn default_should_push_risk(world: &WorldState, periodic_due: bool) -> RiskPushDecision {
+    let Some(snap) = world.pool() else {
+        return RiskPushDecision::Skip;
+    };
+    if !snap.all_tokens_risk_ready() {
+        return RiskPushDecision::Push {
+            reason: "initial/generation",
+        };
+    }
+    if world.publications.pending_capital_risk_refresh {
+        return RiskPushDecision::Push {
+            reason: "post_capital_refresh",
+        };
+    }
+    if matches!(
+        world.cfg.risk.borrows_mode,
+        BorrowsMode::Offchain | BorrowsMode::Both
+    ) {
+        let cur_rev = world.signals.shorts_rev();
+        let cooldown_ok = world
+            .publications
+            .last_hedge_risk_attempt
+            .is_none_or(|t| world.now.saturating_duration_since(t) >= Duration::from_secs(1));
+        if cur_rev != world.publications.last_risk_shorts_rev && cooldown_ok {
+            return RiskPushDecision::Push {
+                reason: "offchain_hedge_change",
+            };
+        }
+    }
+    if periodic_due {
+        return RiskPushDecision::Push { reason: "periodic" };
+    }
+    RiskPushDecision::Skip
+}
+
+/// Built-in default risk & wrapper policy with fork-safe O(1) clean-wrapper caching keyed by
+/// `(registry_generation, wrapper_sequence, active_proposal_key)`.
+#[derive(Default)]
+pub struct DefaultRiskPolicy {
+    clean_wrapper_key: Option<(u32, u32, ProposalKey)>,
+}
+
+impl DefaultRiskPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl RiskPolicy for DefaultRiskPolicy {
+    fn name(&self) -> &'static str {
+        "default-risk-policy"
+    }
+
+    fn should_push_wrappers(&mut self, world: &WorldState) -> Result<bool> {
+        let Some(node) = world.chain.active() else {
+            return Ok(false);
+        };
+        let snap = &node.pool;
+        if snap.token_count == 0 {
+            return Ok(false);
+        }
+        let cache_key = (snap.registry_generation, snap.wrapper_sequence, node.key);
+        if snap.all_tokens_wrapper_ready() && self.clean_wrapper_key == Some(cache_key) {
+            return Ok(false);
+        }
+        let needed = wrappers_need_publish(&world.cfg, snap)?;
+        if !needed {
+            self.clean_wrapper_key = Some(cache_key);
+        } else {
+            self.clean_wrapper_key = None;
+        }
+        Ok(needed)
+    }
+}

@@ -1,20 +1,61 @@
+//! Carlo execution bot & deterministic Core library (`carlo-bot`).
+//!
+//! Architecture:
+//! 1. **Single-threaded deterministic Core (`EngineCore`)**: owns [`WorldState`] (including the
+//!    first-class [`carlo_core::proposal_tree::ProposalTree`] DAG and zero-lock [`SignalState`])
+//!    and one [`Strategy`] exclusively on a single optionally pinned & busy-polled OS thread.
+//! 2. **1 unified [`Strategy`] trait + composable [`StandardStrategy`]**: drop-in users swap any
+//!    of 4 pure `&mut self` sub-traits (`RiskPolicy`, `ExecutionPricer`, `SendScheduler`,
+//!    `TakerPlanner`), while bespoke HFT teams implement [`Strategy`] directly with zero locks.
+//! 3. **Parallel [`TxBroadcaster`] pool + async edges**: parallel secp256k1 signing, precision
+//!    `send_at` spin release guarded by `AtomicU64` epoch, pluggable [`TxTransport`], pluggable
+//!    [`ChainFeed`], pluggable [`CapitalManager`], and pluggable [`TelemetrySink`].
+//! 4. **Deterministic offline [`ReplayRunner`]**: replays recorded `Event` streams through the
+//!    exact production `EngineCore` & `Strategy` with zero Tokio runtime and zero network I/O.
+
 pub mod chain_feed;
 pub mod cli_tools;
+pub mod core;
+#[cfg(test)]
+mod core_regression_tests;
+#[cfg(test)]
+mod core_tests;
 pub mod leader;
 pub mod lending;
-pub mod modules;
 pub mod monte_nats;
 pub mod moose;
-pub mod publisher;
+pub mod planning;
+pub mod protocol;
+pub mod refill_worker;
+pub mod replay;
 pub mod rpc;
-pub mod state;
-pub mod taker;
+pub mod runtime;
+pub mod signals;
+pub mod strategy;
+pub mod telemetry;
+pub mod tracker;
+pub mod world;
 
-pub use modules::BotModules;
 pub use carlo_core;
+pub use core::EngineCore;
+pub use protocol::{Action, ActionBuf, Command, Event, SignedTxEnvelope, TxDispatch};
+pub use replay::ReplayRunner;
+pub use runtime::{
+    CapitalCycleInput, CapitalCycleOutcome, CapitalManager, DefaultLendingCapitalManager,
+    EffectHandler, EventSender, InlineEventProcessor, NoopCapitalManager, NoopEffectHandler,
+    RpcTxTransport, RuntimeBuilder, TxTransport,
+};
+pub use signals::{AuxSlot, RateSlot, SIDE_ASK, SIDE_BID, SIDES_BOTH, SignalDelta, SignalState, ValSlot, scoped_key};
+pub use strategy::{
+    DefaultExecutionPricer, DefaultRiskPolicy, DefaultSendScheduler, ExecutionPricer,
+    MooseTakerPlanner, NoopTakerPlanner, RiskPolicy, RiskPushDecision, SendScheduler,
+    StandardStrategy, Strategy, TakerPlanner, TakerPolicyOverlay,
+};
+pub use telemetry::{NoopTelemetry, PrometheusTelemetry, TelemetrySink};
+pub use world::WorldState;
 
 /// Loads a `BotConfig` for running the bot, automatically permitting a placeholder zero
-/// `prop_amm_address` when running in `ShadowMode::Local` (either via CLI override or `[shadow].mode`).
+/// `prop_amm_address` when running in `ShadowMode::Local`.
 pub fn load_config_for_run(
     config_path: &std::path::Path,
     shadow_mode: Option<carlo_core::config::ShadowMode>,
@@ -32,38 +73,11 @@ pub fn load_config_for_run(
     })
 }
 
-/// Zero-fork library entrypoint for downstream Rust binaries that customize one or more
-/// subsystems via [`BotModules`].
-///
-/// Start from `BotModules::defaults(&cfg, effective_shadow)?`, replace only the module(s) you want
-/// via `.with_*()`, and call this function. Hot-path module overrides (`PolicyModule`,
-/// `ExecutionPricingModule`, `SendTimingModule`, `MetricsPublisherModule`) execute as direct
-/// synchronous trait calls with nanosecond overhead — no IPC, no sidecar serialization, and no
-/// fork of `carlo`.
-pub async fn run_bot_with_modules(
-    cfg: carlo_core::config::BotConfig,
-    shadow_mode: Option<carlo_core::config::ShadowMode>,
-    modules: BotModules,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    let valuations = state::ValuationStore::new();
-    let shorts = state::OffchainShortStore::new();
-    let service = publisher::PublisherService::new_with_modules(
-        cfg,
-        valuations,
-        shorts,
-        true,
-        shadow_mode,
-        modules,
-    )?;
-    service.run(shutdown).await
-}
-
-/// Minimal `.env` loader called once at process startup BEFORE spawning worker threads.
-/// Does not overwrite variables already present in the process environment.
+/// Loads `KEY=VALUE` lines from a `.env` file into the process environment if not already set.
 ///
 /// # Safety
-/// Must only be called while the process is single-threaded (before starting Tokio/OS threads).
+/// Must only be called while the process is single-threaded (at startup before spawning worker
+/// threads or creating a multi-threaded Tokio runtime).
 pub unsafe fn load_dotenv_file(path: &std::path::Path) {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return;
@@ -73,8 +87,8 @@ pub unsafe fn load_dotenv_file(path: &std::path::Path) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let stripped = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-        let Some((k, v)) = stripped.split_once('=') else {
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
             continue;
         };
         let key = k.trim();
@@ -82,12 +96,13 @@ pub unsafe fn load_dotenv_file(path: &std::path::Path) {
             continue;
         }
         let mut val = v.trim();
-        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        if ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+            && val.len() >= 2
         {
             val = &val[1..val.len() - 1];
         }
-        // SAFETY: Caller guarantees single-threaded process startup before thread creation.
+        // SAFETY: Caller upholds single-threaded startup precondition.
         unsafe {
             std::env::set_var(key, val);
         }

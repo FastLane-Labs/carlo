@@ -1,12 +1,11 @@
-//! Pure stateless Maker price/risk/wrapper planning and shadow-mode snapshot helpers.
+//! Pure deterministic Maker price, risk, wrapper planning and shadow-mode snapshot builders.
 //!
-//! Separated from async runtime orchestration so valuation dependency propagation,
-//! compaction-safe category remapping, and anchor-unit exposure conversion can be
-//! reasoned about and unit-tested deterministically with zero I/O.
+//! Takes `&SignalState` and explicit `now: Instant` (zero locks, zero syscalls) so live trading
+//! and deterministic offline replay execute the exact same math.
 
-use crate::rpc::BlockHead;
-use crate::state::{OffchainShortStore, SIDES_BOTH, ValuationStore};
+use crate::signals::{SIDES_BOTH, SignalState};
 use anyhow::{Result, anyhow, bail};
+use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::{BorrowsMode, BotConfig, CategoryConfig, ShadowMode, TokenConfig};
 use carlo_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
 use carlo_core::wire::{
@@ -15,7 +14,7 @@ use carlo_core::wire::{
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct PricePlan {
@@ -26,24 +25,32 @@ pub struct PricePlan {
     pub sides_mask: u64,
 }
 
-fn resolve_explicit_valuation(
+pub fn resolve_explicit_valuation(
     ct: &TokenConfig,
-    valuations: &ValuationStore,
+    signals: &SignalState,
+    now: Instant,
     max_age: Duration,
 ) -> Option<f64> {
     if let Some(fixed) = ct.fixed_price_usd {
         return (fixed.is_finite() && fixed > 0.0).then_some(fixed);
     }
     let key = ct.monte_valuation_key.as_deref()?;
-    let px = valuations.get_fresh_scoped(ct.monte_strategy_id.as_deref(), key, max_age)?;
+    let px = signals.get_valuation_scoped(ct.monte_strategy_id.as_deref(), key, now, max_age)?;
     (px.is_finite() && px > 0.0).then_some(px)
 }
 
 /// Side bits (`SIDE_BID` = bit 0, `SIDE_ASK` = bit 1) an external risk process allows for a
-/// token, from its `monte_valuation_key`. Tokens without a key cannot be controlled: both open.
-pub fn allowed_side_bits(ct: Option<&TokenConfig>, valuations: &ValuationStore, max_age: Duration) -> u64 {
+/// token, from its `monte_valuation_key`. Tokens without a key default to both sides open.
+pub fn allowed_side_bits(
+    ct: Option<&TokenConfig>,
+    signals: &SignalState,
+    now: Instant,
+    max_age: Duration,
+) -> u64 {
     match ct.and_then(|c| c.monte_valuation_key.as_deref().map(|k| (c, k))) {
-        Some((c, key)) => valuations.allowed_sides_scoped(c.monte_strategy_id.as_deref(), key, max_age),
+        Some((c, key)) => {
+            signals.allowed_sides_scoped(c.monte_strategy_id.as_deref(), key, now, max_age)
+        }
         None => SIDES_BOTH,
     }
 }
@@ -52,14 +59,14 @@ fn find_category_config(cfg: &BotConfig, cfg_cat: u8) -> Option<&CategoryConfig>
     cfg.monte.categories.iter().find(|c| c.category == cfg_cat)
 }
 
-pub(super) fn token_symbol_for_addr<'a>(cfg: &'a BotConfig, addr: [u8; 20]) -> Cow<'a, str> {
+pub fn token_symbol_for_addr<'a>(cfg: &'a BotConfig, addr: [u8; 20]) -> Cow<'a, str> {
     match cfg.find_token_by_address(&addr) {
         Some(tok) => Cow::Borrowed(tok.symbol.as_str()),
         None => Cow::Owned(format_address(&addr)),
     }
 }
 
-pub(super) fn default_defense_config() -> DefenseConfig {
+pub fn default_defense_config() -> DefenseConfig {
     DefenseConfig {
         enabled: true,
         fastlane_enabled: true,
@@ -80,13 +87,11 @@ pub(super) fn default_defense_config() -> DefenseConfig {
 
 /// Computes which categories have compromised valuation or offchain-hedge dependencies
 /// (propagated across nonzero Kelly covariance entries when `lambda > 0`).
-/// Shared by both Maker `build_price_plan` and the optional Moose taker so neither trades
-/// on stale hedge offsets or unpriced inventory-bearing category siblings.
 pub fn compute_compromised_categories(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
+    signals: &SignalState,
+    now: Instant,
 ) -> Vec<bool> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
     let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
@@ -101,13 +106,14 @@ pub fn compute_compromised_categories(
             continue;
         }
         let cfg_tok = cfg.find_token_by_address(&tok.address);
-        let fresh_px = cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, valuations, max_age));
+        let fresh_px =
+            cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, signals, now, max_age));
 
         if check_offchain_hedges
             && let Some(ct) = cfg_tok
             && let Some(inst) = ct.monte_position_instrument.as_deref()
-            && shorts
-                .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
+            && signals
+                .get_short_scoped(ct.monte_strategy_id.as_deref(), inst, now, pos_max_age)
                 .is_none()
         {
             compromised[c] = true;
@@ -115,10 +121,9 @@ pub fn compute_compromised_categories(
 
         if fresh_px.is_none() {
             let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
-            let is_offset_anchor = snap
-                .categories
-                .get(c)
-                .is_some_and(|cat| cat.anchor_token_index == tok.index && cat.external_offset_micro != 0);
+            let is_offset_anchor = snap.categories.get(c).is_some_and(|cat| {
+                cat.anchor_token_index == tok.index && cat.external_offset_micro != 0
+            });
             if has_inventory || is_offset_anchor {
                 compromised[c] = true;
             }
@@ -141,32 +146,25 @@ pub fn compute_compromised_categories(
     compromised
 }
 
-/// Builds a safe price update plan with explicit valuation & offchain-hedge dependency propagation
-/// and external side controls (`monte.side_control_subjects`, applied per token after both):
-/// - NEVER fabricates `$1` for an unpriced token (preserves existing valid onchain mark if present).
-/// - If an unpriced token has nonzero inventory (or anchors a nonzero external offset), disables
-///   trading sides for every token in that category AND every covariance-linked category when `lambda > 0`.
-/// - When `lambda > 0` and offchain borrows/shorts are enabled, if any token's configured
-///   `monte_position_instrument` is missing or stale, marks its category (and covariance-linked
-///   categories) compromised so the pool stops quoting on a stale hedge offset!
+/// Builds a safe Maker Lane-1 price plan with default compromised-category computation.
 pub fn build_price_plan(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
+    signals: &SignalState,
+    now: Instant,
 ) -> Result<PricePlan> {
-    let compromised_cats = compute_compromised_categories(cfg, snap, valuations, shorts);
-    build_price_plan_with_compromised(cfg, snap, valuations, shorts, &compromised_cats)
+    let compromised = compute_compromised_categories(cfg, snap, signals, now);
+    build_price_plan_with_compromised(cfg, snap, signals, now, &compromised)
 }
 
-/// Same as [`build_price_plan`], taking a pre-computed `compromised_cats` mask (e.g. from a
-/// custom [`crate::modules::PolicyModule::compute_compromised_categories`] override) so shared
-/// Maker + Taker category halts are strictly authoritative on Maker quotes as well.
+/// Builds a safe Maker Lane-1 price plan honoring a caller-supplied `compromised_cats` mask so
+/// custom [`crate::strategy::RiskPolicy::compute_compromised_categories`] halts always govern
+/// Maker quotes as well as Taker execution.
 pub fn build_price_plan_with_compromised(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
+    signals: &SignalState,
+    now: Instant,
     compromised_cats: &[bool],
 ) -> Result<PricePlan> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
@@ -176,7 +174,6 @@ pub fn build_price_plan_with_compromised(
         bail!("no active tokens in registry");
     }
 
-    let _ = shorts;
     let mut packed_prices = Vec::with_capacity(n);
     let mut prices_usd = Vec::with_capacity(n);
     let mut is_fresh = vec![false; n];
@@ -187,7 +184,8 @@ pub fn build_price_plan_with_compromised(
 
     for (i, tok) in snap.tokens.iter().enumerate() {
         let cfg_tok = cfg.find_token_by_address(&tok.address);
-        let fresh_px = cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, valuations, max_age));
+        let fresh_px =
+            cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, signals, now, max_age));
 
         match fresh_px {
             Some(px) => {
@@ -196,11 +194,6 @@ pub fn build_price_plan_with_compromised(
                 is_fresh[i] = true;
             }
             None => {
-                // Never invent $1 for any inventory-bearing or offset-anchoring token!
-                // Preserve existing valid onchain mark if available; ONLY if the token has ZERO
-                // inventory, is NOT an offset anchor, and has no onchain mark yet (e.g. a newly
-                // added disabled token with no feed yet), emit a safe non-zero wire placeholder
-                // with its trading sides strictly OFF so active tokens can continue updating!
                 if tok.packed_price != 0 {
                     if let Some(onchain_px) = tok.price_usd {
                         packed_prices.push(tok.packed_price);
@@ -214,10 +207,9 @@ pub fn build_price_plan_with_compromised(
                 } else {
                     let c = usize::from(tok.category);
                     let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
-                    let is_offset_anchor = snap
-                        .categories
-                        .get(c)
-                        .is_some_and(|cat| cat.anchor_token_index == tok.index && cat.external_offset_micro != 0);
+                    let is_offset_anchor = snap.categories.get(c).is_some_and(|cat| {
+                        cat.anchor_token_index == tok.index && cat.external_offset_micro != 0
+                    });
                     if !has_inventory && !is_offset_anchor {
                         packed_prices.push(encode_price_usd(1.0)?);
                         prices_usd.push(1.0);
@@ -252,9 +244,6 @@ pub fn build_price_plan_with_compromised(
         syms.push(cfg_tok.map(|c| c.symbol.as_str()));
     }
 
-    // Compute each token's true tightest one-way effective quote spread across enabled pairs
-    // (falling back to all configured pairs if none are enabled yet), including pair spreads and
-    // category spreads so `spread_move_pct` reflects the actual quoted spread!
     let pair_spread_bps = |a: usize, b: usize| -> f64 {
         if let (Some(sa), Some(sb)) = (syms[a], syms[b])
             && let Some(&v) = cfg
@@ -301,11 +290,11 @@ pub fn build_price_plan_with_compromised(
     let mut token_active = Vec::with_capacity(n);
     for (i, tok) in snap.tokens.iter().enumerate() {
         let c = usize::from(tok.category);
-        let cat_ok = c < cats && !compromised_cats[c];
+        let cat_ok = c < cats && !compromised_cats.get(c).copied().unwrap_or(false);
         let live = is_fresh[i] && cat_ok;
         if live {
-            // External side controls (e.g. reduce-only) can close a side, never open one.
-            let allowed = allowed_side_bits(cfg.find_token_by_address(&tok.address), valuations, max_age);
+            let allowed =
+                allowed_side_bits(cfg.find_token_by_address(&tok.address), signals, now, max_age);
             sides_mask |= (SIDES_BOTH & allowed) << (i * 2);
         }
         token_active.push(live && tok.enabled);
@@ -320,9 +309,8 @@ pub fn build_price_plan_with_compromised(
     })
 }
 
-/// Maps each live onchain category index `0..snap.category_count` to its stable configured
-/// `CategoryConfig.category` ID by inspecting live onchain token addresses.
-/// Prevents policy misassignment after token retirement compacts category indices!
+/// Maps each live onchain category index `0..snap.category_count` to its configured
+/// `CategoryConfig.category` ID by inspecting live token addresses (survives retirement compaction).
 pub fn map_onchain_to_config_categories(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
@@ -354,13 +342,48 @@ pub fn map_onchain_to_config_categories(
     Ok(mapping)
 }
 
-/// Builds a compaction-safe, anchor-unit-exact `RiskParamsInput` from live onchain state,
-/// fresh valuations, verified onchain debts, and fresh Monte offchain shorts.
-pub fn build_risk_input(
+/// Collects fresh offchain short positions keyed by token index (for passing to background Lane 2
+/// workers without locking `SignalState`).
+pub fn snapshot_offchain_shorts(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
+    signals: &SignalState,
+    now: Instant,
+) -> Result<Vec<(usize, f64)>> {
+    if !matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both) {
+        return Ok(Vec::new());
+    }
+    let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
+    let mut seen: HashSet<(usize, &str)> = HashSet::new();
+    let mut out = Vec::new();
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        let c = usize::from(tok.category);
+        if let Some(ct) = cfg.find_token_by_address(&tok.address)
+            && let Some(inst) = ct.monte_position_instrument.as_deref()
+            && seen.insert((c, inst))
+        {
+            let pos = signals
+                .get_short_scoped(ct.monte_strategy_id.as_deref(), inst, now, pos_max_age)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing or stale Monte offchain position for instrument '{inst}' (token {})",
+                        ct.symbol
+                    )
+                })?;
+            out.push((i, pos * ct.monte_position_unit_scale));
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a compaction-safe, anchor-unit-exact `RiskParamsInput` from live onchain state, token
+/// USD marks, verified onchain debts/collaterals, and pre-collected offchain short exposures.
+#[allow(clippy::too_many_arguments)]
+pub fn build_risk_input_from_slices(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    token_prices_usd: &[Option<f64>],
+    offchain_shorts: &[(usize, f64)],
     onchain_debt_by_addr: &HashMap<[u8; 20], f64>,
     onchain_collateral_by_addr: &HashMap<[u8; 20], f64>,
     risk_sequence: u32,
@@ -371,10 +394,6 @@ pub fn build_risk_input(
         bail!("registry has zero tokens/categories");
     }
 
-    let val_max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
-    let pos_max_age = Duration::from_millis(cfg.risk.stale_position_ms);
-
-    // 1. Resolve stable onchain_cat -> config_cat mapping (survives retirement compaction!).
     let onchain_to_cfg_cat = map_onchain_to_config_categories(cfg, snap)?;
     let mut cfg_cat_to_onchain: HashMap<u8, usize> = HashMap::with_capacity(cats);
     for (onchain_c, maybe_cfg_c) in onchain_to_cfg_cat.iter().enumerate() {
@@ -383,7 +402,6 @@ pub fn build_risk_input(
         }
     }
 
-    // 2. Resolve category anchors, spreads, targets, and remapped symmetric covariance matrix FIRST.
     let mut category_anchors = vec![0u8; cats];
     let mut anchor_seen = vec![false; cats];
     for tok in &snap.tokens {
@@ -408,7 +426,6 @@ pub fn build_risk_input(
         category_spreads[onchain_c] = cat_cfg.category_spread_bps;
         external_units_by_cat[onchain_c] -= cat_cfg.target_anchor_units;
 
-        // Match anchor symbol strictly inside this onchain category!
         if !cat_cfg.anchor_symbol.trim().is_empty() {
             let anchor_tok = snap
                 .tokens
@@ -430,7 +447,6 @@ pub fn build_risk_input(
             category_anchors[onchain_c] = anchor_tok.index;
         }
 
-        // Remap covariance row on BOTH axes from config category IDs -> live onchain category indices!
         for (left_cfg_cat, &val) in cat_cfg.covariance_row.iter().enumerate() {
             if let Some(&left_onchain) = cfg_cat_to_onchain.get(&(left_cfg_cat as u8)) {
                 cov_matrix[onchain_c][left_onchain] = val;
@@ -439,72 +455,60 @@ pub fn build_risk_input(
         }
     }
 
-    // 3. Cache token configs & mark USD prices once per token.
-    let mut cfg_tokens: Vec<Option<&TokenConfig>> = Vec::with_capacity(toks);
-    let mut token_prices_usd: Vec<Option<f64>> = Vec::with_capacity(toks);
-    for tok in &snap.tokens {
-        let ct = cfg.find_token_by_address(&tok.address);
-        let fresh = ct.and_then(|c| resolve_explicit_valuation(c, valuations, val_max_age));
-        cfg_tokens.push(ct);
-        token_prices_usd.push(fresh.or(tok.price_usd));
-    }
+    let cfg_tokens: Vec<Option<&TokenConfig>> = snap
+        .tokens
+        .iter()
+        .map(|tok| cfg.find_token_by_address(&tok.address))
+        .collect();
+    let effective_prices: Vec<Option<f64>> = snap
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(i, tok)| token_prices_usd.get(i).copied().flatten().or(tok.price_usd))
+        .collect();
 
-    // 4. Aggregate onchain borrows & Monte offchain shorts into CATEGORY ANCHOR UNITS:
-    //    delta_anchor = delta_token * (asset_price_usd / anchor_price_usd)
-    //    matching PropAMMLending.updateExposure!
-    let mut seen_offchain_instruments: HashSet<(usize, &str)> = HashSet::new();
-    for (i, tok) in snap.tokens.iter().enumerate() {
+    let convert_to_anchor = |token_idx: usize, c: usize, delta_units: f64| -> Result<f64> {
+        if delta_units == 0.0 {
+            return Ok(0.0);
+        }
+        let anchor_idx = usize::from(category_anchors[c]);
+        if token_idx == anchor_idx {
+            return Ok(delta_units);
+        }
+        let asset_px = effective_prices[token_idx].ok_or_else(|| {
+            anyhow!(
+                "missing USD valuation for token index {token_idx} needed to convert exposure to anchor units"
+            )
+        })?;
+        let anchor_px = effective_prices[anchor_idx].ok_or_else(|| {
+            anyhow!("missing USD valuation for category {c} anchor token index {anchor_idx}")
+        })?;
+        if asset_px <= 0.0 || anchor_px <= 0.0 {
+            bail!("non-positive valuation converting debt/short to anchor units in category {c}");
+        }
+        Ok(delta_units * (asset_px / anchor_px))
+    };
+
+    for tok in &snap.tokens {
         let c = usize::from(tok.category);
         if c >= cats {
             continue;
         }
-        let anchor_idx = usize::from(category_anchors[c]);
         let token_idx = usize::from(tok.index);
-
-        let convert_to_anchor = |delta_token_units: f64| -> Result<f64> {
-            if delta_token_units == 0.0 {
-                return Ok(0.0);
-            }
-            if token_idx == anchor_idx {
-                return Ok(delta_token_units);
-            }
-            let asset_px = token_prices_usd[token_idx].ok_or_else(|| {
-                anyhow!(
-                    "missing USD valuation for token {} needed to convert exposure to anchor units",
-                    format_address(&tok.address)
-                )
-            })?;
-            let anchor_px = token_prices_usd[anchor_idx].ok_or_else(|| {
-                anyhow!("missing USD valuation for category {c} anchor token index {anchor_idx}")
-            })?;
-            if asset_px <= 0.0 || anchor_px <= 0.0 {
-                bail!("non-positive valuation converting debt/short to anchor units in category {c}");
-            }
-            Ok(delta_token_units * (asset_px / anchor_px))
-        };
-
         if let Some(&debt_units) = onchain_debt_by_addr.get(&tok.address) {
-            external_units_by_cat[c] -= convert_to_anchor(debt_units)?;
+            external_units_by_cat[c] -= convert_to_anchor(token_idx, c, debt_units)?;
         }
         if let Some(&col_units) = onchain_collateral_by_addr.get(&tok.address) {
-            external_units_by_cat[c] += convert_to_anchor(col_units)?;
+            external_units_by_cat[c] += convert_to_anchor(token_idx, c, col_units)?;
         }
-
-        if matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)
-            && let Some(ct) = cfg_tokens[i]
-            && let Some(inst) = ct.monte_position_instrument.as_deref()
-            && seen_offchain_instruments.insert((c, inst))
-        {
-            let pos = shorts
-                .get_fresh_scoped(ct.monte_strategy_id.as_deref(), inst, pos_max_age)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "missing or stale Monte offchain position for instrument '{inst}' (token {})",
-                        ct.symbol
-                    )
-                })?;
-            let scaled_units = pos * ct.monte_position_unit_scale;
-            external_units_by_cat[c] += convert_to_anchor(scaled_units)?;
+    }
+    for &(tok_idx, scaled_units) in offchain_shorts {
+        if let Some(tok) = snap.tokens.get(tok_idx) {
+            let c = usize::from(tok.category);
+            if c < cats {
+                external_units_by_cat[c] +=
+                    convert_to_anchor(usize::from(tok.index), c, scaled_units)?;
+            }
         }
     }
 
@@ -572,9 +576,39 @@ pub fn build_risk_input(
     })
 }
 
-/// Returns true if wrappers must be published because either any token lacks wrapper readiness
-/// for the current registry generation OR any configured token/category wrapper setting differs
-/// from the live onchain Page 0 state.
+/// Convenience wrapper reading live marks & shorts straight from `&SignalState`.
+pub fn build_risk_input(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+    onchain_debt_by_addr: &HashMap<[u8; 20], f64>,
+    onchain_collateral_by_addr: &HashMap<[u8; 20], f64>,
+    risk_sequence: u32,
+) -> Result<RiskParamsInput> {
+    let val_max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let prices: Vec<Option<f64>> = snap
+        .tokens
+        .iter()
+        .map(|tok| {
+            cfg.find_token_by_address(&tok.address)
+                .and_then(|ct| resolve_explicit_valuation(ct, signals, now, val_max_age))
+                .or(tok.price_usd)
+        })
+        .collect();
+    let shorts = snapshot_offchain_shorts(cfg, snap, signals, now)?;
+    build_risk_input_from_slices(
+        cfg,
+        snap,
+        &prices,
+        &shorts,
+        onchain_debt_by_addr,
+        onchain_collateral_by_addr,
+        risk_sequence,
+    )
+}
+
+/// Returns true if Lane 4 (`pushWrapperParams`) must be published.
 pub fn wrappers_need_publish(cfg: &BotConfig, snap: &DecodedPoolSnapshot) -> Result<bool> {
     if snap.token_count == 0 {
         return Ok(false);
@@ -644,7 +678,7 @@ pub fn build_wrapper_input(
 }
 
 /// Fail-closed gate for `ShadowMode::Onchain`: refuses to run against a pool whose onchain
-/// `shadowMode()` flag is false so live external swaps & taker trades can never be mixed with shadow mode.
+/// `shadowMode()` flag is false.
 pub fn validate_shadow_mode_snapshot(
     shadow_mode: ShadowMode,
     prop_amm: [u8; 20],
@@ -662,9 +696,11 @@ pub fn validate_shadow_mode_snapshot(
     Ok(())
 }
 
-/// Builds a synthetic virtual Page 0 snapshot from `BotConfig` so `--shadow-mode local` works
-/// out-of-the-box BEFORE deploying a `PropAMM` contract (`prop_amm_address = 0x000...000`).
-pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Result<DecodedPoolSnapshot> {
+/// Builds a synthetic virtual Page 0 snapshot from `BotConfig` for `--shadow-mode local`.
+pub fn build_synthetic_local_snapshot(
+    cfg: &BotConfig,
+    head: &ChainBlockHead,
+) -> Result<DecodedPoolSnapshot> {
     let n = cfg.monte.tokens.len();
     let max_cat = cfg
         .monte
@@ -677,12 +713,19 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
     let cat_count = if n == 0 { 0 } else { max_cat + 1 };
 
     let mut page_words = [Word::zero(); 128];
-    // Give virtual tokens/categories INFINITY caps (0xffffff) so local simulation isn't artificially cap-blocked.
     for i in 0..n {
-        page_words[usize::from(SLOT_TOKEN_CAP) + i / 10].or_bits((i % 10) * 24, 24, 0x00ff_ffff)?;
+        page_words[usize::from(SLOT_TOKEN_CAP) + i / 10].or_bits(
+            (i % 10) * 24,
+            24,
+            0x00ff_ffff,
+        )?;
     }
     for c in 0..cat_count {
-        page_words[usize::from(SLOT_CATEGORY_CAP) + c / 10].or_bits((c % 10) * 24, 24, 0x00ff_ffff)?;
+        page_words[usize::from(SLOT_CATEGORY_CAP) + c / 10].or_bits(
+            (c % 10) * 24,
+            24,
+            0x00ff_ffff,
+        )?;
     }
 
     let mut tokens = Vec::with_capacity(n);
@@ -714,13 +757,21 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
             price_usd: Some(init_px),
             accounted_units: virtual_bal,
             physical_balance: virtual_bal,
-            stored_multiplier: if t.is_rebasing { 1_000_000_000_000_000_000 } else { 0 },
+            stored_multiplier: if t.is_rebasing {
+                1_000_000_000_000_000_000
+            } else {
+                0
+            },
         });
     }
 
     let mut categories = Vec::with_capacity(cat_count);
     for c in 0..cat_count {
-        let cfg_cat = cfg.monte.categories.iter().find(|cc| usize::from(cc.category) == c);
+        let cfg_cat = cfg
+            .monte
+            .categories
+            .iter()
+            .find(|cc| usize::from(cc.category) == c);
         let anchor_idx = cfg_cat
             .and_then(|cc| {
                 cfg.monte
@@ -734,7 +785,11 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
             .and_then(|cc| bps_to_u16_units(cc.category_spread_bps).ok())
             .unwrap_or(0);
         let wrapper_target_micro = cfg_cat
-            .map(|cc| (cc.wrapper_target_usd * EXPOSURE_SCALE).round().clamp(0.0, u64::MAX as f64) as u64)
+            .map(|cc| {
+                (cc.wrapper_target_usd * EXPOSURE_SCALE)
+                    .round()
+                    .clamp(0.0, u64::MAX as f64) as u64
+            })
             .unwrap_or(0);
         categories.push(DecodedCategoryRecord {
             category: c as u8,
@@ -780,7 +835,9 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
         wrapper_ready: true,
         max_age: cfg.risk.max_age_blocks,
         widen_per_block_units: bps_to_u16_units(cfg.risk.widen_per_block_bps).unwrap_or(50),
-        lambda_q: (cfg.risk.lambda * carlo_core::wire::LAMBDA_SCALE).round().max(0.0) as u32,
+        lambda_q: (cfg.risk.lambda * carlo_core::wire::LAMBDA_SCALE)
+            .round()
+            .max(0.0) as u32,
         registry_generation: 1,
         risk_sequence: 1,
         wrapper_sequence: 1,
@@ -808,52 +865,4 @@ pub fn build_synthetic_local_snapshot(cfg: &BotConfig, head: &BlockHead) -> Resu
         fastlane_auction: parse_address(&cfg.contract.fastlane_auction_address)?,
         page_words,
     })
-}
-
-pub(super) fn empty_placeholder_snapshot() -> DecodedPoolSnapshot {
-    DecodedPoolSnapshot {
-        schema_version: carlo_core::wire::WIRE_VERSION as u16,
-        block_number: 0,
-        base_fee_per_gas: 0,
-        parent_block_hash: [0u8; 32],
-        layout_version: carlo_core::wire::LAYOUT_VERSION,
-        token_count: 0,
-        category_count: 0,
-        price_sequence: 0,
-        posted_block: 0,
-        sides_mask: 0,
-        paused: false,
-        enabled: false,
-        risk_ready: false,
-        wrapper_ready: false,
-        max_age: 20,
-        widen_per_block_units: 50,
-        lambda_q: 0,
-        registry_generation: 0,
-        risk_sequence: 0,
-        wrapper_sequence: 0,
-        lending_sequence: 0,
-        admin: [0u8; 20],
-        taker_contract: [0u8; 20],
-        shadow_mode: false,
-        token_enabled_mask: 0,
-        token_risk_ready_mask: 0,
-        token_wrapper_ready_mask: 0,
-        defense: default_defense_config(),
-        pair_mask_0: Word::zero(),
-        pair_mask_1: Word::zero(),
-        tokens: Vec::new(),
-        categories: Vec::new(),
-        covariance_ticks: Vec::new(),
-        native_balance_wei: 0,
-        neverland_pool: [0u8; 20],
-        neverland_borrow_mask: 0,
-        neverland_provider: [0u8; 20],
-        neverland_oracle: [0u8; 20],
-        neverland_collateral: [0u8; 20],
-        euler_evc: [0u8; 20],
-        wmon: [0u8; 20],
-        fastlane_auction: [0u8; 20],
-        page_words: [Word::zero(); 128],
-    }
 }

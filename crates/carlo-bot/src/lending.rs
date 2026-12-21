@@ -12,14 +12,14 @@
 //!   so `lendingSequence` and updated debt exposure propagate without waiting for the 15s timer.
 
 use crate::rpc::{BlockHead, RpcClient};
-use crate::state::ValuationStore;
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::config::BotConfig;
+use carlo_core::execution::compute_priority_fee;
 use carlo_core::lending::{
     EulerVaultState, LendingAction, LendingSnapshot, NeverlandCollateralState,
     NeverlandReserveState, NeverlandState, WAD_18, plan_lending_protective_step, plan_lending_step,
 };
-use carlo_core::modules::DefaultExecutionPricingModule;
+use carlo_core::refill::mon_to_wei;
 use carlo_core::signer::{Eip1559Tx, LocalSigner, base_fee_cap};
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::wire::{
@@ -33,9 +33,6 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-const MAX_PHASES_PER_CYCLE: usize = 4;
-const LENDING_MANAGER_LOW_GAS_WEI: u128 = 500_000_000_000_000_000; // 0.5 MON
-
 #[derive(Clone, Debug)]
 pub struct LendingCycleOutcome {
     pub executed_any: bool,
@@ -43,15 +40,15 @@ pub struct LendingCycleOutcome {
     pub latest_snapshot: DecodedPoolSnapshot,
 }
 
-/// Runs up to `MAX_PHASES_PER_CYCLE` strictly ordered lending maintenance phases,
-/// re-reading pinned canonical onchain state between every phase.
+/// Runs up to `cfg.runtime.lending_max_phases_per_cycle` strictly ordered lending maintenance
+/// phases, re-reading pinned canonical onchain state between every phase.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_lending_cycle(
     cfg: &BotConfig,
     rpc: &RpcClient,
     lending_manager: &LocalSigner,
     prop_amm: [u8; 20],
-    valuations: &ValuationStore,
+    token_prices_usd: &[Option<f64>],
     initial_head: &BlockHead,
     initial_snap: &DecodedPoolSnapshot,
     protective_only: bool,
@@ -65,24 +62,27 @@ pub async fn run_lending_cycle(
     }
 
     let mgr_addr = lending_manager.address();
+    let low_gas_wei = mon_to_wei(cfg.runtime.maintenance_low_balance_warn_mon);
     if let Ok(bal) = rpc.get_balance_at(mgr_addr, &initial_head.block_tag()).await
-        && bal < LENDING_MANAGER_LOW_GAS_WEI {
-            warn!(
-                lending_manager = %format_address(&mgr_addr),
-                balance_mon = (bal as f64) / 1e18,
-                "lendingManager EOA MON gas balance is low (< 0.5 MON); top up to avoid missed liquidations/maintenance"
-            );
-        }
+        && bal < low_gas_wei
+    {
+        warn!(
+            lending_manager = %format_address(&mgr_addr),
+            balance_mon = (bal as f64) / 1e18,
+            warn_mon = cfg.runtime.maintenance_low_balance_warn_mon,
+            "lendingManager EOA MON gas balance is low; top up to avoid missed maintenance"
+        );
+    }
 
     let mut head = initial_head.clone();
     let mut snap = initial_snap.clone();
     let mut executed_any = false;
+    let max_phases = cfg.runtime.lending_max_phases_per_cycle.max(1);
 
-    for phase in 0..MAX_PHASES_PER_CYCLE {
-        // Re-evaluate protective mode against the freshly synced snapshot on EVERY phase so a
-        // mid-cycle pause or shadow-mode switch can never allow a Phase 4 borrow!
+    for phase in 0..max_phases {
         let phase_protective_only = protective_only || snap.paused || snap.shadow_mode;
-        let lending_snap = read_lending_snapshot(cfg, rpc, prop_amm, valuations, &head, &snap).await?;
+        let lending_snap =
+            read_lending_snapshot(cfg, rpc, prop_amm, token_prices_usd, &head, &snap).await?;
         let plan = if phase_protective_only {
             plan_lending_protective_step(&cfg.lending, &lending_snap)
         } else {
@@ -176,7 +176,7 @@ async fn read_lending_snapshot(
     cfg: &BotConfig,
     rpc: &RpcClient,
     prop_amm: [u8; 20],
-    valuations: &ValuationStore,
+    token_prices_usd: &[Option<f64>],
     head: &BlockHead,
     snap: &DecodedPoolSnapshot,
 ) -> Result<LendingSnapshot> {
@@ -193,7 +193,7 @@ async fn read_lending_snapshot(
     };
 
     let euler = if cfg.lending.euler.enabled && snap.euler_evc != [0u8; 20] {
-        read_euler_states(cfg, rpc, prop_amm, valuations, snap, &block_tag).await?
+        read_euler_states(cfg, rpc, prop_amm, token_prices_usd, snap, &block_tag).await?
     } else {
         Vec::new()
     };
@@ -362,12 +362,11 @@ async fn read_euler_states(
     cfg: &BotConfig,
     rpc: &RpcClient,
     prop_amm: [u8; 20],
-    valuations: &ValuationStore,
+    token_prices_usd: &[Option<f64>],
     snap: &DecodedPoolSnapshot,
     block_tag: &str,
 ) -> Result<Vec<EulerVaultState>> {
     let vaults = rpc.read_euler_vaults_at(prop_amm, block_tag).await?;
-    let val_max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
 
     let mut set: JoinSet<Result<EulerVaultState>> = JoinSet::new();
     for vault in vaults {
@@ -375,8 +374,7 @@ async fn read_euler_states(
         let tag = block_tag.to_owned();
         let target_usd = lookup_euler_target_usd(cfg, &vault);
         let tokens_clone = snap.tokens.clone();
-        let cfg_tokens = cfg.monte.tokens.clone();
-        let vals = valuations.clone();
+        let prices_clone = token_prices_usd.to_vec();
 
         set.spawn(async move {
             let (pos, paused) = tokio::try_join!(
@@ -390,30 +388,29 @@ async fn read_euler_states(
             )?;
 
             let resolve_dec_px = |asset: [u8; 20]| -> Result<(u8, f64)> {
-                let tok = tokens_clone.iter().find(|t| t.address == asset).ok_or_else(|| {
-                    anyhow!(
-                        "Euler vault {} asset {} not in PropAMM token registry",
-                        format_address(&vault),
-                        format_address(&asset)
-                    )
-                })?;
-                let fresh_px = cfg_tokens
+                let (idx, tok) = tokens_clone
                     .iter()
-                    .find(|ct| addr_matches_hex(&asset, &ct.address))
-                    .and_then(|ct| {
-                        if let Some(fp) = ct.fixed_price_usd {
-                            return Some(fp);
-                        }
-                        let key = ct.monte_valuation_key.as_deref()?;
-                        vals.get_fresh_scoped(ct.monte_strategy_id.as_deref(), key, val_max_age)
-                    });
-                let px = fresh_px.or(tok.price_usd).ok_or_else(|| {
-                    anyhow!(
-                        "missing USD price for Euler asset {} on vault {}",
-                        format_address(&asset),
-                        format_address(&vault)
-                    )
-                })?;
+                    .enumerate()
+                    .find(|(_, t)| t.address == asset)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Euler vault {} asset {} not in PropAMM token registry",
+                            format_address(&vault),
+                            format_address(&asset)
+                        )
+                    })?;
+                let px = prices_clone
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .or(tok.price_usd)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "missing USD price for Euler asset {} on vault {}",
+                            format_address(&asset),
+                            format_address(&vault)
+                        )
+                    })?;
                 Ok((tok.decimals, px))
             };
 
@@ -482,7 +479,7 @@ async fn execute_lending_action(
 
     // 2. Sign & broadcast from `lendingManager`
     let nonce = rpc.get_nonce(from, "latest").await?;
-    let tip = DefaultExecutionPricingModule::compute_priority_fee(
+    let tip = compute_priority_fee(
         head.base_fee_wei,
         cfg.gas.priority_fee_pct_of_base_fee,
         1.0,

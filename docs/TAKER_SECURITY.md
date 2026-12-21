@@ -95,4 +95,4 @@ onchain router (`MooseAggregator.swapDirect`):
   while the Rust backend's `[taker]` loop enforces `required_surplus_gas_multiplier` and applies
   `taker_volume_buffer` before broadcasting.
 
-If you are building your own custom `TakerModule` and bespoke Solidity `takerContract` (for non-Moose venues or direct CLOB/AMM routing), see [`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md#3-replacing-module-1-takermodule--bespoke-onchain-takercontract).
+If you are building your own custom `TakerPlanner` / `Strategy` and bespoke Solidity `takerContract` (for non-Moose venues or direct CLOB/AMM routing), see [`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md#5-companion-solidity-blueprint-bespoke-onchain-takercontract).

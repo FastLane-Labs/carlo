@@ -96,6 +96,56 @@ pub struct DecodedPoolSnapshot {
 }
 
 impl DecodedPoolSnapshot {
+    /// Constructs an empty placeholder snapshot (0 tokens, paused, not enabled) used before the
+    /// first canonical snapshot arrives or in synthetic unit tests.
+    pub fn empty_placeholder(block_number: u64) -> Self {
+        Self {
+            schema_version: 1,
+            block_number,
+            base_fee_per_gas: 0,
+            parent_block_hash: [0u8; 32],
+            layout_version: 9,
+            token_count: 0,
+            category_count: 0,
+            price_sequence: 0,
+            posted_block: 0,
+            sides_mask: 0,
+            paused: true,
+            enabled: false,
+            risk_ready: false,
+            wrapper_ready: false,
+            max_age: 0,
+            widen_per_block_units: 0,
+            lambda_q: 0,
+            registry_generation: 0,
+            risk_sequence: 0,
+            wrapper_sequence: 0,
+            lending_sequence: 0,
+            admin: [0u8; 20],
+            taker_contract: [0u8; 20],
+            shadow_mode: false,
+            token_enabled_mask: 0,
+            token_risk_ready_mask: 0,
+            token_wrapper_ready_mask: 0,
+            defense: DefenseConfig::unpack(&Word([0u8; 32])),
+            pair_mask_0: Word([0u8; 32]),
+            pair_mask_1: Word([0u8; 32]),
+            tokens: Vec::new(),
+            categories: Vec::new(),
+            covariance_ticks: Vec::new(),
+            native_balance_wei: 0,
+            neverland_pool: [0u8; 20],
+            neverland_borrow_mask: 0,
+            neverland_provider: [0u8; 20],
+            neverland_oracle: [0u8; 20],
+            neverland_collateral: [0u8; 20],
+            euler_evc: [0u8; 20],
+            wmon: [0u8; 20],
+            fastlane_auction: [0u8; 20],
+            page_words: [Word([0u8; 32]); 128],
+        }
+    }
+
     /// Returns true if token `i` has all per-token risk & wrapper readiness bits set for its generation.
     pub fn all_tokens_policy_ready(&self) -> bool {
         if self.token_count == 0 {

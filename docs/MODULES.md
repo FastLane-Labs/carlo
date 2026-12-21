@@ -1,189 +1,186 @@
-# Modular Architecture & Zero-Fork Customization
+# Deterministic Core Architecture & Zero-Fork Customization
 
-Carlo is designed so operators can start running immediately with simple, battle-tested defaults and later drop in proprietary Maker and Taker strategies — custom risk/wrapper policies, MEV bidding, slot-aware send timing, non-Moose taker venues, CEX/DeFi capital hedgers, future Monad private relays, execution-events feeds, or custom Grafana/Datadog telemetry — **without forking the repository, without extra microservices, and without sacrificing latency**.
+Carlo is designed so operators can start immediately with battle-tested defaults and later drop in bespoke Maker + Taker strategies, custom risk/wrapper policies, MEV bidding, send scheduling, non-Moose taker venues, CEX/DeFi capital hedgers, custom transaction relays, execution-events feeds, or custom telemetry — **without forking the repository, without IPC overhead, and with zero locks on the trading hot path**.
 
-> **Looking for the step-by-step cookbook?** See **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** for full trait signatures, end-to-end architecture call order, invariants, companion Solidity `takerContract` templates, direct in-process signal injection, and copy-paste replacement recipes for the pluggable modules.
-
-## Why Crate-Level `BotModules` (Zero Fork, Zero IPC Overhead)?
-
-Hot-path decisions like policy/risk evaluation (`PolicyModule`), MEV bid sizing (`ExecutionPricingModule`), send-timing (`SendTimingModule`), and telemetry recording (`MetricsPublisherModule`) sit directly between Monte valuations and transaction submission. Putting them behind HTTP/gRPC/NATS sidecars would add milliseconds of serialization latency and DevOps overhead.
-
-Instead, `carlo-bot` is both a ready-to-run binary **and a Rust library crate**:
-
-1. Keep Carlo (`carlo-bot` / `carlo-core`) as a pinned git dependency in a tiny private wrapper crate (~30 lines of Rust).
-2. Construct `BotModules::defaults(&cfg, shadow_mode)?` to inherit all 8 upstream defaults.
-3. Replace **only** the subsystem(s) you want with `.with_*_module(...)`.
-4. Call `run_bot_with_modules(cfg, shadow_mode, modules, shutdown)`.
-5. Pull upstream improvements anytime via `cargo update` — zero merge conflicts.
-
-Hot-path trait calls (`PolicyModule` price/taker/wrapper checks, `ExecutionPricingModule`, `SendTimingModule`, `MetricsPublisherModule`) are **synchronous direct calls (~nanoseconds, zero heap/async overhead)**.
+> **Looking for the step-by-step cookbook?** See **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** for full trait signatures, companion Solidity `takerContract` templates, direct in-process packet injection, and copy-paste customization recipes.
 
 ---
 
-## The 8 Pluggable Modules
+## Four-Layer Architecture
 
-| # | Module Trait | Built-in Default | Hot-Path? | What It Owns |
-| --- | --- | --- | --- | --- |
-| 1 | `ChainFeed` | `RpcPollingChainFeed` or `[chain.exec_events]` `NatsExecEventsFeed` | Stream | Block heads, incremental Page 0 logs, instant `TxIncluded` receipts, account snapshots, automatic HTTP RPC failover. See [CHAIN_FEED.md](CHAIN_FEED.md). |
-| 2 | `TakerModule` | **`MooseTakerModule` (default: active!)** | Async | External liquidity discovery, trade sizing & calldata generation for `PropAMM.takerContract` (supports parallel multi-trade batches via `plan_executions`, `taker_gas_limit`, EIP-2930 `access_list`, contract-funded FastLane bids, coordinated `executeTakerWithPrices` bundling suppressing duplicate Maker pushes, shadow modes, EOA tiering & receipt tracking). Idles cleanly with zero API calls when `[[taker.pairs]]` is empty. |
-| 3 | `ExecutionPricingModule` | `DefaultExecutionPricingModule` | **Sync (~ns)** | FastLane MEV bid amounts, PGA priority gas tips, EIP-1559 fee caps, maintenance tx fees, and taker `required_surplus_gas_multiplier` / bid-vs-tip economics. |
-| 4 | `SendTimingModule` | `DefaultSendTimingModule` | **Sync (~ns)** | *When* Maker updates and Taker swaps fire, `target_block`, `valid_until_block`, optional precision `send_at` release deadlines, event-driven `next_wake_at` wakeups, `is_quiet_window` background-RPC deferral, optional `is_fastlane_enabled` overrides, and block/tx timing callbacks. Default uses the repo's bare-bones `3 blocks / 6 bps / 30% spread` + separate FastLane trigger thresholds (zero validator-specific timing logic). |
-| 5 | `CapitalManagementModule` | `DefaultCapitalManagementModule` | Async (periodic) | Rebalancing, lending borrows/collateral, cross-venue reallocation, and liquidation protection (default runs Neverland & Euler automated maintenance; replace with CEX hedgers, Hyperliquid/Binance auto-rebalancers, or custom treasury managers). |
-| 6 | `TxExecutionModule` | `DefaultTxExecutionModule` | Async | Wrapping into FastLane `flashExecutionBid` (EOA-funded or contract-funded) vs. direct all-pay PGA, tier-aware rotating updater EOA assignment via `SenderPool` (configurable `replacement_bump_pct` & `high_balance_senders`), pre-signing + precision `send_at` release guarded by `reorg_fence`, and concurrent `execute_batch` dispatch. |
-| 7 | `MetricsPublisherModule` | `PrometheusMetricsModule` | **Sync (~ns)** | Lock-free Maker, Taker, Gas/MEV, EOA SenderPool, ChainFeed, Capital, and Shadow-Mode telemetry + built-in Prometheus `/metrics` & `/healthz` HTTP endpoint for Grafana (`[metrics]`). |
-| 8 | `PolicyModule` | `DefaultPolicyModule` | **Sync + Async** | Unified **Maker + Taker** policy, risk, and wrapper controls: dynamic Maker Lane 1 pricing/sides, dynamic Lane 2 (`pushRiskParams`) triggers & covariance/lambda/spread payloads (with zero-RPC option), dynamic Lane 4 (`pushWrapperParams`) refund slopes & targets (with lock-free atomic caching in default), Taker risk overlays (`halt_all_taking`, blocked categories, side overrides, dynamic `extra_edge_bps`, valuation overlays), and zero-RPC xStock multiplier sync hooks. |
-
-> Also includes built-in no-op implementations (`NoopTakerModule`, `NoopCapitalManagementModule`, `NoopMetricsModule`) if you want to disable any subsystem cleanly in code.
-
----
-
-## Minimal Zero-Fork Example (Replace Only Execution Pricing)
-
-Create a tiny private repo with two files — **no fork of `carlo` required**:
-
-### `Cargo.toml`
-
-```toml
-[package]
-name = "my-carlo-runner"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-anyhow = "1"
-tokio = { version = "1", features = ["full"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-carlo-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
-carlo-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+```text
+  ┌────────────────────────── ASYNC I/O INGRESS EDGES ──────────────────────────┐
+  │  ChainFeed (ExecEvents / RPC)  │  Monte NATS / Direct CEX  │  Leader / RPC  │
+  └───────────────────────────────┬─────────────────────────────────────────────┘
+                                  │ single bounded channel (Event)
+                                  ▼
+  ┌──────────────────── SINGLE-THREADED DETERMINISTIC CORE ─────────────────────┐
+  │  Pinned OS thread (--pin-cpu / --busy-poll), ZERO locks, ZERO .await        │
+  │  • Optional InlineEventProcessor: Monte MarketDataEngine + SignalGraph      │
+  │    updates WorldState.signals directly in L1 cache (zero seqlock/hop!)      │
+  │  • WorldState: ProposalTree DAG + SignalState + SenderPool + InFlightTracker│
+  │  • Strategy::on_event(&WorldState, &Event, &mut ActionBuf)  [pure &mut self]│
+  │  • Authoritative safety gates (shadow mode, epoch fence, EOA & seq alloc)   │
+  └──────────────────┬───────────────────────────────────┬──────────────────────┘
+                     │ Command::SubmitTx / SubmitBatch   │ Maintenance / Quotes
+                     ▼                                   ▼
+  ┌───────────────────────────┐         ┌───────────────────────────────────────┐
+  │  Parallel TxBroadcaster   │         │  Async Edge Workers (Tokio)           │
+  │  (N dedicated OS threads) │         │  • Background pinned getPoolData RPC  │
+  │  • Parallel secp256k1 sign│         │  • Moose /v1/quote + depth refresh    │
+  │  • send_at spin + epoch   │         │  • CapitalManager (Neverland/Euler)   │
+  │  • Pluggable TxTransport  │         │  • Durable gasRefiller / EffectHandler│
+  └───────────────────────────┘         └───────────────────────────────────────┘
 ```
 
-### `src/main.rs`
+### Why This Design Is Both Simpler and Faster
+
+1. **Zero locks & zero torn reads on the hot path:** `WorldState` (`ProposalTree`, `SignalState`, `SenderPool`, `PublicationTracker`, `InFlightTracker`, `FastLaneSchedule`, `Extensions`) is owned exclusively by Core's single OS thread. Strategies see one coherent multi-signal + chain snapshot with zero `Arc<Mutex/RwLock>` contention.
+2. **Inline Monte `SignalGraph` (`carlo-inprocess`):** Monte's `!Send` `MarketDataEngine` + `VenueEventLoop` execute **directly on Core's OS thread** via `InlineEventProcessor`, updating `WorldState.signals` in ~1 ns with zero cross-thread hops or seqlock retries.
+3. **First-class `ProposalTree` DAG:** Every speculative proposal carries CoW `Arc<DecodedPoolSnapshot>`, `Arc<BTreeMap<Address, SenderProposalOverlay>>`, and `highest_applied_price_seq`. Sibling proposals stay isolated, late sibling rejections never roll back valid descendants, and active-branch rollbacks restore pool state **and** reverted EOA nonces directly from the surviving ancestor without RPC calls.
+4. **Race-free execution & receipts:** Core allocates EOAs and registers `(sender, nonce)` synchronously *before* dispatching to the parallel `TxBroadcaster` pool. An ultra-fast `TxnEnd` receipt arriving before `Event::TxBroadcast` reconciles immediately via `(sender, nonce)`, and `TxBroadcaster` aborts any `send_at`-held tx immediately when Core bumps `active_epoch`.
+5. **Deterministic offline `ReplayRunner<S>`:** Runs the exact production `EngineCore<S>` and `Strategy` over recorded or synthetic `Event` streams with zero Tokio runtime and zero network I/O.
+
+---
+
+## Customization Points
+
+### 1. Trading Brain (Choose Your Level of Control)
+
+| Level | Trait / Builder | Hot-Path? | Best For |
+| --- | --- | --- | --- |
+| **Power User (1 Trait)** | **`Strategy`** (`&mut self`, zero `Send+Sync`) | **Sync (~ns)** | Fully bespoke HFT/arbitrage engines needing direct control over `WorldState`, multi-leg `Action::ExecuteTakerBatch`, `Action::RawTx`, `next_timer`, and `is_quiet_window`. |
+| **Composable Default** | **`StandardStrategy`** (`4` pure `&mut self` sub-traits) | **Sync (~ns)** | Keeping Carlo's Maker + Moose Taker defaults while swapping only the piece(s) you want: |
+| ↳ Risk & Wrappers | **`RiskPolicy`** (`DefaultRiskPolicy`) | **Sync (~ns)** | Unified Maker + Taker compromised-category halts, custom Maker pricing/sides, Lane 2 (`pushRiskParams`) & Lane 4 (`pushWrapperParams`) triggers (with fork-safe proposal caching), and Taker risk/edge overlays. |
+| ↳ Execution Pricing | **`ExecutionPricer`** (`DefaultExecutionPricer`) | **Sync (~ns)** | FastLane MEV bid sizing, PGA priority tips, EIP-1559 fee caps, maintenance fees, and Taker surplus-hurdle economics. |
+| ↳ Send Scheduling | **`SendScheduler`** (`DefaultSendScheduler`) | **Sync (~ns)** | Maker cadence, Taker send windows, precision `send_at` deadlines, `next_wake_at` event-driven timers, `is_quiet_window` RPC deferral, and FastLane validator overrides. |
+| ↳ Taker Planning | **`TakerPlanner`** (`MooseTakerPlanner` / `NoopTakerPlanner`) | **Sync (~ns)** | Synchronous Taker opportunity planning (emitting `Action::ExecuteTaker`, `Action::ExecuteTakerBatch`, or async `Action::RequestMooseQuote`). |
+
+### 2. Pluggable I/O & Edge Adapters (`RuntimeBuilder`)
+
+| Adapter Trait | Built-in Default | What It Owns |
+| --- | --- | --- |
+| **`ChainFeed`** | `RpcPollingChainFeed` / `NatsExecEventsFeed` / `ChannelChainFeed` | Block heads, incremental Page 0 logs, `ProposalRejected`, `BlockFinalized`, instant `TxIncluded`, and `AccountUpdated` with automatic HTTP RPC failover. See [CHAIN_FEED.md](CHAIN_FEED.md). |
+| **`TxTransport`** | `RpcTxTransport` | Raw signed transaction dispatch from parallel `TxBroadcaster` threads (swap in private relays, multi-RPC sprayers, or custom TCP/IPC sockets without touching `SenderPool` or signing). |
+| **`CapitalManager`** | `DefaultLendingCapitalManager` / `NoopCapitalManager` | Periodic off-loop rebalancing, Neverland/Euler lending maintenance, or custom CEX hedgers. |
+| **`TelemetrySink`** | `PrometheusTelemetry` / `NoopTelemetry` | Lock-free Maker, Taker, Gas/MEV, EOA, ChainFeed, Capital, and Shadow-Mode telemetry + built-in Prometheus `/metrics` & `/healthz`. |
+| **`EffectHandler`** | None (optional) | Handles arbitrary `Action::CustomEffect` payloads off the hot thread and feeds results back into Core as `Event::Custom`. |
+| **`InlineEventProcessor`** | `MonteSignalProcessor` (in `carlo-inprocess`) | Preprocesses inbound `Event::Custom` packets directly on Core's OS thread before `Strategy::on_event`. |
+
+---
+
+## Minimal Zero-Fork Examples
+
+### A. Customize `StandardStrategy` (NATS Mode via `carlo-bot`)
 
 ```rust
 use anyhow::Result;
-use carlo_bot::modules::{
-    BotModules, DefaultExecutionPricingModule, ExecutionPricingModule, MaintenancePricingContext,
-    MakerExecutionPrice, MakerPricingContext, TakerPricingContext, TxFeeQuote,
-};
-use carlo_bot::{load_config_for_run, load_dotenv_file, run_bot_with_modules};
-use carlo_core::taker::TakerFireDecision;
+use carlo_bot::runtime::RuntimeBuilder;
+use carlo_bot::strategy::{DefaultExecutionPricer, ExecutionPricer, StandardStrategy};
+use carlo_bot::world::WorldState;
+use carlo_bot::{load_config_for_run, load_dotenv_file};
+use carlo_core::cadence::UpdateRoute;
+use carlo_core::execution::{MaintenanceTxKind, MakerExecutionPrice, TxFeeQuote};
+use carlo_core::taker::{TakerFireDecision, TakerFireInputs};
 use std::path::Path;
-use std::sync::Arc;
 use tokio::sync::watch;
 
-struct MyDynamicMevPricer {
-    base: DefaultExecutionPricingModule,
-}
+struct ScaledBidPricer(DefaultExecutionPricer);
 
-impl ExecutionPricingModule for MyDynamicMevPricer {
-    fn name(&self) -> &'static str {
-        "my-dynamic-mev-pricer"
-    }
+impl ExecutionPricer for ScaledBidPricer {
+    fn name(&self) -> &'static str { "scaled-bid-pricer" }
 
-    fn price_maker_update(&self, ctx: &MakerPricingContext<'_>) -> MakerExecutionPrice {
-        let mut price = self.base.price_maker_update(ctx);
-        // Plug your proprietary bid / priority-fee curve here (direct sync call, zero IPC!).
-        if price.use_fastlane {
-            price.fastlane_bid_wei = price.fastlane_bid_wei.saturating_mul(2);
+    fn price_maker(
+        &mut self,
+        world: &WorldState,
+        route: &UpdateRoute,
+        target_block: u64,
+        valid_until_block: u64,
+        gas_limit: u64,
+        fastlane_available: Option<bool>,
+    ) -> MakerExecutionPrice {
+        let mut p = self.0.price_maker(
+            world, route, target_block, valid_until_block, gas_limit, fastlane_available,
+        );
+        if p.use_fastlane {
+            p.fastlane_bid_wei = p.fastlane_bid_wei.saturating_mul(2);
         }
-        price
+        p
     }
 
-    fn price_maintenance_tx(&self, ctx: &MaintenancePricingContext) -> TxFeeQuote {
-        self.base.price_maintenance_tx(ctx)
+    fn price_maintenance(
+        &mut self,
+        world: &WorldState,
+        kind: MaintenanceTxKind,
+        gas_limit: u64,
+    ) -> TxFeeQuote {
+        self.0.price_maintenance(world, kind, gas_limit)
     }
 
-    fn price_taker_execution(&self, ctx: &TakerPricingContext<'_>) -> TakerFireDecision {
-        self.base.price_taker_execution(ctx)
+    fn price_taker(
+        &mut self,
+        world: &WorldState,
+        pair_label: &str,
+        target_block: u64,
+        inputs: TakerFireInputs,
+    ) -> TakerFireDecision {
+        self.0.price_taker(world, pair_label, target_block, inputs)
     }
 }
 
 fn main() -> Result<()> {
-    // SAFETY: called single-threaded before Tokio starts.
     unsafe { load_dotenv_file(Path::new(".env")); }
     tracing_subscriber::fmt::init();
+    let cfg = load_config_for_run(Path::new("config/my_pool.toml"), None)?;
+    let shadow_mode = cfg.shadow.mode;
+    let strategy = StandardStrategy::defaults(&cfg)
+        .with_pricer(ScaledBidPricer(DefaultExecutionPricer::new()));
 
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
-        let cfg = load_config_for_run(Path::new("config/my_pool.toml"), None)?;
-        let modules = BotModules::defaults(&cfg, cfg.shadow.mode)?
-            .with_pricing_module(Arc::new(MyDynamicMevPricer {
-                base: DefaultExecutionPricingModule::new(
-                    cfg.gas.clone(),
-                    cfg.cadence.fastlane.bid_mon,
-                ),
-            }));
         let (tx, rx) = watch::channel(false);
-        tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = tx.send(true);
-        });
-        run_bot_with_modules(cfg, None, modules, rx).await
+        tokio::spawn(async move { let _ = tokio::signal::ctrl_c().await; let _ = tx.send(true); });
+        RuntimeBuilder::with_strategy(cfg, shadow_mode, strategy).run(rx).await
     })
 }
 ```
 
-See the full step-by-step cookbook in **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** and the compile-verified example replacing all modules in [`crates/carlo-bot/examples/custom_modules.rs`](../crates/carlo-bot/examples/custom_modules.rs):
-
-```sh
-cargo run -p carlo-bot --example custom_modules -- config/quickstart.toml
-```
-
----
-
-## Custom Monte Signals and Modules In-Process
-
-The example above uses `run_bot_with_modules`, which receives valuations over NATS. To keep the
-recommended in-process `SignalGraph` and still use your own modules, or your own Rust signal
-types, call the in-process runner as a library instead of running the stock binary:
+### B. Inline Monte `SignalGraph` + Custom Rust Signals + Custom Strategy (`carlo-inprocess`)
 
 ```rust
+use carlo_bot::strategy::StandardStrategy;
+use carlo_inprocess::InProcessApp;
 use monte_signals::SignalRegistry;
-use carlo_bot::BotModules;
 
 fn main() -> anyhow::Result<()> {
-    // Monte's built-in signals plus your own signal types.
     let mut registry = SignalRegistry::with_builtins();
     registry.register("MySignal", my_signals::build_my_signal);
 
-    carlo_inprocess::run_cli_with_extension(
-        std::env::args_os(),
-        registry,
-        // Chain `.with_*_module(...)` overrides here, exactly as above.
-        |cfg, shadow_mode| BotModules::defaults(cfg, shadow_mode),
-    )
+    InProcessApp::with_strategy(registry, |cfg, _shadow| {
+        Ok(StandardStrategy::defaults(cfg)) // or return your own `impl Strategy`
+    })
+    .with_extra_watched_signals(["my_aux_signal"])
+    .with_feed_starter(|cfg, handles| {
+        // Optional: spawn direct in-process CEX WebSockets pushing into `handles.direct_packets`
+        // (invoked in BOTH `--doctor` and live modes!)
+        Ok(())
+    })
+    .with_runtime_customizer(|rt| {
+        // Optional: plug in custom ChainFeed, TxTransport, CapitalManager, TelemetrySink...
+        Ok(rt)
+    })
+    .run_cli(std::env::args_os())
 }
 ```
 
-The resulting binary takes the same flags as `carlo-inprocess` (`--config`,
-`--monte-strategy`, `--doctor`, `--shadow-mode`), and its Monte JSON may use `"type": "MySignal"`.
-This mirrors Monte's own `run_cli_with_extension` entrypoints, so one registry function can serve
-your `signal_sampling`, `strategy_simulation` and PropAMM binaries. Depend on
-`carlo-inprocess` by path or git next to `carlo-bot`.
-
-See the compile-verified example in [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs):
-
-```sh
-cargo run -p carlo-inprocess --example custom_signal -- \
-  --config config/quickstart.toml --shadow-mode local
-```
+See the compile-verified examples:
+- [`crates/carlo-bot/examples/custom_strategy.rs`](../crates/carlo-bot/examples/custom_strategy.rs) (`cargo test -p carlo-bot --example custom_strategy`)
+- [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs) (`cargo test -p carlo-inprocess --example custom_signal`)
 
 ---
 
 ## Built-In Prometheus / Grafana Metrics (`[metrics]`)
 
-By default, `PrometheusMetricsModule` serves Prometheus 0.0.4 text exposition on `http://127.0.0.1:9108/metrics` and a health check on `http://127.0.0.1:9108/healthz` (zero extra dependencies, non-blocking atomic hot path).
-
-Add a Prometheus scrape job for Grafana:
-
-```yaml
-scrape_configs:
-  - job_name: "carlo"
-    scrape_interval: 2s
-    static_configs:
-      - targets: ["127.0.0.1:9108"]
-```
-
-### Exported Metrics
+By default, `PrometheusTelemetry` serves Prometheus 0.0.4 text exposition on `http://127.0.0.1:9108/metrics` and `http://127.0.0.1:9108/healthz` (zero extra dependencies, non-blocking atomic hot path).
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -206,9 +203,9 @@ scrape_configs:
 | `prop_amm_taker_net_surplus_usd_total` | Counter | — | Cumulative expected net surplus after gas/bids (USD) |
 | `prop_amm_sender_balance_mon` | Gauge | `address` | Latest MON balance per rotating updater EOA |
 | `prop_amm_sender_in_flight` | Gauge | `address` | `1` when an updater EOA has a live unconfirmed tx |
-| `prop_amm_capital_cycles_total` | Counter | `module`, `outcome` | `CapitalManagementModule` cycles (`ok` vs. `error`) |
+| `prop_amm_capital_cycles_total` | Counter | `module`, `outcome` | `CapitalManager` cycles (`ok` vs. `error`) |
 | `prop_amm_capital_actions_total` | Counter | `module` | Capital/rebalancing/lending actions executed |
 | `prop_amm_shadow_probe_spread_bps` | Gauge | `pair` | Latest effective Maker spread (bps) from shadow swap probes |
 | `prop_amm_shadow_probe_caps_ok` | Gauge | `pair` | `1` if latest shadow swap probe passed quote & settle caps |
 
-To export directly to Datadog, StatsD, ClickHouse, or OpenTelemetry instead of (or alongside) Prometheus, implement `MetricsPublisherModule` and register it with `BotModules::with_metrics_module(...)`.
+To export directly to Datadog, StatsD, ClickHouse, or OpenTelemetry, implement `TelemetrySink` and register it with `RuntimeBuilder::with_telemetry(...)`.

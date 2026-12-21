@@ -8,11 +8,12 @@
 use crate::leader::FastLaneLeaderClient;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::{MooseClient, extract_depth_lanes};
+use crate::protocol::Event;
 use crate::rpc::{FactoryPoolStatus, RpcClient};
-use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
-use crate::taker::resolve_pair_market_rate;
+use crate::runtime::event_channel;
+use crate::signals::SignalState;
 use anyhow::{Context, Result, bail};
-use carlo_core::config::{BorrowsMode, BotConfig, TokenConfig};
+use carlo_core::config::{BorrowsMode, BotConfig, TakerPairConfig, TokenConfig};
 use carlo_core::gas_scaler::GasScaler;
 use carlo_core::signer::LocalSigner;
 use carlo_core::snapshot::DecodedPoolSnapshot;
@@ -22,7 +23,8 @@ use carlo_core::wire::{
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 fn load_env_public_addresses(env_name: &str, comma_separated: bool) -> Vec<[u8; 20]> {
     let Ok(raw) = std::env::var(env_name) else {
@@ -71,6 +73,45 @@ fn symbol_for_addr(cfg: &BotConfig, addr: [u8; 20]) -> String {
     cfg.find_token_by_address(&addr)
         .map(|t| t.symbol.clone())
         .unwrap_or_else(|| "<UNCONFIGURED>".to_owned())
+}
+
+fn resolve_pair_market_rate_from_state(
+    cfg: &BotConfig,
+    pair: &TakerPairConfig,
+    signals: &SignalState,
+    now: Instant,
+    max_age: Duration,
+) -> Option<f64> {
+    if let Some(direct_key) = pair
+        .monte_market_rate_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return signals
+            .get_market_rate(direct_key, now, max_age)
+            .filter(|r| r.is_finite() && *r > 0.0);
+    }
+    let px_in = match pair
+        .monte_onchain_price_in_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(k) => signals.get_market_rate(k, now, max_age)?,
+        None => cfg.find_token_config(&pair.token_in)?.fixed_price_usd?,
+    };
+    let px_out = match pair
+        .monte_onchain_price_out_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(k) => signals.get_market_rate(k, now, max_age)?,
+        None => cfg.find_token_config(&pair.token_out)?.fixed_price_usd?,
+    };
+    if !px_in.is_finite() || !px_out.is_finite() || px_in <= 0.0 || px_out <= 0.0 {
+        return None;
+    }
+    let rate = px_in / px_out;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 // -----------------------------------------------------------------------------
@@ -735,16 +776,15 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
 
     // 5. Live Monte NATS Feed Check
     println!("\n5. Live Monte NATS Signal Check (listening {}s on {})", listen_secs, cfg.monte.nats_addr);
-    let valuations = ValuationStore::new();
-    let shorts = OffchainShortStore::new();
-    let market_rates = MarketRateStore::new();
+    let (ev_tx, mut ev_rx) = event_channel(2048);
+    let (sd_tx, sd_rx) = watch::channel(false);
     let handle = spawn_monte_nats_listener(
         MonteNatsConfig {
             nats_addr: cfg.monte.nats_addr.clone(),
             strategy_status_subjects: cfg.monte.strategy_status_subjects.clone(),
             valuation_subjects: cfg.monte.valuation_subjects.clone(),
             offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
-                side_control_subjects: cfg.monte.side_control_subjects.clone(),
+            side_control_subjects: cfg.monte.side_control_subjects.clone(),
             taker_rate_subjects: if cfg.taker.enabled {
                 cfg.taker.rate_subjects.clone()
             } else {
@@ -759,12 +799,20 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                 .collect(),
             accept_valuations: true,
         },
-        valuations.clone(),
-        shorts.clone(),
-        market_rates.clone(),
+        ev_tx,
+        sd_rx,
     );
     tokio::time::sleep(Duration::from_secs(listen_secs.max(1))).await;
+    let _ = sd_tx.send(true);
     handle.abort();
+
+    let mut signals = SignalState::new();
+    let now = Instant::now();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let Event::SignalDelta(delta) = ev {
+            signals.apply_delta(delta, now);
+        }
+    }
 
     let val_age = Duration::from_millis(cfg.risk.stale_valuation_ms.max(listen_secs * 1000 + 2000));
     let pos_age = Duration::from_millis(cfg.risk.stale_position_ms.max(listen_secs * 1000 + 2000));
@@ -779,7 +827,7 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         if let Some(fixed) = tok.fixed_price_usd {
             rep.pass(format!("Token {} valuation: fixed_price_usd = ${fixed:.4}", tok.symbol));
         } else if let Some(key) = tok.monte_valuation_key.as_deref() {
-            if let Some(px) = valuations.get_fresh_scoped(tok.monte_strategy_id.as_deref(), key, val_age) {
+            if let Some(px) = signals.get_valuation_scoped(tok.monte_strategy_id.as_deref(), key, now, val_age) {
                 rep.pass(format!("Token {} valuation '{}': ${px:.6}", tok.symbol, key));
             } else {
                 rep.warn(format!(
@@ -791,7 +839,7 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         if matches!(cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)
             && let Some(inst) = tok.monte_position_instrument.as_deref()
         {
-            if let Some(pos) = shorts.get_fresh_scoped(tok.monte_strategy_id.as_deref(), inst, pos_age) {
+            if let Some(pos) = signals.get_short_scoped(tok.monte_strategy_id.as_deref(), inst, now, pos_age) {
                 rep.pass(format!(
                     "Token {} offchain position '{}': {:.4}",
                     tok.symbol, inst, pos
@@ -807,7 +855,7 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
 
     if cfg.taker.enabled {
         for pair in &cfg.taker.pairs {
-            if let Some(rate) = resolve_pair_market_rate(&cfg, pair, &valuations, &market_rates, rate_age) {
+            if let Some(rate) = resolve_pair_market_rate_from_state(&cfg, pair, &signals, now, rate_age) {
                 rep.pass(format!(
                     "Taker pair {}->{} live Monte market rate: {:.6} {}/{}",
                     pair.token_in, pair.token_out, rate, pair.token_out, pair.token_in

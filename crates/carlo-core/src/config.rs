@@ -33,10 +33,142 @@ pub struct BotConfig {
     /// Optional shadow-mode configuration (`off`, `local`, or `onchain`).
     #[serde(default)]
     pub shadow: ShadowConfig,
-    /// Built-in metrics / Prometheus Grafana exporter configuration (default module: `PrometheusMetricsModule`).
+    /// Built-in metrics / Prometheus Grafana exporter configuration.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// Engine, threading, queue, backoff, and timing tuning knobs (all configurable; zero hardcoded
+    /// magic constants in the hot loop).
+    #[serde(default)]
+    pub runtime: RuntimeTuningConfig,
 }
+
+/// Configurable engine, threading, backoff, and timing knobs for the deterministic Core runtime.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuntimeTuningConfig {
+    /// Pin the single-threaded deterministic Core OS thread to a specific Linux CPU core.
+    #[serde(default)]
+    pub pin_cpu: Option<usize>,
+    /// Spin-poll the Core event ring (and NATS reader in `carlo-inprocess`) instead of sleeping in
+    /// the kernel (sub-microsecond wakeups at the cost of one dedicated CPU core).
+    #[serde(default)]
+    pub busy_poll: bool,
+    /// Bounded capacity of Core's lock-free ingress event channel (default: 8192).
+    #[serde(default = "default_event_queue_capacity")]
+    pub event_queue_capacity: usize,
+    /// Upper bound on queued events drained in one Core turn before ticking timers (default: 256).
+    #[serde(default = "default_max_events_per_turn")]
+    pub max_events_per_turn: usize,
+    /// Number of dedicated OS worker threads in the parallel `TxBroadcaster` signing/send pool
+    /// (default: 4, range: 1..=32).
+    #[serde(default = "default_broadcast_workers")]
+    pub broadcast_workers: usize,
+    /// Final tight CPU spin window (microseconds) before a scheduled `send_at` release deadline
+    /// (default: 500 us).
+    #[serde(default = "default_precision_spin_window_us")]
+    pub precision_spin_window_us: u64,
+    /// Maximum speculative proposal nodes retained in `ProposalTree` (default: 16).
+    #[serde(default = "default_proposal_tree_capacity")]
+    pub proposal_tree_capacity: usize,
+    /// Grace period (ms) before RPC receipt fallback queries a pending tx when the active
+    /// `ChainFeed` advertises `provides_tx_receipts == true` (default: 1500 ms).
+    #[serde(default = "default_receipt_rpc_defer_ms")]
+    pub receipt_rpc_defer_ms: u64,
+    /// Maximum wait (seconds) for an in-flight tx receipt before timing out and flagging the EOA
+    /// for reconciliation (default: 6 s).
+    #[serde(default = "default_receipt_timeout_secs")]
+    pub receipt_timeout_secs: u64,
+    /// Exponential backoff base / max (ms) for Lane 1 (`pushPrices`) failures (defaults: 500 / 10000).
+    #[serde(default = "default_price_backoff_base_ms")]
+    pub price_backoff_base_ms: u64,
+    #[serde(default = "default_price_backoff_max_ms")]
+    pub price_backoff_max_ms: u64,
+    /// Exponential backoff base / max (ms) for Lane 2/4 (`pushRiskParams` / `pushWrapperParams`)
+    /// failures (defaults: 1000 / 15000).
+    #[serde(default = "default_lane_backoff_base_ms")]
+    pub lane_backoff_base_ms: u64,
+    #[serde(default = "default_lane_backoff_max_ms")]
+    pub lane_backoff_max_ms: u64,
+    /// Exponential backoff base / max (ms) for Taker failures (defaults: 1000 / 30000).
+    #[serde(default = "default_taker_backoff_base_ms")]
+    pub taker_backoff_base_ms: u64,
+    #[serde(default = "default_taker_backoff_max_ms")]
+    pub taker_backoff_max_ms: u64,
+    /// Heartbeat refresh cadence (ms) keeping healthy quiet Monte signals fresh (default: 250).
+    #[serde(default = "default_valuation_heartbeat_ms")]
+    pub valuation_heartbeat_ms: u64,
+    /// Hold duration (ms) after a Monte NATS publisher sequence gap (default: 10000).
+    #[serde(default = "default_feed_gap_hold_ms")]
+    pub feed_gap_hold_ms: u64,
+    /// Recovery freshness threshold (ms) for a stale Monte feed (default: 2000).
+    #[serde(default = "default_fresh_feed_age_ms")]
+    pub fresh_feed_age_ms: u64,
+    /// Fallback outer/inner gas limits used when Moose `/v1/quote` omits gas estimates.
+    #[serde(default = "default_moose_fallback_tx_gas")]
+    pub moose_fallback_tx_gas: u64,
+    #[serde(default = "default_moose_fallback_exec_gas")]
+    pub moose_fallback_exec_gas: u64,
+    /// MON balance warning threshold for `gasRefiller` and `lendingManager` EOAs (default: 0.5).
+    #[serde(default = "default_maintenance_low_balance_warn_mon")]
+    pub maintenance_low_balance_warn_mon: f64,
+    /// Maximum sequential Neverland/Euler lending phases executed per capital cycle (default: 4).
+    #[serde(default = "default_lending_max_phases_per_cycle")]
+    pub lending_max_phases_per_cycle: usize,
+    /// Maximum directed pairs probed per shadow-mode swap probe interval (default: 6).
+    #[serde(default = "default_shadow_max_probe_pairs")]
+    pub shadow_max_probe_pairs: usize,
+}
+
+impl Default for RuntimeTuningConfig {
+    fn default() -> Self {
+        Self {
+            pin_cpu: None,
+            busy_poll: false,
+            event_queue_capacity: default_event_queue_capacity(),
+            max_events_per_turn: default_max_events_per_turn(),
+            broadcast_workers: default_broadcast_workers(),
+            precision_spin_window_us: default_precision_spin_window_us(),
+            proposal_tree_capacity: default_proposal_tree_capacity(),
+            receipt_rpc_defer_ms: default_receipt_rpc_defer_ms(),
+            receipt_timeout_secs: default_receipt_timeout_secs(),
+            price_backoff_base_ms: default_price_backoff_base_ms(),
+            price_backoff_max_ms: default_price_backoff_max_ms(),
+            lane_backoff_base_ms: default_lane_backoff_base_ms(),
+            lane_backoff_max_ms: default_lane_backoff_max_ms(),
+            taker_backoff_base_ms: default_taker_backoff_base_ms(),
+            taker_backoff_max_ms: default_taker_backoff_max_ms(),
+            valuation_heartbeat_ms: default_valuation_heartbeat_ms(),
+            feed_gap_hold_ms: default_feed_gap_hold_ms(),
+            fresh_feed_age_ms: default_fresh_feed_age_ms(),
+            moose_fallback_tx_gas: default_moose_fallback_tx_gas(),
+            moose_fallback_exec_gas: default_moose_fallback_exec_gas(),
+            maintenance_low_balance_warn_mon: default_maintenance_low_balance_warn_mon(),
+            lending_max_phases_per_cycle: default_lending_max_phases_per_cycle(),
+            shadow_max_probe_pairs: default_shadow_max_probe_pairs(),
+        }
+    }
+}
+
+fn default_event_queue_capacity() -> usize { 8192 }
+fn default_max_events_per_turn() -> usize { 256 }
+fn default_broadcast_workers() -> usize { 4 }
+fn default_precision_spin_window_us() -> u64 { 500 }
+fn default_proposal_tree_capacity() -> usize { 16 }
+fn default_receipt_rpc_defer_ms() -> u64 { 1_500 }
+fn default_receipt_timeout_secs() -> u64 { 6 }
+fn default_price_backoff_base_ms() -> u64 { 500 }
+fn default_price_backoff_max_ms() -> u64 { 10_000 }
+fn default_lane_backoff_base_ms() -> u64 { 1_000 }
+fn default_lane_backoff_max_ms() -> u64 { 15_000 }
+fn default_taker_backoff_base_ms() -> u64 { 1_000 }
+fn default_taker_backoff_max_ms() -> u64 { 30_000 }
+fn default_valuation_heartbeat_ms() -> u64 { 250 }
+fn default_feed_gap_hold_ms() -> u64 { 10_000 }
+fn default_fresh_feed_age_ms() -> u64 { 2_000 }
+fn default_moose_fallback_tx_gas() -> u64 { 12_000_000 }
+fn default_moose_fallback_exec_gas() -> u64 { 10_000_000 }
+fn default_maintenance_low_balance_warn_mon() -> f64 { 0.5 }
+fn default_lending_max_phases_per_cycle() -> usize { 4 }
+fn default_shadow_max_probe_pairs() -> usize { 6 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -141,7 +273,7 @@ pub struct ChainConfig {
 /// Optional configuration for plugging an external execution-events feed (e.g. a Monad
 /// `monad-exec-events` sidecar publishing JSON envelopes over NATS) into `carlo-bot`.
 /// Disabled by default (pure HTTP JSON-RPC polling). Rust embedders can also plug in any custom
-/// in-process `ChainFeed` directly via `PublisherService::with_chain_feed(...)`.
+/// in-process `ChainFeed` directly via `RuntimeBuilder::with_chain_feed(...)`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecEventsConfig {
     /// Enable the NATS execution-events subscriber (default: false = HTTP JSON-RPC polling).
@@ -162,6 +294,10 @@ pub struct ExecEventsConfig {
     /// When false, the bot keeps the RPC receipt watcher active.
     #[serde(default = "default_true")]
     pub provides_tx_receipts: bool,
+    /// Whether this external feed supplies tracked EOA account balance/nonce updates (default: false).
+    /// When true, steady-state idle sender RPC polling is suppressed completely.
+    #[serde(default)]
+    pub provides_account_updates: bool,
     /// Milliseconds of silence from the execution-events feed before automatically falling back
     /// to HTTP JSON-RPC head/state polling until events resume (default: 3000ms).
     #[serde(default = "default_exec_events_fallback_timeout_ms")]
@@ -176,6 +312,7 @@ impl Default for ExecEventsConfig {
             subjects: default_exec_events_subjects(),
             provides_pool_events: true,
             provides_tx_receipts: true,
+            provides_account_updates: false,
             fallback_timeout_ms: default_exec_events_fallback_timeout_ms(),
         }
     }
@@ -675,8 +812,8 @@ impl Default for EulerMaintenanceConfig {
 }
 
 /// Moose-powered default taker component (`enabled = true` by default; stays idle when
-/// `pairs` is empty, or set `enabled = false` to disable taking, or plug a custom `TakerModule`
-/// via `BotModules`).
+/// `pairs` is empty, or set `enabled = false` to disable taking, or plug a custom `TakerPlanner`
+/// or `Strategy` into `RuntimeBuilder`).
 /// Uses Moose strictly for adaptive onchain routing/execution calldata and liquidity depth
 /// (never for price signals), Monte for valuations + onchain market rates, and `PropAMMMooseTaker`
 /// onchain for inventory risk / minAmountOut / sizing using the exact Maker formulae.
@@ -1080,6 +1217,32 @@ impl BotConfig {
         }
         if self.shadow.probe_interval_secs == 0 {
             bail!("shadow.probe_interval_secs must be >= 1");
+        }
+        if self.runtime.event_queue_capacity < 64 {
+            bail!("runtime.event_queue_capacity must be >= 64");
+        }
+        if self.runtime.max_events_per_turn == 0 {
+            bail!("runtime.max_events_per_turn must be >= 1");
+        }
+        if self.runtime.broadcast_workers == 0 || self.runtime.broadcast_workers > 32 {
+            bail!("runtime.broadcast_workers must be in 1..=32");
+        }
+        if self.runtime.proposal_tree_capacity < 4 {
+            bail!("runtime.proposal_tree_capacity must be >= 4");
+        }
+        if self.runtime.receipt_timeout_secs == 0 {
+            bail!("runtime.receipt_timeout_secs must be >= 1");
+        }
+        if self.runtime.valuation_heartbeat_ms == 0 {
+            bail!("runtime.valuation_heartbeat_ms must be >= 1");
+        }
+        if !self.runtime.maintenance_low_balance_warn_mon.is_finite()
+            || self.runtime.maintenance_low_balance_warn_mon < 0.0
+        {
+            bail!("runtime.maintenance_low_balance_warn_mon must be finite and >= 0");
+        }
+        if self.runtime.lending_max_phases_per_cycle == 0 {
+            bail!("runtime.lending_max_phases_per_cycle must be >= 1");
         }
         self.validate_lending()?;
         self.validate_taker()?;
