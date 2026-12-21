@@ -48,9 +48,9 @@ cargo run --release -p carlo-bot -- shadow-swap \
 cargo run --release -p carlo-bot -- plan-upgrade --config config/my_pool.toml
 ```
 
-### `carlo-inprocess` Flags
+### `carlo-inprocess` & `carlo-bot run` Flags
 
-`carlo-inprocess` embeds Monte's real `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` in-process on a dedicated thread alongside `PublisherService`:
+`carlo-inprocess` runs Monte's real `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` **inline directly on Carlo Core's single OS thread** (zero seqlock hop), while `carlo-bot run` runs the same deterministic Core fed over NATS:
 
 ```sh
 # Verify all Monte feeds seed and every configured Maker + Taker signal emits valid prices
@@ -68,7 +68,7 @@ cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --shadow-mode onchain
 
-# Run live (override Monte config JSON, NATS channel, silence timeout, or pin/busy-poll engine thread)
+# Run live (override Monte config JSON, NATS channel, silence timeout, or pin/busy-poll Core thread)
 cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --monte-strategy path/to/runtime.json \
@@ -78,9 +78,10 @@ cargo run --release -p carlo-inprocess -- \
   --busy-poll
 ```
 
-- `--pin-cpu <CORE>`: pins the dedicated `monte-signal-graph` OS thread to a specific Linux CPU core via `sched_setaffinity`.
-- `--busy-poll`: switches the `monte-signal-graph` market-data loop from blocking socket waits to spin-polling (`NatsClient::next_message_busy_poll_until` / direct packet spin) for sub-microsecond wakeup latency.
-- Downstream custom binaries can call `carlo_inprocess::run_cli_with_inprocess_extension` to receive `InProcessHandles` (lock-free `ValuationSlot` / `AuxSignalStore` / `MarketRateStore` / `OffchainShortStore` + zero-hop `DirectPacketSender`), register auxiliary (including `0.0`/negative) Monte signals, attach an inline `SignalObserver`, or run purely on direct in-process packets (`disable_nats_market_data: true`).
+- `--pin-cpu <CORE>` (also configurable via `[runtime].pin_cpu` and available on `carlo-bot run`): pins Carlo Core's single OS thread (including Monte's inline `SignalGraph` in `carlo-inprocess`) to a specific Linux CPU core via `sched_setaffinity`.
+- `--busy-poll` (also configurable via `[runtime].busy_poll` and available on `carlo-bot run`): switches Core's ingress loop (and the thin Monte NATS reader thread in `carlo-inprocess`) from kernel sleeps to spin-polling for sub-microsecond wakeup latency.
+- Downstream custom binaries can call `carlo_inprocess::InProcessApp` to attach a custom `Strategy`, register auxiliary Monte signals (`.with_extra_watched_signals`), start direct in-process CEX feeds in BOTH `--doctor` and live modes (`.with_feed_starter` + `.with_disable_nats_market_data(true)`), attach inline observers (`.with_signal_observer` / `.with_batch_observer`), and customize `RuntimeBuilder` adapters (`.with_runtime_customizer`).
+- All runtime queue sizes, parallel `TxBroadcaster` worker counts, precision spin windows, proposal tree capacity, receipt timeouts, and backoff curves are configurable under `[runtime]` in TOML (see `config/prop_amm.example.toml`).
 
 Supported Monte JSON formats (auto-detected by `--monte-strategy` / `monte.monte_strategy_json`):
 1. `runtime.json` (`RuntimeConfig` — auto-detects `onchain_blocks` channel and per-instrument silence limits).
@@ -144,12 +145,12 @@ Configure `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an externa
 ```
 
 - Keys match each token's `monte_valuation_key`. `bid: false` stops the pool from buying that token; `ask: false` stops it from selling that token; `null` removes the restriction.
-- Both Maker `pushPrices` and `MooseTakerModule` obey the restriction (`SIDE_ASK` for `token_in`, `SIDE_BID` for `token_out`).
+- Both Maker `pushPrices` and `MooseTakerPlanner` obey the restriction (`SIDE_ASK` for `token_in`, `SIDE_BID` for `token_out`).
 - **Fail-closed:** Any control with `valid: false` or older than `risk.stale_valuation_ms` turns **both** sides of that token off until refreshed or cleared, so your risk process must republish heartbeats within `risk.stale_valuation_ms`.
 
 ### Monitoring & Prometheus / Grafana Alerts
 
-By default, `PrometheusMetricsModule` listens on `http://127.0.0.1:9108/metrics` (and `/healthz`). Recommended alert thresholds:
+By default, `PrometheusTelemetry` listens on `http://127.0.0.1:9108/metrics` (and `/healthz`). Recommended alert thresholds:
 
 | Alert | Prometheus Condition | Likely Cause |
 | --- | --- | --- |

@@ -1,0 +1,1021 @@
+//! First-class Proposal DAG (`ProposalTree`) for Monad's speculative consensus execution.
+//!
+//! Instead of bolting rollback rings and ad-hoc nonce flags onto flat `latest_head`/`latest_snap`
+//! fields, `ProposalTree` models every active speculative proposal as a lightweight CoW (`Arc`)
+//! overlay node carrying:
+//! - Consensus header metadata (`ChainBlockHead`, `parent_key`, `block_ended`)
+//! - PropAMM Page-0 state (`Arc<DecodedPoolSnapshot>`)
+//! - Per-proposal sender nonce/balance overlays (`Arc<BTreeMap<[u8; 20], SenderProposalOverlay>>`)
+//! - Highest Lane-1 price sequence confirmed on THIS branch (`highest_applied_price_seq`)
+//!
+//! Guarantees by construction:
+//! 1. **Sibling isolation:** Interleaved proposals `101A` and `101B` mutate separate nodes and can
+//!    never contaminate each other's pool state, nonces, or publication sequences.
+//! 2. **Atomic multi-subsystem rollback:** Rejecting `101A` prunes ONLY `101A` and its descendants.
+//!    If `102B` is active on a sibling branch, `102B` stays completely untouched. If `101A` was
+//!    active, switching tip back to parent `100` restores pool state, sender nonces, and price
+//!    sequence tracking in one O(1) pointer flip.
+//! 3. **Pre-`BlockEnd` `TxnEnd` isolation:** Transactions included on speculative proposal `P`
+//!    advance `P`'s overlay immediately (releasing the EOA for subsequent txs on `P`) while
+//!    leaving parent and sibling overlays untouched.
+
+use crate::chain_feed::{ChainBlockHead, ChainLog, PoolDeltaOutcome, apply_prop_amm_log};
+use crate::snapshot::DecodedPoolSnapshot;
+use crate::wire::sequence_advances;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+/// Stable key identifying a consensus proposal node in [`ProposalTree`].
+///
+/// Uses `head.proposal_id` (e.g. Monad permanent `BlockID` available at `BlockStart` before
+/// `BlockEnd` hashes the block) when present, falling back to `head.block_hash` (or a synthetic
+/// height-derived key for zero-hash local shadow heads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProposalKey(pub [u8; 32]);
+
+impl ProposalKey {
+    pub fn from_head(head: &ChainBlockHead) -> Self {
+        if let Some(pid) = head.proposal_id
+            && pid != [0u8; 32]
+        {
+            return Self(pid);
+        }
+        if head.block_hash != [0u8; 32] {
+            return Self(head.block_hash);
+        }
+        let mut synthetic = [0u8; 32];
+        synthetic[..8].copy_from_slice(&head.block_number.to_be_bytes());
+        synthetic[31] = 1;
+        Self(synthetic)
+    }
+
+    pub fn from_id_or_hash(proposal_id: Option<[u8; 32]>, block_hash: [u8; 32]) -> Option<Self> {
+        if let Some(pid) = proposal_id
+            && pid != [0u8; 32]
+        {
+            return Some(Self(pid));
+        }
+        if block_hash != [0u8; 32] {
+            return Some(Self(block_hash));
+        }
+        None
+    }
+}
+
+/// Per-EOA state captured on a specific proposal branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderProposalOverlay {
+    /// Confirmed next nonce on this proposal branch (`mined_nonce + 1` after inclusion).
+    pub next_nonce: u64,
+    /// Optional updated MON balance (wei) after gas expenditure or account snapshot on this branch.
+    pub balance_wei: Option<u128>,
+}
+
+/// One node in the active proposal DAG.
+#[derive(Clone, Debug)]
+pub struct ProposalNode {
+    pub key: ProposalKey,
+    pub parent_key: Option<ProposalKey>,
+    pub head: ChainBlockHead,
+    pub pool: Arc<DecodedPoolSnapshot>,
+    /// Per-proposal EOA nonce/balance state (CoW via `Arc::make_mut` only on tx inclusion/update).
+    pub senders: Arc<BTreeMap<[u8; 20], SenderProposalOverlay>>,
+    /// Highest Lane 1 price sequence confirmed applied on this branch.
+    pub highest_applied_price_seq: u16,
+    /// Whether this proposal has reached `BlockEnd` (or arrived as a complete RPC snapshot).
+    pub block_ended: bool,
+    /// Monotonic insertion/update counter used for bounded pruning.
+    pub seq: u64,
+}
+
+/// Result of applying a [`ChainEvent::Block`] to [`ProposalTree`].
+#[derive(Debug)]
+pub enum BlockApplyOutcome {
+    /// Proposal applied cleanly and is now the active tip.
+    Applied {
+        key: ProposalKey,
+        head_changed: bool,
+        reorg_detected: bool,
+        applied_logs: usize,
+    },
+    /// Proposal arrived for an already-rejected key or stale lower height; ignored.
+    IgnoredStale,
+    /// Structural log, uncached block gap, or unknown ancestor; caller must fail closed
+    /// (`is_synced() == false`) and request an off-loop pinned `getPoolData(0, 20)` resnapshot.
+    NeedsResnapshot {
+        reason: &'static str,
+        reorg_detected: bool,
+    },
+}
+
+/// Result of pruning a rejected proposal via [`ProposalTree::reject`].
+#[derive(Debug)]
+pub enum RejectionOutcome {
+    /// Rejected proposal was NOT on the active branch (e.g. a late rejection of a superseded
+    /// sibling or unknown old proposal); active tip stays completely intact.
+    InactiveBranchPruned { pruned_count: usize },
+    /// Rejected proposal lay on the active branch and was rolled back in O(1) to the surviving
+    /// ancestor node (carrying its exact pool snapshot, sender overlays, and price sequence).
+    RolledBack {
+        pruned_count: usize,
+        new_tip: Box<ProposalNode>,
+        reverted_senders: Vec<[u8; 20]>,
+    },
+    /// Rejected proposal invalidated the active branch (or could not be proven disjoint) and no
+    /// surviving ancestor exists in memory; caller must suspend trading and resnapshot.
+    NeedsResnapshot {
+        pruned_count: usize,
+        reverted_senders: Vec<[u8; 20]>,
+    },
+}
+
+/// In-memory Proposal DAG owning canonical + active speculative chain state.
+pub struct ProposalTree {
+    capacity: usize,
+    nodes: HashMap<ProposalKey, ProposalNode>,
+    /// Secondary lookup from Ethereum `block_hash` -> `ProposalKey` (for parent links and
+    /// `ProposalRejected` / `BlockFinalized` messages that only carry `block_hash`).
+    by_block_hash: HashMap<[u8; 32], ProposalKey>,
+    active_key: Option<ProposalKey>,
+    finalized_block: u64,
+    finalized_senders: BTreeMap<[u8; 20], SenderProposalOverlay>,
+    /// Recently rejected keys/hashes (bounded ring) so delayed RPC responses or out-of-order
+    /// block messages can never resurrect a rejected proposal.
+    rejected_keys: HashSet<ProposalKey>,
+    rejected_hashes: HashSet<[u8; 32]>,
+    /// Monotonic chain epoch bumped on every fork, rollback, or resync invalidation.
+    chain_epoch: u64,
+    /// False whenever an unrecovered gap, structural mutation, or ancestor-less rejection occurs.
+    synced: bool,
+    next_seq: u64,
+}
+
+impl ProposalTree {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(4),
+            nodes: HashMap::new(),
+            by_block_hash: HashMap::new(),
+            active_key: None,
+            finalized_block: 0,
+            finalized_senders: BTreeMap::new(),
+            rejected_keys: HashSet::new(),
+            rejected_hashes: HashSet::new(),
+            chain_epoch: 1,
+            synced: false,
+            next_seq: 1,
+        }
+    }
+
+    #[inline]
+    pub fn chain_epoch(&self) -> u64 {
+        self.chain_epoch
+    }
+
+    #[inline]
+    pub fn bump_epoch(&mut self) -> u64 {
+        self.chain_epoch = self.chain_epoch.saturating_add(1);
+        self.chain_epoch
+    }
+
+    #[inline]
+    pub fn is_synced(&self) -> bool {
+        self.synced
+    }
+
+    #[inline]
+    pub fn mark_unsynced(&mut self) -> u64 {
+        self.synced = false;
+        self.bump_epoch()
+    }
+
+    #[inline]
+    pub fn finalized_block(&self) -> u64 {
+        self.finalized_block
+    }
+
+    #[inline]
+    pub fn active_key(&self) -> Option<ProposalKey> {
+        self.active_key
+    }
+
+    #[inline]
+    pub fn active(&self) -> Option<&ProposalNode> {
+        self.active_key.and_then(|k| self.nodes.get(&k))
+    }
+
+    #[inline]
+    pub fn active_head(&self) -> Option<&ChainBlockHead> {
+        self.active().map(|n| &n.head)
+    }
+
+    #[inline]
+    pub fn active_pool(&self) -> Option<&Arc<DecodedPoolSnapshot>> {
+        self.active().map(|n| &n.pool)
+    }
+
+    #[inline]
+    pub fn node(&self, key: ProposalKey) -> Option<&ProposalNode> {
+        self.nodes.get(&key)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn is_rejected(&self, key: ProposalKey, block_hash: [u8; 32]) -> bool {
+        self.rejected_keys.contains(&key)
+            || (block_hash != [0u8; 32] && self.rejected_hashes.contains(&block_hash))
+    }
+
+    /// Seeds or replaces the active tip from an authoritative canonical snapshot (startup, RPC
+    /// polling block, or completed background recovery resnapshot).
+    pub fn seed_canonical(
+        &mut self,
+        head: ChainBlockHead,
+        pool: Arc<DecodedPoolSnapshot>,
+        sender_overlays: Option<BTreeMap<[u8; 20], SenderProposalOverlay>>,
+        allow_lower_height: bool,
+    ) -> Result<ProposalKey, &'static str> {
+        let key = ProposalKey::from_head(&head);
+        if self.is_rejected(key, head.block_hash) {
+            return Err("refusing to seed an already-rejected proposal");
+        }
+        if !allow_lower_height
+            && let Some(cur) = self.active()
+            && head.block_number < cur.head.block_number
+        {
+            return Err("ignoring stale canonical snapshot below active block height");
+        }
+
+        let parent_key = self.resolve_parent_key(&head);
+        let senders = match sender_overlays {
+            Some(map) => Arc::new(map),
+            None => parent_key
+                .and_then(|pk| self.nodes.get(&pk))
+                .map(|p| Arc::clone(&p.senders))
+                .unwrap_or_else(|| Arc::new(self.finalized_senders.clone())),
+        };
+        let highest_seq = pool.price_sequence;
+        let seq = self.alloc_seq();
+        let node = ProposalNode {
+            key,
+            parent_key,
+            head: head.clone(),
+            pool,
+            senders,
+            highest_applied_price_seq: highest_seq,
+            block_ended: true,
+            seq,
+        };
+        self.insert_node(node);
+        self.active_key = Some(key);
+        self.synced = true;
+        self.prune_to_capacity();
+        Ok(key)
+    }
+
+    /// Applies an incoming block / proposal update (`BlockStart`, `BlockEnd`, or full snapshot).
+    ///
+    /// When `snapshot` is `Some`, installs it authoritatively as a complete block node.
+    /// When `snapshot` is `None`, inherits the parent proposal's `Arc<DecodedPoolSnapshot>` and
+    /// applies `logs` incrementally in O(1) via [`apply_prop_amm_log`], preserving exact
+    /// `parent_block_hash` lineage and never mutating parent or sibling proposals.
+    pub fn apply_block(
+        &mut self,
+        prop_amm: [u8; 20],
+        head: ChainBlockHead,
+        logs: &[ChainLog],
+        snapshot: Option<Arc<DecodedPoolSnapshot>>,
+    ) -> BlockApplyOutcome {
+        let key = ProposalKey::from_head(&head);
+        if self.is_rejected(key, head.block_hash) {
+            return BlockApplyOutcome::IgnoredStale;
+        }
+
+        // Complete snapshot (RPC polling or full-snapshot ChainFeed): install directly.
+        if let Some(snap) = snapshot {
+            let reorg_detected = self.detect_reorg(&head, key);
+            if reorg_detected {
+                self.bump_epoch();
+            }
+            let parent_key = self.resolve_parent_key(&head);
+            let senders = parent_key
+                .and_then(|pk| self.nodes.get(&pk))
+                .map(|p| Arc::clone(&p.senders))
+                .or_else(|| self.active().map(|a| Arc::clone(&a.senders)))
+                .unwrap_or_else(|| Arc::new(self.finalized_senders.clone()));
+            let highest_seq = snap.price_sequence;
+            let seq = self.alloc_seq();
+            let node = ProposalNode {
+                key,
+                parent_key,
+                head,
+                pool: snap,
+                senders,
+                highest_applied_price_seq: highest_seq,
+                block_ended: true,
+                seq,
+            };
+            let head_changed = self.active_key != Some(key);
+            self.insert_node(node);
+            self.active_key = Some(key);
+            self.synced = true;
+            self.prune_to_capacity();
+            return BlockApplyOutcome::Applied {
+                key,
+                head_changed,
+                reorg_detected,
+                applied_logs: logs.len(),
+            };
+        }
+
+        // Incremental update (`snapshot == None`): must already have synced state or known parent.
+        if !self.synced && self.nodes.is_empty() {
+            return BlockApplyOutcome::NeedsResnapshot {
+                reason: "initial_snapshot_missing",
+                reorg_detected: false,
+            };
+        }
+
+        // Case 1: Updating an existing proposal node in-place (e.g. `BlockStart` -> `BlockEnd`
+        // carrying final `block_hash` + logs for the SAME `proposal_id`).
+        if let Some(existing) = self.nodes.get(&key).cloned() {
+            let mut pool_arc = Arc::clone(&existing.pool);
+            let mut applied_logs = 0usize;
+            if !logs.is_empty() {
+                let pool_mut = Arc::make_mut(&mut pool_arc);
+                for log in logs {
+                    match apply_prop_amm_log(pool_mut, prop_amm, log) {
+                        PoolDeltaOutcome::Applied => applied_logs += 1,
+                        PoolDeltaOutcome::Ignored => {}
+                        PoolDeltaOutcome::NeedsResnapshot(reason) => {
+                            self.synced = false;
+                            self.bump_epoch();
+                            return BlockApplyOutcome::NeedsResnapshot {
+                                reason,
+                                reorg_detected: false,
+                            };
+                        }
+                    }
+                }
+            }
+            // Refresh header fields on the node's pool snapshot.
+            {
+                let pool_mut = Arc::make_mut(&mut pool_arc);
+                pool_mut.block_number = head.block_number;
+                pool_mut.base_fee_per_gas = head.base_fee_wei;
+                if let Some(ph) = head.parent_hash {
+                    pool_mut.parent_block_hash = ph;
+                }
+            }
+            let seq = self.alloc_seq();
+            let mut updated = existing;
+            updated.head = head;
+            updated.highest_applied_price_seq =
+                advance_seq(updated.highest_applied_price_seq, pool_arc.price_sequence);
+            updated.pool = pool_arc;
+            updated.block_ended = true;
+            updated.seq = seq;
+            let head_changed = self.active_key != Some(key);
+            self.insert_node(updated);
+            self.active_key = Some(key);
+            self.prune_to_capacity();
+            return BlockApplyOutcome::Applied {
+                key,
+                head_changed,
+                reorg_detected: false,
+                applied_logs,
+            };
+        }
+
+        // Case 2: Brand-new proposal node — resolve exact parent in the DAG.
+        let reorg_detected = self.detect_reorg(&head, key);
+        let parent_node = self.resolve_parent_node(&head);
+        let Some(parent) = parent_node else {
+            // If lower than active height with unknown parent, ignore unless it's a reorg gap.
+            if let Some(cur) = self.active()
+                && head.block_number < cur.head.block_number
+            {
+                return BlockApplyOutcome::IgnoredStale;
+            }
+            self.synced = false;
+            self.bump_epoch();
+            return BlockApplyOutcome::NeedsResnapshot {
+                reason: if reorg_detected {
+                    "reorg_unknown_parent"
+                } else {
+                    "block_gap_unknown_parent"
+                },
+                reorg_detected,
+            };
+        };
+
+        // Ensure strict +1 contiguity on incremental application (no skipped block logs!).
+        if head.block_number != parent.head.block_number.saturating_add(1) {
+            self.synced = false;
+            self.bump_epoch();
+            return BlockApplyOutcome::NeedsResnapshot {
+                reason: "non_contiguous_block_jump",
+                reorg_detected,
+            };
+        }
+
+        // Clone parent's pool snapshot CoW and apply logs ONLY to this new proposal node.
+        let mut pool_arc = Arc::clone(&parent.pool);
+        let mut applied_logs = 0usize;
+        {
+            let pool_mut = Arc::make_mut(&mut pool_arc);
+            pool_mut.block_number = head.block_number;
+            pool_mut.base_fee_per_gas = head.base_fee_wei;
+            pool_mut.parent_block_hash = head.parent_hash.unwrap_or(parent.head.block_hash);
+            for log in logs {
+                match apply_prop_amm_log(pool_mut, prop_amm, log) {
+                    PoolDeltaOutcome::Applied => applied_logs += 1,
+                    PoolDeltaOutcome::Ignored => {}
+                    PoolDeltaOutcome::NeedsResnapshot(reason) => {
+                        self.synced = false;
+                        self.bump_epoch();
+                        return BlockApplyOutcome::NeedsResnapshot {
+                            reason,
+                            reorg_detected,
+                        };
+                    }
+                }
+            }
+        }
+
+        if reorg_detected {
+            self.bump_epoch();
+        }
+        let highest_seq = advance_seq(parent.highest_applied_price_seq, pool_arc.price_sequence);
+        let seq = self.alloc_seq();
+        let node = ProposalNode {
+            key,
+            parent_key: Some(parent.key),
+            head,
+            pool: pool_arc,
+            senders: Arc::clone(&parent.senders),
+            highest_applied_price_seq: highest_seq,
+            block_ended: true,
+            seq,
+        };
+        self.insert_node(node);
+        // Advance active tip if this proposal is >= active height OR replaces the active branch.
+        let should_activate = self
+            .active()
+            .is_none_or(|cur| self.nodes[&key].head.block_number >= cur.head.block_number);
+        let head_changed = should_activate && self.active_key != Some(key);
+        if should_activate {
+            self.active_key = Some(key);
+        }
+        self.prune_to_capacity();
+        BlockApplyOutcome::Applied {
+            key,
+            head_changed,
+            reorg_detected,
+            applied_logs,
+        }
+    }
+
+    /// Records a speculative transaction inclusion (`TxnEnd`) on the target proposal (or active
+    /// proposal if `proposal_id` is `None`), mutating ONLY that proposal's CoW sender overlay and
+    /// optional applied price sequence. Parent and sibling proposals remain untouched!
+    pub fn record_tx_inclusion(
+        &mut self,
+        proposal_id: Option<[u8; 32]>,
+        sender: [u8; 20],
+        mined_nonce: u64,
+        balance_after_wei: Option<u128>,
+        applied_price_seq: Option<u16>,
+    ) {
+        let target_key = proposal_id
+            .filter(|id| *id != [0u8; 32])
+            .map(ProposalKey)
+            .filter(|k| self.nodes.contains_key(k))
+            .or(self.active_key);
+        let Some(key) = target_key else {
+            return;
+        };
+        if let Some(node) = self.nodes.get_mut(&key) {
+            let next_nonce = mined_nonce.saturating_add(1);
+            let map = Arc::make_mut(&mut node.senders);
+            let entry = map.entry(sender).or_insert(SenderProposalOverlay {
+                next_nonce,
+                balance_wei: balance_after_wei,
+            });
+            if next_nonce >= entry.next_nonce {
+                entry.next_nonce = next_nonce;
+                if balance_after_wei.is_some() {
+                    entry.balance_wei = balance_after_wei;
+                }
+            }
+            if let Some(seq) = applied_price_seq {
+                node.highest_applied_price_seq =
+                    advance_seq(node.highest_applied_price_seq, seq);
+            }
+        }
+    }
+
+    /// Records an account balance/nonce snapshot onto the active proposal overlay (and finalized
+    /// base if `block_number <= finalized_block`).
+    pub fn record_account_snapshot(
+        &mut self,
+        sender: [u8; 20],
+        latest_nonce: u64,
+        balance_wei: u128,
+        block_number: u64,
+    ) {
+        let overlay = SenderProposalOverlay {
+            next_nonce: latest_nonce,
+            balance_wei: Some(balance_wei),
+        };
+        if block_number <= self.finalized_block || !self.finalized_senders.contains_key(&sender) {
+            self.finalized_senders.insert(sender, overlay);
+        }
+        if let Some(key) = self.active_key
+            && let Some(node) = self.nodes.get_mut(&key)
+            && block_number >= node.head.block_number
+        {
+            Arc::make_mut(&mut node.senders).insert(sender, overlay);
+        }
+    }
+
+    /// Prunes a rejected proposal and ALL of its descendants from the DAG without touching valid
+    /// sibling branches.
+    pub fn reject(
+        &mut self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    ) -> RejectionOutcome {
+        if let Some(k) = ProposalKey::from_id_or_hash(proposal_id, block_hash) {
+            self.record_rejected_marker(k, block_hash);
+        } else if block_hash != [0u8; 32] {
+            self.record_rejected_marker(ProposalKey(block_hash), block_hash);
+        }
+
+        // 1. Identify root node(s) directly matching the rejection.
+        let mut to_remove: HashSet<ProposalKey> = HashSet::new();
+        if let Some(pid) = proposal_id
+            && pid != [0u8; 32]
+        {
+            let pk = ProposalKey(pid);
+            if self.nodes.contains_key(&pk) {
+                to_remove.insert(pk);
+            }
+        }
+        if block_hash != [0u8; 32]
+            && let Some(&hk) = self.by_block_hash.get(&block_hash)
+        {
+            to_remove.insert(hk);
+        }
+        // Fallback if neither proposal_id nor block_hash was supplied (height-only rejection).
+        let has_identity = proposal_id.is_some_and(|p| p != [0u8; 32]) || block_hash != [0u8; 32];
+        if !has_identity {
+            for (&k, node) in &self.nodes {
+                if node.head.block_number >= block_number {
+                    to_remove.insert(k);
+                }
+            }
+        }
+
+        // If no cached node matched an identified rejection:
+        if to_remove.is_empty() {
+            // Check whether the rejection could possibly affect our active branch.
+            let active_safe = self.active().is_some_and(|cur| {
+                // If active height is strictly below rejected height, active is safe.
+                // Or if we have explicit identity and active (plus all its cached ancestors at
+                // `block_number`) has a different identity/hash, active is on a proven sibling!
+                if cur.head.block_number < block_number {
+                    return true;
+                }
+                if has_identity {
+                    return self.active_branch_proven_disjoint(block_number, block_hash, proposal_id);
+                }
+                false
+            });
+            if active_safe {
+                return RejectionOutcome::InactiveBranchPruned { pruned_count: 0 };
+            }
+            // Cannot prove active branch is disjoint -> fail closed!
+            self.synced = false;
+            self.bump_epoch();
+            let reverted = self
+                .active()
+                .map(|n| n.senders.keys().copied().collect())
+                .unwrap_or_default();
+            return RejectionOutcome::NeedsResnapshot {
+                pruned_count: 0,
+                reverted_senders: reverted,
+            };
+        }
+
+        // 2. Transitively collect all descendants of `to_remove`.
+        loop {
+            let mut added = false;
+            for (&k, node) in &self.nodes {
+                if to_remove.contains(&k) {
+                    continue;
+                }
+                let parent_removed = node.parent_key.is_some_and(|pk| to_remove.contains(&pk))
+                    || node.head.parent_hash.is_some_and(|ph| {
+                        ph != [0u8; 32]
+                            && self
+                                .by_block_hash
+                                .get(&ph)
+                                .is_some_and(|pk| to_remove.contains(pk))
+                    });
+                if parent_removed {
+                    to_remove.insert(k);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // 3. Collect senders touched on removed nodes before pruning them.
+        let active_was_removed = self.active_key.is_some_and(|ak| to_remove.contains(&ak));
+        let mut surviving_parent: Option<ProposalKey> = None;
+        if active_was_removed {
+            // Walk up the active branch to find the nearest surviving ancestor.
+            let mut cursor = self.active_key;
+            while let Some(ck) = cursor {
+                if !to_remove.contains(&ck) {
+                    surviving_parent = Some(ck);
+                    break;
+                }
+                cursor = self.nodes.get(&ck).and_then(|n| n.parent_key);
+            }
+        }
+
+        let mut touched_senders: HashSet<[u8; 20]> = HashSet::new();
+        for &rk in &to_remove {
+            if let Some(node) = self.nodes.remove(&rk) {
+                if node.head.block_hash != [0u8; 32] {
+                    self.by_block_hash.remove(&node.head.block_hash);
+                    self.record_rejected_marker(rk, node.head.block_hash);
+                }
+                for &addr in node.senders.keys() {
+                    touched_senders.insert(addr);
+                }
+            }
+        }
+        let pruned_count = to_remove.len();
+
+        if !active_was_removed {
+            return RejectionOutcome::InactiveBranchPruned { pruned_count };
+        }
+
+        // Active branch was pruned -> bump epoch immediately to cancel any in-flight sends!
+        self.bump_epoch();
+        if let Some(parent_key) = surviving_parent
+            && let Some(new_tip) = self.nodes.get(&parent_key).cloned()
+        {
+            self.active_key = Some(parent_key);
+            let reverted_senders: Vec<[u8; 20]> = touched_senders.into_iter().collect();
+            return RejectionOutcome::RolledBack {
+                pruned_count,
+                new_tip: Box::new(new_tip),
+                reverted_senders,
+            };
+        }
+
+        // No surviving ancestor cached -> fail closed and request recovery resnapshot.
+        self.active_key = None;
+        self.synced = false;
+        RejectionOutcome::NeedsResnapshot {
+            pruned_count,
+            reverted_senders: touched_senders.into_iter().collect(),
+        }
+    }
+
+    /// Marks a block/proposal finalized, promoting its sender overlays into the permanent
+    /// finalized baseline and pruning obsolete forks below `block_number`.
+    pub fn mark_finalized(
+        &mut self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    ) {
+        if block_number <= self.finalized_block {
+            return;
+        }
+        self.finalized_block = block_number;
+        let fin_key = ProposalKey::from_id_or_hash(proposal_id, block_hash)
+            .filter(|k| self.nodes.contains_key(k))
+            .or_else(|| self.by_block_hash.get(&block_hash).copied());
+        if let Some(fk) = fin_key
+            && let Some(node) = self.nodes.get(&fk)
+        {
+            for (&addr, &ov) in node.senders.iter() {
+                self.finalized_senders.insert(addr, ov);
+            }
+        }
+        // Prune nodes strictly below finalized_block (keeping the finalized node itself as an
+        // ancestor anchor for children!).
+        let active = self.active_key;
+        let stale: Vec<ProposalKey> = self
+            .nodes
+            .iter()
+            .filter(|&(&k, n)| {
+                n.head.block_number < block_number && Some(k) != active && Some(k) != fin_key
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for k in stale {
+            if let Some(n) = self.nodes.remove(&k)
+                && n.head.block_hash != [0u8; 32]
+            {
+                self.by_block_hash.remove(&n.head.block_hash);
+            }
+        }
+    }
+
+    /// Returns the finalized baseline sender overlay map.
+    pub fn finalized_senders(&self) -> &BTreeMap<[u8; 20], SenderProposalOverlay> {
+        &self.finalized_senders
+    }
+
+    // ── Internal helpers ──────────────────────────────────────────────────────────────────────────
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        s
+    }
+
+    fn insert_node(&mut self, node: ProposalNode) {
+        if node.head.block_hash != [0u8; 32] {
+            self.by_block_hash.insert(node.head.block_hash, node.key);
+        }
+        self.nodes.insert(node.key, node);
+    }
+
+    fn resolve_parent_key(&self, head: &ChainBlockHead) -> Option<ProposalKey> {
+        if let Some(ph) = head.parent_hash
+            && ph != [0u8; 32]
+            && let Some(&pk) = self.by_block_hash.get(&ph)
+        {
+            return Some(pk);
+        }
+        // Fallback when feed doesn't populate `parent_hash`: link to active tip if height == active + 1.
+        if head.parent_hash.is_none()
+            && let Some(cur) = self.active()
+            && head.block_number == cur.head.block_number.saturating_add(1)
+        {
+            return Some(cur.key);
+        }
+        None
+    }
+
+    fn resolve_parent_node(&self, head: &ChainBlockHead) -> Option<ProposalNode> {
+        self.resolve_parent_key(head)
+            .and_then(|pk| self.nodes.get(&pk).cloned())
+    }
+
+    fn detect_reorg(&self, head: &ChainBlockHead, key: ProposalKey) -> bool {
+        let Some(cur) = self.active() else {
+            return false;
+        };
+        if key == cur.key {
+            return false;
+        }
+        // Sibling replacement at same height or rewind to lower height.
+        if head.block_number <= cur.head.block_number {
+            return true;
+        }
+        // Next block whose parent hash doesn't match our current active head's block hash.
+        if head.block_number == cur.head.block_number.saturating_add(1)
+            && let Some(ph) = head.parent_hash
+            && ph != [0u8; 32]
+            && cur.head.block_hash != [0u8; 32]
+            && ph != cur.head.block_hash
+        {
+            return true;
+        }
+        false
+    }
+
+    fn active_branch_proven_disjoint(
+        &self,
+        rejected_block: u64,
+        rejected_hash: [u8; 32],
+        rejected_pid: Option<[u8; 32]>,
+    ) -> bool {
+        // Walk ancestors of active tip looking for the node at `rejected_block`.
+        let mut cursor = self.active_key;
+        while let Some(ck) = cursor {
+            let Some(node) = self.nodes.get(&ck) else {
+                break;
+            };
+            if node.head.block_number == rejected_block {
+                let same_pid = rejected_pid
+                    .filter(|p| *p != [0u8; 32])
+                    .is_some_and(|rp| node.head.proposal_id == Some(rp));
+                let same_hash = rejected_hash != [0u8; 32] && node.head.block_hash == rejected_hash;
+                return !same_pid && !same_hash;
+            }
+            if node.head.block_number < rejected_block {
+                break;
+            }
+            cursor = node.parent_key;
+        }
+        false
+    }
+
+    fn record_rejected_marker(&mut self, key: ProposalKey, block_hash: [u8; 32]) {
+        if self.rejected_keys.len() > self.capacity.saturating_mul(8) {
+            self.rejected_keys.clear();
+            self.rejected_hashes.clear();
+        }
+        self.rejected_keys.insert(key);
+        if block_hash != [0u8; 32] {
+            self.rejected_hashes.insert(block_hash);
+        }
+    }
+
+    fn prune_to_capacity(&mut self) {
+        while self.nodes.len() > self.capacity {
+            let active = self.active_key;
+            let active_parent = active.and_then(|k| self.nodes.get(&k)).and_then(|n| n.parent_key);
+            let victim = self
+                .nodes
+                .iter()
+                .filter(|&(&k, _)| Some(k) != active && Some(k) != active_parent)
+                .min_by_key(|(_, n)| n.seq)
+                .map(|(&k, _)| k);
+            let Some(vk) = victim else {
+                break;
+            };
+            if let Some(removed) = self.nodes.remove(&vk)
+                && removed.head.block_hash != [0u8; 32]
+            {
+                self.by_block_hash.remove(&removed.head.block_hash);
+            }
+        }
+    }
+}
+
+#[inline]
+fn advance_seq(prev: u16, candidate: u16) -> u16 {
+    if candidate != 0 && (prev == 0 || sequence_advances(prev, candidate)) {
+        candidate
+    } else {
+        prev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::DecodedPoolSnapshot;
+
+    fn snap_at(block: u64, _hash: [u8; 32], price_seq: u16) -> Arc<DecodedPoolSnapshot> {
+        let mut s = DecodedPoolSnapshot::empty_placeholder(block);
+        s.price_sequence = price_seq;
+        Arc::new(s)
+    }
+
+    fn head_with(
+        block: u64,
+        hash: u8,
+        parent: Option<u8>,
+        pid: Option<u8>,
+    ) -> ChainBlockHead {
+        let mut h = ChainBlockHead::new(
+            block,
+            [hash; 32],
+            parent.map(|p| [p; 32]),
+            1_000_000_000,
+        );
+        h.proposal_id = pid.map(|p| [p; 32]);
+        h
+    }
+
+    #[test]
+    fn rejecting_old_sibling_never_rolls_back_valid_descendant() {
+        let mut tree = ProposalTree::new(16);
+        let h100 = head_with(100, 100, None, Some(100));
+        tree.seed_canonical(h100, snap_at(100, [100; 32], 1), None, false)
+            .unwrap();
+
+        // Proposal 101A arrives first
+        let h101a = head_with(101, 11, Some(100), Some(11));
+        assert!(matches!(
+            tree.apply_block([0xAA; 20], h101a, &[], None),
+            BlockApplyOutcome::Applied { .. }
+        ));
+        // Replacement sibling 101B arrives, then 102B builds on 101B
+        let h101b = head_with(101, 12, Some(100), Some(12));
+        assert!(matches!(
+            tree.apply_block([0xAA; 20], h101b, &[], None),
+            BlockApplyOutcome::Applied { reorg_detected: true, .. }
+        ));
+        let h102b = head_with(102, 22, Some(12), Some(22));
+        assert!(matches!(
+            tree.apply_block([0xAA; 20], h102b, &[], None),
+            BlockApplyOutcome::Applied { reorg_detected: false, .. }
+        ));
+        assert_eq!(tree.active_head().unwrap().block_number, 102);
+        assert_eq!(tree.active_pool().unwrap().parent_block_hash, [12; 32]);
+
+        // Late rejection of 101A must leave 102B completely untouched!
+        let rej = tree.reject(101, [11; 32], Some([11; 32]));
+        assert!(matches!(rej, RejectionOutcome::InactiveBranchPruned { pruned_count: 1 }));
+        assert_eq!(tree.active_head().unwrap().block_number, 102);
+        assert_eq!(tree.active_head().unwrap().block_hash, [22; 32]);
+        // Delayed resnapshot for rejected 101A must be refused.
+        assert!(
+            tree.seed_canonical(head_with(101, 11, Some(100), Some(11)), snap_at(101, [11; 32], 1), None, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejecting_active_proposal_restores_ancestor_pool_nonces_and_seq() {
+        let mut tree = ProposalTree::new(16);
+        let sender = [0x11; 20];
+        let mut base_senders = BTreeMap::new();
+        base_senders.insert(
+            sender,
+            SenderProposalOverlay {
+                next_nonce: 4,
+                balance_wei: Some(10_000),
+            },
+        );
+        tree.seed_canonical(
+            head_with(100, 100, None, Some(100)),
+            snap_at(100, [100; 32], 2),
+            Some(base_senders),
+            false,
+        )
+        .unwrap();
+
+        // Speculative proposal 101A mines nonce 4 and advances price seq to 3
+        let h101a = head_with(101, 11, Some(100), Some(11));
+        assert!(matches!(
+            tree.apply_block([0xAA; 20], h101a, &[], None),
+            BlockApplyOutcome::Applied { .. }
+        ));
+        tree.record_tx_inclusion(Some([11; 32]), sender, 4, Some(9_500), Some(3));
+        assert_eq!(tree.active().unwrap().senders[&sender].next_nonce, 5);
+        assert_eq!(tree.active().unwrap().highest_applied_price_seq, 3);
+
+        // Reject 101A -> rolls back atomically to 100 with nonce 4 and seq 2!
+        let epoch_before = tree.chain_epoch();
+        match tree.reject(101, [11; 32], Some([11; 32])) {
+            RejectionOutcome::RolledBack {
+                pruned_count,
+                new_tip,
+                reverted_senders,
+            } => {
+                assert_eq!(pruned_count, 1);
+                assert_eq!(new_tip.head.block_number, 100);
+                assert_eq!(new_tip.senders[&sender].next_nonce, 4);
+                assert_eq!(new_tip.highest_applied_price_seq, 2);
+                assert!(reverted_senders.contains(&sender));
+            }
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+        assert!(tree.chain_epoch() > epoch_before);
+    }
+
+    #[test]
+    fn sibling_proposals_isolate_txn_end_sender_overlays() {
+        let mut tree = ProposalTree::new(16);
+        let sender = [0x22; 20];
+        let mut base = BTreeMap::new();
+        base.insert(
+            sender,
+            SenderProposalOverlay {
+                next_nonce: 7,
+                balance_wei: Some(50_000),
+            },
+        );
+        tree.seed_canonical(
+            head_with(100, 100, None, Some(100)),
+            snap_at(100, [100; 32], 1),
+            Some(base),
+            false,
+        )
+        .unwrap();
+
+        // Proposal 101A arrives and mines nonce 7
+        tree.apply_block([0xAA; 20], head_with(101, 11, Some(100), Some(11)), &[], None);
+        tree.record_tx_inclusion(Some([11; 32]), sender, 7, Some(49_000), None);
+        assert_eq!(tree.node(ProposalKey([11; 32])).unwrap().senders[&sender].next_nonce, 8);
+
+        // Sibling 101B forks from 100 -> inherits 100's clean nonce 7, NOT 101A's nonce 8!
+        tree.apply_block([0xAA; 20], head_with(101, 12, Some(100), Some(12)), &[], None);
+        assert_eq!(tree.active().unwrap().senders[&sender].next_nonce, 7);
+    }
+}

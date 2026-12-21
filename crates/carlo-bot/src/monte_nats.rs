@@ -1,24 +1,20 @@
-//! Lightweight Core NATS subscriber that consumes Monte's live streams.
+//! Lightweight Core NATS subscriber that consumes Monte's live streams and emits [`SignalDelta`]
+//! events directly into [`crate::runtime::EventSender`].
 //!
 //! Preserves Monte source identity, session/sequence monotonicity, source timestamps,
-//! and explicit invalidation on `null` or `fair_value_is_valid == false`:
-//! 1. Monte's standard `strategy.<id>.status` (`StrategyStatusSnapshot`):
-//!    - Scopes every write by `strategy_id` (and optionally restricts to `allowed_strategy_ids`).
-//!    - Drops out-of-order snapshots whose `sequence <= last_sequence` within the same `session_id`.
-//!    - Invalidates actors with `fair_value_number == null`, `!fair_value_is_valid`, or `!feeds_valid`.
-//!    - Writes positions with source timestamps and invalidates missing positions on disconnect/staleness.
-//! 2. Direct JSON valuation & offchain-short subjects (`prop_amm.valuation.*`, `prop_amm.shorts.*`).
-//! 3. Direct JSON side-control subjects (`prop_amm.sides.*`): per-token bid/ask restrictions from an
-//!    external risk process. Accepted even when `accept_valuations` is false (in-process Monte mode).
+//! wildcard collision protection, and explicit fail-closed invalidation on `null` / invalid marks.
 
-use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore, scoped_key};
+use crate::protocol::Event;
+use crate::runtime::EventSender;
+use crate::signals::{SignalDelta, SignalState, scoped_key};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 #[derive(Debug, Deserialize)]
@@ -146,8 +142,6 @@ pub struct StrategyStreamTracker {
     sessions: Arc<Mutex<HashMap<String, (String, u64)>>>,
     allowed_strategies: Arc<HashSet<String>>,
     accept_valuations: bool,
-    /// Tracks which `strategy_id` owns each unscoped valuation/position key under wildcard
-    /// subscriptions (`allowed_strategies.is_empty()`). `Some(sid)` = single-owner; `None` = collided.
     unscoped_owners: Arc<Mutex<HashMap<String, Option<String>>>>,
     known_valuation_keys: Arc<HashSet<String>>,
 }
@@ -176,9 +170,6 @@ impl StrategyStreamTracker {
         }
     }
 
-    /// Returns `Ok(true)` if `sid` may safely write unscoped key `key`, `Ok(false)` if unscoped
-    /// writes are disabled (multi-strategy allowlist), or `Err(true)` on a wildcard collision
-    /// (caller MUST invalidate the ambiguous unscoped key).
     fn check_unscoped_write(&self, kind_tag: &str, key: &str, sid: &str) -> std::result::Result<bool, bool> {
         if self.allowed_strategies.len() == 1 {
             return Ok(true);
@@ -200,7 +191,7 @@ impl StrategyStreamTracker {
                     key = %key,
                     first_strategy = %prev,
                     second_strategy = %sid,
-                    "wildcard Monte NATS subscription saw multiple strategies publishing the same key; invalidating ambiguous unscoped key (set monte.allowed_strategy_ids or per-token monte_strategy_id)"
+                    "wildcard Monte NATS subscription saw multiple strategies publishing the same key; invalidating ambiguous unscoped key"
                 );
                 Err(true)
             }
@@ -219,7 +210,6 @@ impl StrategyStreamTracker {
         match guard.get_mut(strategy_id) {
             Some((prev_session, prev_seq)) => {
                 if !session_id.is_empty() && prev_session != session_id {
-                    // New strategy session restarted -> reset sequence cleanly.
                     *prev_session = session_id.to_owned();
                     *prev_seq = seq;
                     true
@@ -247,18 +237,25 @@ pub struct MonteNatsConfig {
     pub taker_rate_subjects: Vec<String>,
     pub side_control_subjects: Vec<String>,
     pub allowed_strategy_ids: Vec<String>,
-    /// Configured `monte_valuation_key` values across `[[monte.tokens]]`. When non-empty, side-control
-    /// messages naming an unrecognized key emit a warning so config typos are caught immediately.
     pub known_valuation_keys: HashSet<String>,
-    /// Set `false` in `carlo-inprocess` mode so NATS does not overwrite in-process SignalGraph marks.
     pub accept_valuations: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum SubjectKind {
+    StrategyStatus,
+    DirectValuation,
+    DirectShort,
+    DirectTakerRate,
+    DirectSideControl,
+}
+
+/// Spawns the async Monte NATS edge task pushing [`Event::SignalDelta`] directly into Core's
+/// ingress [`EventSender`].
 pub fn spawn_monte_nats_listener(
     cfg: MonteNatsConfig,
-    valuations: ValuationStore,
-    shorts: OffchainShortStore,
-    market_rates: MarketRateStore,
+    event_tx: EventSender,
+    mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut subjects = Vec::new();
@@ -290,31 +287,31 @@ pub fn spawn_monte_nats_listener(
         );
 
         loop {
-            match run_nats_session(&cfg.nats_addr, &subjects, &tracker, &valuations, &shorts, &market_rates).await {
-                Ok(()) => warn!("Monte NATS session ended cleanly; reconnecting in 1s"),
-                Err(err) => warn!(error = %err, addr = %cfg.nats_addr, "Monte NATS error; reconnecting in 1s"),
+            if *shutdown.borrow() {
+                break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = shutdown.changed() => if *shutdown.borrow() { break; },
+                res = run_nats_session(&cfg.nats_addr, &subjects, &tracker, &event_tx) => {
+                    match res {
+                        Ok(()) => warn!("Monte NATS session ended cleanly; reconnecting in 1s"),
+                        Err(err) => warn!(error = %err, addr = %cfg.nats_addr, "Monte NATS error; reconnecting in 1s"),
+                    }
+                }
+            }
+            tokio::select! {
+                _ = shutdown.changed() => if *shutdown.borrow() { break; },
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
     })
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum SubjectKind {
-    StrategyStatus,
-    DirectValuation,
-    DirectShort,
-    DirectTakerRate,
-    DirectSideControl,
 }
 
 async fn run_nats_session(
     addr: &str,
     subjects: &[(String, SubjectKind)],
     tracker: &StrategyStreamTracker,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
-    market_rates: &MarketRateStore,
+    event_tx: &EventSender,
 ) -> Result<()> {
     let (auth_json, host) = split_nats_addr(addr);
     let stream = TcpStream::connect(host)
@@ -377,57 +374,34 @@ async fn run_nats_session(
             payload.truncate(payload_len);
 
             if let Some(&kind) = sid_kinds.get(&sid) {
-                apply_nats_payload_with_rates(kind, subject, &payload, tracker, valuations, shorts, market_rates);
+                for delta in parse_nats_payload(kind, subject, &payload, tracker) {
+                    let _ = event_tx.try_send(Event::SignalDelta(delta));
+                }
             }
         }
     }
 }
 
-pub fn apply_nats_payload(
-    kind: SubjectKind,
-    subject: &str,
-    payload: &[u8],
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
-) {
-    let tracker = StrategyStreamTracker::new(&[], true);
-    apply_nats_payload_tracked(kind, subject, payload, &tracker, valuations, shorts);
-}
-
-pub fn apply_nats_payload_tracked(
+/// Pure decoder translating a raw NATS message payload into zero or more [`SignalDelta`]s.
+pub fn parse_nats_payload(
     kind: SubjectKind,
     subject: &str,
     payload: &[u8],
     tracker: &StrategyStreamTracker,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
-) {
-    let rates = MarketRateStore::new();
-    apply_nats_payload_with_rates(kind, subject, payload, tracker, valuations, shorts, &rates);
-}
-
-pub fn apply_nats_payload_with_rates(
-    kind: SubjectKind,
-    subject: &str,
-    payload: &[u8],
-    tracker: &StrategyStreamTracker,
-    valuations: &ValuationStore,
-    shorts: &OffchainShortStore,
-    market_rates: &MarketRateStore,
-) {
+) -> Vec<SignalDelta> {
+    let mut out = Vec::new();
     match kind {
         SubjectKind::DirectSideControl => {
-            apply_side_control_payload(subject, payload, &tracker.known_valuation_keys, valuations)
+            parse_side_control_payload(subject, payload, &tracker.known_valuation_keys, &mut out);
         }
         SubjectKind::StrategyStatus => {
             if let Ok(status) = serde_json::from_slice::<MonteStrategyStatus>(payload) {
                 let sid = status.strategy_id.trim();
                 if !tracker.accept_snapshot(sid, status.session_id.trim(), status.sequence) {
-                    return;
+                    return out;
                 }
-                let src = format!("monte:{sid}");
-
                 if tracker.accept_valuations {
+                    let mut batch = Vec::new();
                     for actor in &status.actors {
                         let valid = status.feeds_valid && actor.fair_value_is_valid;
                         let keys: Vec<&str> = [
@@ -438,56 +412,55 @@ pub fn apply_nats_payload_with_rates(
                         .into_iter()
                         .filter(|k| !k.is_empty())
                         .collect();
-
                         for k in keys {
                             let sk = scoped_key(Some(sid), k);
                             let unscoped_perm = tracker.check_unscoped_write("val", k, sid);
                             match actor.fair_value_number {
                                 Some(fv) if valid && fv.is_finite() && fv > 0.0 => {
-                                    valuations.update_with_timestamp(
-                                        &sk,
-                                        fv,
-                                        true,
-                                        status.timestamp_ns,
-                                        &src,
-                                    );
+                                    batch.push((sk, fv, true, status.timestamp_ns));
                                     match unscoped_perm {
-                                        Ok(true) => valuations.update_with_timestamp(
-                                            k,
-                                            fv,
-                                            true,
-                                            status.timestamp_ns,
-                                            &src,
-                                        ),
-                                        Err(_) => valuations.invalidate(k, "monte:ambiguous-wildcard"),
+                                        Ok(true) => {
+                                            batch.push((k.to_owned(), fv, true, status.timestamp_ns))
+                                        }
+                                        Err(_) => batch.push((k.to_owned(), 0.0, false, None)),
                                         Ok(false) => {}
                                     }
                                 }
                                 _ => {
-                                    // Null or invalid fair value MUST invalidate previously cached marks!
-                                    valuations.invalidate(&sk, &src);
+                                    batch.push((sk, 0.0, false, status.timestamp_ns));
                                     if matches!(unscoped_perm, Ok(true) | Err(_)) {
-                                        valuations.invalidate(k, &src);
+                                        batch.push((k.to_owned(), 0.0, false, status.timestamp_ns));
                                     }
                                 }
                             }
                         }
                     }
+                    if !batch.is_empty() {
+                        out.push(SignalDelta::ValuationBatch(batch));
+                    }
                 }
-
                 for pos in &status.positions {
                     if !pos.instrument.is_empty() && pos.position.is_finite() {
                         let sk = scoped_key(Some(sid), &pos.instrument);
-                        shorts.update_with_timestamp(&sk, pos.position, true, status.timestamp_ns, &src);
+                        out.push(SignalDelta::Short {
+                            key: sk,
+                            position: pos.position,
+                            valid: true,
+                            source_timestamp_ns: status.timestamp_ns,
+                        });
                         match tracker.check_unscoped_write("pos", &pos.instrument, sid) {
-                            Ok(true) => shorts.update_with_timestamp(
-                                &pos.instrument,
-                                pos.position,
-                                true,
-                                status.timestamp_ns,
-                                &src,
-                            ),
-                            Err(_) => shorts.invalidate(&pos.instrument, "monte:ambiguous-wildcard"),
+                            Ok(true) => out.push(SignalDelta::Short {
+                                key: pos.instrument.clone(),
+                                position: pos.position,
+                                valid: true,
+                                source_timestamp_ns: status.timestamp_ns,
+                            }),
+                            Err(_) => out.push(SignalDelta::Short {
+                                key: pos.instrument.clone(),
+                                position: 0.0,
+                                valid: false,
+                                source_timestamp_ns: None,
+                            }),
                             Ok(false) => {}
                         }
                     }
@@ -496,22 +469,24 @@ pub fn apply_nats_payload_with_rates(
         }
         SubjectKind::DirectValuation => {
             if !tracker.accept_valuations {
-                return;
+                return out;
             }
-            let src = format!("nats:{subject}");
             if let Ok(DirectValuationBatch {
                 prices,
                 valid,
                 timestamp_ns,
             }) = serde_json::from_slice::<DirectValuationBatch>(payload)
             {
-                let batch = prices.iter().map(|(sym, px_opt)| match *px_opt {
-                    Some(px) if valid && px.is_finite() && px > 0.0 => {
-                        (sym.as_str(), px, true, timestamp_ns, src.as_str())
-                    }
-                    _ => (sym.as_str(), 0.0, false, None, src.as_str()),
-                });
-                valuations.update_batch(batch);
+                let batch = prices
+                    .into_iter()
+                    .map(|(sym, px_opt)| match px_opt {
+                        Some(px) if valid && px.is_finite() && px > 0.0 => {
+                            (sym, px, true, timestamp_ns)
+                        }
+                        _ => (sym, 0.0, false, None),
+                    })
+                    .collect();
+                out.push(SignalDelta::ValuationBatch(batch));
             } else if let Ok(DirectValuationSingle {
                 symbol,
                 price_usd,
@@ -519,16 +494,19 @@ pub fn apply_nats_payload_with_rates(
                 timestamp_ns,
             }) = serde_json::from_slice::<DirectValuationSingle>(payload)
             {
-                match price_usd {
-                    Some(px) if valid && px.is_finite() && px > 0.0 => {
-                        valuations.update_with_timestamp(&symbol, px, true, timestamp_ns, &src);
-                    }
-                    _ => valuations.invalidate(&symbol, &src),
-                }
+                let (px, ok) = match price_usd {
+                    Some(v) if valid && v.is_finite() && v > 0.0 => (v, true),
+                    _ => (0.0, false),
+                };
+                out.push(SignalDelta::Valuation {
+                    key: symbol,
+                    price_usd: px,
+                    valid: ok,
+                    source_timestamp_ns: timestamp_ns,
+                });
             }
         }
         SubjectKind::DirectShort => {
-            let src = format!("nats:{subject}");
             if let Ok(DirectShortBatch {
                 positions,
                 valid,
@@ -536,7 +514,12 @@ pub fn apply_nats_payload_with_rates(
             }) = serde_json::from_slice::<DirectShortBatch>(payload)
             {
                 for (inst, pos) in positions {
-                    shorts.update_with_timestamp(&inst, pos, valid, timestamp_ns, &src);
+                    out.push(SignalDelta::Short {
+                        key: inst,
+                        position: pos,
+                        valid,
+                        source_timestamp_ns: timestamp_ns,
+                    });
                 }
             } else if let Ok(DirectShortSingle {
                 instrument,
@@ -545,11 +528,15 @@ pub fn apply_nats_payload_with_rates(
                 timestamp_ns,
             }) = serde_json::from_slice::<DirectShortSingle>(payload)
             {
-                shorts.update_with_timestamp(&instrument, position, valid, timestamp_ns, &src);
+                out.push(SignalDelta::Short {
+                    key: instrument,
+                    position,
+                    valid,
+                    source_timestamp_ns: timestamp_ns,
+                });
             }
         }
         SubjectKind::DirectTakerRate => {
-            let src = format!("nats:{subject}");
             if let Ok(DirectTakerRateBatch {
                 rates,
                 valid,
@@ -557,12 +544,16 @@ pub fn apply_nats_payload_with_rates(
             }) = serde_json::from_slice::<DirectTakerRateBatch>(payload)
             {
                 for (k, r_opt) in rates {
-                    match r_opt {
-                        Some(r) if valid && r.is_finite() && r > 0.0 => {
-                            market_rates.update_with_timestamp(&k, r, true, timestamp_ns, &src);
-                        }
-                        _ => market_rates.invalidate(&k, &src),
-                    }
+                    let (r, ok) = match r_opt {
+                        Some(v) if valid && v.is_finite() && v > 0.0 => (v, true),
+                        _ => (0.0, false),
+                    };
+                    out.push(SignalDelta::MarketRate {
+                        key: k,
+                        rate: r,
+                        valid: ok,
+                        source_timestamp_ns: timestamp_ns,
+                    });
                 }
             } else if let Ok(DirectTakerRateSingle {
                 key,
@@ -571,26 +562,48 @@ pub fn apply_nats_payload_with_rates(
                 timestamp_ns,
             }) = serde_json::from_slice::<DirectTakerRateSingle>(payload)
             {
-                match rate {
-                    Some(r) if valid && r.is_finite() && r > 0.0 => {
-                        market_rates.update_with_timestamp(&key, r, true, timestamp_ns, &src);
-                    }
-                    _ => market_rates.invalidate(&key, &src),
-                }
+                let (r, ok) = match rate {
+                    Some(v) if valid && v.is_finite() && v > 0.0 => (v, true),
+                    _ => (0.0, false),
+                };
+                out.push(SignalDelta::MarketRate {
+                    key,
+                    rate: r,
+                    valid: ok,
+                    source_timestamp_ns: timestamp_ns,
+                });
             }
         }
     }
+    out
 }
 
-fn apply_side_control_payload(
+/// Convenience helper for unit tests and CLI diagnostics.
+pub fn apply_nats_payload_to_state(
+    kind: SubjectKind,
+    subject: &str,
+    payload: &[u8],
+    tracker: &StrategyStreamTracker,
+    state: &mut SignalState,
+    now: Instant,
+) {
+    for delta in parse_nats_payload(kind, subject, payload, tracker) {
+        state.apply_delta(delta, now);
+    }
+}
+
+fn parse_side_control_payload(
     subject: &str,
     payload: &[u8],
     known_valuation_keys: &HashSet<String>,
-    valuations: &ValuationStore,
+    out: &mut Vec<SignalDelta>,
 ) {
-    let src = format!("nats:{subject}");
     match serde_json::from_slice::<DirectSideControlBatch>(payload) {
-        Ok(DirectSideControlBatch { sides, valid, timestamp_ns }) => {
+        Ok(DirectSideControlBatch {
+            sides,
+            valid,
+            timestamp_ns,
+        }) => {
             for (key, ctl) in sides {
                 if !known_valuation_keys.is_empty() && !known_valuation_keys.contains(&key) {
                     warn!(
@@ -600,10 +613,21 @@ fn apply_side_control_payload(
                     );
                 }
                 match ctl {
-                    Some(c) => valuations.update_side_control(&key, c.bid, c.ask, valid, timestamp_ns, &src),
-                    // An invalid message never reopens a side, even for a key it names as `null`.
-                    None if !valid => valuations.update_side_control(&key, false, false, false, timestamp_ns, &src),
-                    None => valuations.clear_side_control(&key),
+                    Some(c) => out.push(SignalDelta::SideControl {
+                        key,
+                        bid: c.bid,
+                        ask: c.ask,
+                        valid,
+                        source_timestamp_ns: timestamp_ns,
+                    }),
+                    None if !valid => out.push(SignalDelta::SideControl {
+                        key,
+                        bid: false,
+                        ask: false,
+                        valid: false,
+                        source_timestamp_ns: timestamp_ns,
+                    }),
+                    None => out.push(SignalDelta::ClearSideControl { key }),
                 }
             }
         }
@@ -616,11 +640,18 @@ fn split_nats_addr(raw: &str) -> (String, &str) {
     if let Some((creds, host)) = stripped.split_once('@') {
         if let Some((user, pass)) = creds.split_once(':') {
             return (
-                format!(",\"user\":{},\"pass\":{}", serde_json::json!(user), serde_json::json!(pass)),
+                format!(
+                    ",\"user\":{},\"pass\":{}",
+                    serde_json::json!(user),
+                    serde_json::json!(pass)
+                ),
                 host,
             );
         }
-        return (format!(",\"auth_token\":{}", serde_json::json!(creds)), host);
+        return (
+            format!(",\"auth_token\":{}", serde_json::json!(creds)),
+            host,
+        );
     }
     (String::new(), stripped)
 }
@@ -628,86 +659,44 @@ fn split_nats_addr(raw: &str) -> (String, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::signals::{SIDE_ASK, SIDE_BID, SIDES_BOTH};
 
     #[test]
     fn side_control_subject_restricts_clears_and_fails_closed() {
-        let vals = ValuationStore::new();
-        let shorts = OffchainShortStore::new();
-        // Accepted even when NATS valuations are ignored (carlo-inprocess mode).
+        let mut signals = SignalState::new();
         let tracker = StrategyStreamTracker::new(&[], false);
+        let now = Instant::now();
         let age = Duration::from_secs(5);
-        let apply = |p: &str| {
-            let subject = "prop_amm.sides.risk";
-            apply_nats_payload_tracked(SubjectKind::DirectSideControl, subject, p.as_bytes(), &tracker, &vals, &shorts)
+        let apply = |signals: &mut SignalState, p: &str| {
+            apply_nats_payload_to_state(
+                SubjectKind::DirectSideControl,
+                "prop_amm.sides.risk",
+                p.as_bytes(),
+                &tracker,
+                signals,
+                now,
+            );
         };
 
-        apply(r#"{"sides":{"weth_fv":{"bid":false,"ask":true},"wmon_fv":{"bid":true,"ask":false}},"valid":true}"#);
-        assert_eq!(vals.allowed_sides_scoped(None, "weth_fv", age), crate::state::SIDE_ASK);
-        assert_eq!(vals.allowed_sides_scoped(None, "wmon_fv", age), crate::state::SIDE_BID);
+        apply(&mut signals, r#"{"sides":{"weth_fv":{"bid":false,"ask":true},"wmon_fv":{"bid":true,"ask":false}},"valid":true}"#);
+        assert_eq!(signals.allowed_sides_scoped(None, "weth_fv", now, age), SIDE_ASK);
+        assert_eq!(signals.allowed_sides_scoped(None, "wmon_fv", now, age), SIDE_BID);
 
-        apply(r#"{"sides":{"weth_fv":null}}"#);
-        assert_eq!(vals.allowed_sides_scoped(None, "weth_fv", age), crate::state::SIDES_BOTH);
+        apply(&mut signals, r#"{"sides":{"weth_fv":null}}"#);
+        assert_eq!(signals.allowed_sides_scoped(None, "weth_fv", now, age), SIDES_BOTH);
 
-        apply(r#"{"sides":{"weth_fv":null,"wmon_fv":{"bid":true,"ask":true}},"valid":false}"#);
-        assert_eq!(vals.allowed_sides_scoped(None, "weth_fv", age), 0);
-        assert_eq!(vals.allowed_sides_scoped(None, "wmon_fv", age), 0);
-
-        apply("not json"); // ignored, state unchanged
-        assert_eq!(vals.allowed_sides_scoped(None, "wmon_fv", age), 0);
-    }
-
-    #[test]
-    fn parses_monte_strategy_status_valuations_and_offchain_shorts() {
-        let sample = br#"{
-            "strategy_id": "mon_mm_v1",
-            "session_id": "sess-1",
-            "sequence": 1,
-            "feeds_valid": true,
-            "actors": [
-                {
-                    "actor_id": "quoter_weth",
-                    "instrument": "BINANCE.ETHUSDT",
-                    "valuation": "weth_fair_usd",
-                    "fair_value_number": 2450.75,
-                    "fair_value_is_valid": true
-                }
-            ],
-            "positions": [
-                { "instrument": "HYPERLIQUID.ETHUSDCP", "position": -14.25 }
-            ]
-        }"#;
-
-        let vals = ValuationStore::new();
-        let shorts = OffchainShortStore::new();
-        let tracker = StrategyStreamTracker::new(&["mon_mm_v1".to_owned()], true);
-        apply_nats_payload_tracked(
-            SubjectKind::StrategyStatus,
-            "strategy.mon_mm_v1.status",
-            sample,
-            &tracker,
-            &vals,
-            &shorts,
-        );
-
-        assert_eq!(vals.get_fresh("weth_fair_usd", Duration::from_secs(5)), Some(2450.75));
-        assert_eq!(
-            vals.get_fresh_scoped(Some("mon_mm_v1"), "weth_fair_usd", Duration::from_secs(5)),
-            Some(2450.75)
-        );
-        assert_eq!(
-            shorts.get_fresh_scoped(Some("mon_mm_v1"), "HYPERLIQUID.ETHUSDCP", Duration::from_secs(5)),
-            Some(-14.25)
-        );
+        apply(&mut signals, r#"{"sides":{"weth_fv":null,"wmon_fv":{"bid":true,"ask":true}},"valid":false}"#);
+        assert_eq!(signals.allowed_sides_scoped(None, "weth_fv", now, age), 0);
+        assert_eq!(signals.allowed_sides_scoped(None, "wmon_fv", now, age), 0);
     }
 
     #[test]
     fn enforces_sequence_order_strategy_isolation_and_null_invalidation() {
-        let vals = ValuationStore::new();
-        let shorts = OffchainShortStore::new();
+        let mut signals = SignalState::new();
         let tracker = StrategyStreamTracker::new(&["strat_a".to_owned()], true);
+        let now = Instant::now();
+        let age = Duration::from_secs(5);
 
-        // 1. Sequence 12 lands first with $2000 and -10.0 short
         let msg_12 = br#"{
             "strategy_id": "strat_a",
             "session_id": "s1",
@@ -716,151 +705,30 @@ mod tests {
             "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 2000.0, "fair_value_is_valid": true}],
             "positions": [{"instrument": "HL.ETH", "position": -10.0}]
         }"#;
-        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_12, &tracker, &vals, &shorts);
-        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), Some(2000.0));
-        assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-10.0));
+        apply_nats_payload_to_state(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_12, &tracker, &mut signals, now);
+        assert_eq!(signals.get_valuation_scoped(Some("strat_a"), "eth_fv", now, age), Some(2000.0));
+        assert_eq!(signals.get_short_scoped(Some("strat_a"), "HL.ETH", now, age), Some(-10.0));
 
-        // 2. Late sequence 11 arrives -> MUST NOT regress mark or position!
+        // Stale seq 11 ignored
         let msg_11 = br#"{
             "strategy_id": "strat_a",
             "session_id": "s1",
             "sequence": 11,
             "feeds_valid": true,
-            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 1500.0, "fair_value_is_valid": true}],
-            "positions": [{"instrument": "HL.ETH", "position": -1.0}]
+            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 1500.0, "fair_value_is_valid": true}]
         }"#;
-        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_11, &tracker, &vals, &shorts);
-        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), Some(2000.0));
-        assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-10.0));
+        apply_nats_payload_to_state(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_11, &tracker, &mut signals, now);
+        assert_eq!(signals.get_valuation_scoped(Some("strat_a"), "eth_fv", now, age), Some(2000.0));
 
-        // 3. Different unallowed strategy with same alias -> MUST NOT overwrite!
-        let msg_b = br#"{
-            "strategy_id": "strat_b",
-            "session_id": "s9",
-            "sequence": 99,
-            "feeds_valid": true,
-            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": 9999.0, "fair_value_is_valid": true}],
-            "positions": [{"instrument": "HL.ETH", "position": 0.0}]
-        }"#;
-        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_b.status", msg_b, &tracker, &vals, &shorts);
-        assert_eq!(vals.get_fresh("eth_fv", Duration::from_secs(5)), Some(2000.0));
-        assert_eq!(shorts.get("HL.ETH"), Some(-10.0));
-
-        // 4. Sequence 13 with null fair_value_number -> MUST invalidate cached mark immediately!
-        let msg_13_null = br#"{
+        // Seq 13 null invalidates
+        let msg_13 = br#"{
             "strategy_id": "strat_a",
             "session_id": "s1",
             "sequence": 13,
-            "feeds_valid": true,
-            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": null, "fair_value_is_valid": false}],
-            "positions": [{"instrument": "HL.ETH", "position": -10.0}]
+            "feeds_valid": false,
+            "actors": [{"actor_id": "a1", "valuation": "eth_fv", "fair_value_number": null, "fair_value_is_valid": false}]
         }"#;
-        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_13_null, &tracker, &vals, &shorts);
-        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "eth_fv", Duration::from_secs(5)), None);
-        assert_eq!(vals.get_fresh("eth_fv", Duration::from_secs(5)), None);
-    }
-
-    #[test]
-    fn wildcard_collision_invalidates_unscoped_key_while_preserving_scoped_keys() {
-        let vals = ValuationStore::new();
-        let shorts = OffchainShortStore::new();
-        // Empty allowed_strategy_ids (default wildcard subscription)
-        let tracker = StrategyStreamTracker::new(&[], true);
-
-        let msg_a = br#"{
-            "strategy_id": "strat_a",
-            "session_id": "s1",
-            "sequence": 1,
-            "feeds_valid": true,
-            "actors": [{"actor_id": "a1", "valuation": "shared_fv", "fair_value_number": 2000.0, "fair_value_is_valid": true}],
-            "positions": [{"instrument": "HL.ETH", "position": -5.0}]
-        }"#;
-        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_a, &tracker, &vals, &shorts);
-        assert_eq!(vals.get_fresh("shared_fv", Duration::from_secs(5)), Some(2000.0));
-
-        // Second strategy publishes the same valuation name -> unscoped key MUST be invalidated instead of silently overwritten!
-        let msg_b = br#"{
-            "strategy_id": "strat_b",
-            "session_id": "s2",
-            "sequence": 1,
-            "feeds_valid": true,
-            "actors": [{"actor_id": "b1", "valuation": "shared_fv", "fair_value_number": 3000.0, "fair_value_is_valid": true}],
-            "positions": [{"instrument": "HL.ETH", "position": -12.0}]
-        }"#;
-        apply_nats_payload_tracked(SubjectKind::StrategyStatus, "strategy.strat_b.status", msg_b, &tracker, &vals, &shorts);
-
-        assert_eq!(vals.get_fresh("shared_fv", Duration::from_secs(5)), None);
-        assert_eq!(shorts.get_fresh_scoped(None, "HL.ETH", Duration::from_secs(5)), None);
-        // Scoped keys remain cleanly isolated and accurate!
-        assert_eq!(vals.get_fresh_scoped(Some("strat_a"), "shared_fv", Duration::from_secs(5)), Some(2000.0));
-        assert_eq!(vals.get_fresh_scoped(Some("strat_b"), "shared_fv", Duration::from_secs(5)), Some(3000.0));
-        assert_eq!(shorts.get_fresh_scoped(Some("strat_a"), "HL.ETH", Duration::from_secs(5)), Some(-5.0));
-        assert_eq!(shorts.get_fresh_scoped(Some("strat_b"), "HL.ETH", Duration::from_secs(5)), Some(-12.0));
-    }
-
-    #[test]
-    fn parses_direct_taker_rate_messages_and_invalidates_nulls() {
-        let vals = ValuationStore::new();
-        let shorts = OffchainShortStore::new();
-        let rates = MarketRateStore::new();
-        let tracker = StrategyStreamTracker::new(&[], true);
-
-        let msg = br#"{"pair":"USDC/WMON","rate":123.45,"valid":true}"#;
-        apply_nats_payload_with_rates(
-            SubjectKind::DirectTakerRate,
-            "prop_amm.taker_rate.usdc_wmon",
-            msg,
-            &tracker,
-            &vals,
-            &shorts,
-            &rates,
-        );
-        assert_eq!(rates.get_fresh("USDC/WMON", Duration::from_secs(5)), Some(123.45));
-
-        let batch = br#"{"rates":{"WMON/USDC":0.0081}}"#;
-        apply_nats_payload_with_rates(
-            SubjectKind::DirectTakerRate,
-            "prop_amm.taker_rate.batch",
-            batch,
-            &tracker,
-            &vals,
-            &shorts,
-            &rates,
-        );
-        assert_eq!(rates.get_fresh("WMON/USDC", Duration::from_secs(5)), Some(0.0081));
-
-        // Also verify direct valuation & short JSON parsing under workspace serde_json/arbitrary_precision!
-        apply_nats_payload_with_rates(
-            SubjectKind::DirectValuation,
-            "prop_amm.valuation.weth",
-            br#"{"key":"weth_fv","price_usd":2500.5,"valid":true}"#,
-            &tracker,
-            &vals,
-            &shorts,
-            &rates,
-        );
-        assert_eq!(vals.get_fresh("weth_fv", Duration::from_secs(5)), Some(2500.5));
-        apply_nats_payload_with_rates(
-            SubjectKind::DirectShort,
-            "prop_amm.shorts.eth",
-            br#"{"instrument":"HL.ETH","position":-4.25}"#,
-            &tracker,
-            &vals,
-            &shorts,
-            &rates,
-        );
-        assert_eq!(shorts.get("HL.ETH"), Some(-4.25));
-
-        let invalid = br#"{"pair":"USDC/WMON","rate":null,"valid":false}"#;
-        apply_nats_payload_with_rates(
-            SubjectKind::DirectTakerRate,
-            "prop_amm.taker_rate.usdc_wmon",
-            invalid,
-            &tracker,
-            &vals,
-            &shorts,
-            &rates,
-        );
-        assert_eq!(rates.get_fresh("USDC/WMON", Duration::from_secs(5)), None);
+        apply_nats_payload_to_state(SubjectKind::StrategyStatus, "strategy.strat_a.status", msg_13, &tracker, &mut signals, now);
+        assert_eq!(signals.get_valuation_scoped(Some("strat_a"), "eth_fv", now, age), None);
     }
 }

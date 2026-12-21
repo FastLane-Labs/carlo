@@ -1,0 +1,585 @@
+//! Single-owner, zero-lock signal state owned directly by `WorldState` on Core's pinned OS thread.
+//!
+//! Eliminates seqlocks, `RwLock`s, and cross-thread wake hops on the hot path:
+//! - Pre-resolved `ValSlot` / `AuxSlot` / `RateSlot` indices read and write directly into flat
+//!   `Vec` arrays in ~1 ns with zero atomics and zero heap allocations.
+//! - Accepts positive USD valuations, arbitrary finite `f64` auxiliary signals (including `0.0`
+//!   and negative values), onchain market rates, offchain hedge/short positions (preserving startup
+//!   `None` vs. verified flat `Some(0.0)`), and fail-closed external side controls.
+//! - Every freshness query accepts an explicit `now: Instant` so offline `ReplayRunner` execution
+//!   is 100% deterministic.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Side bitmask constants matching `PropAMM.sol` Page 0 (`bid = bit 0`, `ask = bit 1`).
+pub const SIDE_BID: u64 = 1;
+pub const SIDE_ASK: u64 = 2;
+pub const SIDES_BOTH: u64 = SIDE_BID | SIDE_ASK;
+
+/// Formats a strategy-scoped lookup key (`strategy_id::key` when scoped, else bare `key`).
+pub fn scoped_key(strategy_id: Option<&str>, key: &str) -> String {
+    match strategy_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) => format!("{sid}::{key}"),
+        None => key.to_owned(),
+    }
+}
+
+/// Current UNIX wall-clock time in nanoseconds (`0` if system clock precedes UNIX epoch).
+#[inline]
+pub fn unix_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Dense O(1) slot handle for a positive USD valuation inside [`SignalState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ValSlot(pub usize);
+
+/// Dense O(1) slot handle for an arbitrary finite `f64` auxiliary signal inside [`SignalState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AuxSlot(pub usize);
+
+/// Dense O(1) slot handle for an onchain market-rate signal inside [`SignalState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RateSlot(pub usize);
+
+#[derive(Clone, Copy, Debug)]
+pub struct SignalEntry {
+    pub value: f64,
+    pub valid: bool,
+    pub updated_at: Option<Instant>,
+    pub source_timestamp_ns: Option<u64>,
+}
+
+impl Default for SignalEntry {
+    fn default() -> Self {
+        Self {
+            value: 0.0,
+            valid: false,
+            updated_at: None,
+            source_timestamp_ns: None,
+        }
+    }
+}
+
+impl SignalEntry {
+    #[inline]
+    pub fn fresh_value(&self, now: Instant, max_age: Duration) -> Option<f64> {
+        if !self.valid || !self.value.is_finite() {
+            return None;
+        }
+        let updated = self.updated_at?;
+        if now.saturating_duration_since(updated) <= max_age {
+            Some(self.value)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SideControlEntry {
+    sides_mask: u64,
+    valid: bool,
+    updated_at: Instant,
+}
+
+/// Delta messages pushed from async NATS / external signal producers into Core's single ingress
+/// channel and applied synchronously to [`SignalState`].
+#[derive(Clone, Debug)]
+pub enum SignalDelta {
+    Valuation {
+        key: String,
+        price_usd: f64,
+        valid: bool,
+        source_timestamp_ns: Option<u64>,
+    },
+    ValuationBatch(Vec<(String, f64, bool, Option<u64>)>),
+    Aux {
+        key: String,
+        value: f64,
+        valid: bool,
+        source_timestamp_ns: Option<u64>,
+    },
+    MarketRate {
+        key: String,
+        rate: f64,
+        valid: bool,
+        source_timestamp_ns: Option<u64>,
+    },
+    Short {
+        key: String,
+        position: f64,
+        valid: bool,
+        source_timestamp_ns: Option<u64>,
+    },
+    SideControl {
+        key: String,
+        bid: bool,
+        ask: bool,
+        valid: bool,
+        source_timestamp_ns: Option<u64>,
+    },
+    ClearSideControl {
+        key: String,
+    },
+    /// Invalidates every key associated with a disconnected strategy/source prefix.
+    InvalidateSourcePrefix {
+        prefix: String,
+    },
+    /// Marks all unscoped/wildcard valuations & shorts stale on transport disconnect.
+    InvalidateAllNats,
+}
+
+/// Single-owner, zero-lock signal repository owned by [`crate::world::WorldState`].
+#[derive(Default, Debug)]
+pub struct SignalState {
+    valuations: Vec<SignalEntry>,
+    val_index: HashMap<String, ValSlot>,
+
+    aux: Vec<SignalEntry>,
+    aux_index: HashMap<String, AuxSlot>,
+
+    rates: Vec<SignalEntry>,
+    rate_index: HashMap<String, RateSlot>,
+
+    shorts: HashMap<String, SignalEntry>,
+    shorts_rev: u64,
+
+    side_controls: HashMap<String, SideControlEntry>,
+
+    /// Monotonic counter incremented once per coherent market-data / delta flush.
+    generation: u64,
+}
+
+impl SignalState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub fn advance_generation(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        self.generation
+    }
+
+    #[inline]
+    pub fn shorts_rev(&self) -> u64 {
+        self.shorts_rev
+    }
+
+    // ── O(1) Slot Registration & Direct Indexed Access ────────────────────────────────────────────
+
+    pub fn register_valuation_slot(&mut self, key: impl Into<String>) -> ValSlot {
+        let key = key.into();
+        if let Some(&slot) = self.val_index.get(&key) {
+            return slot;
+        }
+        let slot = ValSlot(self.valuations.len());
+        self.valuations.push(SignalEntry::default());
+        self.val_index.insert(key, slot);
+        slot
+    }
+
+    pub fn register_aux_slot(&mut self, key: impl Into<String>) -> AuxSlot {
+        let key = key.into();
+        if let Some(&slot) = self.aux_index.get(&key) {
+            return slot;
+        }
+        let slot = AuxSlot(self.aux.len());
+        self.aux.push(SignalEntry::default());
+        self.aux_index.insert(key, slot);
+        slot
+    }
+
+    pub fn register_rate_slot(&mut self, key: impl Into<String>) -> RateSlot {
+        let key = key.into();
+        if let Some(&slot) = self.rate_index.get(&key) {
+            return slot;
+        }
+        let slot = RateSlot(self.rates.len());
+        self.rates.push(SignalEntry::default());
+        self.rate_index.insert(key, slot);
+        slot
+    }
+
+    #[inline]
+    pub fn valuation_slot(&self, key: &str) -> Option<ValSlot> {
+        self.val_index.get(key).copied()
+    }
+
+    #[inline]
+    pub fn aux_slot(&self, key: &str) -> Option<AuxSlot> {
+        self.aux_index.get(key).copied()
+    }
+
+    #[inline]
+    pub fn rate_slot(&self, key: &str) -> Option<RateSlot> {
+        self.rate_index.get(key).copied()
+    }
+
+    /// Writes a positive finite USD valuation into pre-resolved `slot` in ~1 ns (zero locks!).
+    /// Returns `true` if value or validity changed.
+    #[inline]
+    pub fn set_valuation_slot(
+        &mut self,
+        slot: ValSlot,
+        price_usd: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let entry = &mut self.valuations[slot.0];
+        let ok = valid && price_usd.is_finite() && price_usd > 0.0;
+        let new_val = if ok { price_usd } else { 0.0 };
+        let changed = entry.valid != ok || (ok && entry.value.to_bits() != new_val.to_bits());
+        entry.value = new_val;
+        entry.valid = ok;
+        entry.updated_at = Some(now);
+        entry.source_timestamp_ns = source_timestamp_ns;
+        changed
+    }
+
+    /// Writes an arbitrary finite `f64` (including `0.0` or negative) into `slot` in ~1 ns.
+    #[inline]
+    pub fn set_aux_slot(
+        &mut self,
+        slot: AuxSlot,
+        value: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let entry = &mut self.aux[slot.0];
+        let ok = valid && value.is_finite();
+        let new_val = if ok { value } else { 0.0 };
+        let changed = entry.valid != ok || (ok && entry.value.to_bits() != new_val.to_bits());
+        entry.value = new_val;
+        entry.valid = ok;
+        entry.updated_at = Some(now);
+        entry.source_timestamp_ns = source_timestamp_ns;
+        changed
+    }
+
+    /// Writes a positive finite onchain market rate into `slot` in ~1 ns.
+    #[inline]
+    pub fn set_rate_slot(
+        &mut self,
+        slot: RateSlot,
+        rate: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let entry = &mut self.rates[slot.0];
+        let ok = valid && rate.is_finite() && rate > 0.0;
+        let new_val = if ok { rate } else { 0.0 };
+        let changed = entry.valid != ok || (ok && entry.value.to_bits() != new_val.to_bits());
+        entry.value = new_val;
+        entry.valid = ok;
+        entry.updated_at = Some(now);
+        entry.source_timestamp_ns = source_timestamp_ns;
+        changed
+    }
+
+    #[inline]
+    pub fn get_valuation_slot(&self, slot: ValSlot, now: Instant, max_age: Duration) -> Option<f64> {
+        self.valuations.get(slot.0)?.fresh_value(now, max_age)
+    }
+
+    #[inline]
+    pub fn get_aux_slot(&self, slot: AuxSlot, now: Instant, max_age: Duration) -> Option<f64> {
+        self.aux.get(slot.0)?.fresh_value(now, max_age)
+    }
+
+    #[inline]
+    pub fn get_rate_slot(&self, slot: RateSlot, now: Instant, max_age: Duration) -> Option<f64> {
+        self.rates.get(slot.0)?.fresh_value(now, max_age)
+    }
+
+    // ── Key-Based Writes & Scoped Lookups ─────────────────────────────────────────────────────────
+
+    pub fn set_valuation(
+        &mut self,
+        key: &str,
+        price_usd: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let slot = match self.val_index.get(key) {
+            Some(&s) => s,
+            None => self.register_valuation_slot(key),
+        };
+        self.set_valuation_slot(slot, price_usd, valid, now, source_timestamp_ns)
+    }
+
+    pub fn set_aux(
+        &mut self,
+        key: &str,
+        value: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let slot = match self.aux_index.get(key) {
+            Some(&s) => s,
+            None => self.register_aux_slot(key),
+        };
+        self.set_aux_slot(slot, value, valid, now, source_timestamp_ns)
+    }
+
+    pub fn set_market_rate(
+        &mut self,
+        key: &str,
+        rate: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let slot = match self.rate_index.get(key) {
+            Some(&s) => s,
+            None => self.register_rate_slot(key),
+        };
+        self.set_rate_slot(slot, rate, valid, now, source_timestamp_ns)
+    }
+
+    pub fn set_short(
+        &mut self,
+        key: &str,
+        position: f64,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) -> bool {
+        let ok = valid && position.is_finite();
+        let new_val = if ok { position } else { 0.0 };
+        let entry = self.shorts.entry(key.to_owned()).or_default();
+        let changed = entry.valid != ok || (ok && entry.value.to_bits() != new_val.to_bits());
+        entry.value = new_val;
+        entry.valid = ok;
+        entry.updated_at = Some(now);
+        entry.source_timestamp_ns = source_timestamp_ns;
+        if changed {
+            self.shorts_rev = self.shorts_rev.saturating_add(1);
+        }
+        changed
+    }
+
+    pub fn set_side_control(
+        &mut self,
+        key: &str,
+        bid: bool,
+        ask: bool,
+        valid: bool,
+        now: Instant,
+    ) {
+        let mask = if valid {
+            (if bid { SIDE_BID } else { 0 }) | (if ask { SIDE_ASK } else { 0 })
+        } else {
+            0
+        };
+        self.side_controls.insert(
+            key.to_owned(),
+            SideControlEntry {
+                sides_mask: mask,
+                valid,
+                updated_at: now,
+            },
+        );
+    }
+
+    pub fn clear_side_control(&mut self, key: &str) {
+        self.side_controls.remove(key);
+    }
+
+    pub fn get_valuation_scoped(
+        &self,
+        strategy_id: Option<&str>,
+        key: &str,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        let lookup = scoped_key(strategy_id, key);
+        let slot = self.val_index.get(&lookup)?;
+        self.valuations[slot.0].fresh_value(now, max_age)
+    }
+
+    pub fn get_aux(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
+        let slot = self.aux_index.get(key)?;
+        self.aux[slot.0].fresh_value(now, max_age)
+    }
+
+    pub fn get_market_rate(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
+        let slot = self.rate_index.get(key)?;
+        self.rates[slot.0].fresh_value(now, max_age)
+    }
+
+    pub fn get_short_scoped(
+        &self,
+        strategy_id: Option<&str>,
+        instrument: &str,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        let lookup = scoped_key(strategy_id, instrument);
+        self.shorts.get(&lookup)?.fresh_value(now, max_age)
+    }
+
+    /// Returns allowed side bits (`SIDE_BID | SIDE_ASK`) for `(strategy_id, key)`.
+    /// Unconfigured keys allow both sides; configured side controls fail closed (`0`) if invalid
+    /// or older than `max_age`.
+    pub fn allowed_sides_scoped(
+        &self,
+        strategy_id: Option<&str>,
+        key: &str,
+        now: Instant,
+        max_age: Duration,
+    ) -> u64 {
+        let check = |k: &str| -> Option<u64> {
+            let entry = self.side_controls.get(k)?;
+            if !entry.valid || now.saturating_duration_since(entry.updated_at) > max_age {
+                Some(0)
+            } else {
+                Some(entry.sides_mask & SIDES_BOTH)
+            }
+        };
+        let scoped = scoped_key(strategy_id, key);
+        if let Some(bits) = check(&scoped) {
+            return bits;
+        }
+        if strategy_id.is_some()
+            && let Some(bits) = check(key)
+        {
+            return bits;
+        }
+        SIDES_BOTH
+    }
+
+    /// Applies a [`SignalDelta`] pushed from an async NATS / external feed and advances
+    /// `generation` if any value or validity changed.
+    pub fn apply_delta(&mut self, delta: SignalDelta, now: Instant) -> bool {
+        let changed = match delta {
+            SignalDelta::Valuation {
+                key,
+                price_usd,
+                valid,
+                source_timestamp_ns,
+            } => self.set_valuation(&key, price_usd, valid, now, source_timestamp_ns),
+            SignalDelta::ValuationBatch(items) => {
+                let mut any = false;
+                for (key, px, valid, ts) in items {
+                    any |= self.set_valuation(&key, px, valid, now, ts);
+                }
+                any
+            }
+            SignalDelta::Aux {
+                key,
+                value,
+                valid,
+                source_timestamp_ns,
+            } => self.set_aux(&key, value, valid, now, source_timestamp_ns),
+            SignalDelta::MarketRate {
+                key,
+                rate,
+                valid,
+                source_timestamp_ns,
+            } => self.set_market_rate(&key, rate, valid, now, source_timestamp_ns),
+            SignalDelta::Short {
+                key,
+                position,
+                valid,
+                source_timestamp_ns,
+            } => self.set_short(&key, position, valid, now, source_timestamp_ns),
+            SignalDelta::SideControl {
+                key,
+                bid,
+                ask,
+                valid,
+                ..
+            } => {
+                self.set_side_control(&key, bid, ask, valid, now);
+                true
+            }
+            SignalDelta::ClearSideControl { key } => {
+                self.clear_side_control(&key);
+                true
+            }
+            SignalDelta::InvalidateSourcePrefix { prefix } => {
+                let mut any = false;
+                for (k, &slot) in &self.val_index {
+                    if k.starts_with(&prefix) && self.valuations[slot.0].valid {
+                        self.valuations[slot.0].valid = false;
+                        self.valuations[slot.0].updated_at = Some(now);
+                        any = true;
+                    }
+                }
+                for (k, entry) in &mut self.shorts {
+                    if k.starts_with(&prefix) && entry.valid {
+                        entry.valid = false;
+                        entry.updated_at = Some(now);
+                        self.shorts_rev = self.shorts_rev.saturating_add(1);
+                        any = true;
+                    }
+                }
+                any
+            }
+            SignalDelta::InvalidateAllNats => {
+                let mut any = false;
+                for entry in &mut self.valuations {
+                    if entry.valid {
+                        entry.valid = false;
+                        entry.updated_at = Some(now);
+                        any = true;
+                    }
+                }
+                for entry in self.shorts.values_mut() {
+                    if entry.valid {
+                        entry.valid = false;
+                        entry.updated_at = Some(now);
+                        self.shorts_rev = self.shorts_rev.saturating_add(1);
+                        any = true;
+                    }
+                }
+                for entry in &mut self.rates {
+                    if entry.valid {
+                        entry.valid = false;
+                        entry.updated_at = Some(now);
+                        any = true;
+                    }
+                }
+                any
+            }
+        };
+        if changed {
+            self.advance_generation();
+        }
+        changed
+    }
+
+    pub fn valuation_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.val_index.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn short_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.shorts.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn rate_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.rate_index.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+}

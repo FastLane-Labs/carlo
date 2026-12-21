@@ -1,0 +1,573 @@
+//! Unified [`Strategy`] trait and composable [`StandardStrategy`] (4 pure synchronous sub-traits).
+//!
+//! - **Drop-in users:** start from [`StandardStrategy::defaults(&cfg)`] and swap only the
+//!   sub-component(s) you want (`.with_risk_policy(...)`, `.with_pricer(...)`,
+//!   `.with_scheduler(...)`, `.with_taker_planner(...)`).
+//! - **Power users / bespoke HFT engines:** implement [`Strategy`] directly with `&mut self`
+//!   access (zero locks, zero `Send + Sync` ceremony) and full visibility into `&WorldState`.
+
+pub mod planner;
+pub mod pricer;
+pub mod risk;
+pub mod scheduler;
+
+pub use planner::{MooseTakerPlanner, NoopTakerPlanner, TakerPlanner};
+pub use pricer::{DefaultExecutionPricer, ExecutionPricer};
+pub use risk::{DefaultRiskPolicy, RiskPolicy, RiskPushDecision, TakerPolicyOverlay, default_should_push_risk};
+pub use scheduler::{
+    DefaultSendScheduler, MakerCadenceBaseline, MakerScheduleDecision, SendScheduler,
+    TakerScheduleDecision,
+};
+
+use crate::protocol::{
+    Action, ActionBuf, Event, MakerPriceAction, RiskAction, WrapperAction,
+};
+use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS};
+use crate::world::WorldState;
+use carlo_core::cadence::UpdateRoute;
+use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
+use carlo_core::config::{BotConfig, ShadowMode};
+use carlo_core::execution::{MaintenanceTxKind, SenderTier, TxRouteIntent};
+use carlo_core::signer::AccessListEntry;
+use carlo_core::wire::{
+    pack_risk_params_payload, pack_wrapper_params_payload, price_push_access_list_keys,
+};
+use std::time::{Duration, Instant};
+use tracing::warn;
+
+/// The single authoritative trading brain plugged into [`crate::core::EngineCore`].
+///
+/// Runs synchronously on Core's pinned OS thread with `&mut self` (zero locks, zero `.await`).
+pub trait Strategy: 'static {
+    fn name(&self) -> &'static str;
+
+    /// Reacts synchronously to an incoming [`Event`] given the coherent `&WorldState` and emits
+    /// zero or more [`Action`]s into `out`.
+    fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf);
+
+    /// Optional next monotonic wakeup time requested by this strategy (drives event-driven Core
+    /// sleep/spin without polling).
+    fn next_timer(&self, _world: &WorldState) -> Option<Instant> {
+        None
+    }
+
+    /// When `true`, Core defers non-critical background RPC maintenance (sender sweeps, xStock
+    /// checks, shadow probes) so hot latency windows stay quiet.
+    fn is_quiet_window(&self, _world: &WorldState) -> bool {
+        false
+    }
+
+    /// Optional custom FastLane validator override for `target_block`.
+    fn is_fastlane_enabled(&self, _world: &WorldState, _target_block: u64) -> Option<bool> {
+        None
+    }
+
+    /// Feedback callbacks invoked synchronously by Core on lifecycle transitions.
+    fn on_tx_broadcast(
+        &mut self,
+        _tx_hash: [u8; 32],
+        _target_block: u64,
+        _sent_at: Instant,
+        _is_fastlane: bool,
+    ) {
+    }
+    fn on_tx_included(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
+    fn on_proposal_rejected(
+        &mut self,
+        _block_number: u64,
+        _block_hash: [u8; 32],
+        _proposal_id: Option<[u8; 32]>,
+    ) {
+    }
+    fn on_taker_dispatched(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
+    fn on_taker_dispatch_error(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
+    fn on_taker_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), _succeeded: bool, _now: Instant) {}
+    fn on_risk_confirmed(&mut self, _risk_seq: u32, _block_number: u64) {}
+    fn on_wrappers_confirmed(&mut self, _wrapper_seq: u32, _block_number: u64) {}
+}
+
+/// Composable default Maker + Taker strategy combining four clean pure sub-traits:
+/// [`RiskPolicy`], [`ExecutionPricer`], [`SendScheduler`], and [`TakerPlanner`].
+pub struct StandardStrategy {
+    pub risk: Box<dyn RiskPolicy>,
+    pub pricer: Box<dyn ExecutionPricer>,
+    pub scheduler: Box<dyn SendScheduler>,
+    pub taker: Box<dyn TakerPlanner>,
+    last_risk_periodic_check: Option<Instant>,
+    risk_build_in_flight: bool,
+}
+
+impl StandardStrategy {
+    pub fn defaults(cfg: &BotConfig) -> Self {
+        Self {
+            risk: Box::new(DefaultRiskPolicy::new()),
+            pricer: Box::new(DefaultExecutionPricer::new()),
+            scheduler: Box::new(DefaultSendScheduler::new()),
+            taker: Box::new(MooseTakerPlanner::new(
+                cfg.runtime.taker_backoff_base_ms,
+                cfg.runtime.taker_backoff_max_ms,
+            )),
+            last_risk_periodic_check: None,
+            risk_build_in_flight: false,
+        }
+    }
+
+    pub fn with_risk_policy(mut self, risk: impl RiskPolicy) -> Self {
+        self.risk = Box::new(risk);
+        self
+    }
+
+    pub fn with_pricer(mut self, pricer: impl ExecutionPricer) -> Self {
+        self.pricer = Box::new(pricer);
+        self
+    }
+
+    pub fn with_scheduler(mut self, scheduler: impl SendScheduler) -> Self {
+        self.scheduler = Box::new(scheduler);
+        self
+    }
+
+    pub fn with_taker_planner(mut self, taker: impl TakerPlanner) -> Self {
+        self.taker = Box::new(taker);
+        self
+    }
+
+    fn evaluate_trading_pass(&mut self, world: &WorldState, out: &mut ActionBuf) {
+        if !world.is_chain_ready() {
+            return;
+        }
+        let Some(head) = world.head() else {
+            return;
+        };
+        let Some(snap) = world.pool() else {
+            return;
+        };
+        if snap.paused || snap.token_count == 0 {
+            return;
+        }
+
+        // 1. Evaluate Taker first when enabled (so a price-bundled Taker swap suppresses a
+        //    duplicate standalone Maker price push in the same pass!).
+        let prev_len = out.len();
+        if self.taker.is_enabled(world) {
+            self.taker.plan(
+                world,
+                self.risk.as_mut(),
+                self.pricer.as_mut(),
+                self.scheduler.as_mut(),
+                out,
+            );
+        }
+        let taker_bundled_prices = out.as_slice()[prev_len..].iter().any(|a| match a {
+            Action::ExecuteTaker(t) => t.bundled_price_plan.is_some(),
+            Action::ExecuteTakerBatch(batch) => {
+                batch.iter().any(|t| t.bundled_price_plan.is_some())
+            }
+            _ => false,
+        });
+
+        // 2. Evaluate Maker Lane 1 (`pushPrices`) unless suppressed by a bundled Taker swap.
+        if !taker_bundled_prices {
+            self.evaluate_maker_prices(world, head, out);
+        }
+
+        // 3. Evaluate Maker Lane 2 (`pushRiskParams`) & Lane 4 (`pushWrapperParams`) in live /
+        //    onchain-shadow modes.
+        if world.shadow_mode != ShadowMode::Local {
+            self.evaluate_risk_lane(world, out);
+            self.evaluate_wrapper_lane(world, out);
+        }
+    }
+
+    fn evaluate_maker_prices(
+        &mut self,
+        world: &WorldState,
+        head: &ChainBlockHead,
+        out: &mut ActionBuf,
+    ) {
+        let Some(snap) = world.pool() else {
+            return;
+        };
+        if world.shadow_mode != ShadowMode::Local
+            && world.publications.is_backed_off(LANE_PRICES, world.now)
+        {
+            return;
+        }
+        let Ok(plan) = self.risk.evaluate_maker_prices(world) else {
+            return;
+        };
+        let (last_sent_block, last_sent_prices, last_sides_mask) =
+            if world.shadow_mode == ShadowMode::Local {
+                (
+                    world.virtual_shadow.posted_block,
+                    world.virtual_shadow.prices_usd.clone(),
+                    world.virtual_shadow.sides_mask,
+                )
+            } else {
+                world.publications.maker_cadence_baseline(snap)
+            };
+        let lookahead = world.cfg.cadence.fastlane.lookahead_blocks.max(1);
+        let lookahead_target = head.block_number.saturating_add(lookahead);
+        let target_fastlane = self
+            .scheduler
+            .is_fastlane_enabled(world, lookahead_target)
+            .or_else(|| world.is_fastlane_enabled(lookahead_target));
+
+        let sched = self.scheduler.decide_maker(
+            world,
+            &plan,
+            MakerCadenceBaseline {
+                last_sent_block,
+                last_sent_prices_usd: last_sent_prices,
+                last_sides_mask,
+                target_fastlane,
+            },
+        );
+        let mut route = sched.route;
+        if route == UpdateRoute::Skip {
+            return;
+        }
+        let actual_fl = if sched.target_block == lookahead_target {
+            target_fastlane
+        } else {
+            self.scheduler
+                .is_fastlane_enabled(world, sched.target_block)
+                .or_else(|| world.is_fastlane_enabled(sched.target_block))
+        };
+        if let UpdateRoute::UrgentFastLane { reason } = &route
+            && actual_fl != Some(true)
+        {
+            route = UpdateRoute::UrgentPgaFallback {
+                reason: reason.clone(),
+            };
+        }
+
+        let scaled = world.gas_scaler.compute(
+            snap.registry_generation,
+            snap.token_count,
+            snap.category_count,
+        );
+        let pick_gas = |fl: bool| match (fl, world.cfg.gas.use_access_list) {
+            (true, true) => scaled.price_push_fastlane_access_list,
+            (true, false) => scaled.price_push_fastlane,
+            (false, true) => scaled.price_push_access_list,
+            (false, false) => scaled.price_push_direct,
+        };
+        let initial_fl = matches!(route, UpdateRoute::UrgentFastLane { .. });
+        let priced = self.pricer.price_maker(
+            world,
+            &route,
+            sched.target_block,
+            sched.valid_until_block,
+            pick_gas(initial_fl),
+            actual_fl,
+        );
+        let use_fl = priced.use_fastlane && actual_fl == Some(true) && priced.fastlane_bid_wei > 0;
+        let gas_limit = pick_gas(use_fl);
+        let lane_name = if use_fl {
+            "fastlane"
+        } else if matches!(route, UpdateRoute::UrgentPgaFallback { .. }) {
+            "pga_fallback"
+        } else {
+            "regular"
+        };
+        let tx_route = if use_fl {
+            TxRouteIntent::FastLaneBid {
+                fastlane_auction: snap.fastlane_auction,
+                bid_wei: priced.fastlane_bid_wei,
+                target_block: sched.target_block,
+                bid_funded_by_contract: false,
+            }
+        } else {
+            TxRouteIntent::DirectPga
+        };
+        let access_list = if world.cfg.gas.use_access_list {
+            vec![AccessListEntry {
+                address: world.prop_amm,
+                storage_keys: price_push_access_list_keys(snap.token_count),
+            }]
+        } else {
+            Vec::new()
+        };
+        out.push(Action::PushPrices(MakerPriceAction {
+            plan,
+            lane_name,
+            reason_label: format!("{route:?}"),
+            route: tx_route,
+            target_block: sched.target_block,
+            valid_until_block: sched.valid_until_block,
+            gas_limit,
+            priority_fee_wei: priced.priority_fee_wei,
+            max_fee_per_gas_wei: priced.max_fee_per_gas_wei,
+            max_effective_tip_cap: priced.max_effective_tip_cap,
+            access_list,
+            send_at: sched.send_at,
+            sender_tier: SenderTier::Any,
+        }));
+    }
+
+    fn evaluate_risk_lane(&mut self, world: &WorldState, out: &mut ActionBuf) {
+        if self.risk_build_in_flight
+            || world.publications.pending_risk.is_some()
+            || world.publications.is_backed_off(LANE_RISK, world.now)
+        {
+            return;
+        }
+        let Some(snap) = world.pool() else {
+            return;
+        };
+        let interval = Duration::from_secs(world.cfg.risk.risk_push_interval_secs.max(1));
+        let periodic_due = self
+            .last_risk_periodic_check
+            .is_none_or(|t| world.now.saturating_duration_since(t) >= interval);
+        let decision = self.risk.should_push_risk(world, periodic_due);
+        if decision == RiskPushDecision::Skip {
+            return;
+        }
+        if periodic_due {
+            self.last_risk_periodic_check = Some(world.now);
+        }
+        let risk_seq = world.publications.next_risk_sequence(snap);
+        let shorts_rev = world.signals.shorts_rev();
+        let clears_cap = world.publications.pending_capital_risk_refresh;
+
+        if self.risk.needs_rpc_lending_for_risk(world) {
+            self.risk_build_in_flight = true;
+            out.push(Action::RequestLendingRiskBuild {
+                risk_sequence: risk_seq,
+                shorts_rev,
+                clears_capital_refresh: clears_cap,
+            });
+            return;
+        }
+
+        match self.risk.build_risk_input_sync(world, risk_seq) {
+            Ok(input) => match pack_risk_params_payload(&input) {
+                Ok(payload) => {
+                    let scaled = world.gas_scaler.compute(
+                        snap.registry_generation,
+                        snap.token_count,
+                        snap.category_count,
+                    );
+                    let fee = self.pricer.price_maintenance(
+                        world,
+                        MaintenanceTxKind::RiskParams,
+                        scaled.risk_push,
+                    );
+                    out.push(Action::PushRisk(RiskAction {
+                        risk_sequence: risk_seq,
+                        registry_generation: snap.registry_generation,
+                        payload,
+                        gas_limit: scaled.risk_push,
+                        fee,
+                        shorts_rev: Some(shorts_rev),
+                        clears_capital_refresh: clears_cap,
+                    }));
+                }
+                Err(err) => warn!(error = %err, "failed encoding Lane 2 risk payload"),
+            },
+            Err(err) => warn!(error = %err, "failed building sync Lane 2 risk input"),
+        }
+    }
+
+    fn evaluate_wrapper_lane(&mut self, world: &WorldState, out: &mut ActionBuf) {
+        if world.publications.pending_wrapper.is_some()
+            || world.publications.is_backed_off(LANE_WRAPPERS, world.now)
+        {
+            return;
+        }
+        let Some(snap) = world.pool() else {
+            return;
+        };
+        let Ok(true) = self.risk.should_push_wrappers(world) else {
+            return;
+        };
+        let wrapper_seq = world.publications.next_wrapper_sequence(snap);
+        match self.risk.build_wrapper_input(world, wrapper_seq) {
+            Ok(input) => match pack_wrapper_params_payload(&input) {
+                Ok(payload) => {
+                    let scaled = world.gas_scaler.compute(
+                        snap.registry_generation,
+                        snap.token_count,
+                        snap.category_count,
+                    );
+                    let fee = self.pricer.price_maintenance(
+                        world,
+                        MaintenanceTxKind::WrapperParams,
+                        scaled.wrapper_push,
+                    );
+                    out.push(Action::PushWrappers(WrapperAction {
+                        wrapper_sequence: wrapper_seq,
+                        registry_generation: snap.registry_generation,
+                        payload,
+                        gas_limit: scaled.wrapper_push,
+                        fee,
+                    }));
+                }
+                Err(err) => warn!(error = %err, "failed encoding Lane 4 wrapper payload"),
+            },
+            Err(err) => warn!(error = %err, "failed building Lane 4 wrapper input"),
+        }
+    }
+}
+
+impl Strategy for StandardStrategy {
+    fn name(&self) -> &'static str {
+        "standard-strategy"
+    }
+
+    fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+        match event {
+            Event::Chain {
+                event: ChainEvent::Block { head, .. },
+                ..
+            } => {
+                self.scheduler.on_block(world, head);
+                self.risk.on_block(world);
+                self.evaluate_trading_pass(world, out);
+            }
+            Event::ResnapshotLoaded { head, .. } => {
+                self.scheduler.on_block(world, head);
+                self.risk.on_block(world);
+                self.evaluate_trading_pass(world, out);
+            }
+            Event::SignalsUpdated { .. }
+            | Event::SignalDelta(_)
+            | Event::MooseDepthUpdated { .. }
+            | Event::TimerTick => {
+                self.evaluate_trading_pass(world, out);
+            }
+            Event::MooseQuoteReady(resp) => {
+                self.taker.on_moose_quote_ready(
+                    world,
+                    resp,
+                    self.risk.as_mut(),
+                    self.pricer.as_mut(),
+                    self.scheduler.as_mut(),
+                    out,
+                );
+            }
+            Event::RiskPayloadReady {
+                epoch,
+                registry_generation,
+                risk_sequence,
+                payload,
+                shorts_rev,
+                clears_capital_refresh,
+            } => {
+                self.risk_build_in_flight = false;
+                if *epoch != world.chain.chain_epoch() {
+                    return;
+                }
+                let Some(snap) = world.pool() else {
+                    return;
+                };
+                if snap.registry_generation != *registry_generation {
+                    return;
+                }
+                let scaled = world.gas_scaler.compute(
+                    snap.registry_generation,
+                    snap.token_count,
+                    snap.category_count,
+                );
+                let fee = self.pricer.price_maintenance(
+                    world,
+                    MaintenanceTxKind::RiskParams,
+                    scaled.risk_push,
+                );
+                out.push(Action::PushRisk(RiskAction {
+                    risk_sequence: *risk_sequence,
+                    registry_generation: *registry_generation,
+                    payload: payload.clone(),
+                    gas_limit: scaled.risk_push,
+                    fee,
+                    shorts_rev: *shorts_rev,
+                    clears_capital_refresh: *clears_capital_refresh,
+                }));
+            }
+            Event::RiskBuildFailed { .. } => {
+                self.risk_build_in_flight = false;
+            }
+            Event::StaleXStocksFound { tokens } => {
+                if tokens.is_empty() || world.shadow_mode == ShadowMode::Local {
+                    return;
+                }
+                let gas_limit = 90_000u64.saturating_add((tokens.len() as u64).saturating_mul(65_000));
+                let fee = self.pricer.price_maintenance(
+                    world,
+                    MaintenanceTxKind::XStockMultiplierSync,
+                    gas_limit,
+                );
+                out.push(Action::SyncXStocks {
+                    tokens: tokens.clone(),
+                    fee,
+                    gas_limit,
+                });
+            }
+            Event::CapitalCycleDone {
+                trigger_risk_republish,
+                ..
+            } if *trigger_risk_republish && world.shadow_mode != ShadowMode::Local => {
+                self.evaluate_risk_lane(world, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn next_timer(&self, world: &WorldState) -> Option<Instant> {
+        self.scheduler.next_wake_at(world)
+    }
+
+    fn is_quiet_window(&self, world: &WorldState) -> bool {
+        self.scheduler.is_quiet_window(world)
+    }
+
+    fn is_fastlane_enabled(&self, world: &WorldState, target_block: u64) -> Option<bool> {
+        self.scheduler.is_fastlane_enabled(world, target_block)
+    }
+
+    fn on_tx_broadcast(
+        &mut self,
+        tx_hash: [u8; 32],
+        target_block: u64,
+        sent_at: Instant,
+        is_fastlane: bool,
+    ) {
+        self.scheduler
+            .on_tx_broadcast(tx_hash, target_block, sent_at, is_fastlane);
+    }
+
+    fn on_tx_included(&mut self, inc: &ChainTxInclusion, observed_at: Instant) {
+        self.scheduler.on_tx_included(inc, observed_at);
+    }
+
+    fn on_proposal_rejected(
+        &mut self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    ) {
+        self.scheduler
+            .on_proposal_rejected(block_number, block_hash, proposal_id);
+    }
+
+    fn on_taker_dispatched(&mut self, pair_key: ([u8; 20], [u8; 20]), now: Instant) {
+        self.taker.on_attempt_dispatched(pair_key, now);
+    }
+
+    fn on_taker_dispatch_error(&mut self, pair_key: ([u8; 20], [u8; 20]), now: Instant) {
+        self.taker.on_dispatch_error(pair_key, now);
+    }
+
+    fn on_taker_confirmed(&mut self, pair_key: ([u8; 20], [u8; 20]), succeeded: bool, now: Instant) {
+        self.taker.on_tx_confirmed(pair_key, succeeded, now);
+    }
+
+    fn on_risk_confirmed(&mut self, risk_seq: u32, block_number: u64) {
+        self.risk.on_risk_confirmed(risk_seq, block_number);
+    }
+
+    fn on_wrappers_confirmed(&mut self, wrapper_seq: u32, block_number: u64) {
+        self.risk.on_wrappers_confirmed(wrapper_seq, block_number);
+    }
+}

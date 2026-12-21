@@ -52,6 +52,18 @@ impl FastLaneLeaderClient {
         })
     }
 
+    /// Fetches parsed `(block_number, fastlane_enabled)` pairs directly for Core's lock-free
+    /// `FastLaneSchedule` without touching any internal `RwLock`.
+    pub async fn fetch_entries(&self) -> Result<Vec<(u64, bool)>> {
+        let resp = self.http.get(&self.url).send().await?.error_for_status()?;
+        let raw = resp.bytes().await?;
+        let entries = parse_leader_entries(&raw)?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|e| parse_block_number(&e.block_number).map(|b| (b, e.fastlane_enabled)))
+            .collect())
+    }
+
     pub async fn refresh(&self) -> Result<usize> {
         let resp = self.http.get(&self.url).send().await?.error_for_status()?;
         let raw = resp.bytes().await?;

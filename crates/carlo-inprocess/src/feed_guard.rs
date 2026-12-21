@@ -7,17 +7,21 @@ use monte_market_data::live_consume::{EnvelopeMeta, ParsedEnvelope};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
-/// A stale feed recovers only once data arrives younger than 2 seconds (matching Monte's live runtime).
-pub(crate) const FRESH_FEED_AGE_NS: u64 = 2_000_000_000;
-/// Hold duration after a publisher sequence gap (matching Monte's live runtime).
-pub(crate) const FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
+/// Default hold duration after a publisher sequence gap (10s, configurable via `[runtime].feed_gap_hold_ms`).
+pub(crate) const DEFAULT_FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
 /// On-chain recorders publish whole-book snapshots every minute, so silence allowance adds 60s.
 pub(crate) const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
 
-#[derive(Default)]
 pub(crate) struct FeedSequences {
+    gap_hold_ns: u64,
     feeds: BTreeMap<InstrumentId, FeedSequence>,
     pub(crate) reseeding: BTreeSet<InstrumentId>,
+}
+
+impl Default for FeedSequences {
+    fn default() -> Self {
+        Self::with_gap_hold_ns(DEFAULT_FEED_GAP_HOLD_NS)
+    }
 }
 
 struct FeedSequence {
@@ -27,6 +31,14 @@ struct FeedSequence {
 }
 
 impl FeedSequences {
+    pub(crate) fn with_gap_hold_ns(gap_hold_ns: u64) -> Self {
+        Self {
+            gap_hold_ns,
+            feeds: BTreeMap::new(),
+            reseeding: BTreeSet::new(),
+        }
+    }
+
     /// Marks all feeds for book reseeding on NATS reconnect WITHOUT wiping tracked sequence numbers
     /// or active gap holds, so messages dropped during the disconnect still trigger a real gap hold.
     pub(crate) fn on_reconnect(&mut self, instruments: &[InstrumentId]) {
@@ -76,7 +88,7 @@ impl FeedSequences {
                     }
                     return false;
                 }
-                entry.hold_until_ns = Some(now_ns.saturating_add(FEED_GAP_HOLD_NS));
+                entry.hold_until_ns = Some(now_ns.saturating_add(self.gap_hold_ns));
                 let changed = engine.set_feed_gapped(inst, true);
                 warn!(
                     instrument = %inst,
@@ -290,6 +302,7 @@ pub(crate) fn update_feed_age(
     meta_event_ts_ns: Option<u64>,
     now_ns: u64,
     stale_age_ns: u64,
+    fresh_age_ns: u64,
 ) -> bool {
     let inst = packet.instrument().clone();
     let block_ns = SourceExchange::from_instrument(&inst)
@@ -298,7 +311,7 @@ pub(crate) fn update_feed_age(
         .flatten();
     let age_ns = now_ns.saturating_sub(block_ns.unwrap_or(packet.timestamp()));
     let stale = if engine.feed_is_stale(&inst) {
-        age_ns >= FRESH_FEED_AGE_NS
+        age_ns >= fresh_age_ns
     } else {
         age_ns > stale_age_ns
     };

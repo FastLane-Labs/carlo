@@ -92,7 +92,7 @@ head_poll_ms = 100
 #   If you run a Monad execution-events sidecar (publishing tagged JSON envelopes over NATS), set
 #   `enabled = true` to ingest sub-ms blocks, PropAMM logs, and tx confirmations with automatic
 #   failover back to `rpc_urls` whenever the feed disconnects or is silent past `fallback_timeout_ms`.
-#   In-process Rust listeners can also plug directly into `PublisherService::with_chain_feed(...)`.
+#   In-process Rust listeners can also plug directly into `RuntimeBuilder::with_chain_feed(...)`.
 #   Full schema & Rust embedding example: -> docs/CHAIN_FEED.md
 [chain.exec_events]
 enabled = false
@@ -100,6 +100,7 @@ enabled = false
 subjects = ["prop_amm.chain_events.>"]
 provides_pool_events = true
 provides_tx_receipts = true
+provides_account_updates = false
 fallback_timeout_ms = 3000
 
 # =============================================================================
@@ -162,7 +163,7 @@ nats_addr = "127.0.0.1:4222"
 #   messages (typically ["strategy.*.status"]). Supplies actor fair values (with feeds_valid /
 #   fair_value_is_valid / sequence / session_id checks) and strategy positions.
 #   Depends on: Monte NATS publishing config and `allowed_strategy_ids` / `monte_strategy_id`.
-#   Depended on by: ValuationStore and OffchainShortStore (driving pushPrices & pushRiskParams).
+#   Depended on by: WorldState.signals (driving pushPrices & pushRiskParams).
 #   Default: [] (empty — must configure this and/or valuation_subjects for non-fixed tokens).
 #   Range: 0 or more valid NATS subject patterns.
 #   Increase (broader wildcards): receives more strategies, but raises key-collision risk if
@@ -193,7 +194,7 @@ max_feed_silence_secs = 10.0
 #   "valid":true, "timestamp_ns":...}` or batch `{"prices":{...}}`), e.g. for custom price feeds
 #   or bridges alongside Monte.
 #   Depends on: any external publisher writing to these NATS subjects.
-#   Depended on by: ValuationStore (merged with strategy_status_subjects).
+#   Depended on by: WorldState.signals (merged with strategy_status_subjects).
 #   Default: [] (empty in Rust Default; template includes ["prop_amm.valuation.*"]).
 #   Range: 0 or more NATS subject patterns.
 #   WARNING: Ensure no untrusted publisher can publish to these subjects; set to [] if unused.
@@ -484,7 +485,7 @@ monte_position_unit_scale = 1.0
 #   lookup scoping when multiple strategies share a NATS cluster.
 #   NOTE: In `carlo-inprocess` mode, leave unset (or match the in-process strategy ID).
 #   Depends on: `strategy_id` emitted in Monte `StrategyStatusSnapshot` messages.
-#   Depended on by: scoped lookup in `ValuationStore` and `OffchainShortStore`.
+#   Depended on by: scoped lookup in `WorldState.signals`.
 #   Default: None (uses unscoped key, safe when only 1 strategy publishes that key).
 #   Range: optional non-empty strategy ID string.
 # monte_strategy_id = "my_mm_strategy"
@@ -1596,12 +1597,12 @@ excess_withdraw_coverage = 1.85
 # "0xYOUR_EULER_LIABILITY_VAULT" = 25000.0
 
 # =============================================================================
-# [taker] — Default Moose-Powered Taker Module (Swappable via `TakerModule`)
+# [taker] — Default Moose-Powered Taker Planner (Swappable via `TakerPlanner`)
 # =============================================================================
-# Moose execution (`MooseTakerModule`) is the DEFAULT taker module (`enabled = true`).
+# Moose execution (`MooseTakerPlanner`) is the DEFAULT taker planner (`enabled = true`).
 # When `[[taker.pairs]]` is empty, it idles cleanly with zero Moose API calls until
-# you add pairs (or set `enabled = false`, or swap in your own `TakerModule` via
-# `BotModules::with_taker_module(...)` — see `docs/MODULES.md`).
+# you add pairs (or set `enabled = false`, or swap in your own `TakerPlanner` via
+# `StandardStrategy::with_taker_planner(...)` — see `docs/MODULES.md`).
 #
 # Executes opportunistic / inventory-rebalancing taker trades from your PropAMM's
 # shared inventory through Moose's adaptive onchain router (`MooseAggregator.swapDirect`)
@@ -1770,7 +1771,7 @@ probe_interval_secs = 5
 # Exposes lock-free Maker, Taker, Gas/MEV, EOA SenderPool, ChainFeed, Capital,
 # and Shadow-Mode telemetry in Prometheus 0.0.4 exposition format (`GET /metrics`)
 # plus a liveness check (`GET /healthz`). To export to Datadog, StatsD, ClickHouse,
-# or OpenTelemetry instead, swap `MetricsPublisherModule` via `BotModules::with_metrics_module`.
+# or OpenTelemetry instead, swap `TelemetrySink` via `RuntimeBuilder::with_telemetry`.
 [metrics]
 
 # enabled — Start the lightweight local HTTP scrape server alongside the bot.
@@ -1780,3 +1781,65 @@ enabled = true
 # bind_addr — Host:port to listen on for Prometheus scraping (keep 127.0.0.1 unless firewalled).
 #   Default: "127.0.0.1:9108".
 bind_addr = "127.0.0.1:9108"
+
+# =============================================================================
+# [runtime] — Deterministic Core, Threading, Queue, Backoff & Timing Knobs
+# =============================================================================
+# All operational runtime parameters are configurable here (no hardcoded hot-loop constants).
+[runtime]
+
+# pin_cpu — Optional Linux CPU core index to pin the single-threaded EngineCore OS thread onto
+#   (also runs Monte's inline MarketDataEngine in `carlo-inprocess`). CLI `--pin-cpu` overrides.
+# pin_cpu = 2
+
+# busy_poll — Spin-poll Core's ingress event channel (and NATS socket in `carlo-inprocess`) for
+#   sub-microsecond wakeups at the cost of one dedicated CPU core. CLI `--busy-poll` overrides.
+busy_poll = false
+
+# event_queue_capacity — Bounded capacity of Core's ingress event queue (default: 8192).
+event_queue_capacity = 8192
+
+# max_events_per_turn — Max queued events drained in one Core turn before ticking timers (default: 256).
+max_events_per_turn = 256
+
+# broadcast_workers — Number of dedicated OS worker threads in the parallel TxBroadcaster pool
+#   (signs EIP-1559 txs and handles precision `send_at` release concurrently; range: 1..=32).
+broadcast_workers = 4
+
+# precision_spin_window_us — Final tight CPU spin window (microseconds) before a scheduled `send_at`
+#   release deadline (default: 500 us).
+precision_spin_window_us = 500
+
+# proposal_tree_capacity — Max speculative proposal DAG nodes retained in `ProposalTree` (default: 16).
+proposal_tree_capacity = 16
+
+# receipt_rpc_defer_ms — Grace period (ms) before RPC receipt fallback polls a pending tx when the
+#   active `ChainFeed` advertises `provides_tx_receipts = true` (default: 1500 ms).
+receipt_rpc_defer_ms = 1500
+
+# receipt_timeout_secs — Max wait (seconds) for an in-flight tx receipt before timing out and
+#   flagging the EOA for nonce reconciliation (default: 6 s).
+receipt_timeout_secs = 6
+
+# Exponential backoff parameters (ms) for Lane 1 (`pushPrices`), Lane 2/4 (`pushRiskParams` /
+# `pushWrapperParams`), and Taker dispatch errors.
+price_backoff_base_ms = 500
+price_backoff_max_ms = 10000
+lane_backoff_base_ms = 1000
+lane_backoff_max_ms = 15000
+taker_backoff_base_ms = 1000
+taker_backoff_max_ms = 30000
+
+# Monte inline engine freshness & feed-guard tuning (used by `carlo-inprocess`).
+valuation_heartbeat_ms = 250
+feed_gap_hold_ms = 10000
+fresh_feed_age_ms = 2000
+
+# Fallback Moose gas estimates when `/v1/quote` omits gas numbers.
+moose_fallback_tx_gas = 320000
+moose_fallback_exec_gas = 220000
+
+# Maintenance operational thresholds & batching limits.
+maintenance_low_balance_warn_mon = 0.5
+lending_max_phases_per_cycle = 4
+shadow_max_probe_pairs = 6

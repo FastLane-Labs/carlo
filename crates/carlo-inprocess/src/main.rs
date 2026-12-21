@@ -1,7 +1,7 @@
-//! `carlo-inprocess`: Monte's built-in signals and the default `BotModules`.
+//! `carlo-inprocess`: runs Monte's built-in signals inline on Carlo Core's pinned OS thread.
 //!
-//! To run with your own signals or modules, call
-//! [`carlo_inprocess::run_cli_with_extension`] from your own binary instead.
+//! Downstream crates with custom Rust Monte `Signal` types, custom strategies, or direct CEX feeds
+//! should call [`carlo_inprocess::InProcessApp`] from their own binary instead of forking this one.
 
 fn main() -> anyhow::Result<()> {
     carlo_inprocess::run_cli()

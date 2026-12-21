@@ -23,7 +23,7 @@ use crate::wire::{
 use std::time::Instant;
 
 /// Declares which classes of chain data a `ChainFeed` supplies natively.
-/// Any capability marked `false` is automatically fulfilled by `PublisherService`'s built-in
+/// Any capability marked `false` is automatically fulfilled by Carlo Core's built-in
 /// HTTP JSON-RPC client (so partial feeds — e.g. head-only or head+logs feeds — work out of the box).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainFeedCapabilities {
@@ -74,7 +74,7 @@ impl ChainFeedCapabilities {
 }
 
 /// Block header emitted by any chain feed (RPC polling or execution events), including optional
-/// consensus and arrival metadata forwarded to [`crate::modules::SendTimingModule::on_block_observed`].
+/// consensus and arrival metadata forwarded directly to `ProposalTree` and `SendScheduler`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainBlockHead {
     pub block_number: u64,
@@ -174,7 +174,7 @@ impl ChainTxInclusion {
     }
 }
 
-/// Unified event stream consumed by `PublisherService` from ANY chain backend
+/// Unified event stream consumed by Carlo Core from ANY chain backend
 /// (default RPC poller, custom in-process Rust execution-events listener, or NATS relay).
 #[derive(Clone, Debug)]
 pub enum ChainEvent {
@@ -187,9 +187,9 @@ pub enum ChainEvent {
         snapshot: Option<Box<DecodedPoolSnapshot>>,
     },
     /// Optimistic consensus proposal was rejected/abandoned (e.g. Monad `BlockReject`).
-    /// When the rejected proposal lies on (or cannot be proven disjoint from) the active branch,
-    /// immediately trips `reorg_fence`, notifies `SendTimingModule::on_proposal_rejected`, flags
-    /// affected senders for nonce reconciliation, and rolls back speculative state cleanly.
+    /// Prunes ONLY the rejected proposal and its descendants in `ProposalTree`, atomically
+    /// reverting pool state, sender overlays, and publication tracking when the active branch is
+    /// affected while leaving valid sibling branches untouched.
     ProposalRejected {
         block_number: u64,
         block_hash: [u8; 32],
@@ -198,13 +198,20 @@ pub enum ChainEvent {
         proposal_id: Option<[u8; 32]>,
         reason: String,
     },
+    /// Consensus block/proposal finalized — promotes its sender overlay into the permanent
+    /// finalized baseline and prunes obsolete forks in `ProposalTree`.
+    BlockFinalized {
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    },
     /// A transaction from one of our tracked EOAs (or a submitted tx hash) executed onchain.
     TxIncluded(ChainTxInclusion),
     /// Direct nonce/balance snapshot for a tracked EOA.
     AccountUpdated(SenderAccountSnapshot),
     /// Feed detected a ring overrun, sequence gap, or reorg and requests an async RPC resync.
     ResyncRequired { reason: String },
-    /// Feed transport disconnected; `PublisherService` automatically falls back to RPC polling
+    /// Feed transport disconnected; Carlo Core automatically falls back to RPC polling
     /// until the feed resumes delivering events.
     Disconnected { reason: String },
 }

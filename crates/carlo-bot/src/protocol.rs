@@ -1,0 +1,442 @@
+//! Strongly-typed Event / Action / Command protocol connecting async I/O edges, the
+//! single-threaded deterministic [`crate::core::EngineCore`], and pluggable [`crate::strategy::Strategy`]s.
+
+use crate::planning::PricePlan;
+use crate::signals::SignalDelta;
+use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
+use carlo_core::execution::{SenderTier, TxFeeQuote, TxKind, TxRouteIntent};
+use carlo_core::sender_pool::{SenderAccountSnapshot, SenderAssignment};
+use carlo_core::signer::AccessListEntry;
+use carlo_core::snapshot::DecodedPoolSnapshot;
+use carlo_core::taker::{MooseLaneDepth, TakerFireDecision};
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Heap-boxed `Send` future alias used only by async edge adapters (zero proc-macro deps; NEVER
+/// used on the synchronous deterministic Core hot path).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Inputs fed into [`crate::core::EngineCore::step`] from chain feeds, market-data / signal
+/// producers, the parallel `TxBroadcaster` pool, background async workers, timers, or custom
+/// downstream adapters.
+pub enum Event {
+    /// Chain event from execution-events or HTTP RPC polling.
+    Chain {
+        event: ChainEvent,
+        from_fallback: bool,
+    },
+    /// Completed off-loop `getPoolData(0, 20)` recovery resnapshot (fence-verified via `epoch`).
+    ResnapshotLoaded {
+        epoch: u64,
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+        from_fallback: bool,
+        refresh_senders: bool,
+        allow_lower_height: bool,
+    },
+    /// Off-loop recovery resnapshot failed; Core clears its busy guard and retries on next tick.
+    ResnapshotFailed { epoch: u64, reason: String },
+    /// Signals updated directly in-place on `WorldState.signals` (e.g. inline Monte `SignalGraph`).
+    SignalsUpdated { generation: u64, dirty_count: usize },
+    /// Signal delta pushed from an out-of-process / async feed (e.g. Monte NATS subscriber).
+    SignalDelta(SignalDelta),
+    /// FastLane validator schedule refreshed by background poller.
+    LeaderScheduleUpdated {
+        entries: Vec<(u64, bool)>,
+        fetched_at: Instant,
+    },
+    /// Parallel `TxBroadcaster` finished signing and broadcasting a transaction, carrying the true
+    /// pre-send `sent_at` timestamp captured immediately before the RPC/relay call.
+    TxBroadcast {
+        dispatch_id: u64,
+        sender: [u8; 20],
+        nonce: u64,
+        tx_hash: [u8; 32],
+        sent_at: Instant,
+        effective_fee_cap: u128,
+        effective_tip_cap: u128,
+    },
+    /// Parallel `TxBroadcaster` aborted a tx before send (epoch bumped) or RPC/relay send failed.
+    TxBroadcastFailed {
+        dispatch_id: u64,
+        sender: [u8; 20],
+        nonce: u64,
+        aborted_by_epoch: bool,
+        error: String,
+        fee_cap: u128,
+        tip_cap: u128,
+    },
+    /// RPC receipt fallback resolved (or timed out) for an overdue pending transaction.
+    RpcReceiptResolved {
+        tx_hash: [u8; 32],
+        sender: [u8; 20],
+        nonce: u64,
+        inclusion: Option<ChainTxInclusion>,
+        timed_out: bool,
+    },
+    /// Background RPC sender balance/nonce snapshots returned.
+    SendersPolled {
+        snapshots: Vec<(SenderAccountSnapshot, Option<u64>)>,
+    },
+    /// Background Lane 2 (`pushRiskParams`) payload ready (after optional Neverland/Euler RPC).
+    RiskPayloadReady {
+        epoch: u64,
+        registry_generation: u32,
+        risk_sequence: u32,
+        payload: Vec<u8>,
+        shorts_rev: Option<u64>,
+        clears_capital_refresh: bool,
+    },
+    /// Background Lane 2 build failed.
+    RiskBuildFailed { epoch: u64, error: String },
+    /// Background rebasing xStock issuer multiplier check completed.
+    StaleXStocksFound { tokens: Vec<[u8; 20]> },
+    /// Background capital management (Neverland/Euler lending or custom CEX hedger) cycle finished.
+    CapitalCycleDone {
+        module: &'static str,
+        actions_executed: usize,
+        trigger_risk_republish: bool,
+        ok: bool,
+    },
+    /// Background durable `gasRefiller` cycle finished.
+    RefillCycleDone { ok: bool },
+    /// Background Moose depth profile refreshed for a configured pair.
+    MooseDepthUpdated {
+        pair: ([u8; 20], [u8; 20]),
+        lanes: Vec<MooseLaneDepth>,
+        est_tx_gas: u64,
+        est_execution_gas: u64,
+    },
+    /// Background Moose depth refresh pass finished (clears in-flight guard even if all pairs failed).
+    MooseDepthRefreshDone,
+    /// Background onchain shadow swap probes finished (clears in-flight guard).
+    ShadowProbesDone,
+    /// Background Moose exact quote + optional `estimateIdealVolume` call completed.
+    MooseQuoteReady(MooseQuoteResponse),
+    /// Periodic / strategy-requested timer wakeup.
+    TimerTick,
+    /// Arbitrary downstream custom event (custom DEX books, CEX fills, operator messages, etc.).
+    Custom(Box<dyn Any + Send>),
+}
+
+/// High-level trading & operational intents emitted synchronously by [`crate::strategy::Strategy`].
+///
+/// [`crate::core::EngineCore`] validates every `Action` against canonical state, shadow-mode
+/// safety gates, and atomic sequence/EOA allocation before translating it into [`Command`]s.
+pub enum Action {
+    /// Submit a Maker Lane 1 (`pushPrices`) update.
+    PushPrices(MakerPriceAction),
+    /// Submit a Maker Lane 2 (`pushRiskParams`) update with an already-encoded wire payload.
+    PushRisk(RiskAction),
+    /// Submit a Maker Lane 4 (`pushWrapperParams`) update with an already-encoded wire payload.
+    PushWrappers(WrapperAction),
+    /// Submit a permissionless `syncMultipliers(tokens)` transaction for stale rebasing xStocks.
+    SyncXStocks {
+        tokens: Vec<[u8; 20]>,
+        fee: TxFeeQuote,
+        gas_limit: u64,
+    },
+    /// Submit one Taker swap (standalone `executeTaker` or bundled `executeTakerWithPrices`).
+    ExecuteTaker(Box<TakerAction>),
+    /// Submit a parallel batch of Taker swaps (distinct EOAs allocated synchronously by Core;
+    /// signed and released concurrently across `TxBroadcaster` worker threads).
+    ExecuteTakerBatch(Vec<TakerAction>),
+    /// Submit an arbitrary custom contract transaction using Carlo's `SenderPool`, parallel
+    /// `TxBroadcaster`, and receipt reconciliation (for bespoke searchers/hedgers/relays).
+    RawTx(RawTxAction),
+    /// Ask the async Moose worker to fetch exact calldata / onchain sizing for a candidate trade.
+    RequestMooseQuote(MooseQuoteRequest),
+    /// Ask the async maintenance worker to read Neverland/Euler lending exposures and build Lane 2.
+    RequestLendingRiskBuild {
+        risk_sequence: u32,
+        shorts_rev: u64,
+        clears_capital_refresh: bool,
+    },
+    /// Arbitrary downstream custom async effect routed to an optional custom `EffectHandler`.
+    CustomEffect(Box<dyn Any + Send>),
+}
+
+/// Reusable buffer collecting synchronous [`Action`]s emitted during one `Strategy::on_event` call.
+#[derive(Default)]
+pub struct ActionBuf {
+    actions: Vec<Action>,
+}
+
+impl ActionBuf {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            actions: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, action: Action) {
+        self.actions.push(action);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.actions.len()
+    }
+
+    #[inline]
+    pub fn drain(&mut self) -> std::vec::Drain<'_, Action> {
+        self.actions.drain(..)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Action] {
+        &self.actions
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MakerPriceAction {
+    pub plan: PricePlan,
+    pub lane_name: &'static str,
+    pub reason_label: String,
+    pub route: TxRouteIntent,
+    pub target_block: u64,
+    pub valid_until_block: u64,
+    pub gas_limit: u64,
+    pub priority_fee_wei: u128,
+    pub max_fee_per_gas_wei: u128,
+    pub max_effective_tip_cap: Option<u128>,
+    pub access_list: Vec<AccessListEntry>,
+    pub send_at: Option<Instant>,
+    pub sender_tier: SenderTier,
+}
+
+#[derive(Clone, Debug)]
+pub struct RiskAction {
+    pub risk_sequence: u32,
+    pub registry_generation: u32,
+    pub payload: Vec<u8>,
+    pub gas_limit: u64,
+    pub fee: TxFeeQuote,
+    pub shorts_rev: Option<u64>,
+    pub clears_capital_refresh: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WrapperAction {
+    pub wrapper_sequence: u32,
+    pub registry_generation: u32,
+    pub payload: Vec<u8>,
+    pub gas_limit: u64,
+    pub fee: TxFeeQuote,
+}
+
+#[derive(Clone, Debug)]
+pub struct TakerAction {
+    pub pair_label: String,
+    pub pair_key: ([u8; 20], [u8; 20]),
+    pub tokens_touched: Vec<[u8; 20]>,
+    pub amount_in_raw: u128,
+    pub planned_min_amount_out_raw: u128,
+    pub expected_gross_out_human: f64,
+    pub expected_net_out_human: f64,
+    pub protocol_fee_usd: f64,
+    pub expected_surplus_usd: f64,
+    pub decision: TakerFireDecision,
+    pub outer_gas_limit: u64,
+    /// Optional inner gas forwarded to `takerContract` inside `executeTakerWithPrices` (`0` = all).
+    pub taker_gas_limit: u64,
+    pub access_list: Vec<AccessListEntry>,
+    pub send_at: Option<Instant>,
+    pub bid_funded_by_contract: bool,
+    pub sender_tier: SenderTier,
+    pub taker_calldata: Vec<u8>,
+    pub used_onchain_sizing: bool,
+    pub target_block: u64,
+    pub valid_until_block: u64,
+    pub min_pga_tip_wei: u128,
+    pub bundled_price_plan: Option<PricePlan>,
+    pub requires_bundled_prices: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawTxAction {
+    pub label: &'static str,
+    pub to: [u8; 20],
+    pub calldata: Vec<u8>,
+    pub value_wei: u128,
+    pub gas_limit: u64,
+    pub priority_fee_wei: u128,
+    pub max_fee_per_gas_wei: u128,
+    pub max_effective_tip_cap: Option<u128>,
+    pub route: TxRouteIntent,
+    pub access_list: Vec<AccessListEntry>,
+    pub target_block: u64,
+    pub send_at: Option<Instant>,
+    pub sender_tier: SenderTier,
+}
+
+/// Request from Core/MooseTakerPlanner to fetch an exact Moose `/v1/quote` (plus optional onchain
+/// `PropAMMMooseTaker.estimateIdealVolume` sizing) off the hot thread.
+#[derive(Clone, Debug)]
+pub struct MooseQuoteRequest {
+    pub request_id: u64,
+    pub epoch: u64,
+    pub pair_label: String,
+    pub pair_key: ([u8; 20], [u8; 20]),
+    pub in_idx: usize,
+    pub out_idx: usize,
+    pub amount_in_raw: u128,
+    pub market_rate: f64,
+    pub extra_edge_bps: f64,
+    pub allow_risk_credit: bool,
+    pub max_risk_credit_bps: u16,
+    pub taker_volume_buffer: f64,
+    pub max_trade_usd: f64,
+    pub head: ChainBlockHead,
+    pub snap: Arc<DecodedPoolSnapshot>,
+    pub live_prices: Vec<Option<f64>>,
+    pub use_onchain_sizing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MooseQuoteResponse {
+    pub request_id: u64,
+    pub epoch: u64,
+    pub pair_label: String,
+    pub pair_key: ([u8; 20], [u8; 20]),
+    pub in_idx: usize,
+    pub out_idx: usize,
+    pub result: Result<MooseQuoteData, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MooseQuoteData {
+    pub amount_in_raw: u128,
+    pub planned_min_amount_out_raw: u128,
+    pub expected_gross_out_human: f64,
+    pub expected_net_out_human: f64,
+    pub protocol_fee_usd: f64,
+    pub taker_calldata: Vec<u8>,
+    pub est_tx_gas: u64,
+    pub est_execution_gas: u64,
+    pub used_onchain_sizing: bool,
+    pub refreshed_lanes: Option<Vec<MooseLaneDepth>>,
+}
+
+/// Pre-assigned, ready-to-sign transaction dispatched from [`crate::core::EngineCore`] to the
+/// parallel `TxBroadcaster` worker pool.
+#[derive(Clone, Debug)]
+pub struct TxDispatch {
+    pub dispatch_id: u64,
+    pub epoch: u64,
+    pub kind: TxKind,
+    pub label: String,
+    pub assignment: SenderAssignment,
+    pub chain_id: u64,
+    pub to: [u8; 20],
+    pub calldata: Vec<u8>,
+    pub value_wei: u128,
+    pub gas_limit: u64,
+    pub route: TxRouteIntent,
+    pub access_list: Vec<AccessListEntry>,
+    pub head_block: u64,
+    pub target_block: u64,
+    pub send_at: Option<Instant>,
+}
+
+/// Signed transaction envelope handed to a pluggable `TxTransport` (default RPC or custom relay).
+#[derive(Clone, Debug)]
+pub struct SignedTxEnvelope {
+    pub dispatch_id: u64,
+    pub kind: TxKind,
+    pub label: String,
+    pub sender: [u8; 20],
+    pub nonce: u64,
+    pub tx_hash: [u8; 32],
+    pub raw_tx: Vec<u8>,
+    pub target_block: u64,
+    pub effective_fee_cap: u128,
+    pub effective_tip_cap: u128,
+    pub is_fastlane: bool,
+}
+
+/// Concrete side-effect commands emitted by [`crate::core::EngineCore::step`] to async/parallel
+/// I/O edges (and inspected directly during deterministic [`crate::replay::ReplayRunner`] runs!).
+pub enum Command {
+    /// Sign and broadcast one transaction on a `TxBroadcaster` worker thread.
+    SubmitTx(Box<TxDispatch>),
+    /// Sign and broadcast a multi-leg batch concurrently across `TxBroadcaster` worker threads.
+    SubmitBatch(Vec<TxDispatch>),
+    /// Immediately publish a new monotonic epoch so any spin-waiting `TxBroadcaster` workers abort
+    /// stale pre-signed transactions before network release.
+    BumpEpoch(u64),
+    /// Fetch an atomic pinned `getPoolData(0, 20)` snapshot off-loop.
+    Resnapshot {
+        epoch: u64,
+        target_head: Option<ChainBlockHead>,
+        from_fallback: bool,
+        refresh_senders: bool,
+        allow_lower_height: bool,
+        reason: &'static str,
+    },
+    /// Poll RPC nonce/balance snapshots for specific updater EOAs.
+    PollSenders {
+        targets: Vec<([u8; 20], Option<u64>)>,
+        block_number: u64,
+    },
+    /// Poll RPC receipt for an overdue pending transaction.
+    CheckReceipt {
+        tx_hash: [u8; 32],
+        sender: [u8; 20],
+        nonce: u64,
+        timed_out: bool,
+    },
+    /// Read Neverland/Euler lending exposures and build Lane 2 (`pushRiskParams`) off-loop.
+    BuildRiskPayload {
+        epoch: u64,
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+        risk_sequence: u32,
+        shorts_rev: u64,
+        clears_capital_refresh: bool,
+        token_prices_usd: Vec<Option<f64>>,
+        offchain_shorts: Vec<(usize, f64)>,
+    },
+    /// Query rebasing xStock issuer multipliers off-loop.
+    CheckStaleXStocks {
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+    },
+    /// Execute one capital management cycle (Neverland/Euler lending or custom CEX hedger) off-loop.
+    RunCapitalCycle {
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+        token_prices_usd: Vec<Option<f64>>,
+        protective_only: bool,
+    },
+    /// Execute one durable `gasRefiller` EOA refill / native reserve maintenance cycle off-loop.
+    RunRefillCycle {
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+        updater_balances: Vec<([u8; 20], u128)>,
+    },
+    /// Execute onchain shadow swap probes (`PropAMM.shadowSimulateSwap`) off-loop.
+    RunShadowProbes {
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+    },
+    /// Refresh cached Moose depth profiles off-loop.
+    RefreshMooseDepths {
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+    },
+    /// Fetch exact Moose quote + optional `estimateIdealVolume` off-loop.
+    FetchMooseQuote(MooseQuoteRequest),
+    /// Custom downstream async effect handled by an optional `EffectHandler`.
+    Custom(Box<dyn Any + Send>),
+}
