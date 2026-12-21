@@ -170,9 +170,10 @@ pub enum Action {
         primary: Box<RawTxAction>,
         fallback: Box<RawTxAction>,
     },
-    /// Cancel a previously dispatched `send_at`-held transaction by its `dispatch_id` (or
-    /// `client_tag` if non-zero) without bumping the global chain epoch.
-    CancelDispatch(u64),
+    /// Cancel a previously dispatched `send_at`-held transaction without bumping the global chain
+    /// epoch, selecting explicitly by [`CancelSelector::ByDispatchId`] or
+    /// [`CancelSelector::ByClientTag`].
+    CancelDispatch(CancelSelector),
     /// Ask the async Moose worker to fetch exact calldata / onchain sizing for a candidate trade.
     RequestMooseQuote(MooseQuoteRequest),
     /// Ask the async maintenance worker to read Neverland/Euler lending exposures and build Lane 2.
@@ -183,6 +184,16 @@ pub enum Action {
     },
     /// Arbitrary downstream custom async effect routed to an optional custom `EffectHandler`.
     CustomEffect(Box<dyn Any + Send>),
+}
+
+/// Explicit target selector for [`Action::CancelDispatch`] (eliminates `dispatch_id` vs
+/// `client_tag` collisions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelSelector {
+    /// Cancel the single in-flight dispatch with this exact `dispatch_id`.
+    ByDispatchId(u64),
+    /// Cancel all in-flight dispatches matching this non-zero caller `client_tag`.
+    ByClientTag(u64),
 }
 
 /// Reusable buffer collecting synchronous [`Action`]s emitted during one `Strategy::on_event` call.

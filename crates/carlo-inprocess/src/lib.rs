@@ -426,11 +426,11 @@ fn run_inprocess_doctor(
     while Instant::now() < deadline {
         world.now = Instant::now();
         world.now_unix_ns = unix_now_ns();
-        if proc.poll_direct(&mut world, max_coalesce) > 0 {
+        if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
             continue;
         }
         proc.arm_wake(true);
-        if proc.poll_direct(&mut world, max_coalesce) > 0 {
+        if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
             proc.arm_wake(false);
             continue;
         }
@@ -1011,8 +1011,8 @@ mod tests {
                 received_ns: Some(world.now_unix_ns),
                 stale_override: Some(false),
             }));
-            let dirty = proc.poll_direct(&mut world, 16);
-            assert!(dirty > 0);
+            let res = proc.poll_direct(&mut world, 16);
+            assert!(res.dirty > 0);
         }
 
         let short_age = Duration::from_millis(60);
@@ -1127,8 +1127,9 @@ mod tests {
         // ONE poll_direct drains all 10 packets and flushes ONCE into WorldState & extensions!
         world.now = t0 + Duration::from_millis(15);
         world.now_unix_ns = now_ns + 15_000_000;
-        let dirty = proc.poll_direct(&mut world, 16);
-        assert!(dirty > 0);
+        let res = proc.poll_direct(&mut world, 16);
+        assert_eq!(res.consumed, 10);
+        assert!(res.dirty > 0);
         let mid = world
             .signals
             .get_valuation_scoped(None, "mon_mid", world.now, Duration::from_secs(5))
@@ -1138,5 +1139,103 @@ mod tests {
         assert_eq!(stats.batch_flushes, 1, "10 packets must coalesce into 1 batch flush");
         assert_eq!(stats.signal_updates, 1);
         assert!((stats.last_mid - 1.10).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direct_ring_unchanged_batches_report_consumed_so_core_never_parks() {
+        let strat_json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [
+                {"id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+            ]
+        }"#;
+        let loaded = load_monte_config(strat_json).unwrap();
+        let cfg = BotConfig::load_with_options(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/quickstart.toml")),
+            true,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let now_ns = unix_now_ns();
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+
+        let (ev_tx, _ev_rx) = event_channel(64);
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(256);
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let sender = DirectPacketSender::from_parts(direct_tx, ev_tx, Arc::clone(&wake_armed));
+
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        let proc_cfg = MonteProcessorConfig {
+            strategy: loaded.strategy,
+            registry: SignalRegistry::with_builtins(),
+            feed_instruments: vec![inst.clone()],
+            watched_valuations: vec![WatchedValuationSpec {
+                signal_id: SignalId::from("mon_mid"),
+                store_key: "mon_mid".to_owned(),
+                feed_deps: vec![inst.clone()],
+            }],
+            watched_rates: vec![],
+            watched_aux: vec![],
+            per_instrument_silence_secs: BTreeMap::new(),
+            default_silence_secs: 10.0,
+            gap_hold_ns: 10_000_000_000,
+            fresh_feed_age_ns: 2_000_000_000,
+            heartbeat_interval: Duration::from_secs(10),
+            signal_observer: None,
+            batch_observer: None,
+            direct_rx: Some(direct_rx),
+            wake_armed,
+        };
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+
+        let push_px = |px: f64, ts: u64| {
+            let snap = BookSnapshot::new(
+                ts,
+                inst.clone(),
+                vec![BookLevel::new(px - 0.001, 100.0)],
+                vec![BookLevel::new(px + 0.001, 100.0)],
+            );
+            assert!(sender.try_send(DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                received_ns: Some(ts),
+                stale_override: Some(false),
+            }));
+        };
+
+        // Seed initial price 1.00.
+        push_px(1.00, now_ns + 1);
+        let seed_res = proc.poll_direct(&mut world, 64);
+        assert_eq!(seed_res.consumed, 1);
+        assert!(seed_res.dirty > 0);
+
+        // Queue 128 unchanged packets followed by 1 genuine price move to 1.25.
+        for i in 1..=128u64 {
+            push_px(1.00, now_ns + 100 + i);
+        }
+        push_px(1.25, now_ns + 500);
+
+        // With max_coalesce = 64, polls 1 and 2 MUST report consumed == 64 (even with dirty == 0)
+        // so Core's loop does not park while packet #129 is still queued!
+        let r1 = proc.poll_direct(&mut world, 64);
+        assert_eq!(r1.consumed, 64);
+        let r2 = proc.poll_direct(&mut world, 64);
+        assert_eq!(r2.consumed, 64);
+        let r3 = proc.poll_direct(&mut world, 64);
+        assert_eq!(r3.consumed, 1);
+        assert!(r3.dirty > 0);
+        let mid = world
+            .signals
+            .get_valuation_scoped(None, "mon_mid", world.now, Duration::from_secs(5))
+            .unwrap();
+        assert!((mid - 1.25).abs() < 1e-6);
     }
 }

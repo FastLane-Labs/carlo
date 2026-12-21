@@ -17,7 +17,7 @@ use crate::feed_guard::{
 };
 use anyhow::{Result, anyhow};
 use carlo_bot::protocol::Event;
-use carlo_bot::runtime::{EventSender, InlineEventProcessor};
+use carlo_bot::runtime::{DirectPollResult, EventSender, InlineEventProcessor};
 use carlo_bot::signals::{AuxSlot, RateSlot, ValSlot, unix_now_ns};
 use carlo_bot::world::WorldState;
 use monte_config::StrategyConfig;
@@ -775,9 +775,9 @@ impl InlineEventProcessor for MonteSignalProcessor {
         }
     }
 
-    fn poll_direct(&mut self, world: &mut WorldState, max_coalesce: usize) -> usize {
+    fn poll_direct(&mut self, world: &mut WorldState, max_coalesce: usize) -> DirectPollResult {
         let Some(rx) = self.direct_rx.take() else {
-            return 0;
+            return DirectPollResult::default();
         };
         let limit = max_coalesce.max(1);
         let mut processed = 0usize;
@@ -799,14 +799,18 @@ impl InlineEventProcessor for MonteSignalProcessor {
         self.direct_rx = Some(rx);
 
         if processed == 0 {
-            return 0;
+            return DirectPollResult::default();
         }
         let heartbeat_due =
             world.now.saturating_duration_since(self.last_full_refresh) >= self.heartbeat_interval;
-        if any_validity_changed || heartbeat_due {
+        let dirty = if any_validity_changed || heartbeat_due {
             self.sync_all(world, latest_now_ns)
         } else {
             self.sync_dirty(world, latest_now_ns)
+        };
+        DirectPollResult {
+            consumed: processed,
+            dirty,
         }
     }
 

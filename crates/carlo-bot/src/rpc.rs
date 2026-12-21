@@ -315,19 +315,36 @@ impl RpcClient {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
+}
+
+/// Extracts an explicit `gas` hint from standard EVM JSON-RPC call objects (`eth_call`,
+/// `eth_estimateGas`, `debug_traceCall`) so generic [`RpcClient::call`] and
+/// [`RpcClient::call_batch`] requests honor `high_gas_eth_call_threshold` consistently with typed
+/// helpers.
+fn infer_call_gas_hint(method: &str, params: &Value) -> Option<u64> {
+    if !matches!(method, "eth_call" | "eth_estimateGas" | "debug_traceCall") {
+        return None;
+    }
+    let gas_val = params.as_array()?.first()?.get("gas")?;
+    if let Some(n) = gas_val.as_u64() {
+        return Some(n);
+    }
+    let s = gas_val.as_str()?.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+impl RpcClient {
 
     async fn call_inner(&self, method: &str, params: Value, gas_hint: Option<u64>, bypass_gate: bool) -> Result<Value> {
-        let _read_permit = if !bypass_gate {
-            self.wait_quiet_window_if_needed().await;
-            match self.read_sem.as_ref() {
-                Some(sem) => Some(sem.acquire().await.map_err(|_| anyhow!("rpc semaphore closed"))?),
-                None => None,
-            }
-        } else {
-            None
-        };
+        let effective_gas = gas_hint.or_else(|| infer_call_gas_hint(method, &params));
+        // Acquire specialized high-gas capacity BEFORE general read capacity so a waiting
+        // high-gas call can NEVER hold a general read permit and starve ordinary RPC reads!
         let _high_gas_permit = if !bypass_gate
-            && gas_hint.is_some_and(|g| g > self.high_gas_threshold)
+            && effective_gas.is_some_and(|g| g > self.high_gas_threshold)
             && let Some(sem) = self.high_gas_sem.as_ref()
         {
             Some(
@@ -335,6 +352,17 @@ impl RpcClient {
                     .await
                     .map_err(|_| anyhow!("high-gas rpc semaphore closed"))?,
             )
+        } else {
+            None
+        };
+        let _read_permit = if !bypass_gate {
+            self.wait_quiet_window_if_needed().await;
+            let permit = match self.read_sem.as_ref() {
+                Some(sem) => Some(sem.acquire().await.map_err(|_| anyhow!("rpc semaphore closed"))?),
+                None => None,
+            };
+            self.wait_quiet_window_if_needed().await;
+            permit
         } else {
             None
         };
@@ -389,20 +417,38 @@ impl RpcClient {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        self.call_inner(method, params, None, false).await
+        let bypass = method == "eth_sendRawTransaction";
+        self.call_inner(method, params, None, bypass).await
     }
 
-    /// Executes a JSON-RPC 2.0 batch in a single HTTP round trip (occupying one read concurrency
+    /// Executes a JSON-RPC 2.0 batch in a single HTTP round trip (acquiring a high-gas permit
+    /// first if any entry in the batch declares gas above `high_gas_threshold`, then one read
     /// permit), returning per-request results aligned with `requests`.
     pub async fn call_batch(&self, requests: &[RpcBatchRequest]) -> Result<Vec<Result<Value>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
+        let max_gas_hint = requests
+            .iter()
+            .filter_map(|r| infer_call_gas_hint(&r.method, &r.params))
+            .max();
+        let _high_gas_permit = if max_gas_hint.is_some_and(|g| g > self.high_gas_threshold)
+            && let Some(sem) = self.high_gas_sem.as_ref()
+        {
+            Some(
+                sem.acquire()
+                    .await
+                    .map_err(|_| anyhow!("high-gas rpc semaphore closed"))?,
+            )
+        } else {
+            None
+        };
         self.wait_quiet_window_if_needed().await;
         let _read_permit = match self.read_sem.as_ref() {
             Some(sem) => Some(sem.acquire().await.map_err(|_| anyhow!("rpc semaphore closed"))?),
             None => None,
         };
+        self.wait_quiet_window_if_needed().await;
         let mut ids = Vec::with_capacity(requests.len());
         let mut batch = Vec::with_capacity(requests.len());
         for req in requests {
@@ -1495,6 +1541,146 @@ mod tests {
             "eth_call_at must defer during quiet_window (took {call_elapsed:?})"
         );
         quiet.store(false, Ordering::Release);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_generic_and_batch_respect_high_gas_gate_without_starving_ordinary_reads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_slow = Arc::new(Notify::new());
+        let slow_entered = Arc::new(Notify::new());
+        let release_c = Arc::clone(&release_slow);
+        let entered_c = Arc::clone(&slow_entered);
+        let high_gas_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&high_gas_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rel = Arc::clone(&release_c);
+                let ent = Arc::clone(&entered_c);
+                let hits = Arc::clone(&hits_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let resp_body = if let Some(arr) = parsed.as_array() {
+                        if arr.iter().any(|it| {
+                            infer_call_gas_hint(
+                                it.get("method").and_then(Value::as_str).unwrap_or(""),
+                                it.get("params").unwrap_or(&Value::Null),
+                            )
+                            .is_some_and(|g| g > 5_000_000)
+                        }) {
+                            hits.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let out: Vec<Value> = arr
+                            .iter()
+                            .map(|it| json!({"jsonrpc":"2.0","id":it["id"],"result":"0x1"}))
+                            .collect();
+                        serde_json::to_string(&out).unwrap()
+                    } else {
+                        let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                        let gas = infer_call_gas_hint(
+                            method,
+                            parsed.get("params").unwrap_or(&Value::Null),
+                        );
+                        if gas.is_some_and(|g| g > 5_000_000) {
+                            let prev = hits.fetch_add(1, Ordering::AcqRel);
+                            if prev == 0 {
+                                ent.notify_waiters();
+                                rel.notified().await;
+                            }
+                        }
+                        json!({"jsonrpc":"2.0","id":parsed["id"],"result":"0x10"}).to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = RpcClient::with_config(
+            vec![format!("http://{addr}")],
+            RpcClientConfig {
+                tcp_nodelay: true,
+                timeout: Duration::from_secs(2),
+                max_concurrent_calls: 2,
+                max_concurrent_high_gas_calls: 1,
+                high_gas_threshold: 5_000_000,
+                quiet_window: None,
+                max_quiet_defer: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        // 1. Occupy the sole high-gas permit via a slow high-gas eth_call.
+        let c1 = client.clone();
+        let slow_fut = tokio::spawn(async move {
+            c1.call(
+                "eth_call",
+                json!([{"to": "0x0000000000000000000000000000000000000001", "data": "0x", "gas": "0x895440"}, "latest"]),
+            )
+            .await
+            .unwrap()
+        });
+        slow_entered.notified().await;
+
+        // 2. Start BOTH a generic high-gas `call` AND a high-gas `call_batch` while permit is held.
+        let c2 = client.clone();
+        let generic_waiter = tokio::spawn(async move {
+            c2.call(
+                "eth_call",
+                json!([{"to": "0x0000000000000000000000000000000000000001", "data": "0x", "gas": "0x895440"}, "latest"]),
+            )
+            .await
+            .unwrap()
+        });
+        let c3 = client.clone();
+        let batch_waiter = tokio::spawn(async move {
+            c3.call_batch(&[RpcBatchRequest::new(
+                "eth_call",
+                json!([{"to": "0x0000000000000000000000000000000000000001", "data": "0x", "gas": "0x895440"}, "latest"]),
+            )])
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            high_gas_hits.load(Ordering::Acquire),
+            1,
+            "generic high-gas call and high-gas call_batch must wait on high_gas_sem"
+        );
+
+        // 3. Ordinary read MUST NOT be starved by waiting high-gas callers!
+        let ord = tokio::time::timeout(
+            Duration::from_millis(100),
+            client.call("eth_blockNumber", json!([])),
+        )
+        .await
+        .expect("waiting high-gas calls must NOT hold general read_sem permits")
+        .unwrap();
+        assert_eq!(ord.as_str().unwrap(), "0x10");
+
+        // Release slow call and verify both queued high-gas calls complete.
+        release_slow.notify_waiters();
+        let _ = slow_fut.await.unwrap();
+        let _ = generic_waiter.await.unwrap();
+        let _ = batch_waiter.await.unwrap();
+        assert_eq!(high_gas_hits.load(Ordering::Acquire), 3);
         server.abort();
     }
 }

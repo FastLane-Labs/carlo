@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 /// for custom schedulers.
 #[derive(Clone, Debug, Default)]
 pub struct FastLaneSchedule {
-    by_block: BTreeMap<u64, LeaderBlockInfo>,
+    by_block: BTreeMap<u64, (LeaderBlockInfo, Instant)>,
     generation: u64,
     last_refresh: Option<Instant>,
 }
@@ -35,7 +35,8 @@ pub struct FastLaneSchedule {
 impl FastLaneSchedule {
     pub fn update(&mut self, entries: &[LeaderBlockInfo], fetched_at: Instant) {
         for info in entries {
-            self.by_block.insert(info.block_number, info.clone());
+            self.by_block
+                .insert(info.block_number, (info.clone(), fetched_at));
         }
         if let Some(&max_block) = self.by_block.keys().next_back() {
             let cutoff = max_block.saturating_sub(32);
@@ -55,8 +56,8 @@ impl FastLaneSchedule {
         self.last_refresh
     }
 
-    /// Returns the full [`LeaderBlockInfo`] for `target_block` if the schedule is fresher than
-    /// `max_stale`.
+    /// Returns the full [`LeaderBlockInfo`] for `target_block` if THAT block's entry was refreshed
+    /// within `max_stale` (updating an unrelated block never revives an expired entry).
     #[inline]
     pub fn entry(
         &self,
@@ -64,18 +65,18 @@ impl FastLaneSchedule {
         now: Instant,
         max_stale: Duration,
     ) -> Option<&LeaderBlockInfo> {
-        let last = self.last_refresh?;
-        if now.saturating_duration_since(last) > max_stale {
+        let (info, fetched_at) = self.by_block.get(&target_block)?;
+        if now.saturating_duration_since(*fetched_at) > max_stale {
             return None;
         }
-        self.by_block.get(&target_block)
+        Some(info)
     }
 
     /// Returns the full [`LeaderBlockInfo`] for `target_block` regardless of staleness (useful
-    /// when a strategy implements its own staleness/provenance policy via [`Self::last_refresh`]).
+    /// when a strategy implements its own staleness/provenance policy).
     #[inline]
     pub fn entry_unchecked(&self, target_block: u64) -> Option<&LeaderBlockInfo> {
-        self.by_block.get(&target_block)
+        self.by_block.get(&target_block).map(|(info, _)| info)
     }
 
     #[inline]
@@ -156,11 +157,51 @@ pub struct InFlightTracker {
 impl InFlightTracker {
     pub fn insert(&mut self, tx: InFlightTx) {
         let id = tx.dispatch_id;
+        // Clean up any stale index pointers if replacing an existing dispatch_id.
+        if let Some(old) = self.by_id.remove(&id) {
+            if let Some(old_h) = old.tx_hash
+                && self.by_hash.get(&old_h) == Some(&id)
+            {
+                self.by_hash.remove(&old_h);
+            }
+            if self.by_sender_nonce.get(&(old.sender, old.nonce)) == Some(&id) {
+                self.by_sender_nonce.remove(&(old.sender, old.nonce));
+            }
+        }
         self.by_sender_nonce.insert((tx.sender, tx.nonce), id);
         if let Some(h) = tx.tx_hash {
             self.by_hash.insert(h, id);
         }
         self.by_id.insert(id, tx);
+    }
+
+    /// Highest `dispatch_id` currently tracked (`0` if empty).
+    #[inline]
+    pub fn max_dispatch_id(&self) -> u64 {
+        self.by_id.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// Returns whether `tx_hash` is already indexed.
+    #[inline]
+    pub fn contains_hash(&self, tx_hash: &[u8; 32]) -> bool {
+        self.by_hash.contains_key(tx_hash)
+    }
+
+    /// Removes and returns all tracked entries sharing `(sender, nonce)` (used when an early
+    /// `TxIncluded` confirms a nonce onchain so an exclusive sibling pair retires together).
+    pub fn take_all_for_sender_nonce(&mut self, sender: [u8; 20], nonce: u64) -> Vec<InFlightTx> {
+        let ids: Vec<u64> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, tx)| (tx.sender == sender && tx.nonce == nonce).then_some(id))
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(tx) = self.remove_by_id(id) {
+                out.push(tx);
+            }
+        }
+        out
     }
 
     pub fn attach_broadcast(

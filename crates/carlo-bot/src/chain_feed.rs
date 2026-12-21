@@ -66,9 +66,10 @@ pub trait ChainFeed: Send + 'static {
     /// [`EventSender`] (avoiding an intermediate Tokio channel hop).
     ///
     /// Implementations that override `spawn_direct` should update `last_block_ms` (via
-    /// `Ordering::Release`) whenever a primary `Block` / `BlockStart` arrives so Carlo's automatic
-    /// RPC fallback watchdog knows the primary feed is alive. The default implementation bridges
-    /// [`Self::spawn`] cleanly for full compatibility.
+    /// `Ordering::Release`) and clear `primary_disconnected` ONLY when a completed `ChainEvent::Block`
+    /// arrives (not `BlockStart` alone), so a stalled stream emitting starts without completed
+    /// blocks still triggers Carlo's automatic RPC fallback watchdog. The default implementation
+    /// bridges [`Self::spawn`] cleanly for full compatibility.
     fn spawn_direct(
         self: Box<Self>,
         ctx: ChainFeedContext,
@@ -88,7 +89,7 @@ pub trait ChainFeed: Send + 'static {
                     maybe_ev = rx.recv() => {
                         match maybe_ev {
                             Some(ev) => {
-                                if matches!(ev, ChainEvent::Block { .. } | ChainEvent::BlockStart(_)) {
+                                if matches!(ev, ChainEvent::Block { .. }) {
                                     let ms = epoch_origin.elapsed().as_millis() as u64;
                                     last_block_ms.store(ms.max(1), Ordering::Release);
                                     primary_disconnected.store(false, Ordering::Release);

@@ -65,8 +65,9 @@ rpc_urls = [
   # "https://your-backup-rpc.example.com",
 ]
 
-# Optional dedicated endpoints reserved exclusively for raw transaction submission (bypasses read
-# concurrency limits and quiet-window deferral; defaults to `rpc_urls` when empty).
+# Optional dedicated endpoints reserved for hot-path `TxBroadcaster` raw transaction submissions
+# (bypasses read concurrency limits and quiet-window deferral; defaults to `rpc_urls` when empty;
+# cold-path maintenance workers continue using `rpc_urls`).
 # submit_rpc_urls = ["http://127.0.0.1:8545"]
 
 # Enable TCP_NODELAY on HTTP JSON-RPC sockets (default: true).

@@ -8,8 +8,8 @@
 
 use crate::planning::{snapshot_offchain_shorts, token_symbol_for_addr, validate_shadow_mode_snapshot};
 use crate::protocol::{
-    Action, ActionBuf, Command, Event, MakerPriceAction, RawTxAction, RiskAction, TakerAction,
-    TxDispatch, WrapperAction,
+    Action, ActionBuf, CancelSelector, Command, Event, MakerPriceAction, RawTxAction, RiskAction,
+    TakerAction, TxDispatch, WrapperAction,
 };
 use crate::strategy::Strategy;
 use crate::tracker::{
@@ -18,11 +18,13 @@ use crate::tracker::{
 use crate::world::{CachedPairDepth, InFlightTx, WorldState};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::config::ShadowMode;
-use carlo_core::execution::{ActionRejectReason, SenderStatusMetric, TxKind, TxRouteIntent};
+use carlo_core::execution::{
+    ActionRejectReason, SenderStatusMetric, SenderTier, TxKind, TxRouteIntent,
+};
 use carlo_core::proposal_tree::{
     BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, RejectionOutcome,
 };
-use carlo_core::sender_pool::{RpcErrorAction, SenderAcquireError};
+use carlo_core::sender_pool::{ExclusivePairLegReq, RpcErrorAction, SenderAcquireError};
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerPayment;
 use carlo_core::wire::{
@@ -77,12 +79,29 @@ pub struct EngineCore<S: Strategy> {
 }
 
 impl<S: Strategy> EngineCore<S> {
-    pub fn new(world: WorldState, strategy: S) -> Self {
+    pub fn new(mut world: WorldState, strategy: S) -> Self {
+        let mut next_dispatch_id = world.in_flight.max_dispatch_id().saturating_add(1).max(1);
+        // Sanitize any pre-populated in-flight entries (e.g. injected directly onto WorldState
+        // before construction): clear stale process-local receipt poll flags and reserve their
+        // sender nonces so Core never re-issues an in-flight nonce.
+        let pre_ids: Vec<u64> = world.in_flight.values().map(|t| t.dispatch_id).collect();
+        for id in pre_ids {
+            next_dispatch_id = next_dispatch_id.max(id.saturating_add(1));
+            if let Some(tx) = world.in_flight.get_mut_by_id(id) {
+                tx.receipt_poll_in_flight = false;
+                tx.cancel = None;
+                let (sender, nonce, tx_hash, target_block) =
+                    (tx.sender, tx.nonce, tx.tx_hash, tx.target_block);
+                if let Some(pool) = world.senders.as_mut() {
+                    pool.reserve_restored_in_flight(sender, nonce, tx_hash, target_block, 0, 0);
+                }
+            }
+        }
         Self {
             world,
             strategy,
             actions_buf: ActionBuf::with_capacity(8),
-            next_dispatch_id: 1,
+            next_dispatch_id,
             active_assignments: HashMap::new(),
             buffered_inclusions: BTreeMap::new(),
             resnap_in_flight: false,
@@ -104,6 +123,54 @@ impl<S: Strategy> EngineCore<S> {
             last_sender_metrics_emit: None,
             fatal_error: None,
         }
+    }
+
+    /// Fallible crash-recovery restoration for previously dispatched pending transactions.
+    ///
+    /// Validates `dispatch_id` and `tx_hash` uniqueness, advances Core's dispatch-ID allocator
+    /// strictly past every restored ID, resets process-local `receipt_poll_in_flight` / `cancel`
+    /// state, and reserves each still-pending sender nonce in [`SenderPool`] so Core cannot hand
+    /// out a duplicate nonce even if the startup RPC snapshot has not yet observed the mempool tx.
+    pub fn restore_in_flight(&mut self, txs: Vec<InFlightTx>) -> anyhow::Result<()> {
+        let mut seen_ids = std::collections::HashSet::with_capacity(txs.len());
+        let mut seen_hashes = std::collections::HashSet::with_capacity(txs.len());
+        for tx in &txs {
+            if tx.dispatch_id == 0 {
+                anyhow::bail!("restored InFlightTx has invalid dispatch_id 0");
+            }
+            if !seen_ids.insert(tx.dispatch_id)
+                || self.world.in_flight.get_by_id(tx.dispatch_id).is_some()
+            {
+                anyhow::bail!(
+                    "duplicate dispatch_id {} in restored in-flight transactions",
+                    tx.dispatch_id
+                );
+            }
+            if let Some(h) = tx.tx_hash
+                && (!seen_hashes.insert(h) || self.world.in_flight.contains_hash(&h))
+            {
+                anyhow::bail!("duplicate tx_hash in restored in-flight transactions");
+            }
+        }
+        for mut tx in txs {
+            tx.receipt_poll_in_flight = false;
+            tx.cancel = None;
+            self.next_dispatch_id = self
+                .next_dispatch_id
+                .max(tx.dispatch_id.saturating_add(1));
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.reserve_restored_in_flight(
+                    tx.sender,
+                    tx.nonce,
+                    tx.tx_hash,
+                    tx.target_block,
+                    0,
+                    0,
+                );
+            }
+            self.world.in_flight.insert(tx);
+        }
+        Ok(())
     }
 
     /// Unified canonical startup initializer: seeds `ProposalTree`, reconciles `PublicationTracker`
@@ -181,15 +248,16 @@ impl<S: Strategy> EngineCore<S> {
             return;
         }
 
-        // Phase 2: Invoke pure synchronous Strategy::on_event(&WorldState, &Event, &mut ActionBuf).
+        // Phase 2: Invoke pure synchronous Strategy::on_event(&WorldState, &Event, &mut ActionBuf)
+        // reusing `actions_buf`'s backing capacity across turns (zero per-step Vec allocation).
         if invoke_strategy {
-            self.actions_buf.drain();
-            self.strategy
-                .on_event(&self.world, &event, &mut self.actions_buf);
-            let actions: Vec<Action> = self.actions_buf.drain().collect();
-            for action in actions {
+            let mut actions = std::mem::take(&mut self.actions_buf);
+            actions.drain();
+            self.strategy.on_event(&self.world, &event, &mut actions);
+            for action in actions.drain() {
                 self.translate_action(action, cmds);
             }
+            self.actions_buf = actions;
         }
 
         // Phase 3: Periodic background maintenance (respects Strategy::is_quiet_window).
@@ -381,8 +449,10 @@ impl<S: Strategy> EngineCore<S> {
                 if let Some(assign) = assign
                     && let Some(pool) = self.world.senders.as_mut()
                 {
-                    // For exclusive same-nonce pairs, never cancel the shared EOA assignment while
-                    // the winning sibling alternative is still live under the same assignment_id!
+                    // For exclusive same-nonce pairs, never cancel or release the shared EOA
+                    // assignment while a sibling alternative is still live under the same
+                    // `assignment_id` (both for epoch/claim aborts AND pre-send local rejections
+                    // such as queue saturation or signing errors!).
                     let sibling_active = self
                         .active_assignments
                         .values()
@@ -391,6 +461,8 @@ impl<S: Strategy> EngineCore<S> {
                         if !sibling_active {
                             pool.cancel_assignment(&assign);
                         }
+                    } else if sibling_active && sent_at.is_none() {
+                        // Local pre-send rejection on one leg while sibling still owns the EOA.
                     } else {
                         let action = pool.on_rpc_send_error(&assign, error, *fee_cap, *tip_cap);
                         match action {
@@ -642,6 +714,7 @@ impl<S: Strategy> EngineCore<S> {
                         key,
                         reorg_detected,
                         head_changed,
+                        drained_accounts,
                         ..
                     } => {
                         if reorg_detected {
@@ -654,14 +727,30 @@ impl<S: Strategy> EngineCore<S> {
                             } else {
                                 cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
                             }
+                            if !drained_accounts.is_empty()
+                                && let Some(pool) = self.world.senders.as_mut()
+                            {
+                                for acct in drained_accounts {
+                                    pool.reconcile_rpc_snapshot(acct);
+                                }
+                            }
                         } else if head_changed
                             && let Some(new_tip) = self.world.chain.active().cloned()
-                            && !new_tip.dirty_senders.is_empty()
                             && let Some(pool) = self.world.senders.as_mut()
                         {
-                            // Buffered pre-proposal `TxnEnd` receipts drained onto this newly
-                            // active proposal -> advance active SenderPool nonces to match!
+                            // Apply buffered pre-proposal full account snapshots directly (preserving
+                            // exact balance, latest_nonce, and pending_nonce identically to post-block
+                            // `AccountUpdated` events), and advance nonces for receipt-only overlays.
+                            let mut acct_updated_addrs =
+                                std::collections::HashSet::with_capacity(drained_accounts.len());
+                            for acct in drained_accounts {
+                                acct_updated_addrs.insert(acct.address);
+                                pool.reconcile_rpc_snapshot(acct);
+                            }
                             for &addr in &new_tip.dirty_senders {
+                                if acct_updated_addrs.contains(&addr) {
+                                    continue;
+                                }
                                 if let Some(ov) = new_tip.senders.get(&addr)
                                     && ov.next_nonce > 0
                                 {
@@ -829,13 +918,10 @@ impl<S: Strategy> EngineCore<S> {
                 snapshot: snap,
                 proposal_id,
             } => {
-                let applied_to_active = self.world.chain.record_account_snapshot_for_proposal(
-                    *proposal_id,
-                    snap.address,
-                    snap.latest_nonce,
-                    snap.balance_wei,
-                    snap.block_number,
-                );
+                let applied_to_active = self
+                    .world
+                    .chain
+                    .record_account_snapshot_for_proposal(*proposal_id, snap.clone());
                 if applied_to_active && let Some(pool) = self.world.senders.as_mut() {
                     pool.reconcile_rpc_snapshot(snap.clone());
                 }
@@ -1035,6 +1121,18 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         let taken = matched_id.and_then(|id| self.world.in_flight.remove_by_id(id));
+        // Since EVM consensus executes at most ONE transaction for a given `(sender, nonce)`,
+        // retire any other same-nonce sibling entries (e.g. an unacknowledged exclusive pair leg
+        // when an early `TxnEnd` receipt arrived ahead of `Event::TxBroadcast`) so neither leg
+        // remains stranded in `in_flight` or `active_assignments`!
+        let siblings_retired = self
+            .world
+            .in_flight
+            .take_all_for_sender_nonce(inc.sender, inc.nonce);
+        for sib in &siblings_retired {
+            self.active_assignments.remove(&sib.dispatch_id);
+            self.world.publications.remove_dispatch(sib.dispatch_id);
+        }
         let applied_price_seq = taken.as_ref().and_then(|t| {
             (t.publication_lane == Some(LANE_PRICES)
                 && inc.status
@@ -1371,13 +1469,19 @@ impl<S: Strategy> EngineCore<S> {
         let Some(pool) = self.world.senders.as_mut() else {
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             act.gas_limit,
             act.fee.max_fee_per_gas_wei,
             act.fee.priority_fee_wei,
             0,
-        ) else {
-            return;
+            None,
+            SenderTier::Any,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy.on_action_rejected(0, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_single_bytes_call("pushRiskParams(bytes)", &act.payload);
@@ -1452,13 +1556,19 @@ impl<S: Strategy> EngineCore<S> {
         let Some(pool) = self.world.senders.as_mut() else {
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             act.gas_limit,
             act.fee.max_fee_per_gas_wei,
             act.fee.priority_fee_wei,
             0,
-        ) else {
-            return;
+            None,
+            SenderTier::Any,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy.on_action_rejected(0, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_single_bytes_call("pushWrapperParams(bytes)", &act.payload);
@@ -1534,13 +1644,19 @@ impl<S: Strategy> EngineCore<S> {
         let Some(pool) = self.world.senders.as_mut() else {
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             gas_limit,
             fee.max_fee_per_gas_wei,
             fee.priority_fee_wei,
             0,
-        ) else {
-            return;
+            None,
+            SenderTier::Any,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy.on_action_rejected(0, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_sync_multipliers_call(&tokens);
@@ -1977,20 +2093,6 @@ impl<S: Strategy> EngineCore<S> {
                 .on_action_rejected(fallback.client_tag, ActionRejectReason::ChainNotReady);
             return;
         };
-        let max_gas = primary.gas_limit.max(fallback.gas_limit);
-        let max_fee = primary
-            .max_fee_per_gas_wei
-            .max(fallback.max_fee_per_gas_wei);
-        let max_tip = primary.priority_fee_wei.max(fallback.priority_fee_wei);
-        let max_val = raw_tx_value_needed(&primary).max(raw_tx_value_needed(&fallback));
-        let tip_cap = match (
-            primary.max_effective_tip_cap,
-            fallback.max_effective_tip_cap,
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
         let Some(pool) = self.world.senders.as_mut() else {
             self.strategy
                 .on_action_rejected(primary.client_tag, ActionRejectReason::SenderUnavailable);
@@ -1998,43 +2100,44 @@ impl<S: Strategy> EngineCore<S> {
                 .on_action_rejected(fallback.client_tag, ActionRejectReason::SenderUnavailable);
             return;
         };
-        let assignment = match pool.acquire_for_tx_tiered_typed(
-            max_gas,
-            max_fee,
-            max_tip,
-            max_val,
-            tip_cap,
-            primary.sender_tier,
-        ) {
-            Ok(a) => a,
-            Err(err) => {
-                let reason = map_sender_err(err);
-                self.strategy.on_action_rejected(primary.client_tag, reason);
-                self.strategy
-                    .on_action_rejected(fallback.client_tag, reason);
-                return;
-            }
+        let req_primary = ExclusivePairLegReq {
+            gas_limit: primary.gas_limit,
+            desired_fee_cap: primary.max_fee_per_gas_wei,
+            desired_tip_cap: primary.priority_fee_wei,
+            value_wei: raw_tx_value_needed(&primary),
+            max_effective_tip_cap: primary.max_effective_tip_cap,
+            tier: primary.sender_tier,
         };
+        let req_fallback = ExclusivePairLegReq {
+            gas_limit: fallback.gas_limit,
+            desired_fee_cap: fallback.max_fee_per_gas_wei,
+            desired_tip_cap: fallback.priority_fee_wei,
+            value_wei: raw_tx_value_needed(&fallback),
+            max_effective_tip_cap: fallback.max_effective_tip_cap,
+            tier: fallback.sender_tier,
+        };
+        let (assign_primary, assign_fallback) =
+            match pool.acquire_exclusive_pair_typed(req_primary, req_fallback) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let reason = map_sender_err(err);
+                    self.strategy.on_action_rejected(primary.client_tag, reason);
+                    self.strategy
+                        .on_action_rejected(fallback.client_tag, reason);
+                    return;
+                }
+            };
 
         let shared_claim = Arc::new(AtomicBool::new(false));
         let epoch = self.world.chain.chain_epoch();
         let chain_id = self.world.cfg.chain.chain_id;
         let mut batch = Vec::with_capacity(2);
-        for leg in [primary, fallback] {
+        for (leg, leg_assign) in [(primary, assign_primary), (fallback, assign_fallback)] {
             let dispatch_id = self.alloc_dispatch_id();
             let cancel = leg
                 .cancel
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let is_fastlane = matches!(leg.route, TxRouteIntent::FastLaneBid { .. });
-            let mut leg_assign = assignment.clone();
-            leg_assign.effective_tip_cap = leg
-                .priority_fee_wei
-                .max(assignment.min_replacement_tip_cap)
-                .min(assignment.effective_fee_cap);
-            leg_assign.effective_fee_cap = leg
-                .max_fee_per_gas_wei
-                .max(assignment.min_replacement_fee_cap)
-                .max(leg_assign.effective_tip_cap);
             self.world.in_flight.insert(InFlightTx {
                 dispatch_id,
                 client_tag: leg.client_tag,
@@ -2080,21 +2183,29 @@ impl<S: Strategy> EngineCore<S> {
         cmds.push(Command::SubmitBatch(batch));
     }
 
-    fn handle_cancel_dispatch(&mut self, id_or_tag: u64) {
-        if id_or_tag == 0 {
-            return;
-        }
-        if let Some(tx) = self.world.in_flight.get_by_id(id_or_tag)
-            && let Some(flag) = tx.cancel.as_ref()
-        {
-            flag.store(true, Ordering::Release);
-            return;
-        }
-        for tx in self.world.in_flight.values() {
-            if tx.client_tag == id_or_tag
-                && let Some(flag) = tx.cancel.as_ref()
-            {
-                flag.store(true, Ordering::Release);
+    fn handle_cancel_dispatch(&mut self, selector: CancelSelector) {
+        match selector {
+            CancelSelector::ByDispatchId(id) => {
+                if id == 0 {
+                    return;
+                }
+                if let Some(tx) = self.world.in_flight.get_by_id(id)
+                    && let Some(flag) = tx.cancel.as_ref()
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            CancelSelector::ByClientTag(tag) => {
+                if tag == 0 {
+                    return;
+                }
+                for tx in self.world.in_flight.values() {
+                    if tx.client_tag == tag
+                        && let Some(flag) = tx.cancel.as_ref()
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
             }
         }
     }

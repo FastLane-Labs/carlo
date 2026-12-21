@@ -117,6 +117,17 @@ pub struct SenderStatus {
     pub desync_recoveries: u64,
 }
 
+/// Per-leg fee and tier requirements for [`SenderPool::acquire_exclusive_pair_typed`].
+#[derive(Clone, Copy, Debug)]
+pub struct ExclusivePairLegReq {
+    pub gas_limit: u64,
+    pub desired_fee_cap: u128,
+    pub desired_tip_cap: u128,
+    pub value_wei: u128,
+    pub max_effective_tip_cap: Option<u128>,
+    pub tier: SenderTier,
+}
+
 struct SenderSlot {
     signer: LocalSigner,
     address: [u8; 20],
@@ -563,6 +574,190 @@ impl SenderPool {
             min_replacement_fee_cap: preview.min_replacement_fee_cap,
             min_replacement_tip_cap: preview.min_replacement_tip_cap,
         })
+    }
+
+    /// Atomically acquires ONE `(sender, nonce)` reservation for two mutually exclusive
+    /// pre-signed alternatives (`primary` and `fallback`), intersecting their [`SenderTier`]
+    /// requirements and evaluating EACH leg's own tip cap, proportional replacement bump, and
+    /// balance affordability independently against the same candidate slot.
+    pub fn acquire_exclusive_pair_typed(
+        &mut self,
+        primary: ExclusivePairLegReq,
+        fallback: ExclusivePairLegReq,
+    ) -> std::result::Result<(SenderAssignment, SenderAssignment), SenderAcquireError> {
+        let combined_tier = match (primary.tier, fallback.tier) {
+            (SenderTier::Specific(a), SenderTier::Specific(b)) => {
+                if a == b {
+                    SenderTier::Specific(a)
+                } else {
+                    return Err(SenderAcquireError::SpecificSenderUnavailable);
+                }
+            }
+            (SenderTier::Specific(a), _) | (_, SenderTier::Specific(a)) => SenderTier::Specific(a),
+            (SenderTier::HighBalance, _) | (_, SenderTier::HighBalance) => SenderTier::HighBalance,
+            (SenderTier::Standard, _) | (_, SenderTier::Standard) => SenderTier::Standard,
+            (SenderTier::Any, SenderTier::Any) => SenderTier::Any,
+        };
+
+        let eval_pair = |slot: &SenderSlot| -> std::result::Result<(SenderPreview, SenderPreview), SenderAcquireError> {
+            let p1 = self.evaluate_slot_fees(
+                slot,
+                primary.gas_limit,
+                primary.desired_fee_cap,
+                primary.desired_tip_cap,
+                primary.value_wei,
+                primary.max_effective_tip_cap,
+            )?;
+            let p2 = self.evaluate_slot_fees(
+                slot,
+                fallback.gas_limit,
+                fallback.desired_fee_cap,
+                fallback.desired_tip_cap,
+                fallback.value_wei,
+                fallback.max_effective_tip_cap,
+            )?;
+            Ok((p1, p2))
+        };
+
+        let (idx, prev1, prev2, used_high_cursor) = if let SenderTier::Specific(addr) = combined_tier
+        {
+            let Some(&idx) = self.by_address.get(&addr) else {
+                return Err(SenderAcquireError::SpecificSenderUnavailable);
+            };
+            let slot = &self.slots[idx];
+            if !slot.initialized || slot.needs_resync || slot.in_use {
+                return Err(SenderAcquireError::SpecificSenderUnavailable);
+            }
+            let (p1, p2) = eval_pair(slot)?;
+            (idx, p1, p2, slot.high_balance)
+        } else {
+            let len = self.slots.len();
+            let mut saw_synced = false;
+            let mut saw_idle = false;
+            let mut saw_tip_eligible = false;
+            let mut min_needed_wei = u128::MAX;
+            let passes: [Option<bool>; 2] = match combined_tier {
+                SenderTier::Any => [None, None],
+                SenderTier::HighBalance => [Some(true), Some(false)],
+                SenderTier::Standard => [Some(false), Some(true)],
+                SenderTier::Specific(_) => unreachable!(),
+            };
+            let pass_count = if combined_tier == SenderTier::Any { 1 } else { 2 };
+            let mut found = None;
+            'outer: for filter_high in passes.into_iter().take(pass_count) {
+                let start_cursor = match filter_high {
+                    Some(true) => self.high_cursor,
+                    _ => self.next_cursor,
+                };
+                for offset in 0..len {
+                    let idx = (start_cursor + offset) % len;
+                    let slot = &self.slots[idx];
+                    if let Some(want_high) = filter_high
+                        && slot.high_balance != want_high
+                    {
+                        continue;
+                    }
+                    if !slot.initialized || slot.needs_resync {
+                        continue;
+                    }
+                    saw_synced = true;
+                    if slot.in_use {
+                        continue;
+                    }
+                    saw_idle = true;
+                    match eval_pair(slot) {
+                        Ok((p1, p2)) => {
+                            found = Some((idx, p1, p2, filter_high == Some(true)));
+                            break 'outer;
+                        }
+                        Err(SenderAcquireError::TipCapExceeded) => continue,
+                        Err(SenderAcquireError::InsufficientFunds { min_needed_wei: need }) => {
+                            saw_tip_eligible = true;
+                            min_needed_wei = min_needed_wei.min(need);
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+            match found {
+                Some(hit) => hit,
+                None if !saw_synced => return Err(SenderAcquireError::NoSyncedSenders),
+                None if !saw_idle => return Err(SenderAcquireError::AllSendersBusy),
+                None if !saw_tip_eligible => return Err(SenderAcquireError::TipCapExceeded),
+                None => return Err(SenderAcquireError::InsufficientFunds { min_needed_wei }),
+            }
+        };
+
+        let len = self.slots.len();
+        let assignment_id = self.next_assignment_id;
+        self.next_assignment_id += 1;
+        let slot = &mut self.slots[idx];
+        slot.in_use = true;
+        slot.broadcast_pending = true;
+        slot.assignment_id = assignment_id;
+        if !matches!(combined_tier, SenderTier::Specific(_)) {
+            if used_high_cursor {
+                self.high_cursor = (idx + 1) % len;
+            } else {
+                self.next_cursor = (idx + 1) % len;
+            }
+        }
+        let mk_assign = |prev: SenderPreview, signer: LocalSigner| SenderAssignment {
+            assignment_id,
+            address: prev.address,
+            signer,
+            nonce: prev.nonce,
+            balance_wei: prev.balance_wei,
+            effective_fee_cap: prev.effective_fee_cap,
+            effective_tip_cap: prev.effective_tip_cap,
+            min_replacement_fee_cap: prev.min_replacement_fee_cap,
+            min_replacement_tip_cap: prev.min_replacement_tip_cap,
+        };
+        Ok((
+            mk_assign(prev1, slot.signer.clone()),
+            mk_assign(prev2, slot.signer.clone()),
+        ))
+    }
+
+    /// Reserves an EOA slot at startup for a pending transaction restored from a durable journal,
+    /// preventing Core from handing out the same nonce without replacement checks even when the
+    /// startup RPC snapshot has not yet observed the pending mempool transaction.
+    ///
+    /// Returns `true` if the restored nonce is still pending (`confirmed_nonce <= nonce`), or
+    /// `false` if the sender is unknown or the nonce has already been mined onchain.
+    pub fn reserve_restored_in_flight(
+        &mut self,
+        address: [u8; 20],
+        nonce: u64,
+        tx_hash: Option<[u8; 32]>,
+        target_block: u64,
+        fee_cap: u128,
+        tip_cap: u128,
+    ) -> bool {
+        let Some(&idx) = self.by_address.get(&address) else {
+            return false;
+        };
+        let assignment_id = self.next_assignment_id;
+        self.next_assignment_id += 1;
+        let slot = &mut self.slots[idx];
+        if slot.initialized && slot.confirmed_nonce > nonce {
+            return false;
+        }
+        slot.nonce = if slot.initialized {
+            slot.nonce.min(nonce)
+        } else {
+            nonce
+        };
+        slot.pending_nonce = slot.pending_nonce.max(nonce.saturating_add(1));
+        slot.in_use = true;
+        slot.broadcast_pending = false;
+        slot.was_last_mined = false;
+        slot.assignment_id = assignment_id;
+        slot.last_tx_hash = tx_hash;
+        slot.last_target_block = slot.last_target_block.max(target_block);
+        slot.last_fee_cap = slot.last_fee_cap.max(fee_cap);
+        slot.last_tip_cap = slot.last_tip_cap.max(tip_cap);
+        true
     }
 
     /// Tier-aware EOA acquisition with replacement-bump enforcement and optional effective tip cap.
@@ -1413,6 +1608,42 @@ mod tests {
         assert!(p_prop.is_replacement);
         assert_eq!(p_prop.effective_fee_cap, 2_300);
         assert_eq!(p_prop.effective_tip_cap, 460);
+
+        // Exclusive pair MUST produce the EXACT same proportional replacement tip as preview!
+        let mut pool_pair = SenderPool::new(test_signers(), 1)
+            .unwrap()
+            .with_replacement_bump_pct(15)
+            .with_proportional_replacement_tip(true);
+        pool_pair.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr1,
+            latest_nonce: 5,
+            pending_nonce: 5,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 100,
+        });
+        let a_init = pool_pair
+            .acquire_for_tx_tiered_typed(100_000, 1_000, 100, 0, None, SenderTier::Specific(addr1))
+            .unwrap();
+        pool_pair.mark_submitted(&a_init, [0x22; 32], 101, 2_000, 100);
+        pool_pair.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr1,
+            latest_nonce: 5,
+            pending_nonce: 6,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 103,
+        });
+        let leg = ExclusivePairLegReq {
+            gas_limit: 100_000,
+            desired_fee_cap: 1_000,
+            desired_tip_cap: 200,
+            value_wei: 0,
+            max_effective_tip_cap: None,
+            tier: SenderTier::Specific(addr1),
+        };
+        let (p1, p2) = pool_pair.acquire_exclusive_pair_typed(leg, leg).unwrap();
+        assert_eq!(p1.effective_fee_cap, 2_300);
+        assert_eq!(p1.effective_tip_cap, 460);
+        assert_eq!(p2.effective_tip_cap, 460);
 
         let pool_flat = pool.with_proportional_replacement_tip(false);
         let p_flat = pool_flat

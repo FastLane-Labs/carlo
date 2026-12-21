@@ -157,7 +157,7 @@ And you can emit any combination of [`Action`](../crates/carlo-bot/src/protocol.
 - `Action::ExecuteTaker(Box<TakerAction>)` / `Action::ExecuteTakerBatch(Vec<TakerAction>)` (supports `taker_gas_limit`, EIP-2930 `access_list`, `send_at`, `bid_funded_by_contract`, `sender_tier`, custom FastLane `execute_on_loss`/`pay_bid_on_fail` flags, and atomic `bundled_price_plan`)
 - `Action::RawTx(RawTxAction)` (route arbitrary contract calls through Carlo's `SenderPool`, work-stealing `TxBroadcaster`, `TxTransport`, and receipt reconciliation!)
 - `Action::SubmitExclusivePair { primary, fallback }` (pre-sign two same-nonce alternatives on ONE shared EOA gated by an atomic mutual-exclusion claim so at most one broadcasts)
-- `Action::CancelDispatch(id_or_tag)` (cancel a `send_at`-held dispatch without bumping the global chain epoch)
+- `Action::CancelDispatch(CancelSelector::ByDispatchId(id) | CancelSelector::ByClientTag(tag))` (cancel a `send_at`-held dispatch unambiguously without bumping the global chain epoch)
 - `Action::CustomEffect(Box<dyn Any + Send>)` (offload custom async I/O to an `EffectHandler`)
 
 ---
@@ -250,7 +250,7 @@ pub trait TxTransport: Send + Sync + 'static {
 }
 ```
 
-Register with `.with_transport(Arc::new(my_transport))`, optionally attach a non-blocking post-send `.with_journal_sink(Arc::new(my_journal))`, and restore any pending startup transactions via `.with_initial_in_flight(restored_txs)`.
+Register with `.with_transport(Arc::new(my_transport))`, optionally attach a non-blocking `.with_journal_sink(Arc::new(my_journal))` (`on_tx_dispatched` fires right at transport entry before awaiting the response), and restore any pending startup transactions via `.with_initial_in_flight(restored_txs)` (validated via `EngineCore::restore_in_flight`, advancing dispatch IDs, resetting process-local poll flags, and reserving pending sender nonces).
 
 ### `ChainFeed` (In-Process Execution Events)
 

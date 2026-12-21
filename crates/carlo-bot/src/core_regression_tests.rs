@@ -2533,7 +2533,9 @@ fn cancel_dispatch_aborts_scheduled_tx_without_bumping_global_epoch() {
                 out.push(Action::RawTx(mk(88, 25)));
             } else if self.step == 1 {
                 self.step = 2;
-                out.push(Action::CancelDispatch(77));
+                out.push(Action::CancelDispatch(
+                    crate::protocol::CancelSelector::ByClientTag(77),
+                ));
             }
         }
     }
@@ -2883,5 +2885,1018 @@ fn early_consensus_events_wake_strategy_and_leader_schedule_preserves_full_metad
     assert_eq!(
         core.world.chain.active().unwrap().senders[&sender].next_nonce,
         5
+    );
+}
+
+// =============================================================================
+// 28. Async broadcaster guards (epoch/cancel/shutdown), true sent_at & pre-response journal
+// =============================================================================
+
+#[test]
+fn broadcaster_async_boundary_aborts_stale_epoch_cancel_shutdown_and_stamps_true_sent_at() {
+    use crate::runtime::TxJournalSink;
+    use std::sync::atomic::AtomicBool;
+
+    struct HoldingTransport {
+        entered: AtomicUsize,
+        release: tokio::sync::Notify,
+        first_entry: std::sync::Mutex<Option<Instant>>,
+    }
+    impl TxTransport for HoldingTransport {
+        fn name(&self) -> &'static str {
+            "holding-async"
+        }
+        fn send_raw_tx<'a>(
+            &'a self,
+            _env: &'a SignedTxEnvelope,
+        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+            Box::pin(async move {
+                self.entered.fetch_add(1, Ordering::AcqRel);
+                {
+                    let mut g = self.first_entry.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(Instant::now());
+                    }
+                }
+                self.release.notified().await;
+                Ok(())
+            })
+        }
+    }
+
+    struct VisJournal {
+        dispatched_seen: AtomicUsize,
+    }
+    impl TxJournalSink for VisJournal {
+        fn on_tx_dispatched(&self, _env: &SignedTxEnvelope, _sent_at: Instant) {
+            self.dispatched_seen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let signer = LocalSigner::from_hex(
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+    )
+    .unwrap();
+
+    // Sub-test A: Epoch bump, per-tx cancel, and shutdown while task sits queued on paused Tokio
+    // runtime MUST prevent transport entry in all 3 cases!
+    for mode in 0..3u8 {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let transport = Arc::new(HoldingTransport {
+            entered: AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
+            first_entry: std::sync::Mutex::new(None),
+        });
+        let (ev_tx, mut ev_rx) = event_channel(64);
+        let mut b = TxBroadcaster::spawn(
+            1,
+            Duration::from_micros(200),
+            Arc::clone(&epoch),
+            Arc::clone(&transport) as Arc<dyn TxTransport>,
+            ev_tx,
+            rt.handle().clone(),
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut d = dummy_dispatch(1, 1, None, &signer);
+        d.cancel = Some(Arc::clone(&cancel_flag));
+        b.submit(d);
+        // Wait briefly so worker signs and queues task onto the NOT-YET-DRIVEN current_thread rt.
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(transport.entered.load(Ordering::Acquire), 0);
+
+        match mode {
+            0 => b.bump_epoch(2),
+            1 => cancel_flag.store(true, Ordering::Release),
+            _ => {
+                // Trigger shutdown in a background thread because shutdown waits for spawned tasks
+                // to drain once the runtime is driven!
+                let t_ref = Arc::clone(&transport);
+                let jh = std::thread::spawn(move || b.shutdown());
+                std::thread::sleep(Duration::from_millis(15));
+                rt.block_on(async {
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                });
+                jh.join().unwrap();
+                assert_eq!(
+                    t_ref.entered.load(Ordering::Acquire),
+                    0,
+                    "shutdown must prevent queued async task from entering transport"
+                );
+                continue;
+            }
+        }
+        // Drive the Tokio runtime: guarded task MUST abort cleanly without entering transport!
+        rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        assert_eq!(
+            transport.entered.load(Ordering::Acquire),
+            0,
+            "mode {mode}: invalidated queued async task must NEVER enter transport"
+        );
+        match ev_rx.recv_timeout(Duration::from_millis(100)).unwrap() {
+            Event::TxBroadcastFailed {
+                aborted_by_epoch: true,
+                ..
+            } => {}
+            _ => panic!("expected aborted_by_epoch failure for mode {mode}"),
+        }
+        b.shutdown();
+    }
+
+    // Sub-test B: Live task stamps `sent_at` AFTER executor starts polling AND fires
+    // `journal.on_tx_dispatched` BEFORE the transport response arrives!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let transport = Arc::new(HoldingTransport {
+        entered: AtomicUsize::new(0),
+        release: tokio::sync::Notify::new(),
+        first_entry: std::sync::Mutex::new(None),
+    });
+    let journal = Arc::new(VisJournal {
+        dispatched_seen: AtomicUsize::new(0),
+    });
+    let (ev_tx, mut ev_rx) = event_channel(64);
+    let mut b = TxBroadcaster::spawn_with_options(
+        1,
+        &[],
+        Duration::from_micros(200),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        Arc::clone(&journal) as Arc<dyn TxJournalSink>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+    b.submit(dummy_dispatch(9, 1, None, &signer));
+    // Hold executor idle for 30ms before driving it.
+    std::thread::sleep(Duration::from_millis(30));
+    let drive_started = Instant::now();
+    rt.block_on(async {
+        for _ in 0..20 {
+            if transport.entered.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(transport.entered.load(Ordering::Acquire), 1);
+        assert_eq!(
+            journal.dispatched_seen.load(Ordering::Acquire),
+            1,
+            "on_tx_dispatched must be visible BEFORE transport response completes"
+        );
+        transport.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    });
+    match ev_rx.recv_timeout(Duration::from_millis(100)).unwrap() {
+        Event::TxBroadcast {
+            sent_at,
+            returned_at,
+            ..
+        } => {
+            assert!(
+                sent_at >= drive_started,
+                "sent_at must exclude executor queue wait time"
+            );
+            assert!(returned_at >= sent_at);
+        }
+        _ => panic!("expected TxBroadcast"),
+    }
+    b.shutdown();
+}
+
+// =============================================================================
+// 29. Priority ingress never allows a later head to overtake an already-queued halt
+// =============================================================================
+
+#[test]
+fn priority_head_never_overtakes_already_queued_risk_halt() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(2, 0, 100);
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Enqueue side-control halt via normal `try_send`, THEN a newer block via `send_high`.
+    // Risk halt MUST auto-promote to high lane and drain FIRST!
+    let (tx, mut rx) = event_channel(64);
+    assert!(tx.try_send(Event::SignalDelta(SignalDelta::SideControl {
+        key: "mon_fair_usd".to_owned(),
+        bid: false,
+        ask: false,
+        valid: true,
+        source_timestamp_ns: Some(now_ns + 1_000_000),
+    })));
+    assert!(tx.send_high(Event::Chain {
+        event: ChainEvent::Block {
+            head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(5)),
+            logs: vec![],
+            snapshot: Some(Box::new(two_token_snap(101, 1))),
+        },
+        from_fallback: false,
+    }));
+
+    let ev1 = rx.try_recv().unwrap();
+    let ev2 = rx.try_recv().unwrap();
+    assert!(
+        matches!(ev1, Event::SignalDelta(SignalDelta::SideControl { .. })),
+        "already-queued risk halt MUST drain ahead of subsequent high-lane block"
+    );
+
+    let mut masks = Vec::new();
+    for (idx, ev) in [ev1, ev2].into_iter().enumerate() {
+        let cmds = core.step(
+            ev,
+            t0 + Duration::from_millis((idx as u64 + 1) * 5),
+            now_ns + (idx as u64 + 1) * 5_000_000,
+        );
+        for c in cmds {
+            if let Command::SubmitTx(d) = c
+                && d.kind == carlo_core::execution::TxKind::MakerPrices
+            {
+                // Decode sides_mask from pushPrices(bytes) -> payload starts at byte 4+64=68;
+                // header word is 32 bytes; sides_mask is bits [17..81] of header word.
+                let payload = &d.calldata[68..];
+                let hdr = carlo_core::wire::Word(payload[0..32].try_into().unwrap());
+                masks.push(hdr.get_u64(17, 64));
+            }
+        }
+    }
+    assert!(
+        !masks.is_empty() && masks.iter().all(|&m| m == 3),
+        "no unsafe mask (15) may ever emit after halt was queued; got masks={masks:?}"
+    );
+}
+
+// =============================================================================
+// 30. restore_in_flight validates IDs/hashes, resets stale flags & reserves senders
+// =============================================================================
+
+#[test]
+fn restore_in_flight_validates_advances_ids_resets_poll_flags_and_reserves_senders() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(2, 9, 100);
+    let s0 = addrs[0];
+    let s1 = addrs[1];
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct OneShotRaw(bool);
+    impl Strategy for OneShotRaw {
+        fn name(&self) -> &'static str {
+            "oneshot-raw"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if self.0 || !matches!(event, Event::TimerTick) || !world.is_chain_ready() {
+                return;
+            }
+            self.0 = true;
+            out.push(Action::RawTx(crate::protocol::RawTxAction {
+                client_tag: 55,
+                label: "fresh",
+                to: [0x22; 20],
+                calldata: vec![0xaa],
+                value_wei: 0,
+                gas_limit: 80_000,
+                priority_fee_wei: 1_000_000_000,
+                max_fee_per_gas_wei: 60_000_000_000,
+                max_effective_tip_cap: None,
+                route: carlo_core::execution::TxRouteIntent::DirectPga,
+                access_list: vec![],
+                target_block: 101,
+                send_at: None,
+                sender_tier: carlo_core::execution::SenderTier::Any,
+                cancel: None,
+            }));
+        }
+    }
+
+    let mut core = EngineCore::new(world, OneShotRaw(false));
+    let old_hash = [0xaa; 32];
+    let restored = crate::world::InFlightTx {
+        dispatch_id: 1,
+        client_tag: 10,
+        kind: carlo_core::execution::TxKind::Custom,
+        sender: s0,
+        nonce: 9,
+        tx_hash: Some(old_hash),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        is_fastlane: false,
+        publication_lane: None,
+        publication_seq: None,
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: true, // stale flag from crashed process!
+        mined_nonce_recorded: false,
+        cancel: None,
+    };
+    // Duplicate dispatch_id MUST fail cleanly!
+    assert!(core.restore_in_flight(vec![restored.clone(), restored.clone()]).is_err());
+    core.restore_in_flight(vec![restored]).unwrap();
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // New dispatch MUST NOT collide with dispatch_id 1 AND MUST skip reserved s0 (nonce 9) -> uses s1!
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let fresh = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.clone()),
+            _ => None,
+        })
+        .expect("fresh dispatch must emit on second sender s1");
+    assert_eq!(fresh.dispatch_id, 2);
+    assert_eq!(fresh.assignment.address, s1);
+
+    // Timeout on restored old_hash MUST NOT evict fresh dispatch_id 2!
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash: old_hash,
+            sender: s0,
+            nonce: 9,
+            inclusion: None,
+            timed_out: true,
+        },
+        t0 + Duration::from_secs(10),
+        now_ns + 10_000_000_000,
+    );
+    assert!(core.world.in_flight.get_by_id(2).is_some());
+    assert!(core.world.in_flight.get_by_id(1).is_none());
+
+    // Restoring another tx with stale `receipt_poll_in_flight = true` MUST still get polled!
+    let old_hash2 = [0xbb; 32];
+    core.restore_in_flight(vec![crate::world::InFlightTx {
+        dispatch_id: 5,
+        client_tag: 11,
+        kind: carlo_core::execution::TxKind::Custom,
+        sender: s0,
+        nonce: 9,
+        tx_hash: Some(old_hash2),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        is_fastlane: false,
+        publication_lane: None,
+        publication_seq: None,
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: true,
+        mined_nonce_recorded: false,
+        cancel: None,
+    }])
+    .unwrap();
+    let poll_cmds = core.step(
+        Event::TimerTick,
+        t0 + Duration::from_secs(20),
+        now_ns + 20_000_000_000,
+    );
+    assert!(
+        poll_cmds
+            .iter()
+            .any(|c| matches!(c, Command::CheckReceipt { tx_hash, .. } if *tx_hash == old_hash2)),
+        "restored tx with stale receipt_poll_in_flight must be reset and polled"
+    );
+}
+
+// =============================================================================
+// 31. Buffered pre-proposal AccountUpdated balance reaches SenderPool before dispatch
+// =============================================================================
+
+#[test]
+fn buffered_proposal_account_balance_zero_reaches_sender_pool_before_dispatch() {
+    use carlo_core::execution::ActionRejectReason;
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 4, 100);
+    let sender = addrs[0];
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct FireOnBlock101 {
+        rejected: Vec<ActionRejectReason>,
+    }
+    impl Strategy for FireOnBlock101 {
+        fn name(&self) -> &'static str {
+            "fire-on-101"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if let Event::Chain {
+                event: ChainEvent::Block { head, .. },
+                ..
+            } = event
+                && head.block_number == 101
+                && world.is_chain_ready()
+            {
+                out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    client_tag: 1,
+                    label: "attempt",
+                    to: [0x22; 20],
+                    calldata: vec![0xaa],
+                    value_wei: 0,
+                    gas_limit: 100_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    max_effective_tip_cap: None,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: vec![],
+                    target_block: 102,
+                    send_at: None,
+                    sender_tier: carlo_core::execution::SenderTier::Any,
+                    cancel: None,
+                }));
+            }
+        }
+        fn on_action_rejected(&mut self, _tag: u64, reason: ActionRejectReason) {
+            self.rejected.push(reason);
+        }
+    }
+
+    let mut core = EngineCore::new(world, FireOnBlock101 { rejected: vec![] });
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Pre-proposal account update for unseen 101A drains balance to 0 while keeping nonce 4!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::AccountUpdated {
+                snapshot: SenderAccountSnapshot {
+                    address: sender,
+                    latest_nonce: 4,
+                    pending_nonce: 4,
+                    balance_wei: 0,
+                    block_number: 101,
+                },
+                proposal_id: Some([0xaa; 32]),
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 1,
+    );
+
+    // Block 101A lands -> SenderPool MUST see balance == 0 BEFORE Strategy::on_event authorizes tx!
+    let cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0 + Duration::from_millis(5)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert_eq!(core.world.senders.as_ref().unwrap().balance_of(sender), Some(0));
+    assert!(!cmds.iter().any(|c| matches!(c, Command::SubmitTx(_))));
+    assert_eq!(core.strategy.rejected, vec![ActionRejectReason::InsufficientFunds]);
+}
+
+// =============================================================================
+// 32. Exclusive pair: Specific intersection, independent caps, proportional tip,
+//     queue-reject reservation safety, early receipt retirement & CancelSelector
+// =============================================================================
+
+#[test]
+fn exclusive_pair_safety_caps_proportional_tip_early_receipt_and_cancel_selector() {
+    use crate::protocol::CancelSelector;
+    use carlo_core::execution::{ActionRejectReason, SenderTier};
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(2, 9, 100);
+    let s0 = addrs[0];
+    let s1 = addrs[1];
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct PairEdgeStrategy {
+        stage: u8,
+        s0: [u8; 20],
+        s1: [u8; 20],
+        rejected: Vec<(u64, ActionRejectReason)>,
+    }
+    impl Strategy for PairEdgeStrategy {
+        fn name(&self) -> &'static str {
+            "pair-edge"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if !matches!(event, Event::TimerTick) || !world.is_chain_ready() {
+                return;
+            }
+            let mk = |tag: u64, tip: u128, cap: Option<u128>, tier: SenderTier| {
+                crate::protocol::RawTxAction {
+                    client_tag: tag,
+                    label: "edge",
+                    to: [0x22; 20],
+                    calldata: vec![0xaa, tag as u8],
+                    value_wei: 0,
+                    gas_limit: 80_000,
+                    priority_fee_wei: tip,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    max_effective_tip_cap: cap,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: vec![],
+                    target_block: 101,
+                    send_at: None,
+                    sender_tier: tier,
+                    cancel: None,
+                }
+            };
+            match self.stage {
+                0 => {
+                    self.stage = 1;
+                    // Conflicting Specific(s0) vs Specific(s1) -> MUST reject both!
+                    out.push(Action::SubmitExclusivePair {
+                        primary: Box::new(mk(1, 1_000_000_000, None, SenderTier::Specific(self.s0))),
+                        fallback: Box::new(mk(2, 1_000_000_000, None, SenderTier::Specific(self.s1))),
+                    });
+                    // Independent caps (1 gwei <= 2 gwei cap; 3 gwei <= 5 gwei cap) -> MUST accept!
+                    out.push(Action::SubmitExclusivePair {
+                        primary: Box::new(mk(
+                            7,
+                            1_000_000_000,
+                            Some(2_000_000_000),
+                            SenderTier::Specific(self.s0),
+                        )),
+                        fallback: Box::new(mk(
+                            8,
+                            3_000_000_000,
+                            Some(5_000_000_000),
+                            SenderTier::Any,
+                        )),
+                    });
+                }
+                1 => {
+                    self.stage = 2;
+                    // Test CancelSelector::ByClientTag(1) when id=1 has tag=70 and id=2 has tag=1!
+                    out.push(Action::RawTx(mk(70, 1_000_000_000, None, SenderTier::Specific(self.s0))));
+                    out.push(Action::RawTx(mk(1, 1_000_000_000, None, SenderTier::Specific(self.s1))));
+                }
+                2 => {
+                    self.stage = 3;
+                    out.push(Action::CancelDispatch(CancelSelector::ByClientTag(1)));
+                }
+                3 => {
+                    self.stage = 4;
+                    // Test wrapper rejection callback when both senders are busy!
+                    out.push(Action::PushWrappers(crate::protocol::WrapperAction {
+                        wrapper_sequence: 2,
+                        registry_generation: 1,
+                        payload: vec![0u8; 32],
+                        gas_limit: 120_000,
+                        fee: carlo_core::execution::TxFeeQuote {
+                            max_fee_per_gas_wei: 60_000_000_000,
+                            priority_fee_wei: 1_000_000_000,
+                        },
+                    }));
+                }
+                _ => {}
+            }
+        }
+        fn on_action_rejected(&mut self, tag: u64, reason: ActionRejectReason) {
+            self.rejected.push((tag, reason));
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        PairEdgeStrategy {
+            stage: 0,
+            s0,
+            s1,
+            rejected: vec![],
+        },
+    );
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Stage 0: conflicting pair rejected; independent-cap pair accepted on s0!
+    let cmds0 = core.step(Event::TimerTick, t0, now_ns);
+    assert_eq!(
+        core.strategy.rejected,
+        vec![
+            (1, ActionRejectReason::SenderUnavailable),
+            (2, ActionRejectReason::SenderUnavailable),
+        ]
+    );
+    let batch = cmds0
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitBatch(b) => Some(b),
+            _ => None,
+        })
+        .expect("independent-cap pair must succeed");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].assignment.address, s0);
+    assert_eq!(batch[1].assignment.address, s0);
+    assert_eq!(batch[0].assignment.effective_tip_cap, 1_000_000_000);
+    assert_eq!(batch[1].assignment.effective_tip_cap, 3_000_000_000);
+
+    // Queue saturation rejection (aborted_by_epoch=false, sent_at=None) on leg 2 MUST keep s0 reserved!
+    let _ = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: batch[1].dispatch_id,
+            client_tag: 8,
+            sender: s0,
+            nonce: 9,
+            aborted_by_epoch: false,
+            error: "tx broadcaster worker queue saturated".to_owned(),
+            fee_cap: batch[1].assignment.effective_fee_cap,
+            tip_cap: batch[1].assignment.effective_tip_cap,
+            tx_hash: None,
+            sent_at: None,
+            returned_at: None,
+        },
+        t0 + Duration::from_millis(2),
+        now_ns + 2_000_000,
+    );
+    assert!(
+        core.world
+            .senders
+            .as_ref()
+            .unwrap()
+            .statuses()
+            .iter()
+            .find(|s| s.address == s0)
+            .unwrap()
+            .in_use,
+        "local queue rejection of one leg must NOT release shared EOA while sibling is live"
+    );
+
+    // Early TxIncluded for (s0, nonce 9) arriving ahead of TxBroadcast MUST retire the pair cleanly!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xfe; 32],
+                sender: s0,
+                nonce: 9,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0x10; 32]),
+                tx_index: Some(0),
+                gas_used: 50_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![],
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert!(
+        core.world.in_flight.is_empty(),
+        "early TxIncluded must retire the entire exclusive pair cleanly"
+    );
+
+    // Stage 1 + 2: CancelSelector::ByClientTag(1) must cancel ONLY tag=1, NEVER dispatch_id=1!
+    let cmds1 = core.step(Event::TimerTick, t0 + Duration::from_millis(10), now_ns + 10_000_000);
+    let mut dispatches: Vec<TxDispatch> = cmds1
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatches.len(), 2);
+    let d_tag70 = dispatches.remove(0);
+    let d_tag1 = dispatches.remove(0);
+    let _ = core.step(Event::TimerTick, t0 + Duration::from_millis(15), now_ns + 15_000_000);
+    assert!(
+        !d_tag70.cancel.as_ref().unwrap().load(Ordering::Acquire),
+        "ByClientTag(1) must NOT cancel unrelated entry with tag=70"
+    );
+    assert!(
+        d_tag1.cancel.as_ref().unwrap().load(Ordering::Acquire),
+        "ByClientTag(1) must cancel entry with tag=1"
+    );
+
+    // Stage 3: With both senders busy, PushWrappers MUST invoke on_action_rejected!
+    core.strategy.rejected.clear();
+    let _ = core.step(Event::TimerTick, t0 + Duration::from_millis(20), now_ns + 20_000_000);
+    assert_eq!(
+        core.strategy.rejected,
+        vec![(0, ActionRejectReason::SenderUnavailable)]
+    );
+}
+
+// =============================================================================
+// 33. Saturated high-lane never loses broadcaster outcomes, shutdown never blocks,
+//     and future send_at jobs on all workers never starve immediate submissions
+// =============================================================================
+
+#[test]
+fn broadcaster_saturation_shutdown_and_held_workers_never_starve_immediate_tx() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let signer = LocalSigner::from_hex(
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+    )
+    .unwrap();
+
+    // Part A: Saturate the 256-slot high lane completely BEFORE submitting 160 jobs!
+    let epoch = Arc::new(AtomicU64::new(1));
+    let transport = Arc::new(DelayedTransport {
+        delay: Duration::from_millis(2),
+        sent: AtomicUsize::new(0),
+    });
+    let (ev_tx, mut ev_rx) = event_channel(256);
+    for _ in 0..256 {
+        assert!(ev_tx.try_send_high(Event::TimerTick));
+    }
+    assert!(!ev_tx.try_send_high(Event::TimerTick), "high lane must be completely full");
+
+    let mut b = TxBroadcaster::spawn(
+        1,
+        Duration::from_micros(200),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+    for id in 1..=160u64 {
+        b.submit(dummy_dispatch(id, 1, None, &signer));
+    }
+    // Shutdown MUST NOT block even while the external high lane is 100% full!
+    let t_sd = Instant::now();
+    b.shutdown();
+    assert!(
+        t_sd.elapsed() < Duration::from_secs(2),
+        "shutdown must never block on a saturated external high lane"
+    );
+    let mut outcomes = HashSet::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            Event::TxBroadcast { dispatch_id, .. }
+            | Event::TxBroadcastFailed { dispatch_id, .. } => {
+                outcomes.insert(dispatch_id);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        outcomes.len(),
+        160,
+        "all 160 outcomes must survive even when external high lane is saturated"
+    );
+
+    // Part B: 2 future send_at (+250ms) jobs on a 2-worker pool MUST NOT starve a 3rd immediate job!
+    let epoch2 = Arc::new(AtomicU64::new(1));
+    let transport2 = Arc::new(DelayedTransport {
+        delay: Duration::ZERO,
+        sent: AtomicUsize::new(0),
+    });
+    let (ev_tx2, mut ev_rx2) = event_channel(64);
+    let mut b2 = TxBroadcaster::spawn(
+        2,
+        Duration::from_micros(200),
+        Arc::clone(&epoch2),
+        Arc::clone(&transport2) as Arc<dyn TxTransport>,
+        ev_tx2,
+        rt.handle().clone(),
+    );
+    let t0 = Instant::now();
+    b2.submit(dummy_dispatch(1, 1, Some(t0 + Duration::from_millis(250)), &signer));
+    b2.submit(dummy_dispatch(2, 1, Some(t0 + Duration::from_millis(250)), &signer));
+    b2.submit(dummy_dispatch(3, 1, None, &signer));
+    match ev_rx2.recv_timeout(Duration::from_millis(100)).unwrap() {
+        Event::TxBroadcast { dispatch_id: 3, .. } => {}
+        _ => panic!("immediate job #3 must bypass future send_at jobs #1 and #2"),
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(120),
+        "immediate job must not wait behind future send_at jobs occupying all workers"
+    );
+    let t_abort = Instant::now();
+    b2.shutdown();
+    assert!(
+        t_abort.elapsed() < Duration::from_millis(100),
+        "shutdown must wake and abort sleeping send_at tasks immediately"
+    );
+    assert_eq!(transport2.sent.load(Ordering::Relaxed), 1);
+}
+
+// =============================================================================
+// 34. Failed startup hook stops Core, BlockStart keeps watchdog disconnected,
+//     and LeaderSchedule enforces per-block staleness
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_startup_hook_stops_core_watchdog_requires_block_and_leader_expiry_is_per_block() {
+    use crate::chain_feed::{ChainFeed, ChainFeedContext};
+    use crate::leader::LeaderBlockInfo;
+    use crate::runtime::RuntimeBuilder;
+    use crate::world::FastLaneSchedule;
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Per-block leader staleness: updating block 102 MUST NOT revive expired block 101!
+    let t0 = Instant::now();
+    let mut sched = FastLaneSchedule::default();
+    sched.update(
+        &[LeaderBlockInfo {
+            block_number: 101,
+            round: Some(1),
+            epoch: Some(1),
+            leader_id: Some(1),
+            leader_secp_pubkey: None,
+            leader_coinbase: None,
+            fastlane_enabled: true,
+        }],
+        t0,
+    );
+    sched.update(
+        &[LeaderBlockInfo {
+            block_number: 102,
+            round: Some(2),
+            epoch: Some(1),
+            leader_id: Some(2),
+            leader_secp_pubkey: None,
+            leader_coinbase: None,
+            fastlane_enabled: true,
+        }],
+        t0 + Duration::from_secs(60),
+    );
+    assert!(
+        sched
+            .entry(101, t0 + Duration::from_secs(60), Duration::from_secs(10))
+            .is_none(),
+        "refreshing block 102 must NOT revive expired block 101"
+    );
+    assert!(
+        sched
+            .entry(102, t0 + Duration::from_secs(60), Duration::from_secs(10))
+            .is_some()
+    );
+
+    // 2. BlockStart alone MUST NOT clear primary_disconnected watchdog flag!
+    struct FakeFeed(Option<tokio::sync::mpsc::Receiver<ChainEvent>>);
+    impl ChainFeed for FakeFeed {
+        fn name(&self) -> &'static str {
+            "fake-exec"
+        }
+        fn capabilities(&self) -> ChainFeedCapabilities {
+            ChainFeedCapabilities::full_exec_events()
+        }
+        fn spawn(
+            mut self: Box<Self>,
+            _ctx: ChainFeedContext,
+            _sd: tokio::sync::watch::Receiver<bool>,
+        ) -> tokio::sync::mpsc::Receiver<ChainEvent> {
+            self.0.take().unwrap()
+        }
+    }
+    let (feed_tx, feed_rx) = tokio::sync::mpsc::channel(16);
+    let (ev_tx, mut ev_rx) = event_channel(32);
+    let last_ms = Arc::new(AtomicU64::new(0));
+    let disconnected = Arc::new(AtomicBool::new(true));
+    let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    Box::new(FakeFeed(Some(feed_rx))).spawn_direct(
+        ChainFeedContext {
+            chain_id: 143,
+            prop_amm: [0u8; 20],
+            tracked_senders: vec![],
+            initial_head: head_id(100, 0x10, 0x09, t0),
+            synthetic_local: true,
+            offline_clock: true,
+            block_time_ms: 300,
+        },
+        ev_tx,
+        Arc::clone(&last_ms),
+        Arc::clone(&disconnected),
+        sd_rx,
+    );
+    feed_tx
+        .send(ChainEvent::BlockStart(head_id(101, 0xaa, 0x10, t0)))
+        .await
+        .unwrap();
+    let _ = ev_rx.recv_timeout(Duration::from_millis(100)).unwrap();
+    assert!(
+        disconnected.load(Ordering::Acquire),
+        "BlockStart alone must NOT clear primary_disconnected"
+    );
+    feed_tx
+        .send(ChainEvent::Block {
+            head: head_id(101, 0xaa, 0x10, t0),
+            logs: vec![],
+            snapshot: None,
+        })
+        .await
+        .unwrap();
+    let _ = ev_rx.recv_timeout(Duration::from_millis(100)).unwrap();
+    assert!(
+        !disconnected.load(Ordering::Acquire),
+        "completed Block must clear primary_disconnected"
+    );
+
+    // 3. Failing `with_on_started_ctx` hook MUST stop & join Core before `run()` returns `Err`!
+    let mut cfg = base_config();
+    cfg.metrics.enabled = false;
+    cfg.cadence.fastlane.enabled = false;
+    cfg.contract.prop_amm_address = "0x0000000000000000000000000000000000000000".to_owned();
+    let events_seen = Arc::new(AtomicUsize::new(0));
+    let seen_c = Arc::clone(&events_seen);
+    let captured_tx = Arc::new(std::sync::Mutex::new(None));
+    let cap_c = Arc::clone(&captured_tx);
+
+    struct CountingStrat(Arc<AtomicUsize>);
+    impl Strategy for CountingStrat {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn on_event(&mut self, _world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let (_sd2_tx, sd2_rx) = tokio::sync::watch::channel(false);
+    let err = RuntimeBuilder::with_strategy_factory(cfg, ShadowMode::Local, move |_, _| {
+        Ok(CountingStrat(seen_c))
+    })
+    .with_disable_nats_listener(true)
+    .with_on_started_ctx(move |ctx| {
+        *cap_c.lock().unwrap() = Some(ctx.event_tx);
+        anyhow::bail!("intentional startup hook failure")
+    })
+    .run(sd2_rx)
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("intentional startup hook failure"));
+
+    // Sending new events to the captured EventSender AFTER `run()` returned MUST NOT be processed!
+    if let Some(tx) = captured_tx.lock().unwrap().as_ref() {
+        let _ = tx.try_send(Event::TimerTick);
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        events_seen.load(Ordering::Acquire),
+        0,
+        "Core thread must be fully stopped before failed startup hook returns Err"
     );
 }

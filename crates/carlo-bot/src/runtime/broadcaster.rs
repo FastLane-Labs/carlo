@@ -11,9 +11,10 @@ use carlo_core::signer::Eip1559Tx;
 use carlo_core::wire::encode_fastlane_flash_bid_with_flags;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{debug, warn};
 
 /// Pluggable raw transaction transport (default: [`RpcTxTransport`]).
@@ -37,10 +38,11 @@ pub trait TxTransport: Send + Sync + 'static {
 /// Optional asynchronous/non-blocking transaction lifecycle observer (e.g., crash-recovery journal
 /// writer or structured send-timing telemetry).
 ///
-/// Always invoked **after** raw submission begins or returns — never on the critical path prior to
-/// the network send call.
+/// [`Self::on_tx_dispatched`] is invoked right at transport entry (after final epoch/cancel/claim
+/// authorization and before awaiting the network response, so crash-recovery sinks observe
+/// in-flight sends immediately without waiting for HTTP RTT). Keep implementations non-blocking.
 pub trait TxJournalSink: Send + Sync + 'static {
-    /// Invoked after `sent_at` is stamped and the raw transport call has been initiated.
+    /// Invoked right as `sent_at` is stamped and the raw transport call is entered.
     fn on_tx_dispatched(&self, _env: &SignedTxEnvelope, _sent_at: Instant) {}
 
     /// Invoked once the raw transport call completes (with `error = None` on success).
@@ -84,15 +86,21 @@ impl TxTransport for RpcTxTransport {
 }
 
 /// Dedicated multi-threaded signing, precision-release, and broadcast worker pool backed by a
-/// shared lock-free work-stealing queue (no blind round-robin head-of-line blocking!).
+/// shared lock-free work-stealing queue (no blind round-robin head-of-line blocking, and future
+/// `send_at` sleeps are offloaded after signing so OS signer workers are never starved!).
 pub struct TxBroadcaster {
     queue_tx: Option<Sender<TxDispatch>>,
     handles: Vec<JoinHandle<()>>,
     active_epoch: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
     in_flight_async: Arc<AtomicUsize>,
     event_tx: EventSender,
 }
+
+const SYNC_HINT_UNKNOWN: u8 = 0;
+const SYNC_HINT_SYNC: u8 = 1;
+const SYNC_HINT_ASYNC: u8 = 2;
 
 impl TxBroadcaster {
     pub fn spawn(
@@ -132,13 +140,17 @@ impl TxBroadcaster {
             crossbeam_channel::bounded(queue_cap);
         let mut handles = Vec::with_capacity(count);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
         let in_flight_async = Arc::new(AtomicUsize::new(0));
+        let sync_hint = Arc::new(AtomicU8::new(SYNC_HINT_UNKNOWN));
 
         for idx in 0..count {
             let rx = queue_rx.clone();
             let epoch = Arc::clone(&active_epoch);
             let shutdown_c = Arc::clone(&shutdown);
+            let shutdown_notify_c = Arc::clone(&shutdown_notify);
             let in_flight_c = Arc::clone(&in_flight_async);
+            let sync_hint_c = Arc::clone(&sync_hint);
             let transport_c = Arc::clone(&transport);
             let journal_c = Arc::clone(&journal);
             let events_c = event_tx.clone();
@@ -160,7 +172,9 @@ impl TxBroadcaster {
                             &mut rlp_scratch,
                             &epoch,
                             &shutdown_c,
+                            &shutdown_notify_c,
                             &in_flight_c,
+                            &sync_hint_c,
                             spin_window,
                             &transport_c,
                             &journal_c,
@@ -179,20 +193,22 @@ impl TxBroadcaster {
             handles,
             active_epoch,
             shutdown,
+            shutdown_notify,
             in_flight_async,
             event_tx,
         }
     }
 
-    /// Publishes a new monotonic epoch so any spin-waiting workers abort stale jobs immediately.
+    /// Publishes a new monotonic epoch so any spin-waiting or queued tasks abort stale jobs immediately.
     #[inline]
     pub fn bump_epoch(&self, epoch: u64) {
         self.active_epoch.store(epoch, Ordering::Release);
     }
 
     /// Dispatches a single transaction onto the shared lock-free work-stealing worker queue.
-    /// If the queue is saturated (or shutting down), emits an immediate high-priority
-    /// [`Event::TxBroadcastFailed`] so Core never leaks a reserved EOA or publication entry.
+    /// If the queue is saturated (or shutting down), emits an immediate wait-free
+    /// [`Event::TxBroadcastFailed`] on Core's dedicated internal outcome lane so Core never leaks
+    /// a reserved EOA or loses a rejection even when external ingress lanes are full.
     pub fn submit(&mut self, job: TxDispatch) {
         let rejected = match self.queue_tx.as_ref() {
             Some(tx) => match tx.try_send(job) {
@@ -205,7 +221,7 @@ impl TxBroadcaster {
             dispatch_id = rejected.dispatch_id,
             "tx broadcaster queue saturated; reporting failure to Core"
         );
-        let _ = self.event_tx.try_send_high(Event::TxBroadcastFailed {
+        self.event_tx.send_outcome(Event::TxBroadcastFailed {
             dispatch_id: rejected.dispatch_id,
             client_tag: rejected.client_tag,
             sender: rejected.assignment.address,
@@ -227,12 +243,14 @@ impl TxBroadcaster {
         }
     }
 
-    /// Aborts all queued / `send_at`-held transactions immediately (bumping epoch to `u64::MAX`
-    /// and setting the shutdown flag so zero delayed sends can fire during a safety stop), closes
-    /// the queue, joins all worker OS threads, and drains any already-started async sends cleanly.
+    /// Aborts all queued / `send_at`-held transactions immediately (bumping epoch to `u64::MAX`,
+    /// setting the shutdown flag, and waking sleeping `send_at` tasks), closes the queue, joins all
+    /// worker OS threads (never blocking on full external ingress queues), and drains any
+    /// already-started async sends cleanly.
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.active_epoch.store(u64::MAX, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
         self.queue_tx.take();
         for h in self.handles.drain(..) {
             let _ = h.join();
@@ -240,38 +258,61 @@ impl TxBroadcaster {
         // Wait briefly for any already-spawned transport futures to finish emitting their outcomes.
         let wait_deadline = Instant::now() + Duration::from_secs(2);
         while self.in_flight_async.load(Ordering::Acquire) > 0 && Instant::now() < wait_deadline {
+            self.shutdown_notify.notify_waiters();
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
 
 #[inline]
-fn deliver_worker_event(event_tx: &EventSender, shutdown: &AtomicBool, ev: Event) {
-    if shutdown.load(Ordering::Acquire) {
-        let _ = event_tx.try_send_high(ev);
-    } else {
-        let _ = event_tx.send_high(ev);
-    }
-}
-
-#[inline]
-fn is_aborted(
-    job: &TxDispatch,
+fn is_aborted_flags(
+    job_epoch: u64,
     active_epoch: &AtomicU64,
+    cancel: Option<&AtomicBool>,
     shutdown: &AtomicBool,
 ) -> bool {
     shutdown.load(Ordering::Acquire)
-        || active_epoch.load(Ordering::Acquire) != job.epoch
-        || job.cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+        || active_epoch.load(Ordering::Acquire) != job_epoch
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_abort(
+    event_tx: &EventSender,
+    dispatch_id: u64,
+    client_tag: u64,
+    sender: [u8; 20],
+    nonce: u64,
+    fee_cap: u128,
+    tip_cap: u128,
+    tx_hash: Option<[u8; 32]>,
+    msg: &'static str,
+) {
+    event_tx.send_outcome(Event::TxBroadcastFailed {
+        dispatch_id,
+        client_tag,
+        sender,
+        nonce,
+        aborted_by_epoch: true,
+        error: msg.to_owned(),
+        fee_cap,
+        tip_cap,
+        tx_hash,
+        sent_at: None,
+        returned_at: None,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_single_dispatch(
     job: TxDispatch,
     rlp_scratch: &mut Vec<u8>,
-    active_epoch: &AtomicU64,
+    active_epoch: &Arc<AtomicU64>,
     shutdown: &Arc<AtomicBool>,
+    shutdown_notify: &Arc<Notify>,
     in_flight_async: &Arc<AtomicUsize>,
+    sync_hint: &Arc<AtomicU8>,
     spin_window: Duration,
     transport: &Arc<dyn TxTransport>,
     journal: &Arc<dyn TxJournalSink>,
@@ -283,26 +324,20 @@ fn run_single_dispatch(
     let eff_fee = job.assignment.effective_fee_cap;
     let eff_tip = job.assignment.effective_tip_cap;
     let client_tag = job.client_tag;
+    let job_epoch = job.epoch;
 
     // 1. Pre-sign shutdown, epoch, and per-dispatch cancel check.
-    if is_aborted(&job, active_epoch, shutdown) {
-        deliver_worker_event(
+    if is_aborted_flags(job_epoch, active_epoch, job.cancel.as_deref(), shutdown) {
+        emit_abort(
             event_tx,
-            shutdown,
-            Event::TxBroadcastFailed {
-                dispatch_id: job.dispatch_id,
-                client_tag,
-                sender,
-                nonce,
-                aborted_by_epoch: true,
-                error: "aborted before signing: epoch advanced, cancelled, or shutting down"
-                    .to_owned(),
-                fee_cap: eff_fee,
-                tip_cap: eff_tip,
-                tx_hash: None,
-                sent_at: None,
-                returned_at: None,
-            },
+            job.dispatch_id,
+            client_tag,
+            sender,
+            nonce,
+            eff_fee,
+            eff_tip,
+            None,
+            "aborted before signing: epoch advanced, cancelled, or shutting down",
         );
         return;
     }
@@ -348,109 +383,23 @@ fn run_single_dispatch(
     ) {
         Ok(s) => s,
         Err(err) => {
-            deliver_worker_event(
-                event_tx,
-                shutdown,
-                Event::TxBroadcastFailed {
-                    dispatch_id: job.dispatch_id,
-                    client_tag,
-                    sender,
-                    nonce,
-                    aborted_by_epoch: false,
-                    error: format!("signing failed: {err}"),
-                    fee_cap: eff_fee,
-                    tip_cap: eff_tip,
-                    tx_hash: None,
-                    sent_at: None,
-                    returned_at: None,
-                },
-            );
+            event_tx.send_outcome(Event::TxBroadcastFailed {
+                dispatch_id: job.dispatch_id,
+                client_tag,
+                sender,
+                nonce,
+                aborted_by_epoch: false,
+                error: format!("signing failed: {err}"),
+                fee_cap: eff_fee,
+                tip_cap: eff_tip,
+                tx_hash: None,
+                sent_at: None,
+                returned_at: None,
+            });
             return;
         }
     };
 
-    // 4. Optional precision `send_at` wait/spin guarded by `active_epoch`, `cancel`, & `shutdown`.
-    if let Some(deadline) = job.send_at {
-        if !wait_until_send_at_cancellable(
-            deadline,
-            active_epoch,
-            job.epoch,
-            job.cancel.as_deref(),
-            Some(shutdown.as_ref()),
-            spin_window,
-        ) {
-            deliver_worker_event(
-                event_tx,
-                shutdown,
-                Event::TxBroadcastFailed {
-                    dispatch_id: job.dispatch_id,
-                    client_tag,
-                    sender,
-                    nonce,
-                    aborted_by_epoch: true,
-                    error: "aborted during send_at wait: epoch advanced, cancelled, or shutting down"
-                        .to_owned(),
-                    fee_cap: eff_fee,
-                    tip_cap: eff_tip,
-                    tx_hash: Some(signed.tx_hash),
-                    sent_at: None,
-                    returned_at: None,
-                },
-            );
-            return;
-        }
-    } else if shutdown.load(Ordering::Acquire)
-        || active_epoch.load(Ordering::Acquire) != job.epoch
-        || job.cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-    {
-        deliver_worker_event(
-            event_tx,
-            shutdown,
-            Event::TxBroadcastFailed {
-                dispatch_id: job.dispatch_id,
-                client_tag,
-                sender,
-                nonce,
-                aborted_by_epoch: true,
-                error: "aborted before broadcast: epoch advanced, cancelled, or shutting down"
-                    .to_owned(),
-                fee_cap: eff_fee,
-                tip_cap: eff_tip,
-                tx_hash: Some(signed.tx_hash),
-                sent_at: None,
-                returned_at: None,
-            },
-        );
-        return;
-    }
-
-    // 5. Optional mutual-exclusion claim (for pre-signed same-nonce primary/fallback pairs).
-    if let Some(claim) = job.exclusive_claim.as_ref()
-        && claim
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    {
-        deliver_worker_event(
-            event_tx,
-            shutdown,
-            Event::TxBroadcastFailed {
-                dispatch_id: job.dispatch_id,
-                client_tag,
-                sender,
-                nonce,
-                aborted_by_epoch: true,
-                error: "aborted before broadcast: exclusive sibling already claimed send".to_owned(),
-                fee_cap: eff_fee,
-                tip_cap: eff_tip,
-                tx_hash: Some(signed.tx_hash),
-                sent_at: None,
-                returned_at: None,
-            },
-        );
-        return;
-    }
-
-    // 6. Stamp true pre-send timestamp right at the transport boundary and fire!
     let envelope = SignedTxEnvelope {
         dispatch_id: job.dispatch_id,
         client_tag,
@@ -465,47 +414,287 @@ fn run_single_dispatch(
         effective_tip_cap: eff_tip,
         is_fastlane,
     };
-    let sent_at = Instant::now();
 
-    // Fast path: custom synchronous transport (zero Tokio hop).
-    if let Some(sync_res) = transport.send_raw_tx_sync(&envelope) {
-        let returned_at = Instant::now();
-        journal.on_tx_dispatched(&envelope, sent_at);
-        emit_broadcast_outcome(
-            sync_res,
-            &envelope,
-            sent_at,
-            returned_at,
-            journal.as_ref(),
+    let cancel = job.cancel;
+    let exclusive_claim = job.exclusive_claim;
+
+    // 4. If `send_at` lies beyond `spin_window`, offload waiting onto Tokio immediately so this OS
+    //    signer worker is FREE to sign urgent immediate transactions without ever being starved!
+    let is_future_wait = job
+        .send_at
+        .is_some_and(|dl| dl.saturating_duration_since(Instant::now()) > spin_window);
+    if is_future_wait {
+        let deadline = job.send_at.unwrap();
+        let epoch_c = Arc::clone(active_epoch);
+        let shutdown_c = Arc::clone(shutdown);
+        let notify_c = Arc::clone(shutdown_notify);
+        let in_flight_c = Arc::clone(in_flight_async);
+        let sync_hint_c = Arc::clone(sync_hint);
+        let transport_c = Arc::clone(transport);
+        let journal_c = Arc::clone(journal);
+        let event_tx_c = event_tx.clone();
+        in_flight_c.fetch_add(1, Ordering::AcqRel);
+        rt_handle.spawn(async move {
+            // Coarse cancellable sleep until within `spin_window` of deadline.
+            loop {
+                if is_aborted_flags(job_epoch, &epoch_c, cancel.as_deref(), &shutdown_c) {
+                    emit_abort(
+                        &event_tx_c,
+                        envelope.dispatch_id,
+                        envelope.client_tag,
+                        envelope.sender,
+                        envelope.nonce,
+                        envelope.effective_fee_cap,
+                        envelope.effective_tip_cap,
+                        Some(envelope.tx_hash),
+                        "aborted during send_at wait: epoch advanced, cancelled, or shutting down",
+                    );
+                    in_flight_c.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem <= spin_window {
+                    break;
+                }
+                let slice = rem.saturating_sub(spin_window).min(Duration::from_millis(2));
+                tokio::select! {
+                    biased;
+                    _ = notify_c.notified() => {}
+                    _ = tokio::time::sleep(slice) => {}
+                }
+            }
+            // Tight spin for the final `<= spin_window` followed immediately (zero `.await`!) by
+            // final authorization, exclusive claim, true entry timestamp, and transport entry.
+            if !wait_until_send_at_cancellable(
+                deadline,
+                &epoch_c,
+                job_epoch,
+                cancel.as_deref(),
+                Some(&shutdown_c),
+                spin_window,
+            ) {
+                emit_abort(
+                    &event_tx_c,
+                    envelope.dispatch_id,
+                    envelope.client_tag,
+                    envelope.sender,
+                    envelope.nonce,
+                    envelope.effective_fee_cap,
+                    envelope.effective_tip_cap,
+                    Some(envelope.tx_hash),
+                    "aborted during send_at spin: epoch advanced, cancelled, or shutting down",
+                );
+                in_flight_c.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+            execute_guarded_transport_async(
+                envelope,
+                job_epoch,
+                &epoch_c,
+                cancel.as_deref(),
+                exclusive_claim.as_deref(),
+                &shutdown_c,
+                &sync_hint_c,
+                &transport_c,
+                &journal_c,
+                &event_tx_c,
+            )
+            .await;
+            in_flight_c.fetch_sub(1, Ordering::AcqRel);
+        });
+        return;
+    }
+
+    // 5. Immediate or short-spin (`<= spin_window`) release on this OS worker thread.
+    if let Some(deadline) = job.send_at {
+        if !wait_until_send_at_cancellable(
+            deadline,
+            active_epoch,
+            job_epoch,
+            cancel.as_deref(),
+            Some(shutdown),
+            spin_window,
+        ) {
+            emit_abort(
+                event_tx,
+                envelope.dispatch_id,
+                envelope.client_tag,
+                envelope.sender,
+                envelope.nonce,
+                envelope.effective_fee_cap,
+                envelope.effective_tip_cap,
+                Some(envelope.tx_hash),
+                "aborted during send_at spin: epoch advanced, cancelled, or shutting down",
+            );
+            return;
+        }
+    } else if is_aborted_flags(job_epoch, active_epoch, cancel.as_deref(), shutdown) {
+        emit_abort(
             event_tx,
-            shutdown,
+            envelope.dispatch_id,
+            envelope.client_tag,
+            envelope.sender,
+            envelope.nonce,
+            envelope.effective_fee_cap,
+            envelope.effective_tip_cap,
+            Some(envelope.tx_hash),
+            "aborted before broadcast: epoch advanced, cancelled, or shutting down",
         );
         return;
     }
 
-    // Default non-blocking async transport path: spawn onto Tokio so this OS signer worker is
-    // IMMEDIATELY free to sign/release the next transaction without head-of-line blocking!
+    // 6. Fast path for synchronous transports (zero Tokio hop):
+    //    - Non-exclusive: probe sync directly unless already known async.
+    //    - Exclusive pair: run inline only once transport is known sync (otherwise check & claim
+    //      atomically right at Tokio transport entry so an aborted claim is never burned!).
+    let hint = sync_hint.load(Ordering::Relaxed);
+    let try_inline_sync = if exclusive_claim.is_some() {
+        hint == SYNC_HINT_SYNC
+    } else {
+        hint != SYNC_HINT_ASYNC
+    };
+    if try_inline_sync {
+        if let Some(claim) = exclusive_claim.as_deref()
+            && claim
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            emit_abort(
+                event_tx,
+                envelope.dispatch_id,
+                envelope.client_tag,
+                envelope.sender,
+                envelope.nonce,
+                envelope.effective_fee_cap,
+                envelope.effective_tip_cap,
+                Some(envelope.tx_hash),
+                "aborted before broadcast: exclusive sibling already claimed send",
+            );
+            return;
+        }
+        let sent_at = Instant::now();
+        if hint == SYNC_HINT_SYNC {
+            journal.on_tx_dispatched(&envelope, sent_at);
+        }
+        if let Some(sync_res) = transport.send_raw_tx_sync(&envelope) {
+            let returned_at = Instant::now();
+            if hint != SYNC_HINT_SYNC {
+                sync_hint.store(SYNC_HINT_SYNC, Ordering::Relaxed);
+                journal.on_tx_dispatched(&envelope, sent_at);
+            }
+            emit_broadcast_outcome(
+                sync_res,
+                &envelope,
+                sent_at,
+                returned_at,
+                journal.as_ref(),
+                event_tx,
+            );
+            return;
+        }
+        // Transport is async; remember hint and release any tentative exclusive claim so the
+        // spawned task re-checks and claims atomically right at transport entry!
+        sync_hint.store(SYNC_HINT_ASYNC, Ordering::Relaxed);
+        if let Some(claim) = exclusive_claim.as_deref() {
+            claim.store(false, Ordering::Release);
+        }
+    }
+
+    // 7. Non-blocking async transport path: spawn onto Tokio so this OS signer worker is
+    //    IMMEDIATELY free. All final invalidation guards (epoch, cancel, shutdown), exclusive
+    //    claim, `sent_at` timestamp, and `journal.on_tx_dispatched` execute INSIDE the spawned
+    //    task with ZERO `.await` between authorization and transport entry!
+    let epoch_c = Arc::clone(active_epoch);
+    let shutdown_c = Arc::clone(shutdown);
+    let in_flight_c = Arc::clone(in_flight_async);
+    let sync_hint_c = Arc::clone(sync_hint);
     let transport_c = Arc::clone(transport);
     let journal_c = Arc::clone(journal);
     let event_tx_c = event_tx.clone();
-    let shutdown_c = Arc::clone(shutdown);
-    let in_flight_c = Arc::clone(in_flight_async);
     in_flight_c.fetch_add(1, Ordering::AcqRel);
     rt_handle.spawn(async move {
-        let res = transport_c.send_raw_tx(&envelope).await;
-        let returned_at = Instant::now();
-        journal_c.on_tx_dispatched(&envelope, sent_at);
-        emit_broadcast_outcome(
-            res,
-            &envelope,
-            sent_at,
-            returned_at,
-            journal_c.as_ref(),
-            &event_tx_c,
+        execute_guarded_transport_async(
+            envelope,
+            job_epoch,
+            &epoch_c,
+            cancel.as_deref(),
+            exclusive_claim.as_deref(),
             &shutdown_c,
-        );
+            &sync_hint_c,
+            &transport_c,
+            &journal_c,
+            &event_tx_c,
+        )
+        .await;
         in_flight_c.fetch_sub(1, Ordering::AcqRel);
     });
+}
+
+/// Final authorization + claim + timestamp + dispatch boundary executed with ZERO `.await`
+/// between the final epoch/cancel/shutdown guard and transport entry!
+#[allow(clippy::too_many_arguments)]
+async fn execute_guarded_transport_async(
+    envelope: SignedTxEnvelope,
+    job_epoch: u64,
+    active_epoch: &AtomicU64,
+    cancel: Option<&AtomicBool>,
+    exclusive_claim: Option<&AtomicBool>,
+    shutdown: &AtomicBool,
+    sync_hint: &AtomicU8,
+    transport: &Arc<dyn TxTransport>,
+    journal: &Arc<dyn TxJournalSink>,
+    event_tx: &EventSender,
+) {
+    if is_aborted_flags(job_epoch, active_epoch, cancel, shutdown) {
+        emit_abort(
+            event_tx,
+            envelope.dispatch_id,
+            envelope.client_tag,
+            envelope.sender,
+            envelope.nonce,
+            envelope.effective_fee_cap,
+            envelope.effective_tip_cap,
+            Some(envelope.tx_hash),
+            "aborted at transport boundary: epoch advanced, cancelled, or shutting down",
+        );
+        return;
+    }
+    if let Some(claim) = exclusive_claim
+        && claim
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        emit_abort(
+            event_tx,
+            envelope.dispatch_id,
+            envelope.client_tag,
+            envelope.sender,
+            envelope.nonce,
+            envelope.effective_fee_cap,
+            envelope.effective_tip_cap,
+            Some(envelope.tx_hash),
+            "aborted at transport boundary: exclusive sibling already claimed send",
+        );
+        return;
+    }
+    let sent_at = Instant::now();
+    journal.on_tx_dispatched(&envelope, sent_at);
+    let res = if let Some(sync_res) = transport.send_raw_tx_sync(&envelope) {
+        sync_hint.store(SYNC_HINT_SYNC, Ordering::Relaxed);
+        sync_res
+    } else {
+        sync_hint.store(SYNC_HINT_ASYNC, Ordering::Relaxed);
+        transport.send_raw_tx(&envelope).await
+    };
+    let returned_at = Instant::now();
+    emit_broadcast_outcome(
+        res,
+        &envelope,
+        sent_at,
+        returned_at,
+        journal.as_ref(),
+        event_tx,
+    );
 }
 
 fn emit_broadcast_outcome(
@@ -515,7 +704,6 @@ fn emit_broadcast_outcome(
     returned_at: Instant,
     journal: &dyn TxJournalSink,
     event_tx: &EventSender,
-    shutdown: &AtomicBool,
 ) {
     match res {
         Ok(()) => {
@@ -526,42 +714,34 @@ fn emit_broadcast_outcome(
                 nonce = env.nonce,
                 "broadcast tx succeeded"
             );
-            deliver_worker_event(
-                event_tx,
-                shutdown,
-                Event::TxBroadcast {
-                    dispatch_id: env.dispatch_id,
-                    client_tag: env.client_tag,
-                    sender: env.sender,
-                    nonce: env.nonce,
-                    tx_hash: env.tx_hash,
-                    sent_at,
-                    returned_at,
-                    effective_fee_cap: env.effective_fee_cap,
-                    effective_tip_cap: env.effective_tip_cap,
-                },
-            );
+            event_tx.send_outcome(Event::TxBroadcast {
+                dispatch_id: env.dispatch_id,
+                client_tag: env.client_tag,
+                sender: env.sender,
+                nonce: env.nonce,
+                tx_hash: env.tx_hash,
+                sent_at,
+                returned_at,
+                effective_fee_cap: env.effective_fee_cap,
+                effective_tip_cap: env.effective_tip_cap,
+            });
         }
         Err(err) => {
             let err_str = err.to_string();
             journal.on_tx_result(env, sent_at, returned_at, Some(&err_str));
-            deliver_worker_event(
-                event_tx,
-                shutdown,
-                Event::TxBroadcastFailed {
-                    dispatch_id: env.dispatch_id,
-                    client_tag: env.client_tag,
-                    sender: env.sender,
-                    nonce: env.nonce,
-                    aborted_by_epoch: false,
-                    error: err_str,
-                    fee_cap: env.effective_fee_cap,
-                    tip_cap: env.effective_tip_cap,
-                    tx_hash: Some(env.tx_hash),
-                    sent_at: Some(sent_at),
-                    returned_at: Some(returned_at),
-                },
-            );
+            event_tx.send_outcome(Event::TxBroadcastFailed {
+                dispatch_id: env.dispatch_id,
+                client_tag: env.client_tag,
+                sender: env.sender,
+                nonce: env.nonce,
+                aborted_by_epoch: false,
+                error: err_str,
+                fee_cap: env.effective_fee_cap,
+                tip_cap: env.effective_tip_cap,
+                tx_hash: Some(env.tx_hash),
+                sent_at: Some(sent_at),
+                returned_at: Some(returned_at),
+            });
         }
     }
 }

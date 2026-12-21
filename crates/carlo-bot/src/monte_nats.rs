@@ -375,12 +375,18 @@ async fn run_nats_session(
 
             if let Some(&kind) = sid_kinds.get(&sid) {
                 for delta in parse_nats_payload(kind, subject, &payload, tracker) {
-                    if !event_tx.try_send(Event::SignalDelta(delta)) {
+                    let urgent = matches!(kind, SubjectKind::DirectSideControl);
+                    let pushed = if urgent {
+                        event_tx.try_send_high(Event::SignalDelta(delta))
+                    } else {
+                        event_tx.try_send(Event::SignalDelta(delta))
+                    };
+                    if !pushed {
                         warn!(
                             subject,
                             "Core event queue saturated dropping Monte NATS envelope; invalidating NATS signals"
                         );
-                        let _ = event_tx.send(Event::SignalDelta(SignalDelta::InvalidateAllNats));
+                        let _ = event_tx.send_high(Event::SignalDelta(SignalDelta::InvalidateAllNats));
                     }
                 }
             }
