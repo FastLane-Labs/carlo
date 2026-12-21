@@ -90,7 +90,7 @@ impl SharedRuntime {
             }
             _ => {
                 // Require EVERY updater EOA snapshot to succeed before planning!
-                if !self.poll_senders_rpc(head.block_number, true).await {
+                if !self.poll_senders_rpc(head.block_number, true, true).await {
                     bail!("skipping refill planning: one or more updater EOA RPC snapshots failed");
                 }
                 let Some(pool_arc) = self.sender_pool.as_ref() else {

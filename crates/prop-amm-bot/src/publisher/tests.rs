@@ -518,7 +518,7 @@ async fn taker_aborts_on_inflight_monte_invalidation_insufficient_cap_and_moose_
         base_fee_wei: 100_000_000_000,
     };
     let live_head = Arc::new(RwLock::new(head.clone()));
-    let live_snap = Arc::new(RwLock::new(snap.clone()));
+    let live_snap = Arc::new(RwLock::new(Arc::new(snap.clone())));
     let vals = ValuationStore::new();
     let shorts = OffchainShortStore::new();
     let rates = MarketRateStore::new();
@@ -780,6 +780,7 @@ fn custom_chain_feed_plugs_in_and_deduplicates_exec_event_vs_rpc_tx_settlement()
             sender: [0x11; 20],
             nonce: 4,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_PRICES),
             publication_seq: None,
             risk_meta: None,
@@ -795,6 +796,7 @@ fn custom_chain_feed_plugs_in_and_deduplicates_exec_event_vs_rpc_tx_settlement()
         nonce: 4,
         status: true,
         block_number: 1005,
+        proposal_id: None,
         gas_used: 90_000,
         effective_gas_price: 50_000_000_000,
         logs: vec![ChainLog {
@@ -1123,7 +1125,7 @@ async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness
     };
     let mut snap = build_synthetic_local_snapshot(&cfg, &head).unwrap();
     snap.taker_contract = [0x99; 20];
-    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+    *svc.rt.latest_snap.write().unwrap() = Arc::new(snap.clone());
 
     svc.rt.maybe_run_taker(&head, &snap).await;
     assert_eq!(exec_calls.load(Ordering::Acquire), 0);
@@ -1138,6 +1140,7 @@ async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness
             sender: [0x11; 20],
             nonce: 7,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_PRICES),
             publication_seq: None,
             risk_meta: None,
@@ -1154,6 +1157,7 @@ async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness
         nonce: 7,
         status: true,
         block_number: 1001,
+        proposal_id: None,
         gas_used: 1_000_000,
         effective_gas_price: 100_000_000_000, // 0.10 MON
         logs: vec![],
@@ -1259,7 +1263,7 @@ async fn taker_enforces_post_http_max_notional_signed_min_out_and_direct_pga_gas
 
     let head = BlockHead { block_number: 1000, block_hash: [0; 32], base_fee_wei: 50_000_000_000 };
     let live_head = Arc::new(RwLock::new(head.clone()));
-    let live_snap = Arc::new(RwLock::new(snap.clone()));
+    let live_snap = Arc::new(RwLock::new(Arc::new(snap.clone())));
     let vals = ValuationStore::new();
     let shorts = OffchainShortStore::new();
     let rates = MarketRateStore::new();
@@ -1477,7 +1481,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
         OffchainShortStore::new(),
     )
     .unwrap();
-    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+    *svc.rt.latest_snap.write().unwrap() = Arc::new(snap.clone());
 
     // 1. A superseded price tx (seq=5 reverting after canonical seq=6 already landed) MUST NOT
     //    trigger LANE_PRICES backoff!
@@ -1488,6 +1492,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
             sender: [0x22; 20],
             nonce: 1,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(5),
             risk_meta: None,
@@ -1502,6 +1507,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
             nonce: 1,
             status: false,
             block_number: 1002,
+            proposal_id: None,
             gas_used: 80_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![],
@@ -1521,6 +1527,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
             sender: [0x22; 20],
             nonce: 2,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(7),
             risk_meta: None,
@@ -1535,6 +1542,7 @@ fn benign_price_supersede_skips_backoff_and_dropped_side_pull_retries_immediatel
             nonce: 2,
             status: false,
             block_number: 1003,
+            proposal_id: None,
             gas_used: 80_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![],
@@ -1718,7 +1726,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
     assert_eq!(rev1, 1);
 
     let svc = PublisherService::new(cfg, ValuationStore::new(), shorts).unwrap();
-    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+    *svc.rt.latest_snap.write().unwrap() = Arc::new(snap.clone());
     svc.rt.pending_capital_risk_refresh.store(true, Ordering::Release);
 
     // 2. A reverted LANE_RISK tx MUST NOT advance `last_risk_shorts_rev` or clear `pending_capital_risk_refresh`!
@@ -1740,6 +1748,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             sender: [0x22; 20],
             nonce: 1,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_RISK),
             publication_seq: None,
             risk_meta: Some(risk_meta),
@@ -1754,6 +1763,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             nonce: 1,
             status: false,
             block_number: 1001,
+            proposal_id: None,
             gas_used: 90_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![],
@@ -1786,6 +1796,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             sender: [0x22; 20],
             nonce: 2,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_RISK),
             publication_seq: None,
             risk_meta: Some(risk_meta),
@@ -1802,6 +1813,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             nonce: 2,
             status: true,
             block_number: 1002,
+            proposal_id: None,
             gas_used: 90_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![prop_amm_core::chain_feed::ChainLog {
@@ -1826,6 +1838,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             sender: [0x22; 20],
             nonce: 3,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(6),
             risk_meta: None,
@@ -1839,6 +1852,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             sender: [0x22; 20],
             nonce: 4,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(5),
             risk_meta: None,
@@ -1855,6 +1869,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             nonce: 3,
             status: true,
             block_number: 1003,
+            proposal_id: None,
             gas_used: 85_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![prop_amm_core::chain_feed::ChainLog {
@@ -1873,6 +1888,7 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
             nonce: 4,
             status: false,
             block_number: 1003,
+            proposal_id: None,
             gas_used: 80_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![],
@@ -2135,6 +2151,7 @@ async fn custom_policy_module_governs_maker_risk_wrappers_and_taker_overlays() {
             sender: [0x22; 20],
             nonce: 10,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_RISK),
             publication_seq: None,
             risk_meta: None,
@@ -2148,6 +2165,7 @@ async fn custom_policy_module_governs_maker_risk_wrappers_and_taker_overlays() {
             sender: [0x22; 20],
             nonce: 11,
             nonce_released: false,
+            submitted_at: Instant::now(),
             publication_lane: Some(LANE_WRAPPERS),
             publication_seq: None,
             risk_meta: None,
@@ -2166,6 +2184,7 @@ async fn custom_policy_module_governs_maker_risk_wrappers_and_taker_overlays() {
             nonce: 10,
             status: true,
             block_number: 501,
+            proposal_id: None,
             gas_used: 90_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![prop_amm_core::chain_feed::ChainLog {
@@ -2183,6 +2202,7 @@ async fn custom_policy_module_governs_maker_risk_wrappers_and_taker_overlays() {
             nonce: 11,
             status: true,
             block_number: 501,
+            proposal_id: None,
             gas_used: 90_000,
             effective_gas_price: 100_000_000_000,
             logs: vec![prop_amm_core::chain_feed::ChainLog {
@@ -2489,7 +2509,7 @@ async fn batch_taker_execution_composite_coordination_and_reorg_fence_abort_work
     let mut snap = build_synthetic_local_snapshot(&cfg, &head).unwrap();
     snap.shadow_mode = false;
     snap.taker_contract = [0x99; 20];
-    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+    *svc.rt.latest_snap.write().unwrap() = Arc::new(snap.clone());
 
     // Pass 1: Taker emits 2 trades, leg #0 bundles prices -> execute_batch(2) called,
     //         and NO duplicate standalone Maker pushPrices is submitted!
@@ -2699,8 +2719,9 @@ async fn fork_during_planning_urgent_pull_exclusivity_and_early_batch_leg_tracki
         let mut snap = build_synthetic_local_snapshot(&rt.cfg, &head).unwrap();
         snap.taker_contract = [9; 20];
         snap.shadow_mode = false;
+        let snap = Arc::new(snap);
         *rt.latest_head.write().unwrap() = head.clone();
-        *rt.latest_snap.write().unwrap() = snap.clone();
+        *rt.latest_snap.write().unwrap() = Arc::clone(&snap);
         (rt, head, snap, planner, exec)
     };
 
@@ -2754,6 +2775,7 @@ async fn fork_during_planning_urgent_pull_exclusivity_and_early_batch_leg_tracki
             sender: [1; 20],
             nonce: 0,
             block_number: 101,
+            proposal_id: None,
             status: false,
             gas_used: 1,
             effective_gas_price: 1,
@@ -2767,5 +2789,569 @@ async fn fork_during_planning_urgent_pull_exclusivity_and_early_batch_leg_tracki
             !rt.in_flight_txs.lock().unwrap().contains_key(&[1; 32]),
             "already-settled fast leg must not be re-inserted after batch returns"
         );
+    }
+}
+
+#[tokio::test]
+async fn snapshot_history_rollback_and_single_receipt_sweeper_work() {
+    // 1. Verify O(1) SnapshotHistory rollback on ProposalRejected + parent lookup on same-height replacement!
+    let mut cfg = base_cfg(
+        vec![TokenConfig {
+            symbol: "USDC".into(),
+            address: format_address(&[0x01; 20]),
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            fixed_price_usd: Some(1.0),
+            monte_valuation_key: None,
+            monte_position_instrument: None,
+            monte_position_unit_scale: 1.0,
+            monte_strategy_id: None,
+            bid_spread_bps: 1.0,
+            ask_spread_bps: 1.0,
+            volume_rate_bps_per_1000_usd: 0.0,
+            wrapper_kind: 0,
+            wrapper_coeff: 0.0,
+            wrapper_refund_permille: 0,
+        }],
+        vec![],
+    );
+    cfg.contract.prop_amm_address = format_address(&[0u8; 20]);
+
+    let h100 = BlockHead {
+        block_number: 100,
+        block_hash: [0x10; 32],
+        base_fee_wei: 50_000_000_000,
+    };
+    let s100 = Arc::new(build_synthetic_local_snapshot(&cfg, &h100).unwrap());
+    let h101_a = BlockHead {
+        block_number: 101,
+        block_hash: [0xaa; 32],
+        base_fee_wei: 50_000_000_000,
+    };
+    let s101_a = Arc::new(build_synthetic_local_snapshot(&cfg, &h101_a).unwrap());
+
+    let mut hist = SnapshotHistory::default();
+    hist.push(h100.clone(), [0u8; 32], None, Arc::clone(&s100));
+    hist.push(h101_a.clone(), h100.block_hash, Some([0x1a; 32]), Arc::clone(&s101_a));
+
+    assert!(hist.find_by_hash([0x10; 32]).is_some());
+    assert_eq!(hist.find_by_hash([0x10; 32]).unwrap().1.block_number, 100);
+
+    match hist.rollback_rejected(&h101_a, 101, [0xaa; 32], Some([0x1a; 32])) {
+        RejectionOutcome::RolledBack(rolled_h, rolled_s) => {
+            assert_eq!(rolled_h.block_number, 100);
+            assert_eq!(rolled_h.block_hash, [0x10; 32]);
+            assert_eq!(rolled_s.block_number, 100);
+        }
+        other => panic!("expected RolledBack, got {other:?}"),
+    }
+    assert!(hist.find_by_hash([0xaa; 32]).is_none());
+
+    // Verify rejecting a superseded sibling `101A` preserves valid sibling `101B` and child `102B`!
+    let h101_b = BlockHead {
+        block_number: 101,
+        block_hash: [0xbb; 32],
+        base_fee_wei: 50_000_000_000,
+    };
+    let h102_b = BlockHead {
+        block_number: 102,
+        block_hash: [0xcc; 32],
+        base_fee_wei: 50_000_000_000,
+    };
+    hist.push(h101_a.clone(), h100.block_hash, Some([0x1a; 32]), Arc::clone(&s101_a));
+    hist.push(h101_b.clone(), h100.block_hash, Some([0x1b; 32]), Arc::clone(&s101_a));
+    hist.push(h102_b.clone(), h101_b.block_hash, Some([0x2b; 32]), Arc::clone(&s101_a));
+    assert!(matches!(
+        hist.rollback_rejected(&h102_b, 101, [0xaa; 32], Some([0x1a; 32])),
+        RejectionOutcome::InactiveBranchPruned
+    ));
+    assert!(hist.find_by_hash([0xaa; 32]).is_none());
+    assert!(hist.find_by_hash([0xbb; 32]).is_some());
+    assert!(hist.find_by_hash([0xcc; 32]).is_some());
+
+    // 2. Verify single periodic receipt sweeper defers fresh exec-events txs and expires timed-out txs cleanly!
+    let svc = PublisherService::new_with_options(
+        cfg.clone(),
+        ValuationStore::new(),
+        OffchainShortStore::new(),
+        true,
+        Some(ShadowMode::Local),
+    )
+    .unwrap();
+    svc.rt
+        .exec_events_receipts_active
+        .store(true, Ordering::Release);
+
+    let tx_fresh = [0xf1; 32];
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_fresh,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 1,
+            nonce_released: false,
+            submitted_at: Instant::now(),
+            publication_lane: Some(LANE_PRICES),
+            publication_seq: Some(2),
+            risk_meta: None,
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    assert!(
+        !svc.rt.has_overdue_receipts(),
+        "fresh tx under active exec-events must not trigger RPC receipt sweep"
+    );
+
+    // Insert a timed-out tx (> 6s old) -> has_overdue_receipts() == true, sweep clears it!
+    let tx_expired = [0xf2; 32];
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_expired,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 2,
+            nonce_released: false,
+            submitted_at: Instant::now() - Duration::from_secs(10),
+            publication_lane: Some(LANE_PRICES),
+            publication_seq: Some(3),
+            risk_meta: None,
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    assert!(svc.rt.has_overdue_receipts());
+    svc.rt.sweep_overdue_receipts().await;
+    let remaining = svc.rt.in_flight_txs.lock().unwrap();
+    assert!(remaining.contains_key(&tx_fresh));
+    assert!(!remaining.contains_key(&tx_expired));
+}
+
+#[tokio::test]
+async fn delayed_rejected_resnapshot_sender_rollback_pre_block_end_and_zero_idle_sender_rpc_work() {
+    use crate::chain_feed::ChannelChainFeed;
+    use prop_amm_core::sender_pool::SenderAccountSnapshot;
+    use prop_amm_core::wire::{LAYOUT_VERSION, SLOT_CONTROL, WIRE_VERSION, event_topic};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use tokio::sync::oneshot;
+
+    fn encode_minimal_pool_data(height: u64, parent_byte: u8) -> serde_json::Value {
+        let words: [u64; 18] = [
+            32,
+            u64::from(WIRE_VERSION),
+            height,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            13 * 32,
+            0,
+            16 * 32,
+            1,
+            u64::from(SLOT_CONTROL),
+            u64::from(LAYOUT_VERSION),
+            0,
+        ];
+        let mut data = words
+            .iter()
+            .flat_map(|v| Word::from_u64(*v).0)
+            .collect::<Vec<u8>>();
+        data[4 * 32..5 * 32].fill(parent_byte);
+        serde_json::json!(format!("0x{}", hex::encode(data)))
+    }
+
+    let start_harness = |stall_third_rpc: bool| {
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut cfg = base_cfg(vec![], vec![]);
+        cfg.chain.rpc_urls = vec![format!("http://{}", socket.local_addr().unwrap())];
+        cfg.metrics.enabled = false;
+        cfg.taker.enabled = false;
+        cfg.cadence.fastlane.enabled = false;
+        cfg.shadow.mode = ShadowMode::Local;
+        let (issued_tx, issued_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut issued = Some(issued_tx);
+            let requests = if stall_third_rpc { 3 } else { 2 };
+            for i in 0..requests {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut size = 0usize;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(val) = line.to_lowercase().strip_prefix("content-length: ") {
+                        size = val.parse().unwrap();
+                    }
+                }
+                let mut payload = vec![0u8; size];
+                reader.read_exact(&mut payload).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                let result = if i == 0 {
+                    assert_eq!(request["method"], "eth_getBlockByNumber");
+                    serde_json::json!({
+                        "number": "0x64",
+                        "hash": format!("0x{}", hex::encode([1u8; 32])),
+                        "baseFeePerGas": "0x1"
+                    })
+                } else {
+                    assert_eq!(request["method"], "eth_call");
+                    if i == 2 {
+                        issued.take().unwrap().send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                    encode_minimal_pool_data(99 + i as u64, if i == 2 { 1 } else { 0 })
+                };
+                let body =
+                    serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                        .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let (tx, feed) =
+            ChannelChainFeed::new("test-feed", ChainFeedCapabilities::full_exec_events(), 16);
+        let mut svc = PublisherService::new(cfg, ValuationStore::new(), OffchainShortStore::new())
+            .unwrap()
+            .with_chain_feed(Box::new(feed));
+        let (key, address) = LocalSigner::generate_random().unwrap();
+        let pool = SenderPool::new(vec![LocalSigner::from_hex(&key).unwrap()], 3).unwrap();
+        svc.rt.sender_pool = Some(Arc::new(Mutex::new(pool)));
+        let rt = svc.rt.clone();
+        let (quit, stop) = watch::channel(false);
+        let runner = tokio::spawn(svc.run(stop));
+        (rt, tx, quit, runner, issued_rx, release_tx, server, address)
+    };
+
+    let wait_hash = |rt: SharedRuntime, hash_byte: u8| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt.latest_head.read().unwrap().block_hash != [hash_byte; 32] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+
+    // 1. Delayed RPC resnapshot for rejected 101A must NOT overwrite accepted sibling 101B,
+    //    AND incremental block application must update `snap.parent_block_hash`.
+    {
+        let (rt, tx, quit, runner, started, release, server, _) = start_harness(true);
+        let upgraded_log = ChainLog {
+            address: rt.prop_amm,
+            topics: vec![event_topic("Upgraded(address)"), [5; 32]],
+            data: vec![],
+        };
+        tx.send(ChainEvent::Block {
+            head: ChainBlockHead::new(101, [2; 32], Some([1; 32]), 1),
+            logs: vec![upgraded_log],
+            snapshot: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .expect("resnapshot must start")
+            .unwrap();
+        tx.send(ChainEvent::ProposalRejected {
+            block_number: 101,
+            block_hash: [2; 32],
+            proposal_id: None,
+            reason: "abandoned".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(ChainEvent::Block {
+            head: ChainBlockHead::new(101, [3; 32], Some([1; 32]), 1),
+            logs: vec![],
+            snapshot: None,
+        })
+        .await
+        .unwrap();
+        wait_hash(rt.clone(), 3).await;
+        release.send(()).unwrap();
+        server.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        quit.send(true).unwrap();
+        runner.await.unwrap().unwrap();
+        assert_eq!(rt.latest_head.read().unwrap().block_hash, [3; 32]);
+        assert_eq!(rt.latest_snap.read().unwrap().parent_block_hash, [1; 32]);
+    }
+
+    // 2. Speculative inclusion on rejected 101A (and pre-BlockEnd rejection by proposal_id)
+    //    reconciles sender nonce cleanly back to 4 without disturbing canonical head.
+    {
+        let (rt, tx, quit, runner, _, _, server, address) = start_harness(false);
+        let acct = |block_number| {
+            ChainEvent::AccountUpdated(SenderAccountSnapshot {
+                address,
+                latest_nonce: 4,
+                pending_nonce: 4,
+                balance_wei: 1_000_000,
+                block_number,
+            })
+        };
+        tx.send(acct(100)).await.unwrap();
+        // Pre-BlockEnd TxIncluded on proposal_id 0xAA (block 101, before any Block(101) arrives)
+        tx.send(ChainEvent::TxIncluded(ChainTxInclusion {
+            tx_hash: [42; 32],
+            sender: address,
+            nonce: 4,
+            block_number: 101,
+            proposal_id: Some([0xaa; 32]),
+            status: true,
+            gas_used: 1,
+            effective_gas_price: 1,
+            logs: vec![],
+        }))
+        .await
+        .unwrap();
+        // Pre-BlockEnd rejection with zero block_hash and matching proposal_id 0xAA!
+        tx.send(ChainEvent::ProposalRejected {
+            block_number: 101,
+            block_hash: [0; 32],
+            proposal_id: Some([0xaa; 32]),
+            reason: "pre-block-end reject".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(acct(101)).await.unwrap();
+        tx.send(ChainEvent::Block {
+            head: ChainBlockHead::new(101, [3; 32], Some([1; 32]), 1),
+            logs: vec![],
+            snapshot: None,
+        })
+        .await
+        .unwrap();
+        wait_hash(rt.clone(), 3).await;
+        quit.send(true).unwrap();
+        runner.await.unwrap().unwrap();
+        server.join().unwrap();
+        let pool_arc = rt.sender_pool.unwrap();
+        let mut pool = pool_arc.lock().unwrap();
+        // Verify zero idle sender RPC targets when `poll_idle = false` on a healthy synced sender!
+        assert!(
+            !pool.has_poll_targets(200, false, false),
+            "synced healthy idle sender must not trigger RPC polling when provides_account_updates=true"
+        );
+        let assignment = pool.acquire_for_tx(1, 1, 1, 0).unwrap();
+        assert_eq!(assignment.nonce, 4, "sender nonce must roll back to 4 after rejection");
+    }
+
+    // 3. `ResyncRequired` must suspend trading authorization while recovery RPC is held open
+    //    even across fresh valuation wakeups and eval timer ticks!
+    {
+        use crate::modules::{BoxFuture, DefaultPolicyModule, PolicyContext, PolicyModule};
+        struct CountingPolicy {
+            evals: AtomicU32,
+        }
+        impl PolicyModule for CountingPolicy {
+            fn name(&self) -> &'static str {
+                "counting-policy"
+            }
+            fn evaluate_maker_prices(&self, ctx: &PolicyContext<'_>) -> Result<PricePlan> {
+                self.evals.fetch_add(1, Ordering::AcqRel);
+                DefaultPolicyModule::new().evaluate_maker_prices(ctx)
+            }
+        }
+        struct NoopTaker;
+        impl TakerModule for NoopTaker {
+            fn name(&self) -> &'static str {
+                "noop-taker"
+            }
+            fn is_enabled(&self) -> bool {
+                false
+            }
+            fn refresh_interval(&self) -> Duration {
+                Duration::from_secs(60)
+            }
+            fn on_startup<'a>(&'a self, _: &'a TakerContext<'a>) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn refresh_liquidity<'a>(&'a self, _: &'a TakerContext<'a>) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+            fn is_backed_off(&self) -> bool {
+                false
+            }
+            fn on_attempt_dispatched(&self, _: ([u8; 20], [u8; 20])) {}
+            fn on_dispatch_error(&self, _: ([u8; 20], [u8; 20])) {}
+            fn on_tx_confirmed(&self, _: ([u8; 20], [u8; 20]), _: bool) {}
+            fn plan_execution<'a>(
+                &'a self,
+                _: &'a TakerPlanContext<'a>,
+            ) -> BoxFuture<'a, Option<crate::modules::TakerExecutionPlan>> {
+                Box::pin(async { None })
+            }
+        }
+
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut cfg = base_cfg(
+            vec![TokenConfig {
+                symbol: "USDC".into(),
+                address: format_address(&[0x01; 20]),
+                decimals: 6,
+                category: 0,
+                is_rebasing: false,
+                fixed_price_usd: Some(1.0),
+                monte_valuation_key: None,
+                monte_position_instrument: None,
+                monte_position_unit_scale: 1.0,
+                monte_strategy_id: None,
+                bid_spread_bps: 1.0,
+                ask_spread_bps: 1.0,
+                volume_rate_bps_per_1000_usd: 0.0,
+                wrapper_kind: 0,
+                wrapper_coeff: 0.0,
+                wrapper_refund_permille: 0,
+            }],
+            vec![],
+        );
+        cfg.chain.rpc_urls = vec![format!("http://{}", socket.local_addr().unwrap())];
+        cfg.metrics.enabled = false;
+        cfg.taker.enabled = false;
+        cfg.cadence.eval_interval_ms = 10;
+        cfg.cadence.fastlane.enabled = false;
+        cfg.shadow.mode = ShadowMode::Local;
+
+        let (recovery_started_tx, recovery_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut started_tx = Some(recovery_started_tx);
+            // 0: startup head, 1: startup pool, 2: resync head (held open!), 3: resync pool
+            for i in 0..4 {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut size = 0usize;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(val) = line.to_lowercase().strip_prefix("content-length: ") {
+                        size = val.parse().unwrap();
+                    }
+                }
+                let mut payload = vec![0u8; size];
+                reader.read_exact(&mut payload).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                let result = if i == 0 || i == 2 {
+                    if i == 2 {
+                        started_tx.take().unwrap().send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                    let h = if i == 0 { "0x64" } else { "0x65" };
+                    let b = if i == 0 { [1u8; 32] } else { [7u8; 32] };
+                    serde_json::json!({
+                        "number": h,
+                        "hash": format!("0x{}", hex::encode(b)),
+                        "baseFeePerGas": "0x1"
+                    })
+                } else {
+                    // Snapshot with 1 token + 1 category so `dispatch_eval_cycle` invokes policy when synced!
+                    let mut control = Word::zero();
+                    control.or_bits(0, 8, u128::from(LAYOUT_VERSION)).unwrap();
+                    control.or_bits(8, 6, 1).unwrap();
+                    control.or_bits(14, 6, 1).unwrap();
+                    let words: [u64; 18] = [
+                        32,
+                        u64::from(WIRE_VERSION),
+                        if i == 1 { 100 } else { 101 },
+                        1,
+                        0,
+                        1, // tokenCount
+                        1, // categoryCount
+                        0,
+                        0,
+                        0,
+                        0,
+                        13 * 32,
+                        0,
+                        16 * 32,
+                        1,
+                        u64::from(SLOT_CONTROL),
+                        0,
+                        0,
+                    ];
+                    let mut data = words
+                        .iter()
+                        .flat_map(|v| Word::from_u64(*v).0)
+                        .collect::<Vec<u8>>();
+                    data[4 * 32..5 * 32].fill(1);
+                    data[16 * 32..17 * 32].copy_from_slice(&control.0);
+                    serde_json::json!(format!("0x{}", hex::encode(data)))
+                };
+                let body =
+                    serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                        .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let vals = ValuationStore::new();
+        let policy = Arc::new(CountingPolicy {
+            evals: AtomicU32::new(0),
+        });
+        let (tx, feed) =
+            ChannelChainFeed::new("resync-test", ChainFeedCapabilities::full_exec_events(), 16);
+        let svc = PublisherService::new(cfg, vals.clone(), OffchainShortStore::new())
+            .unwrap()
+            .with_chain_feed(Box::new(feed))
+            .with_policy_module(policy.clone())
+            .with_taker_module(Arc::new(NoopTaker));
+        let rt = svc.rt.clone();
+        let (quit, stop) = watch::channel(false);
+        let runner = tokio::spawn(svc.run(stop));
+
+        // Wait until initial startup snapshot has loaded, then send `ResyncRequired`.
+        wait_hash(rt.clone(), 1).await;
+        tx.send(ChainEvent::ResyncRequired {
+            reason: "ring overflow".into(),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), recovery_started_rx)
+            .await
+            .expect("recovery resnapshot RPC must start")
+            .unwrap();
+
+        // Reset counter once recovery is actively in flight, then hammer valuations + eval_tick!
+        policy.evals.store(0, Ordering::Release);
+        vals.update("mon_fair_usd", 1.25, true, "test");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            policy.evals.load(Ordering::Acquire),
+            0,
+            "trading authorization must stay suspended during pending ResyncRequired recovery"
+        );
+
+        // Release recovery RPC -> head advances to 101 ([7; 32]) and evaluations resume cleanly!
+        release_tx.send(()).unwrap();
+        wait_hash(rt.clone(), 7).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            policy.evals.load(Ordering::Acquire) > 0,
+            "evaluations must resume once recovery resnapshot completes"
+        );
+
+        quit.send(true).unwrap();
+        runner.await.unwrap().unwrap();
+        server.join().unwrap();
     }
 }

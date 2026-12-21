@@ -265,6 +265,16 @@ pub trait SendTimingModule: Send + Sync + 'static {
     /// Zero-allocation hook invoked on every accepted block head.
     fn on_block_observed(&self, _head: &ChainBlockHead) {}
 
+    /// Zero-allocation hook invoked when consensus rejects an optimistic block proposal.
+    /// `proposal_id` carries the consensus `BlockID` when available (even before `BlockEnd`).
+    fn on_proposal_rejected(
+        &self,
+        _block_number: u64,
+        _block_hash: [u8; 32],
+        _proposal_id: Option<[u8; 32]>,
+    ) {
+    }
+
     /// Zero-allocation hook invoked immediately after a transaction is broadcast.
     fn on_tx_submitted(
         &self,

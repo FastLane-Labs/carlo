@@ -87,6 +87,7 @@ struct SenderSlot {
     initialized: bool,
     assignment_id: u64,
     last_tx_hash: Option<[u8; 32]>,
+    last_mined_proposal_id: Option<[u8; 32]>,
     last_target_block: u64,
     last_fee_cap: u128,
     last_tip_cap: u128,
@@ -141,6 +142,7 @@ impl SenderPool {
                 initialized: false,
                 assignment_id: 0,
                 last_tx_hash: None,
+                last_mined_proposal_id: None,
                 last_target_block: 0,
                 last_fee_cap: 0,
                 last_tip_cap: 0,
@@ -247,6 +249,19 @@ impl SenderPool {
     /// Passing `observed_assignment_id` back to [`reconcile_rpc_snapshot_for_assignment`] prevents
     /// an asynchronous RPC poll started before a new acquisition from expiring that newer submission.
     pub fn poll_targets(&self, head_block: u64, include_all: bool) -> Vec<([u8; 20], u64)> {
+        self.poll_targets_with_options(head_block, include_all, true)
+    }
+
+    /// Same as [`Self::poll_targets`], allowing callers backed by a live `provides_account_updates`
+    /// execution-events stream to set `poll_idle = false` so healthy idle senders emit zero
+    /// steady-state HTTP RPC polls while uninitialized, desynced, and stuck-in-flight safety nets
+    /// remain active.
+    pub fn poll_targets_with_options(
+        &self,
+        head_block: u64,
+        include_all: bool,
+        poll_idle: bool,
+    ) -> Vec<([u8; 20], u64)> {
         self.slots
             .iter()
             .filter(|s| {
@@ -256,11 +271,29 @@ impl SenderPool {
                     || (s.in_use
                         && !s.broadcast_pending
                         && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
-                    || (!s.in_use
-                        && head_block >= s.last_synced_block.saturating_add(self.idle_poll_interval_blocks))
+                    || (poll_idle
+                        && !s.in_use
+                        && head_block
+                            >= s.last_synced_block.saturating_add(self.idle_poll_interval_blocks))
             })
             .map(|s| (s.address, s.assignment_id))
             .collect()
+    }
+
+    /// O(1) allocation-free check for whether any sender requires an RPC poll under the given options.
+    pub fn has_poll_targets(&self, head_block: u64, include_all: bool, poll_idle: bool) -> bool {
+        self.slots.iter().any(|s| {
+            include_all
+                || !s.initialized
+                || s.needs_resync
+                || (s.in_use
+                    && !s.broadcast_pending
+                    && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
+                || (poll_idle
+                    && !s.in_use
+                    && head_block
+                        >= s.last_synced_block.saturating_add(self.idle_poll_interval_blocks))
+        })
     }
 
     /// Reconcile a canonical RPC account snapshot (`latest` nonce, `pending` nonce, balance).
@@ -312,6 +345,7 @@ impl SenderPool {
             slot.in_use = false;
             slot.broadcast_pending = false;
             slot.needs_resync = false;
+            slot.last_mined_proposal_id = None;
             slot.was_last_mined = true;
             slot.last_tx_hash = None;
             slot.last_fee_cap = 0;
@@ -332,6 +366,7 @@ impl SenderPool {
             slot.in_use = false;
             slot.broadcast_pending = false;
             slot.needs_resync = false;
+            slot.last_mined_proposal_id = None;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.desync_recoveries += 1;
             return;
@@ -340,6 +375,7 @@ impl SenderPool {
         // Case 3: Canonical nonce == local nonce.
         if slot.needs_resync {
             slot.needs_resync = false;
+            slot.last_mined_proposal_id = None;
             slot.in_use = false;
             slot.broadcast_pending = false;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
@@ -533,7 +569,26 @@ impl SenderPool {
     }
 
     /// Mark an EOA tx confirmed mined (e.g. from receipt poll), advancing nonce immediately.
-    pub fn mark_mined(&mut self, address: [u8; 20], mined_nonce: u64, gas_spent_wei: u128, block_number: u64) {
+    pub fn mark_mined(
+        &mut self,
+        address: [u8; 20],
+        mined_nonce: u64,
+        gas_spent_wei: u128,
+        block_number: u64,
+    ) {
+        self.mark_mined_for_proposal(address, mined_nonce, gas_spent_wei, block_number, None);
+    }
+
+    /// Same as [`Self::mark_mined`], tagging the slot with the originating consensus `proposal_id`
+    /// when known so a subsequent `ProposalRejected` only flags affected senders for nonce rollback.
+    pub fn mark_mined_for_proposal(
+        &mut self,
+        address: [u8; 20],
+        mined_nonce: u64,
+        gas_spent_wei: u128,
+        block_number: u64,
+        proposal_id: Option<[u8; 32]>,
+    ) {
         if let Some(&idx) = self.by_address.get(&address) {
             let slot = &mut self.slots[idx];
             if mined_nonce >= slot.nonce {
@@ -546,11 +601,39 @@ impl SenderPool {
                 slot.needs_resync = false;
                 slot.was_last_mined = true;
                 slot.last_tx_hash = None;
+                slot.last_mined_proposal_id = proposal_id;
                 slot.last_fee_cap = 0;
                 slot.last_tip_cap = 0;
                 slot.last_synced_block = slot.last_synced_block.max(block_number);
             }
         }
+    }
+
+    /// Flags senders whose speculative inclusion or account state may have been invalidated by a
+    /// rejected proposal (`ProposalRejected`) so they are excluded from new acquisitions until a
+    /// canonical `AccountUpdated` or RPC snapshot reconciles their nonce (allowing controlled
+    /// backward nonce rollback without relaxing stale-RPC protection on normal blocks).
+    pub fn mark_reorg_resync_for_proposal(
+        &mut self,
+        rejected_block: u64,
+        proposal_id: Option<[u8; 32]>,
+    ) -> usize {
+        let mut flagged = 0usize;
+        for slot in &mut self.slots {
+            if !slot.initialized {
+                continue;
+            }
+            let affected = match (proposal_id, slot.last_mined_proposal_id) {
+                (Some(rej_pid), Some(slot_pid)) => rej_pid == slot_pid,
+                _ => slot.last_synced_block >= rejected_block,
+            };
+            if affected {
+                slot.needs_resync = true;
+                slot.last_mined_proposal_id = None;
+                flagged += 1;
+            }
+        }
+        flagged
     }
 
     /// Release an assignment if building/signing failed before broadcast.
