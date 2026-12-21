@@ -5,10 +5,11 @@
 Together, Monte and Carlo split market intelligence from onchain execution:
 
 - **[Monte](https://github.com/monad-xyz/monte)** handles the market-data, valuation, and signal work: ingesting CEX/DEX feeds, computing fair values, onchain market rates, auxiliary signals, and offchain hedge/position inputs (authored in Python or Rust).
-- **Carlo** turns Monte's signals into live onchain execution against a **single shared pool of tokens**, bringing together:
+- **Carlo** turns Monte's signals into live execution on the Monad blockchain against a **single shared pool of tokens**, bringing together:
   - **Maker (`PropAMM`)**: your own onchain proprietary AMM contract on Monad that holds pool inventory, quotes incoming swaps from Monte's fair values plus your spreads/risk rules, and enforces inventory caps.
   - **Taker (`Moose`)**: Carlo's built-in active taker (`MooseTakerPlanner` + `PropAMMMooseTaker`) that checks external liquidity against Monte's signals and gas costs, routes swaps through Moose using that **same pool inventory**, and reconciles pool balances atomically.
-  - **Monad execution infrastructure**: a single-threaded deterministic core, fork-safe `ProposalTree` rollbacks, rotating EOA nonce management, parallel EIP-1559 signing/broadcasting, FastLane vs. PGA pricing, and offline replay / shadow modes.
+
+Carlo is **modular and customizable without forking**. Start with the built-in defaults, then swap in your own bespoke trading strategy, risk controls, bidding and fee logic, send-timing schedule, custom market-data or chain feeds, transaction transport, capital manager, or Solidity taker contract whenever you need them.
 
 ```text
   Market Data ──► Monte (fair-value estimates & signals)
@@ -22,8 +23,6 @@ Together, Monte and Carlo split market intelligence from onchain execution:
         & quotes incoming  DEXs using the same pool
         swaps onchain      inventory & updates balances
 ```
-
-Carlo is **modular and customizable without forking**. Start with the built-in defaults, then swap in your own bespoke trading strategy, risk controls, bidding and fee logic, send-timing schedule, custom market-data or chain feeds, transaction transport, capital manager, or Solidity taker contract whenever you need them.
 
 ---
 
