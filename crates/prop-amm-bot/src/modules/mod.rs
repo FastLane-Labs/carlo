@@ -14,6 +14,9 @@
 //!    (FastLane `flashExecutionBid` vs. direct all-pay PGA over RPC; placeholder for future relays).
 //! 7. **Data & Metrics Publishing** (`MetricsPublisherModule`): default [`PrometheusMetricsModule`]
 //!    (lock-free metrics + built-in Prometheus `/metrics` endpoint for Grafana).
+//! 8. **Policy, Risk & Wrappers** (`PolicyModule`): default [`DefaultPolicyModule`]
+//!    (unified Maker + Taker risk gates, Lane 1 pricing, dynamic Lane 2 risk/covariance, dynamic
+//!    Lane 4 wrapper parameters, and xStock multiplier sync).
 //!
 //! Downstream users can depend on `prop-amm-bot` from a tiny private crate (zero fork!), override
 //! only the module(s) they want via `BotModules::defaults(&cfg, shadow_mode)?.with_*()`, and call
@@ -22,6 +25,7 @@
 pub mod capital;
 pub mod execution;
 pub mod metrics;
+pub mod policy;
 pub mod taker_module;
 
 pub use crate::chain_feed::{ChainFeed, ChainFeedContext, ChannelChainFeed};
@@ -32,6 +36,12 @@ pub use capital::{
 pub use execution::{DefaultTxExecutionModule, TxExecutionContext, TxExecutionModule};
 pub use metrics::{
     MetricsPublisherModule, NoopMetricsModule, PrometheusMetricsModule, spawn_metrics_http_server,
+};
+pub use policy::{
+    DefaultPolicyModule, PolicyContext, PolicyModule, RiskBuildContext, RiskPolicyContext,
+    RiskPushDecision, TakerPolicyContext, TakerPolicyOverlay, WrapperBuildContext,
+    XStockCheckContext, default_should_push_risk, read_onchain_lending_exposures_rpc,
+    read_stale_xstock_multipliers_rpc,
 };
 pub use prop_amm_core::modules::{
     DefaultExecutionPricingModule, DefaultSendTimingModule, ExecutionPricingModule,
@@ -64,6 +74,7 @@ pub struct BotModules {
     pub capital: Arc<dyn CapitalManagementModule>,
     pub executor: Arc<dyn TxExecutionModule>,
     pub metrics: Arc<dyn MetricsPublisherModule>,
+    pub policy: Arc<dyn PolicyModule>,
 }
 
 impl BotModules {
@@ -75,6 +86,7 @@ impl BotModules {
     /// - `capital`: [`DefaultCapitalManagementModule`]
     /// - `executor`: [`DefaultTxExecutionModule`]
     /// - `metrics`: [`PrometheusMetricsModule`]
+    /// - `policy`: [`DefaultPolicyModule`]
     pub fn defaults(cfg: &BotConfig, shadow_mode: ShadowMode) -> Result<Self> {
         Ok(Self {
             chain_feed: None,
@@ -87,6 +99,7 @@ impl BotModules {
             capital: Arc::new(DefaultCapitalManagementModule::from_config(cfg, shadow_mode)?),
             executor: Arc::new(DefaultTxExecutionModule),
             metrics: Arc::new(PrometheusMetricsModule::new()),
+            policy: Arc::new(DefaultPolicyModule::new()),
         })
     }
 
@@ -122,6 +135,11 @@ impl BotModules {
 
     pub fn with_metrics_module(mut self, metrics: Arc<dyn MetricsPublisherModule>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    pub fn with_policy_module(mut self, policy: Arc<dyn PolicyModule>) -> Self {
+        self.policy = policy;
         self
     }
 }

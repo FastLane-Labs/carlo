@@ -9,10 +9,15 @@
 //!    buffered size; and enforce the simplified `required_surplus_gas_multiplier` fire gate.
 
 use crate::leader::FastLaneLeaderClient;
+use crate::modules::{DefaultPolicyModule, PolicyContext, PolicyModule, TakerPolicyContext};
 use crate::moose::{MooseClient, estimate_signed_baseline_human, extract_depth_lanes};
-use crate::publisher::{PricePlan, allowed_side_bits, build_price_plan, compute_compromised_categories};
+use crate::publisher::PricePlan;
+#[cfg(test)]
+use crate::publisher::allowed_side_bits;
 use crate::rpc::{BlockHead, RpcClient};
-use crate::state::{MarketRateStore, OffchainShortStore, SIDE_ASK, SIDE_BID, ValuationStore};
+use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
+#[cfg(test)]
+use crate::state::{SIDE_ASK, SIDE_BID};
 use prop_amm_core::config::{BotConfig, ShadowMode, TakerPairConfig};
 use prop_amm_core::modules::{
     ExecutionPricingModule, SendTimingModule, TakerPricingContext, TakerTimingContext,
@@ -270,6 +275,7 @@ pub fn resolve_pair_market_rate(
 
 /// On Moose the pool sells `token_in` (its ask side) and buys `token_out` (its bid side), so a
 /// taker trade needs the same side permissions as the maker quote that moves inventory that way.
+#[cfg(test)]
 pub(crate) fn taker_sides_allowed(
     cfg: &BotConfig,
     snap: &DecodedPoolSnapshot,
@@ -410,6 +416,55 @@ pub async fn plan_best_taker_submission(
     pricing: &dyn ExecutionPricingModule,
     timing: &dyn SendTimingModule,
 ) -> Option<TakerSubmission> {
+    let default_policy = DefaultPolicyModule::new();
+    plan_best_taker_submission_with_policy(
+        cfg,
+        rpc,
+        moose,
+        leader,
+        latest_head,
+        latest_snap,
+        state,
+        head,
+        snap,
+        prop_amm,
+        wmon,
+        valuations,
+        market_rates,
+        shorts,
+        will_bundle_prices,
+        shadow_mode,
+        pricing,
+        timing,
+        &default_policy,
+    )
+    .await
+}
+
+/// Same as [`plan_best_taker_submission`], but evaluates shared risk/side/edge/valuation controls
+/// and bundled Maker price plans through the active [`PolicyModule`].
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_best_taker_submission_with_policy(
+    cfg: &BotConfig,
+    rpc: &RpcClient,
+    moose: &MooseClient,
+    leader: &FastLaneLeaderClient,
+    latest_head: &Arc<RwLock<BlockHead>>,
+    latest_snap: &Arc<RwLock<DecodedPoolSnapshot>>,
+    state: &TakerRuntimeState,
+    head: &BlockHead,
+    snap: &DecodedPoolSnapshot,
+    prop_amm: [u8; 20],
+    wmon: [u8; 20],
+    valuations: &ValuationStore,
+    market_rates: &MarketRateStore,
+    shorts: &OffchainShortStore,
+    will_bundle_prices: bool,
+    shadow_mode: ShadowMode,
+    pricing: &dyn ExecutionPricingModule,
+    timing: &dyn SendTimingModule,
+    policy: &dyn PolicyModule,
+) -> Option<TakerSubmission> {
     let require_taker_contract = shadow_mode == ShadowMode::Off;
     if !cfg.taker.enabled
         || snap.paused
@@ -433,7 +488,25 @@ pub async fn plan_best_taker_submission(
         return None;
     }
 
-    let compromised_categories = compute_compromised_categories(cfg, snap, valuations, shorts);
+    let policy_ctx = PolicyContext {
+        cfg,
+        head,
+        snap,
+        valuations,
+        shorts,
+    };
+    let overlay = policy.evaluate_taker_policy(&TakerPolicyContext {
+        cfg,
+        head,
+        snap,
+        valuations,
+        shorts,
+    });
+    if overlay.halt_all_taking {
+        debug!(policy = policy.name(), "taker halted by PolicyModule");
+        return None;
+    }
+    let compromised_categories = policy.compute_compromised_categories(&policy_ctx);
 
     let leader_stale = Duration::from_millis(cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
     let lookahead = cfg.cadence.fastlane.lookahead_blocks.max(1);
@@ -453,11 +526,22 @@ pub async fn plan_best_taker_submission(
         pre_fastlane_leader && cfg.taker.fastlane_bid_pct > 0.0 && cfg.taker.max_fastlane_bid_mon > 0.0;
     let pre_min_tip = compute_min_tip(head.base_fee_wei);
 
-    let live_prices = resolve_live_prices(cfg, snap, valuations);
+    let mut live_prices = resolve_live_prices(cfg, snap, valuations);
+    if let Some(overrides) = overlay.valuation_overrides_usd.as_ref() {
+        for (dst, &ov) in live_prices.iter_mut().zip(overrides.iter()) {
+            if let Some(px) = ov.filter(|p| p.is_finite() && *p > 0.0) {
+                *dst = Some(px);
+            }
+        }
+    }
     let mon_usd = resolve_mon_usd(cfg, snap, &live_prices, valuations, market_rates, wmon)?;
     let rate_max_age = Duration::from_millis(cfg.taker.stale_market_rate_ms);
     let depth_max_age = Duration::from_secs(cfg.taker.depth_refresh_secs.saturating_mul(4).max(30));
     let cooldown = Duration::from_millis(cfg.taker.cooldown_ms);
+    let notional_scale = overlay.max_trade_notional_scale.max(0.0);
+    if notional_scale <= 0.0 {
+        return None;
+    }
 
     let mut best: Option<RankedCandidate<'_>> = None;
 
@@ -484,10 +568,12 @@ pub async fn plan_best_taker_submission(
         let out_cat = usize::from(snap.tokens[out_idx].category);
         if compromised_categories.get(in_cat).copied().unwrap_or(false)
             || compromised_categories.get(out_cat).copied().unwrap_or(false)
+            || overlay.is_category_blocked(in_cat)
+            || overlay.is_category_blocked(out_cat)
         {
             continue;
         }
-        if !taker_sides_allowed(cfg, snap, in_idx, out_idx, valuations) {
+        if !overlay.taker_sides_allowed(cfg, snap, in_idx, out_idx, valuations) {
             continue;
         }
         let addr_in = snap.tokens[in_idx].address;
@@ -504,7 +590,10 @@ pub async fn plan_best_taker_submission(
 
         let volume_buffer = pair.taker_volume_buffer.unwrap_or(cfg.taker.taker_volume_buffer);
         let min_trade_usd = pair.min_trade_usd.unwrap_or(cfg.taker.min_trade_usd);
-        let max_trade_usd = pair.max_trade_usd.unwrap_or(cfg.taker.max_trade_usd);
+        let max_trade_usd = pair.max_trade_usd.unwrap_or(cfg.taker.max_trade_usd) * notional_scale;
+        if max_trade_usd < min_trade_usd {
+            continue;
+        }
 
         let Some(local) = size_taker_swap_local(
             snap,
@@ -517,9 +606,9 @@ pub async fn plan_best_taker_submission(
                 volume_buffer,
                 min_trade_usd,
                 max_trade_usd,
-                extra_edge_bps: cfg.taker.extra_edge_bps,
-                allow_risk_credit: cfg.taker.allow_risk_credit,
-                max_risk_credit_bps: cfg.taker.max_risk_credit_bps,
+                extra_edge_bps: overlay.extra_edge_bps,
+                allow_risk_credit: overlay.allow_risk_credit,
+                max_risk_credit_bps: overlay.max_risk_credit_bps,
             },
         ) else {
             continue;
@@ -580,7 +669,7 @@ pub async fn plan_best_taker_submission(
     let tok_out = &snap.tokens[cand.out_idx];
     let price_in_usd = live_prices[cand.in_idx]?;
     let price_out_usd = live_prices[cand.out_idx]?;
-    let extra_spread_units = (cfg.taker.extra_edge_bps * 100.0).round().clamp(0.0, 999_999.0) as u64;
+    let extra_spread_units = (overlay.extra_edge_bps * 100.0).round().clamp(0.0, 999_999.0) as u64;
 
     // Check whether onchain `estimateIdealVolume` reflects the exact same fair prices we'll execute with.
     // If we're bundling a fresh price move via `executeTakerWithPrices`, onchain `eth_call` at `head`
@@ -742,19 +831,44 @@ pub async fn plan_best_taker_submission(
     let fresh_tok_in = &fresh_snap.tokens[cand.in_idx];
     let fresh_tok_out = &fresh_snap.tokens[cand.out_idx];
 
-    // Re-validate a coherent post-HTTP Monte snapshot (fair values, market rate, MON/USD, hedges,
-    // and compromised-category status) against `fresh_snap`!
-    let fresh_live_prices = resolve_live_prices(cfg, &fresh_snap, valuations);
+    // Re-validate a coherent post-HTTP Monte + PolicyModule snapshot (fair values, market rate,
+    // MON/USD, hedges, and compromised/blocked category status) against `fresh_snap`!
+    let fresh_policy_ctx = PolicyContext {
+        cfg,
+        head: &fresh_head,
+        snap: &fresh_snap,
+        valuations,
+        shorts,
+    };
+    let fresh_overlay = policy.evaluate_taker_policy(&TakerPolicyContext {
+        cfg,
+        head: &fresh_head,
+        snap: &fresh_snap,
+        valuations,
+        shorts,
+    });
+    if fresh_overlay.halt_all_taking {
+        debug!(policy = policy.name(), "taker halted by PolicyModule while Moose quote was in flight; aborting");
+        return None;
+    }
+    let mut fresh_live_prices = resolve_live_prices(cfg, &fresh_snap, valuations);
+    if let Some(overrides) = fresh_overlay.valuation_overrides_usd.as_ref() {
+        for (dst, &ov) in fresh_live_prices.iter_mut().zip(overrides.iter()) {
+            if let Some(px) = ov.filter(|p| p.is_finite() && *p > 0.0) {
+                *dst = Some(px);
+            }
+        }
+    }
     let fresh_price_in_usd = fresh_live_prices[cand.in_idx]?;
     let fresh_price_out_usd = fresh_live_prices[cand.out_idx]?;
     let fresh_mon_usd = resolve_mon_usd(cfg, &fresh_snap, &fresh_live_prices, valuations, market_rates, wmon)?;
     let fresh_market_rate = resolve_pair_market_rate(cfg, cand.pair, valuations, market_rates, rate_max_age)?;
-    let fresh_compromised = compute_compromised_categories(cfg, &fresh_snap, valuations, shorts);
-    if !taker_sides_allowed(cfg, &fresh_snap, cand.in_idx, cand.out_idx, valuations) {
+    let fresh_compromised = policy.compute_compromised_categories(&fresh_policy_ctx);
+    if !fresh_overlay.taker_sides_allowed(cfg, &fresh_snap, cand.in_idx, cand.out_idx, valuations) {
         debug!(
             token_in = %cand.pair.token_in,
             token_out = %cand.pair.token_out,
-            "external side control closed this direction while Moose quote was in flight; aborting"
+            "external or policy side control closed this direction while Moose quote was in flight; aborting"
         );
         return None;
     }
@@ -762,11 +876,13 @@ pub async fn plan_best_taker_submission(
     let out_cat = usize::from(fresh_tok_out.category);
     if fresh_compromised.get(in_cat).copied().unwrap_or(false)
         || fresh_compromised.get(out_cat).copied().unwrap_or(false)
+        || fresh_overlay.is_category_blocked(in_cat)
+        || fresh_overlay.is_category_blocked(out_cat)
     {
         debug!(
             token_in = %cand.pair.token_in,
             token_out = %cand.pair.token_out,
-            "category became compromised while Moose quote was in flight; aborting"
+            "category became compromised or policy-blocked while Moose quote was in flight; aborting"
         );
         return None;
     }
@@ -777,22 +893,24 @@ pub async fn plan_best_taker_submission(
         cand.in_idx,
         cand.out_idx,
         chosen_amount_in,
-        cfg.taker.extra_edge_bps,
-        cfg.taker.allow_risk_credit,
-        cfg.taker.max_risk_credit_bps,
+        fresh_overlay.extra_edge_bps,
+        fresh_overlay.allow_risk_credit,
+        fresh_overlay.max_risk_credit_bps,
     )?;
+    let fresh_max_trade_usd = cand.pair.max_trade_usd.unwrap_or(cfg.taker.max_trade_usd)
+        * fresh_overlay.max_trade_notional_scale.max(0.0);
 
     let in_scale = 10f64.powi(i32::from(fresh_tok_in.decimals));
     let out_scale = 10f64.powi(i32::from(fresh_tok_out.decimals));
     let chosen_human = (chosen_amount_in as f64) / in_scale;
     let fresh_notional_in_usd = chosen_human * fresh_price_in_usd;
-    if fresh_notional_in_usd < cand.min_trade_usd || fresh_notional_in_usd > cand.max_trade_usd {
+    if fresh_notional_in_usd < cand.min_trade_usd || fresh_notional_in_usd > fresh_max_trade_usd {
         debug!(
             token_in = %cand.pair.token_in,
             token_out = %cand.pair.token_out,
             fresh_notional_in_usd,
             min_trade_usd = cand.min_trade_usd,
-            max_trade_usd = cand.max_trade_usd,
+            max_trade_usd = fresh_max_trade_usd,
             "post-HTTP repriced notional outside [min_trade_usd, max_trade_usd]; aborting"
         );
         return None;
@@ -859,7 +977,7 @@ pub async fn plan_best_taker_submission(
     let bundled_price_plan = if shadow_mode != ShadowMode::Off {
         None
     } else if will_bundle_prices {
-        match build_price_plan(cfg, &fresh_snap, valuations, shorts) {
+        match policy.evaluate_maker_prices(&fresh_policy_ctx) {
             Ok(plan) => {
                 // Ensure the built price plan actually carries the exact same fresh valuations for both endpoints!
                 let in_ok = (plan.sides_mask & (0b11u64 << (cand.in_idx * 2))) != 0
@@ -1011,8 +1129,13 @@ pub async fn plan_best_taker_submission(
         return None;
     }
 
-    let taker_calldata =
-        encode_moose_taker_swap_calldata(&quote.tx_data, extra_spread_units, fresh_req.min_amount_out_raw);
+    let fresh_extra_spread_units =
+        (fresh_overlay.extra_edge_bps * 100.0).round().clamp(0.0, 999_999.0) as u64;
+    let taker_calldata = encode_moose_taker_swap_calldata(
+        &quote.tx_data,
+        fresh_extra_spread_units,
+        fresh_req.min_amount_out_raw,
+    );
 
     info!(
         pair = %format!("{}->{}", cand.pair.token_in, cand.pair.token_out),

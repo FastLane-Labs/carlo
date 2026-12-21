@@ -87,6 +87,12 @@ pub(super) struct PublicationTracker {
     pub(super) wrapper_backoff: LaneBackoff,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ConfirmedLaneUpdates {
+    pub(super) risk: Option<(u32, Option<ConfirmedRiskMeta>)>,
+    pub(super) wrapper_seq: Option<u32>,
+}
+
 impl PublicationTracker {
     pub(super) fn is_backed_off(&self, lane: u8) -> bool {
         match lane {
@@ -131,14 +137,15 @@ impl PublicationTracker {
     }
 
     /// Reconciles pending publications against the confirmed canonical onchain snapshot.
-    /// Returns `Some(ConfirmedRiskMeta)` when a pending `LANE_RISK` update is confirmed onchain
-    /// so the publisher only advances `last_risk_shorts_rev` / clears `pending_capital_risk_refresh`
-    /// after confirmed application (never on RPC broadcast alone!).
+    /// Reports any newly confirmed Lane 2 (`risk`) and Lane 4 (`wrapper_seq`) updates so the
+    /// publisher advances `last_risk_shorts_rev`, clears `pending_capital_risk_refresh`, and
+    /// notifies `PolicyModule::{on_risk_confirmed, on_wrappers_confirmed}` strictly after onchain
+    /// confirmation (never on RPC broadcast alone!).
     pub(super) fn reconcile_canonical(
         &mut self,
         snap: &DecodedPoolSnapshot,
         head_block: u64,
-    ) -> Option<ConfirmedRiskMeta> {
+    ) -> ConfirmedLaneUpdates {
         let reg_gen = snap.registry_generation;
         if reg_gen != self.last_seen_gen {
             self.last_seen_gen = reg_gen;
@@ -160,10 +167,10 @@ impl PublicationTracker {
                 && sequence_advances(canon_price_seq, p.sequence)
         });
 
-        let mut confirmed_risk = None;
+        let mut confirmed = ConfirmedLaneUpdates::default();
         if let Some(pr) = &self.pending_risk {
             if snap.risk_sequence >= pr.sequence && pr.registry_generation == reg_gen {
-                confirmed_risk = pr.risk_meta;
+                confirmed.risk = Some((pr.sequence, pr.risk_meta));
                 self.risk_backoff.reset();
                 self.pending_risk = None;
             } else if pr.registry_generation != reg_gen
@@ -174,6 +181,7 @@ impl PublicationTracker {
         }
         if let Some(pw) = &self.pending_wrapper {
             if snap.wrapper_sequence >= pw.sequence && pw.registry_generation == reg_gen {
+                confirmed.wrapper_seq = Some(pw.sequence);
                 self.wrapper_backoff.reset();
                 self.pending_wrapper = None;
             } else if pw.registry_generation != reg_gen
@@ -182,12 +190,20 @@ impl PublicationTracker {
                 self.pending_wrapper = None;
             }
         }
-        confirmed_risk
+        confirmed
     }
 
-    pub(super) fn take_confirmed_risk_meta(&mut self, tx_hash: [u8; 32]) -> Option<ConfirmedRiskMeta> {
+    pub(super) fn take_confirmed_risk(&mut self, tx_hash: [u8; 32]) -> Option<(u32, Option<ConfirmedRiskMeta>)> {
         if self.pending_risk.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
-            self.pending_risk.take().and_then(|p| p.risk_meta)
+            self.pending_risk.take().map(|p| (p.sequence, p.risk_meta))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_confirmed_wrapper_seq(&mut self, tx_hash: [u8; 32]) -> Option<u32> {
+        if self.pending_wrapper.as_ref().is_some_and(|p| p.tx_hash == tx_hash) {
+            self.pending_wrapper.take().map(|p| p.sequence)
         } else {
             None
         }

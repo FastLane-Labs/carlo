@@ -920,6 +920,7 @@ fn all_seven_pluggable_modules_wire_cleanly_through_bot_modules_and_record_metri
     assert_eq!(default_mods.capital.name(), "default-neverland-euler-lending");
     assert_eq!(default_mods.executor.name(), "default-fastlane-or-pga-rpc");
     assert_eq!(default_mods.metrics.name(), "prometheus-grafana");
+    assert_eq!(default_mods.policy.name(), "default-config-policy");
 
     // Now override every module through BotModules builder and run local simulated Maker push!
     let (_tx, feed) = ChannelChainFeed::new(
@@ -1875,4 +1876,316 @@ fn reverted_risk_tx_preserves_unacked_shorts_rev_and_early_superseded_price_rece
         !svc.rt.tracker.lock().unwrap().is_backed_off(LANE_PRICES),
         "same-block superseded seq=5 receipt arriving before block snapshot must not back off LANE_PRICES"
     );
+}
+
+#[tokio::test]
+async fn custom_policy_module_governs_maker_risk_wrappers_and_taker_overlays() {
+    use crate::modules::{
+        PolicyContext, PolicyModule, RiskBuildContext, RiskPolicyContext, RiskPushDecision,
+        TakerPolicyContext, TakerPolicyOverlay, WrapperBuildContext, XStockCheckContext,
+    };
+    use prop_amm_core::wire::{RiskParamsInput, WrapperParamsInput, encode_price_usd};
+    use std::sync::atomic::AtomicBool;
+
+    struct DynamicTestPolicy {
+        halt_taker: AtomicBool,
+        block_cat0: AtomicBool,
+        extra_edge_bps: Mutex<f64>,
+        risk_confirmations: AtomicU32,
+        wrapper_confirmations: AtomicU32,
+    }
+
+    impl PolicyModule for DynamicTestPolicy {
+        fn name(&self) -> &'static str {
+            "dynamic-test-policy"
+        }
+
+        fn evaluate_maker_prices(&self, ctx: &PolicyContext<'_>) -> Result<PricePlan> {
+            let mut plan = build_price_plan(ctx.cfg, ctx.snap, ctx.valuations, ctx.shorts)?;
+            // Custom Maker override: adjust token 0 price by +10 bps and close ask side on token 0.
+            let adjusted = plan.prices_usd[0] * 1.001;
+            plan.prices_usd[0] = adjusted;
+            plan.packed_prices[0] = encode_price_usd(adjusted)?;
+            plan.sides_mask &= !crate::state::SIDE_ASK;
+            Ok(plan)
+        }
+
+        fn evaluate_taker_policy(&self, ctx: &TakerPolicyContext<'_>) -> TakerPolicyOverlay {
+            let mut ov = TakerPolicyOverlay::from_config(ctx.cfg);
+            ov.halt_all_taking = self.halt_taker.load(Ordering::Acquire);
+            ov.blocked_categories = vec![self.block_cat0.load(Ordering::Acquire); ctx.snap.category_count];
+            ov.extra_edge_bps = *self.extra_edge_bps.lock().unwrap();
+            ov
+        }
+
+        fn should_push_risk(&self, _ctx: &RiskPolicyContext<'_>) -> RiskPushDecision {
+            RiskPushDecision::Push {
+                reason: "custom_trigger",
+            }
+        }
+
+        fn build_risk_params<'a>(
+            &'a self,
+            ctx: &'a RiskBuildContext<'a>,
+        ) -> crate::modules::BoxFuture<'a, Result<RiskParamsInput>> {
+            Box::pin(async move {
+                // Zero-RPC dynamic covariance + elevated lambda override!
+                Ok(RiskParamsInput {
+                    token_count: ctx.snap.token_count,
+                    category_count: ctx.snap.category_count,
+                    lambda: 0.25,
+                    max_age_blocks: 4,
+                    widen_per_block_bps: 7.5,
+                    lending_sequence: ctx.snap.lending_sequence,
+                    registry_generation: ctx.snap.registry_generation,
+                    risk_sequence: ctx.risk_sequence,
+                    category_offsets_micro: vec![0; ctx.snap.category_count],
+                    category_spreads_bps: vec![3.0; ctx.snap.category_count],
+                    category_anchors: vec![0; ctx.snap.category_count],
+                    covariance_matrix: vec![vec![0.04; ctx.snap.category_count]; ctx.snap.category_count],
+                    token_bid_spreads_bps: vec![2.5; ctx.snap.token_count],
+                    token_ask_spreads_bps: vec![2.5; ctx.snap.token_count],
+                    token_volume_rates_bps: vec![0.5; ctx.snap.token_count],
+                    pair_spreads_bps: vec![0.0; ctx.snap.token_count * ctx.snap.token_count.saturating_sub(1) / 2],
+                })
+            })
+        }
+
+        fn should_push_wrappers(&self, _ctx: &PolicyContext<'_>) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn build_wrapper_params(&self, ctx: &WrapperBuildContext<'_>) -> Result<WrapperParamsInput> {
+            let mut w = build_wrapper_input(ctx.cfg, ctx.snap, ctx.wrapper_sequence)?;
+            w.refunds_permille[0] = 750;
+            Ok(w)
+        }
+
+        fn check_stale_xstock_multipliers<'a>(
+            &'a self,
+            ctx: &'a XStockCheckContext<'a>,
+        ) -> crate::modules::BoxFuture<'a, Result<Vec<[u8; 20]>>> {
+            let addr = ctx.snap.tokens[0].address;
+            Box::pin(async move { Ok(vec![addr]) })
+        }
+
+        fn on_risk_confirmed(&self, _risk_seq: u32, _block_number: u64) {
+            self.risk_confirmations.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn on_wrappers_confirmed(&self, _wrapper_seq: u32, _block_number: u64) {
+            self.wrapper_confirmations.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let mut cfg = base_cfg(
+        vec![TokenConfig {
+            symbol: "USDC".into(),
+            address: format_address(&[0x01; 20]),
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            fixed_price_usd: Some(1.0),
+            monte_valuation_key: None,
+            monte_position_instrument: None,
+            monte_position_unit_scale: 1.0,
+            monte_strategy_id: None,
+            bid_spread_bps: 1.0,
+            ask_spread_bps: 1.0,
+            volume_rate_bps_per_1000_usd: 0.0,
+            wrapper_kind: 2,
+            wrapper_coeff: 0.2,
+            wrapper_refund_permille: 400,
+        }],
+        vec![CategoryConfig {
+            category: 0,
+            anchor_symbol: "USDC".into(),
+            category_spread_bps: 0.0,
+            target_anchor_units: 0.0,
+            wrapper_target_usd: 50_000.0,
+            covariance_row: vec![0.0],
+        }],
+    );
+    cfg.contract.prop_amm_address = format_address(&[0u8; 20]);
+
+    let policy = Arc::new(DynamicTestPolicy {
+        halt_taker: AtomicBool::new(false),
+        block_cat0: AtomicBool::new(true),
+        extra_edge_bps: Mutex::new(12.5),
+        risk_confirmations: AtomicU32::new(0),
+        wrapper_confirmations: AtomicU32::new(0),
+    });
+    let mods = BotModules::defaults(&cfg, ShadowMode::Local)
+        .unwrap()
+        .with_policy_module(policy.clone());
+    let svc = PublisherService::new_with_modules(
+        cfg.clone(),
+        ValuationStore::new(),
+        OffchainShortStore::new(),
+        true,
+        Some(ShadowMode::Local),
+        mods,
+    )
+    .unwrap();
+    assert_eq!(svc.rt.policy.name(), "dynamic-test-policy");
+
+    let head = BlockHead {
+        block_number: 500,
+        block_hash: [0u8; 32],
+        base_fee_wei: 50_000_000_000,
+    };
+    let snap = build_synthetic_local_snapshot(&cfg, &head).unwrap();
+
+    // 1. Maker local price push routes through PolicyModule::evaluate_maker_prices!
+    svc.rt.maybe_simulate_local_price_push(&head, &snap);
+    let vs = svc.rt.virtual_shadow.lock().unwrap().clone();
+    assert_eq!(vs.sim_price_pushes, 1);
+    assert!((vs.prices_usd.unwrap()[0] - 1.001).abs() < 1e-9);
+    assert_eq!(vs.sides_mask.unwrap() & crate::state::SIDE_ASK, 0);
+
+    // 2. Dynamic Lane 2 risk build & Lane 4 wrapper build + zero-RPC xStock detection!
+    let risk_in = svc
+        .rt
+        .policy
+        .build_risk_params(&RiskBuildContext {
+            cfg: &cfg,
+            rpc: &svc.rt.rpc,
+            head: &head,
+            snap: &snap,
+            prop_amm: svc.rt.prop_amm,
+            valuations: &svc.rt.valuations,
+            shorts: &svc.rt.shorts,
+            risk_sequence: 7,
+        })
+        .await
+        .unwrap();
+    assert!((risk_in.lambda - 0.25).abs() < 1e-12);
+    assert_eq!(risk_in.risk_sequence, 7);
+    assert!((risk_in.covariance_matrix[0][0] - 0.04).abs() < 1e-12);
+
+    let wrap_in = svc
+        .rt
+        .policy
+        .build_wrapper_params(&WrapperBuildContext {
+            cfg: &cfg,
+            head: &head,
+            snap: &snap,
+            valuations: &svc.rt.valuations,
+            shorts: &svc.rt.shorts,
+            wrapper_sequence: 9,
+        })
+        .unwrap();
+    assert_eq!(wrap_in.refunds_permille[0], 750);
+
+    let stale_x = svc
+        .rt
+        .policy
+        .check_stale_xstock_multipliers(&XStockCheckContext {
+            cfg: &cfg,
+            rpc: &svc.rt.rpc,
+            head: &head,
+            snap: &snap,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_x, vec![[0x01; 20]]);
+
+    // 3. Taker overlay reflects live policy gates (`block_cat0`, `extra_edge_bps`, `halt_all_taking`)!
+    let ov = svc.rt.policy.evaluate_taker_policy(&TakerPolicyContext {
+        cfg: &cfg,
+        head: &head,
+        snap: &snap,
+        valuations: &svc.rt.valuations,
+        shorts: &svc.rt.shorts,
+    });
+    assert!(!ov.halt_all_taking);
+    assert!(ov.is_category_blocked(0));
+    assert!((ov.extra_edge_bps - 12.5).abs() < 1e-9);
+
+    // 4. Receipt confirmation invokes PolicyModule::{on_risk_confirmed, on_wrappers_confirmed}!
+    let tx_r = [0x81; 32];
+    let tx_w = [0x82; 32];
+    {
+        let mut trk = svc.rt.tracker.lock().unwrap();
+        trk.pending_risk = Some(PendingLaneTx {
+            tx_hash: tx_r,
+            sequence: 7,
+            registry_generation: 1,
+            submitted_at: Instant::now(),
+            risk_meta: None,
+        });
+        trk.pending_wrapper = Some(PendingLaneTx {
+            tx_hash: tx_w,
+            sequence: 9,
+            registry_generation: 1,
+            submitted_at: Instant::now(),
+            risk_meta: None,
+        });
+    }
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_r,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 10,
+            nonce_released: false,
+            publication_lane: Some(LANE_RISK),
+            publication_seq: None,
+            risk_meta: None,
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    svc.rt.in_flight_txs.lock().unwrap().insert(
+        tx_w,
+        InFlightTxMeta {
+            sender: [0x22; 20],
+            nonce: 11,
+            nonce_released: false,
+            publication_lane: Some(LANE_WRAPPERS),
+            publication_seq: None,
+            risk_meta: None,
+            is_fastlane: false,
+            taker_pair: None,
+        },
+    );
+    let mut lane_risk_topic = [0u8; 32];
+    lane_risk_topic[31] = LANE_RISK;
+    let mut lane_wrap_topic = [0u8; 32];
+    lane_wrap_topic[31] = LANE_WRAPPERS;
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_r,
+            sender: [0x22; 20],
+            nonce: 10,
+            status: true,
+            block_number: 501,
+            gas_used: 90_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![prop_amm_core::chain_feed::ChainLog {
+                address: svc.rt.prop_amm,
+                topics: vec![*prop_amm_core::wire::topics::MAKER_PAGE_UPDATED, lane_risk_topic],
+                data: vec![],
+            }],
+        },
+        true,
+    );
+    svc.rt.handle_tx_inclusion(
+        &ChainTxInclusion {
+            tx_hash: tx_w,
+            sender: [0x22; 20],
+            nonce: 11,
+            status: true,
+            block_number: 501,
+            gas_used: 90_000,
+            effective_gas_price: 100_000_000_000,
+            logs: vec![prop_amm_core::chain_feed::ChainLog {
+                address: svc.rt.prop_amm,
+                topics: vec![*prop_amm_core::wire::topics::MAKER_PAGE_UPDATED, lane_wrap_topic],
+                data: vec![],
+            }],
+        },
+        true,
+    );
+    assert_eq!(policy.risk_confirmations.load(Ordering::Acquire), 1);
+    assert_eq!(policy.wrapper_confirmations.load(Ordering::Acquire), 1);
 }

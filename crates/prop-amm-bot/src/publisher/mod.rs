@@ -18,8 +18,9 @@ mod tracker;
 mod tests;
 
 pub use planning::{
-    PricePlan, allowed_side_bits, build_price_plan, build_risk_input, build_synthetic_local_snapshot,
-    build_wrapper_input, compute_compromised_categories, map_onchain_to_config_categories,
+    PricePlan, allowed_side_bits, build_price_plan, build_price_plan_with_compromised,
+    build_risk_input, build_synthetic_local_snapshot, build_wrapper_input,
+    compute_compromised_categories, map_onchain_to_config_categories,
     validate_shadow_mode_snapshot, wrappers_need_publish,
 };
 
@@ -30,8 +31,9 @@ use tracker::{LANE_RISK, LANE_WRAPPERS, PublicationTracker};
 use crate::chain_feed::{ChainFeed, ChainFeedContext, NatsExecEventsFeed, RpcPollingChainFeed};
 use crate::leader::FastLaneLeaderClient;
 use crate::modules::{
-    BotModules, CapitalCycleContext, CapitalManagementModule, MetricsPublisherModule, TakerContext,
-    TakerModule, TxExecutionContext, TxExecutionModule, spawn_metrics_http_server,
+    BotModules, CapitalCycleContext, CapitalManagementModule, MetricsPublisherModule,
+    PolicyContext, PolicyModule, RiskPolicyContext, RiskPushDecision, TakerContext, TakerModule,
+    TxExecutionContext, TxExecutionModule, spawn_metrics_http_server,
 };
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
@@ -41,7 +43,7 @@ use prop_amm_core::chain_feed::{
     ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
     PoolDeltaOutcome, apply_prop_amm_log,
 };
-use prop_amm_core::config::{BorrowsMode, BotConfig, ShadowMode};
+use prop_amm_core::config::{BotConfig, ShadowMode};
 use prop_amm_core::gas_scaler::GasScaler;
 use prop_amm_core::modules::{
     ExecutionPricingModule, SendTimingModule, SenderStatusMetric, TxExecutionRequest,
@@ -93,6 +95,7 @@ struct SharedRuntime {
     capital: Arc<dyn CapitalManagementModule>,
     executor: Arc<dyn TxExecutionModule>,
     metrics: Arc<dyn MetricsPublisherModule>,
+    policy: Arc<dyn PolicyModule>,
     latest_head: Arc<RwLock<BlockHead>>,
     latest_snap: Arc<RwLock<DecodedPoolSnapshot>>,
     sender_pool: Option<Arc<Mutex<SenderPool>>>,
@@ -122,6 +125,7 @@ struct SharedRuntime {
     sender_poll_busy: Arc<AtomicBool>,
     last_calibrated_gen: Arc<AtomicU32>,
     last_risk_calibrated_gen: Arc<AtomicU32>,
+    last_wrapper_calibrated_gen: Arc<AtomicU32>,
     last_risk_shorts_rev: Arc<AtomicU64>,
 }
 
@@ -251,6 +255,7 @@ impl PublisherService {
                 capital: modules.capital,
                 executor: modules.executor,
                 metrics: modules.metrics,
+                policy: modules.policy,
                 latest_head: Arc::new(RwLock::new(BlockHead {
                     block_number: 0,
                     block_hash: [0u8; 32],
@@ -282,6 +287,7 @@ impl PublisherService {
                 sender_poll_busy: Arc::new(AtomicBool::new(false)),
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
+                last_wrapper_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_shorts_rev: Arc::new(AtomicU64::new(0)),
             },
             chain_feed: modules.chain_feed,
@@ -297,6 +303,7 @@ impl PublisherService {
         self.rt.capital = modules.capital;
         self.rt.executor = modules.executor;
         self.rt.metrics = modules.metrics;
+        self.rt.policy = modules.policy;
         self
     }
 
@@ -349,6 +356,12 @@ impl PublisherService {
     /// Replace the default Prometheus/Grafana exporter with your own [`MetricsPublisherModule`].
     pub fn with_metrics_module(mut self, metrics: Arc<dyn MetricsPublisherModule>) -> Self {
         self.rt.metrics = metrics;
+        self
+    }
+
+    /// Replace the default static config policy with your own unified Maker+Taker [`PolicyModule`].
+    pub fn with_policy_module(mut self, policy: Arc<dyn PolicyModule>) -> Self {
+        self.rt.policy = policy;
         self
     }
 
@@ -484,6 +497,7 @@ impl PublisherService {
         if rt.shadow_mode != ShadowMode::Local {
             let _ = rt.poll_senders_rpc(head.block_number, true).await;
         }
+        rt.policy.on_block_state(&head, &snap);
         rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, false);
 
         info!(
@@ -495,6 +509,7 @@ impl PublisherService {
             capital_active = rt.capital.is_enabled(),
             executor = rt.executor.name(),
             metrics = rt.metrics.name(),
+            policy = rt.policy.name(),
             metrics_http = rt.cfg.metrics.enabled,
             "loaded modular PropAMM runtime stack"
         );
@@ -633,14 +648,25 @@ impl PublisherService {
                     "PropAMM registry generation changed; recalibrating gas & republishing policies"
                 );
             }
-            {
+            let confirmed = {
                 let mut trk = rt.tracker.lock().expect("tracker lock");
-                trk.reconcile_canonical(&next_snap, next_head.block_number);
+                trk.reconcile_canonical(&next_snap, next_head.block_number)
+            };
+            if let Some((risk_seq, maybe_meta)) = confirmed.risk {
+                if let Some(rm) = maybe_meta {
+                    rt.acknowledge_confirmed_risk(rm);
+                }
+                rt.policy.on_risk_confirmed(risk_seq, next_head.block_number);
+            }
+            if let Some(wrapper_seq) = confirmed.wrapper_seq {
+                rt.policy
+                    .on_wrappers_confirmed(wrapper_seq, next_head.block_number);
             }
             *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
             *rt.latest_snap.write().expect("latest_snap lock") = next_snap.clone();
             *head = next_head;
             *snap = next_snap;
+            rt.policy.on_block_state(head, snap);
             rt.metrics
                 .on_block(head.block_number, head.base_fee_wei, snap, using_fallback);
             true
@@ -722,6 +748,7 @@ impl PublisherService {
                                 snap.block_number = head.block_number;
                                 snap.base_fee_per_gas = head.base_fee_wei;
                                 *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+                                rt.policy.on_block_state(&head, &snap);
                                 rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, head_fallback_active);
                                 continue;
                             }
@@ -871,12 +898,18 @@ impl PublisherService {
                         continue;
                     }
 
-                    let confirmed_risk = {
+                    let confirmed = {
                         let mut trk = rt.tracker.lock().expect("tracker lock");
                         trk.reconcile_canonical(&snap, head.block_number)
                     };
-                    if let Some(rm) = confirmed_risk {
-                        rt.acknowledge_confirmed_risk(rm);
+                    if let Some((risk_seq, maybe_meta)) = confirmed.risk {
+                        if let Some(rm) = maybe_meta {
+                            rt.acknowledge_confirmed_risk(rm);
+                        }
+                        rt.policy.on_risk_confirmed(risk_seq, head.block_number);
+                    }
+                    if let Some(wrapper_seq) = confirmed.wrapper_seq {
+                        rt.policy.on_wrappers_confirmed(wrapper_seq, head.block_number);
                     }
 
                     // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
@@ -891,11 +924,18 @@ impl PublisherService {
                         last_calibration_attempt = Instant::now();
                     }
 
-                    // Publish wrappers on readiness gaps OR config drift (non-blocking background worker + backoff).
-                    let needs_wrappers = match wrappers_need_publish(&rt.cfg, &snap) {
+                    // Publish wrappers when PolicyModule requests an update (DefaultPolicyModule uses
+                    // a lock-free atomic cache for zero hot-path allocations when unchanged).
+                    let needs_wrappers = match rt.policy.should_push_wrappers(&PolicyContext {
+                        cfg: &rt.cfg,
+                        head: &head,
+                        snap: &snap,
+                        valuations: &rt.valuations,
+                        shorts: &rt.shorts,
+                    }) {
                         Ok(v) => v,
                         Err(err) => {
-                            warn!(error = %err, "wrapper config diff check failed");
+                            warn!(error = %err, "wrapper policy check failed");
                             false
                         }
                     };
@@ -915,15 +955,20 @@ impl PublisherService {
                         }
                     }
 
-                    if !snap.all_tokens_risk_ready() {
-                        rt.spawn_risk_publish(&head, &snap, "initial/generation");
-                    } else if rt.pending_capital_risk_refresh.load(Ordering::Acquire) {
-                        rt.spawn_risk_publish(&head, &snap, "post_capital_retry");
-                    } else if (snap.lambda_q > 0 || rt.cfg.risk.lambda > 0.0)
-                        && matches!(rt.cfg.risk.borrows_mode, BorrowsMode::Offchain | BorrowsMode::Both)
-                        && rt.shorts.revision() != rt.last_risk_shorts_rev.load(Ordering::Acquire)
-                        && last_hedge_risk_attempt.elapsed() >= Duration::from_secs(1)
-                        && rt.spawn_risk_publish(&head, &snap, "offchain_hedge_change")
+                    if let RiskPushDecision::Push { reason } = rt.policy.should_push_risk(&RiskPolicyContext {
+                        cfg: &rt.cfg,
+                        head: &head,
+                        snap: &snap,
+                        valuations: &rt.valuations,
+                        shorts: &rt.shorts,
+                        pending_capital_risk_refresh: rt
+                            .pending_capital_risk_refresh
+                            .load(Ordering::Acquire),
+                        last_risk_shorts_rev: rt.last_risk_shorts_rev.load(Ordering::Acquire),
+                        last_hedge_risk_attempt,
+                        periodic_due: false,
+                    }) && rt.spawn_risk_publish(&head, &snap, reason)
+                        && reason == "offchain_hedge_change"
                     {
                         last_hedge_risk_attempt = Instant::now();
                     }
@@ -946,8 +991,22 @@ impl PublisherService {
                     }
                 }
                 _ = risk_tick.tick() => {
-                    if rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused {
-                        rt.spawn_risk_publish(&head, &snap, "periodic");
+                    if rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused
+                        && let RiskPushDecision::Push { reason } = rt.policy.should_push_risk(&RiskPolicyContext {
+                            cfg: &rt.cfg,
+                            head: &head,
+                            snap: &snap,
+                            valuations: &rt.valuations,
+                            shorts: &rt.shorts,
+                            pending_capital_risk_refresh: rt
+                                .pending_capital_risk_refresh
+                                .load(Ordering::Acquire),
+                            last_risk_shorts_rev: rt.last_risk_shorts_rev.load(Ordering::Acquire),
+                            last_hedge_risk_attempt,
+                            periodic_due: true,
+                        })
+                    {
+                        rt.spawn_risk_publish(&head, &snap, reason);
                     }
                 }
                 _ = xstock_tick.tick() => {
@@ -999,13 +1058,30 @@ impl PublisherService {
                                     rt_bg.metrics.on_capital_cycle(mod_name, outcome.executed_actions, true);
                                     if outcome.trigger_risk_republish {
                                         // Latch pending flag so even if a periodic risk tx is currently in flight,
-                                        // `eval_tick` immediately submits the post-capital refresh once clear!
+                                        // `eval_tick` retries once clear, while routing immediate dispatch through
+                                        // `PolicyModule::should_push_risk` so custom risk gating is honored.
                                         rt_bg.pending_capital_risk_refresh.store(true, Ordering::Release);
-                                        rt_bg.spawn_risk_publish(
-                                            &outcome.latest_head,
-                                            &outcome.latest_snapshot,
-                                            "post_capital",
-                                        );
+                                        if let RiskPushDecision::Push { reason } =
+                                            rt_bg.policy.should_push_risk(&RiskPolicyContext {
+                                                cfg: &rt_bg.cfg,
+                                                head: &outcome.latest_head,
+                                                snap: &outcome.latest_snapshot,
+                                                valuations: &rt_bg.valuations,
+                                                shorts: &rt_bg.shorts,
+                                                pending_capital_risk_refresh: true,
+                                                last_risk_shorts_rev: rt_bg
+                                                    .last_risk_shorts_rev
+                                                    .load(Ordering::Acquire),
+                                                last_hedge_risk_attempt: Instant::now(),
+                                                periodic_due: false,
+                                            })
+                                        {
+                                            rt_bg.spawn_risk_publish(
+                                                &outcome.latest_head,
+                                                &outcome.latest_snapshot,
+                                                reason,
+                                            );
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -1297,7 +1373,7 @@ impl SharedRuntime {
         let is_taker_composite = meta.taker_pair.is_some();
         if let Some(lane) = meta.publication_lane {
             let canon_seq = self.latest_snap.read().expect("latest_snap lock").price_sequence;
-            let (applied, confirmed_risk) = {
+            let (applied, confirmed_risk, confirmed_wrapper_seq) = {
                 let mut trk = self.tracker.lock().expect("tracker lock");
                 // Benign supersede check: when a newer urgent price tx lands ahead of an older regular tx
                 // in the same block, check BOTH the canonical snapshot AND the highest applied price sequence
@@ -1320,14 +1396,29 @@ impl SharedRuntime {
                     trk.observe_applied_price_seq(tx_seq);
                 }
                 let confirmed_risk = if applied && lane == tracker::LANE_RISK {
-                    trk.take_confirmed_risk_meta(inc.tx_hash).or(meta.risk_meta)
+                    trk.take_confirmed_risk(inc.tx_hash)
+                        .or_else(|| meta.risk_meta.map(|rm| (0, Some(rm))))
                 } else {
                     None
                 };
-                (applied, confirmed_risk)
+                let confirmed_wrapper_seq = if applied && lane == tracker::LANE_WRAPPERS {
+                    trk.take_confirmed_wrapper_seq(inc.tx_hash)
+                } else {
+                    None
+                };
+                (applied, confirmed_risk, confirmed_wrapper_seq)
             };
-            if let Some(rm) = confirmed_risk {
-                self.acknowledge_confirmed_risk(rm);
+            if let Some((risk_seq, maybe_meta)) = confirmed_risk {
+                if let Some(rm) = maybe_meta {
+                    self.acknowledge_confirmed_risk(rm);
+                }
+                if risk_seq > 0 {
+                    self.policy.on_risk_confirmed(risk_seq, inc.block_number);
+                }
+            }
+            if let Some(wrapper_seq) = confirmed_wrapper_seq {
+                self.policy
+                    .on_wrappers_confirmed(wrapper_seq, inc.block_number);
             }
             // Avoid double-counting gas across Maker and Taker counters on composite `executeTakerWithPrices` txs!
             let (maker_gas_used, maker_gas_price) = if is_taker_composite {

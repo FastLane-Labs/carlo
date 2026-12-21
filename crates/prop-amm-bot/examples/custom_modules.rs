@@ -12,13 +12,14 @@
 use anyhow::Result;
 use prop_amm_bot::modules::{
     BotModules, BoxFuture, CapitalCycleContext, CapitalCycleOutcome, CapitalManagementModule,
-    DefaultCapitalManagementModule, DefaultExecutionPricingModule, DefaultSendTimingModule,
-    DefaultTxExecutionModule, ExecutionPricingModule, MaintenancePricingContext,
-    MakerExecutionPrice, MakerPricingContext, MakerSendDecision, MakerTimingContext,
-    MetricsPublisherModule, PrometheusMetricsModule, SendTimingModule, SenderStatusMetric,
-    TakerContext, TakerExecutionPlan, TakerModule, TakerPlanContext, TakerPricingContext,
-    TakerSendDecision, TakerTimingContext, TxExecutionContext, TxExecutionModule,
-    TxExecutionRequest, TxFeeQuote, TxKind, TxSubmissionReceipt,
+    DefaultCapitalManagementModule, DefaultExecutionPricingModule, DefaultPolicyModule,
+    DefaultSendTimingModule, DefaultTxExecutionModule, ExecutionPricingModule,
+    MaintenancePricingContext, MakerExecutionPrice, MakerPricingContext, MakerSendDecision,
+    MakerTimingContext, MetricsPublisherModule, PolicyContext, PolicyModule,
+    PrometheusMetricsModule, SendTimingModule, SenderStatusMetric, TakerContext,
+    TakerExecutionPlan, TakerModule, TakerPlanContext, TakerPolicyContext, TakerPolicyOverlay,
+    TakerPricingContext, TakerSendDecision, TakerTimingContext, TxExecutionContext,
+    TxExecutionModule, TxExecutionRequest, TxFeeQuote, TxKind, TxSubmissionReceipt,
 };
 use prop_amm_bot::{load_config_for_run, load_dotenv_file, run_bot_with_modules};
 use prop_amm_core::cadence::{TriggerReason, UpdateRoute};
@@ -374,6 +375,31 @@ impl MetricsPublisherModule for CustomMetricsSink {
     }
 }
 
+// =================================================================================================
+// 7. Custom Policy / Risk / Wrapper Module (unified Maker + Taker risk overlay)
+// =================================================================================================
+
+struct CustomPolicy {
+    base: DefaultPolicyModule,
+    extra_taker_edge_bps: f64,
+}
+
+impl PolicyModule for CustomPolicy {
+    fn name(&self) -> &'static str {
+        "custom-policy"
+    }
+
+    fn evaluate_taker_policy(&self, ctx: &TakerPolicyContext<'_>) -> TakerPolicyOverlay {
+        let mut overlay = self.base.evaluate_taker_policy(ctx);
+        overlay.extra_edge_bps += self.extra_taker_edge_bps;
+        overlay
+    }
+
+    fn should_push_wrappers(&self, ctx: &PolicyContext<'_>) -> Result<bool> {
+        self.base.should_push_wrappers(ctx)
+    }
+}
+
 fn main() -> Result<()> {
     // SAFETY: Single-threaded process startup before Tokio threads spawn.
     unsafe {
@@ -443,6 +469,10 @@ fn main() -> Result<()> {
             .with_metrics_module(Arc::new(CustomMetricsSink {
                 prom: PrometheusMetricsModule::new(),
                 sink_tx,
+            }))
+            .with_policy_module(Arc::new(CustomPolicy {
+                base: DefaultPolicyModule::new(),
+                extra_taker_edge_bps: 1.0,
             }));
 
         let (tx, rx) = watch::channel(false);

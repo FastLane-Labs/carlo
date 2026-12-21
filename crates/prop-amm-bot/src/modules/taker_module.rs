@@ -10,12 +10,15 @@
 //! `TxExecutionModule`, EOA rotation, dual shadow modes, and Grafana metrics!
 
 use super::BoxFuture;
+use super::policy::PolicyModule;
 use crate::leader::FastLaneLeaderClient;
 use crate::moose::MooseClient;
 use crate::publisher::PricePlan;
 use crate::rpc::{BlockHead, RpcClient};
 use crate::state::{MarketRateStore, OffchainShortStore, ValuationStore};
-use crate::taker::{TakerRuntimeState, plan_best_taker_submission, refresh_taker_depths};
+use crate::taker::{
+    TakerRuntimeState, plan_best_taker_submission_with_policy, refresh_taker_depths,
+};
 use anyhow::Result;
 use prop_amm_core::config::{BotConfig, ShadowMode};
 use prop_amm_core::modules::{ExecutionPricingModule, SendTimingModule};
@@ -83,6 +86,7 @@ pub struct TakerPlanContext<'a> {
     pub shadow_mode: ShadowMode,
     pub pricing: &'a dyn ExecutionPricingModule,
     pub timing: &'a dyn SendTimingModule,
+    pub policy: &'a dyn PolicyModule,
 }
 
 /// Pluggable taker execution module (default: [`MooseTakerModule`]).
@@ -258,7 +262,7 @@ impl TakerModule for MooseTakerModule {
             if !self.has_pairs {
                 return None;
             }
-            let sub = plan_best_taker_submission(
+            let sub = plan_best_taker_submission_with_policy(
                 ctx.cfg,
                 ctx.rpc,
                 moose,
@@ -277,6 +281,7 @@ impl TakerModule for MooseTakerModule {
                 ctx.shadow_mode,
                 ctx.pricing,
                 ctx.timing,
+                ctx.policy,
             )
             .await?;
             Some(TakerExecutionPlan {
