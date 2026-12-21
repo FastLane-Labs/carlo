@@ -300,6 +300,13 @@ impl PublisherService {
         self
     }
 
+    /// Injects a shared [`MarketRateStore`] so external producers (e.g. `monte-inprocess` or custom
+    /// modules) write to the exact same store that `PublisherService` and `TakerModule` read.
+    pub fn with_market_rates(mut self, market_rates: MarketRateStore) -> Self {
+        self.rt.market_rates = market_rates;
+        self
+    }
+
     /// Plug in any custom Rust [`ChainFeed`] (e.g. an in-process Monad execution-events listener
     /// wrapped in [`crate::chain_feed::ChannelChainFeed`] or a custom trait implementation).
     /// Any capability not declared by the feed — or any disconnect/silence — falls back seamlessly

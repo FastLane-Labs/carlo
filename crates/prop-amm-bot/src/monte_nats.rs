@@ -505,14 +505,13 @@ pub fn apply_nats_payload_with_rates(
                 timestamp_ns,
             }) = serde_json::from_slice::<DirectValuationBatch>(payload)
             {
-                for (sym, px_opt) in prices {
-                    match px_opt {
-                        Some(px) if valid && px.is_finite() && px > 0.0 => {
-                            valuations.update_with_timestamp(&sym, px, true, timestamp_ns, &src);
-                        }
-                        _ => valuations.invalidate(&sym, &src),
+                let batch = prices.iter().map(|(sym, px_opt)| match *px_opt {
+                    Some(px) if valid && px.is_finite() && px > 0.0 => {
+                        (sym.as_str(), px, true, timestamp_ns, src.as_str())
                     }
-                }
+                    _ => (sym.as_str(), 0.0, false, None, src.as_str()),
+                });
+                valuations.update_batch(batch);
             } else if let Ok(DirectValuationSingle {
                 symbol,
                 price_usd,

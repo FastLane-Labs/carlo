@@ -68,13 +68,19 @@ cargo run --release -p monte-prop-amm-inprocess -- \
   --config config/my_pool.toml \
   --shadow-mode onchain
 
-# Run live (override Monte config JSON, NATS channel, or silence timeout if desired)
+# Run live (override Monte config JSON, NATS channel, silence timeout, or pin/busy-poll engine thread)
 cargo run --release -p monte-prop-amm-inprocess -- \
   --config config/my_pool.toml \
   --monte-strategy path/to/runtime.json \
   --channel default \
-  --max-feed-silence-secs 10
+  --max-feed-silence-secs 10 \
+  --pin-cpu 2 \
+  --busy-poll
 ```
+
+- `--pin-cpu <CORE>`: pins the dedicated `monte-signal-graph` OS thread to a specific Linux CPU core via `sched_setaffinity`.
+- `--busy-poll`: switches the `monte-signal-graph` market-data loop from blocking socket waits to spin-polling (`NatsClient::next_message_busy_poll_until` / direct packet spin) for sub-microsecond wakeup latency.
+- Downstream custom binaries can call `monte_prop_amm_inprocess::run_cli_with_inprocess_extension` to receive `InProcessHandles` (lock-free `ValuationSlot` / `AuxSignalStore` / `MarketRateStore` / `OffchainShortStore` + zero-hop `DirectPacketSender`), register auxiliary (including `0.0`/negative) Monte signals, attach an inline `SignalObserver`, or run purely on direct in-process packets (`disable_nats_market_data: true`).
 
 Supported Monte JSON formats (auto-detected by `--monte-strategy` / `monte.monte_strategy_json`):
 1. `runtime.json` (`RuntimeConfig` — auto-detects `onchain_blocks` channel and per-instrument silence limits).

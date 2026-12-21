@@ -1,15 +1,21 @@
-//! In-process Monte MarketDataEngine + SignalGraph + PropAMM publisher.
+//! In-process Monte `MarketDataEngine` + `SignalGraph` + PropAMM publisher.
 //!
 //! This crate is both the `monte-prop-amm-inprocess` binary and a library. A downstream crate
-//! with its own Monte signals or its own [`BotModules`] calls [`run_cli_with_extension`] from a
+//! with its own Monte signals or its own [`BotModules`] calls [`run_cli_with_extension`] (or
+//! [`run_cli_with_inprocess_extension`] for lock-free [`InProcessHandles`], auxiliary signals,
+//! inline [`SignalObserver`] hooks, and direct in-process [`DirectPacketSender`] ingestion) from a
 //! small `main` of its own instead of forking this one (see `examples/custom_signal.rs`).
 //!
 //! Runs Monte's exact `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` directly inside the
-//! PropAMM publisher process on a dedicated market-data OS thread, enforcing Monte's live feed
-//! validity and clock rules:
+//! PropAMM publisher process on a dedicated (optionally CPU-pinned and busy-polled) market-data
+//! OS thread, enforcing Monte's live feed validity and clock rules:
 //! - Constructs `MarketDataEngine` and `EventLoopClockConfig` inside their owning
 //!   thread (`Box<dyn Signal>` is `!Send`), propagating startup errors back.
-//! - Subscribes to Monte's live NATS market-data subjects for all feeds in `StrategyConfig.feeds`.
+//! - Subscribes to Monte's live NATS market-data subjects for all feeds in `StrategyConfig.feeds`
+//!   and/or ingests packets directly in-process via [`DirectPacketSender`] (zero NATS hop).
+//! - Pre-resolves every watched signal into O(1) `SignalGraph` indices and cache-line-aligned
+//!   lock-free atomic seqlock slots (`ValuationSlot` / `AuxSignalSlot`), syncing ONLY dirty
+//!   signals per packet with zero hot-path locks or allocations.
 //! - Enforces Monte's live feed-validity checks on every envelope:
 //!   * Publisher sequence gap detection & 10s gap holds (`set_feed_gapped`)
 //!   * Publisher session-change reseeding & dropping redundant recorder snapshots once seeded
@@ -22,45 +28,146 @@
 //!   stay fresh while dead/stale/unseeded feeds invalidate dependent signals immediately.
 //! - Respects per-token `monte_strategy_id` scoping when writing into `ValuationStore`.
 
+mod engine_loop;
+mod feed_guard;
+
+pub use engine_loop::{
+    BatchFlushObserver, DirectMarketPacket, DirectPacketSender, SignalObserver,
+};
+
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use engine_loop::{EngineThreadParams, direct_packet_channel, run_engine_thread};
 use monte_config::{FeedConfig, OnchainBlocks, RuntimeConfig, SignalConfig, StrategyConfig};
 use monte_core::{InstrumentId, SignalId};
-use monte_engine::{
-    ClockTick, EventLoopClockConfig, EventLoopHandler, MarketDataEngine, MarketDataPacket,
-    MarketDataUpdate, SourceExchange, VenueEventLoop,
-};
-use monte_market_data::live_consume::{
-    EnvelopeMeta, NatsClient, ParsedEnvelope, market_data_subject_for_instrument,
-    parse_market_data_envelope,
-};
+use monte_market_data::live_consume::market_data_subject_for_instrument;
 use monte_signals::{BuildError, SignalGraph, SignalRegistry};
 use prop_amm_bot::BotModules;
 use prop_amm_bot::load_dotenv_file;
 use prop_amm_bot::publisher::PublisherService;
-use prop_amm_bot::state::{MarketRateStore, OffchainShortStore, ValuationStore, scoped_key};
+use prop_amm_bot::state::{
+    AuxSignalStore, MarketRateStore, OffchainShortStore, ValuationStore, scoped_key,
+};
 use prop_amm_bot::taker::resolve_pair_market_rate;
 use prop_amm_core::config::{BotConfig, ShadowMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::convert::Infallible;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
-/// A stale feed recovers only once data arrives younger than 2 seconds (matching Monte's live runtime).
-const FRESH_FEED_AGE_NS: u64 = 2_000_000_000;
-/// Hold duration after a publisher sequence gap (matching Monte's live runtime).
-const FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
-/// On-chain recorders publish whole-book snapshots every minute, so silence allowance adds 60s.
-const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
-/// Heartbeat cadence for refreshing healthy quiet signals into `ValuationStore`.
-const VALUATION_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_NATS_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const DEFAULT_DIRECT_PACKET_CAPACITY: usize = 4096;
+
+/// Live shared stores and zero-hop packet injection handle handed to downstream `build_modules`
+/// closures via [`InProcessExtension`] / [`run_cli_with_inprocess_extension`].
+#[derive(Clone)]
+pub struct InProcessHandles {
+    /// Positive USD valuation store (supports pre-resolved lock-free `register_slot` + `update_side_control`).
+    pub valuations: ValuationStore,
+    /// Offchain hedge / short positions store.
+    pub shorts: OffchainShortStore,
+    /// Onchain market-rate store shared directly with `PublisherService` and `TakerModule`.
+    pub market_rates: MarketRateStore,
+    /// Lock-free store for arbitrary finite `f64` auxiliary Monte signals (including `0.0` and
+    /// negative values).
+    pub aux_signals: AuxSignalStore,
+    /// Non-blocking sender for injecting [`DirectMarketPacket`]s directly into the in-process
+    /// `MarketDataEngine` (bypassing NATS TCP/JSON serialization).
+    pub direct_packets: DirectPacketSender,
+}
+
+/// Optional feed-startup hook invoked in BOTH `--doctor` and live modes right after the
+/// `monte-signal-graph` thread reports readiness, allowing direct-only bots (with NATS disabled)
+/// to start their in-process CEX WebSockets / packet producers without constructing order-entry modules.
+pub type StartFeedsHook = Box<dyn FnOnce(&BotConfig, &InProcessHandles) -> Result<()> + Send>;
+
+/// Extension configuration for [`run_cli_with_inprocess_extension`].
+///
+/// Lets downstream crates register custom Rust Monte `Signal` types, export extra non-price
+/// signals into [`AuxSignalStore`], attach an inline zero-copy [`SignalObserver`] or
+/// [`BatchFlushObserver`], bypass NATS for direct in-process CEX WebSockets (including in
+/// `--doctor` mode via [`Self::with_feed_starter`]), and build custom [`BotModules`] with direct
+/// access to [`InProcessHandles`].
+pub struct InProcessExtension<M> {
+    pub registry: SignalRegistry,
+    pub build_modules: M,
+    pub on_start_feeds: Option<StartFeedsHook>,
+    pub extra_watched_signals: Vec<SignalId>,
+    pub signal_observer: Option<SignalObserver>,
+    pub batch_observer: Option<BatchFlushObserver>,
+    pub disable_nats_market_data: bool,
+    pub direct_packet_capacity: usize,
+}
+
+impl<M> InProcessExtension<M>
+where
+    M: FnOnce(&BotConfig, ShadowMode, &InProcessHandles) -> Result<BotModules>,
+{
+    pub fn new(registry: SignalRegistry, build_modules: M) -> Self {
+        Self {
+            registry,
+            build_modules,
+            on_start_feeds: None,
+            extra_watched_signals: Vec::new(),
+            signal_observer: None,
+            batch_observer: None,
+            disable_nats_market_data: false,
+            direct_packet_capacity: DEFAULT_DIRECT_PACKET_CAPACITY,
+        }
+    }
+
+    /// Registers a feed-startup hook invoked in BOTH `--doctor` and live modes right after
+    /// `MarketDataEngine` is ready (before building order-entry modules in live mode).
+    pub fn with_feed_starter<F>(mut self, starter: F) -> Self
+    where
+        F: FnOnce(&BotConfig, &InProcessHandles) -> Result<()> + Send + 'static,
+    {
+        self.on_start_feeds = Some(Box::new(starter));
+        self
+    }
+
+    /// Exports additional `SignalGraph` signals into [`InProcessHandles::aux_signals`] as
+    /// lock-free atomic slots (accepting zero and negative finite values).
+    pub fn with_extra_watched_signals(
+        mut self,
+        signals: impl IntoIterator<Item = impl Into<SignalId>>,
+    ) -> Self {
+        self.extra_watched_signals
+            .extend(signals.into_iter().map(Into::into));
+        self
+    }
+
+    /// Installs an inline zero-copy callback invoked on the `monte-signal-graph` thread for every
+    /// dirty signal update (must remain non-blocking).
+    pub fn with_signal_observer(mut self, observer: SignalObserver) -> Self {
+        self.signal_observer = Some(observer);
+        self
+    }
+
+    /// Installs an inline callback invoked ONCE per completed flush batch after both watched
+    /// valuations and auxiliary signals from the same market-data generation have committed.
+    pub fn with_batch_observer(mut self, observer: BatchFlushObserver) -> Self {
+        self.batch_observer = Some(observer);
+        self
+    }
+
+    /// Disables the NATS market-data subscriber so `MarketDataEngine` is driven exclusively by
+    /// direct in-process packets sent via [`InProcessHandles::direct_packets`].
+    pub fn with_disable_nats_market_data(mut self, disable: bool) -> Self {
+        self.disable_nats_market_data = disable;
+        self
+    }
+
+    /// Sets the bounded queue capacity for [`InProcessHandles::direct_packets`] (default: 4096).
+    pub fn with_direct_packet_capacity(mut self, capacity: usize) -> Self {
+        self.direct_packet_capacity = capacity.max(64);
+        self
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -96,6 +203,13 @@ struct Cli {
     /// `RuntimeConfig.max_feed_silence_seconds` take precedence).
     #[arg(long)]
     max_feed_silence_secs: Option<f64>,
+    /// Pin the dedicated `monte-signal-graph` OS thread to a specific Linux CPU core (matches `monte_bot`).
+    #[arg(long)]
+    pin_cpu: Option<usize>,
+    /// Busy-poll the NATS socket and direct packet channel instead of sleeping in the kernel.
+    /// Eliminates OS wake jitter on CEX valuation updates at the cost of one dedicated CPU core.
+    #[arg(long)]
+    busy_poll: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +233,6 @@ fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
 
     // 1. RuntimeConfig (`runtime.json`)
     if obj.contains_key("strategy") {
-        // Default `pnl_monitor_params` inside embedded strategy if omitted in minimal configs.
         if let Some(strat_obj) = obj.get_mut("strategy").and_then(Value::as_object_mut)
             && !strat_obj.contains_key("pnl_monitor_params")
         {
@@ -193,13 +306,6 @@ fn synthesize_feeds_from_signals(signals: &[SignalConfig]) -> Vec<FeedConfig> {
     feeds
 }
 
-fn now_unix_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-}
-
 fn extract_feed_instruments(strategy_cfg: &StrategyConfig) -> Vec<InstrumentId> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -212,13 +318,6 @@ fn extract_feed_instruments(strategy_cfg: &StrategyConfig) -> Vec<InstrumentId> 
         }
     }
     out
-}
-
-#[derive(Clone, Debug)]
-struct WatchedSignal {
-    signal_id: SignalId,
-    valuation_keys: Vec<String>,
-    required_feeds: Vec<InstrumentId>,
 }
 
 /// Computes each watched signal's transitive market-data feed dependencies using BOTH the live
@@ -248,8 +347,6 @@ fn compute_signal_feed_dependencies(
     let mut sig_types: HashMap<SignalId, String> = HashMap::new();
     let mut fallback_all_feeds: HashSet<SignalId> = HashSet::new();
 
-    // 1. Authoritative feed subscriptions straight from the constructed SignalGraph
-    //    (covers custom Rust Signal types even when their JSON omits instrument strings!).
     for inst in feed_instruments {
         let subs = signal_graph.feed_subscriptions(inst);
         for sig_id in subs
@@ -283,8 +380,6 @@ fn compute_signal_feed_dependencies(
         direct_sigs.entry(id).or_default().extend(deps);
     }
 
-    // 2. Discover authoritative Rust `Signal::dependencies()` edges for custom Rust signals
-    //    (whose JSON may omit upstream signal IDs!) via startup-only `SignalGraph::from_configs` closure.
     let builtin_types: HashSet<String> = SignalRegistry::with_builtins()
         .signal_types()
         .map(str::to_owned)
@@ -396,7 +491,6 @@ fn collect_json_refs(
             if sig_set.contains(s.as_str()) && s.as_str() != self_id.as_str() {
                 out_sigs.push(SignalId::from(s.as_str()));
             }
-            // Also scan expression/formula tokens so Expression signals capture upstream signal refs.
             for token in s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')) {
                 if token.is_empty() || token == s {
                     continue;
@@ -429,403 +523,36 @@ fn collect_json_refs(
     }
 }
 
-#[derive(Default)]
-struct FeedSequences {
-    feeds: BTreeMap<InstrumentId, FeedSequence>,
-    reseeding: BTreeSet<InstrumentId>,
-}
-
-struct FeedSequence {
-    session: Option<String>,
-    last_sequence: u64,
-    hold_until_ns: Option<u64>,
-}
-
-impl FeedSequences {
-    /// Marks all feeds for book reseeding on NATS reconnect WITHOUT wiping tracked sequence numbers
-    /// or active gap holds, so messages dropped during the disconnect still trigger a real gap hold!
-    fn on_reconnect(&mut self, instruments: &[InstrumentId]) {
-        for inst in instruments {
-            self.reseeding.insert(inst.clone());
-        }
-    }
-
-    fn observe(&mut self, engine: &mut MarketDataEngine, meta: &EnvelopeMeta, now_ns: u64) -> bool {
-        let inst = &meta.instrument;
-        if !engine.feeds.contains_key(inst) {
-            return false;
-        }
-        let Some(seq) = meta.publisher_sequence else {
-            return false;
-        };
-        let session = meta.publisher_session_id.as_deref();
-        match self.feeds.get_mut(inst) {
-            Some(entry) => {
-                let restarted = entry.session.as_deref() != session;
-                let last_seq = entry.last_sequence;
-                if restarted {
-                    entry.session = session.map(str::to_owned);
-                    entry.last_sequence = seq;
-                    self.reseeding.insert(inst.clone());
-                } else if seq > last_seq {
-                    entry.last_sequence = seq;
-                }
-                // Match Monte's `crates/runtime/src/bot/mod.rs` exactly:
-                // - A new session starting at `seq > 0` missed `0..seq` (including its initial snapshot!)
-                //   -> hold gapped for 10s.
-                // - A new session starting cleanly at `seq == 0` does NOT prematurely clear an already-active gap hold!
-                let missing = if restarted {
-                    seq
-                } else if seq <= last_seq {
-                    return false;
-                } else {
-                    seq - last_seq - 1
-                };
-                if missing == 0 {
-                    if restarted {
-                        warn!(instrument = %inst, "Monte feed publisher session changed at seq 0; reseeding book");
-                    }
-                    return false;
-                }
-                entry.hold_until_ns = Some(now_ns.saturating_add(FEED_GAP_HOLD_NS));
-                let changed = engine.set_feed_gapped(inst, true);
-                warn!(
-                    instrument = %inst,
-                    restarted,
-                    missing,
-                    seq,
-                    "Monte NATS feed sequence gap detected; holding feed invalid for 10s"
-                );
-                changed
-            }
-            None => {
-                self.feeds.insert(
-                    inst.clone(),
-                    FeedSequence {
-                        session: session.map(str::to_owned),
-                        last_sequence: seq,
-                        hold_until_ns: None,
-                    },
-                );
-                false
-            }
-        }
-    }
-
-    fn next_release_ns(&self) -> Option<u64> {
-        self.feeds.values().filter_map(|f| f.hold_until_ns).min()
-    }
-
-    fn release_expired_holds(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
-        let mut changed = false;
-        for (inst, entry) in &mut self.feeds {
-            if let Some(until) = entry.hold_until_ns
-                && now_ns >= until {
-                    entry.hold_until_ns = None;
-                    if engine.set_feed_gapped(inst, false) {
-                        info!(instrument = %inst, "Monte feed gap hold expired");
-                        changed = true;
-                    }
-                }
-        }
-        changed
-    }
-}
-
-struct HeardFeed {
-    last_heard_ns: u64,
-    session: Option<String>,
-    last_packet_ts_ns: Option<u64>,
-    last_envelope_was_new: bool,
-    limit_ns: u64,
-    silent: bool,
-}
-
-struct FeedSilence {
-    offchain_limit_ns: u64,
-    per_instrument_limits_ns: BTreeMap<InstrumentId, u64>,
-    feeds: BTreeMap<InstrumentId, HeardFeed>,
-}
-
-impl FeedSilence {
-    fn new(offchain_limit_ns: u64, per_instrument_secs: &BTreeMap<InstrumentId, f64>) -> Self {
-        let per_instrument_limits_ns = per_instrument_secs
-            .iter()
-            .filter_map(|(k, &secs)| {
-                (secs.is_finite() && secs > 0.0).then_some((k.clone(), (secs * 1e9) as u64))
-            })
-            .collect();
-        Self {
-            offchain_limit_ns,
-            per_instrument_limits_ns,
-            feeds: BTreeMap::new(),
-        }
-    }
-
-    fn limit_for(&self, inst: &InstrumentId) -> u64 {
-        if let Some(&override_ns) = self.per_instrument_limits_ns.get(inst) {
-            return override_ns;
-        }
-        if SourceExchange::from_instrument(inst).is_onchain() {
-            ONCHAIN_SNAPSHOT_INTERVAL_NS.saturating_add(self.offchain_limit_ns)
-        } else {
-            self.offchain_limit_ns
-        }
-    }
-
-    fn last_envelope_was_new(&self, inst: &InstrumentId) -> bool {
-        self.feeds.get(inst).is_none_or(|f| f.last_envelope_was_new)
-    }
-
-    fn heard_envelope(&mut self, engine: &MarketDataEngine, env: &ParsedEnvelope, now_ns: u64) {
-        let inst = &env.meta.instrument;
-        let session = env.meta.publisher_session_id.as_deref();
-        let packet_ts_ns = env
-            .packet
-            .as_ref()
-            .filter(|_| !SourceExchange::from_instrument(inst).is_onchain())
-            .map(MarketDataPacket::timestamp);
-
-        if let Some(feed) = self.feeds.get_mut(inst) {
-            if feed.session.as_deref() != session {
-                feed.session = session.map(str::to_owned);
-                feed.last_packet_ts_ns = None;
-            }
-            if let Some(ts) = packet_ts_ns {
-                if feed.last_packet_ts_ns.is_some_and(|prev| ts <= prev) {
-                    // Synthetic minute image repeating an old off-chain receive timestamp MUST NOT reset silence!
-                    feed.last_envelope_was_new = false;
-                    return;
-                }
-                feed.last_packet_ts_ns = Some(ts);
-            }
-            feed.last_envelope_was_new = true;
-            feed.last_heard_ns = now_ns;
-            feed.silent = false;
-            return;
-        }
-        if !engine.feeds.contains_key(inst) {
-            return;
-        }
-        let limit_ns = self.limit_for(inst);
-        let initial_heard_ns = packet_ts_ns.map_or(now_ns, |ts| now_ns.min(ts));
-        self.feeds.insert(
-            inst.clone(),
-            HeardFeed {
-                last_heard_ns: initial_heard_ns,
-                session: session.map(str::to_owned),
-                last_packet_ts_ns: packet_ts_ns,
-                last_envelope_was_new: true,
-                limit_ns,
-                silent: false,
-            },
-        );
-    }
-
-    fn next_check_ns(&self) -> Option<u64> {
-        self.feeds
-            .values()
-            .filter(|f| !f.silent)
-            .map(|f| f.last_heard_ns.saturating_add(f.limit_ns).saturating_add(1))
-            .min()
-    }
-
-    fn hold_silent(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
-        let mut changed = false;
-        for (inst, feed) in &mut self.feeds {
-            let silence_ns = now_ns.saturating_sub(feed.last_heard_ns);
-            if feed.silent || silence_ns <= feed.limit_ns {
-                continue;
-            }
-            feed.silent = true;
-            if engine.set_feed_stale(inst, true) {
-                warn!(
-                    instrument = %inst,
-                    silence_secs = silence_ns as f64 / 1e9,
-                    limit_secs = feed.limit_ns as f64 / 1e9,
-                    "Monte feed silent past limit; marking stale and invalidating dependent valuations"
-                );
-                changed = true;
-            }
-        }
-        changed
-    }
-}
-
-fn is_unexpected_snapshot(packet: &MarketDataPacket, engine: &MarketDataEngine) -> bool {
-    let Some(first) = packet.updates().first() else {
-        return false;
-    };
-    first.as_book_snapshot().is_some()
-        && !first.is_recorder_book_snapshot()
-        && SourceExchange::instrument_is_order_by_order(first.instrument())
-        && engine.feed_is_seeded_order_by_order(first.instrument())
-}
-
-fn update_feed_age(
-    engine: &mut MarketDataEngine,
-    packet: &MarketDataPacket,
-    meta: &EnvelopeMeta,
-    now_ns: u64,
-    stale_age_ns: u64,
-) -> bool {
-    let inst = packet.instrument().clone();
-    let block_ns = SourceExchange::from_instrument(&inst)
-        .is_onchain()
-        .then_some(meta.event_ts_ns)
-        .flatten();
-    let age_ns = now_ns.saturating_sub(block_ns.unwrap_or(packet.timestamp()));
-    let stale = if engine.feed_is_stale(&inst) {
-        age_ns >= FRESH_FEED_AGE_NS
-    } else {
-        age_ns > stale_age_ns
-    };
-    if engine.set_feed_stale(&inst, stale) {
-        if stale {
-            warn!(
-                instrument = %inst,
-                age_secs = age_ns as f64 / 1e9,
-                "Monte feed data arrived stale; invalidating dependent valuations until fresh"
-            );
-        } else {
-            info!(
-                instrument = %inst,
-                age_secs = age_ns as f64 / 1e9,
-                "Monte feed fresh again"
-            );
-        }
-        true
-    } else {
-        false
-    }
-}
-
-fn without_seeded_recorder_snapshots(
-    packet: MarketDataPacket,
-    engine: &MarketDataEngine,
-    sequences: &mut FeedSequences,
-) -> Option<MarketDataPacket> {
-    let needs_check = |u: &MarketDataUpdate| {
-        u.is_recorder_book_snapshot()
-            || (u.as_book_snapshot().is_some() && SourceExchange::instrument_is_order_by_order(u.instrument()))
-    };
-    if !packet.updates().iter().any(needs_check) {
-        return Some(packet);
-    }
-    let mut reseeded = Vec::new();
-    let mut kept = Vec::with_capacity(packet.updates().len());
-    for update in packet.into_updates() {
-        if update.is_recorder_book_snapshot() {
-            let inst = update.instrument();
-            if sequences.reseeding.contains(inst) {
-                reseeded.push(inst.clone());
-            } else if engine.feed_is_valid(inst) {
-                continue;
-            }
-        } else if update.as_book_snapshot().is_some() && engine.feed_is_seeded_order_by_order(update.instrument()) {
-            continue;
-        }
-        kept.push(update);
-    }
-    for inst in reseeded {
-        sequences.reseeding.remove(&inst);
-    }
-    (!kept.is_empty()).then(|| MarketDataPacket::new(kept))
-}
-
-struct InProcessEventHandler<'a> {
-    engine: &'a mut MarketDataEngine,
-}
-
-impl EventLoopHandler for InProcessEventHandler<'_> {
-    type Error = Infallible;
-
-    fn on_clock_tick(&mut self, tick: ClockTick) -> std::result::Result<(), Self::Error> {
-        let ts_ns = self.engine.set_live_now_ns(tick.timestamp_ns);
-        if tick.has_time_clock() {
-            let _ = self.engine.on_time_clock(ts_ns, &tick.time_clock_intervals_ns);
-            let _ = self.engine.on_time_clock_cleanup();
-        }
-        Ok(())
-    }
-
-    fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> std::result::Result<(), Self::Error> {
-        let _ = self.engine.on_packet_signal_notifications(packet);
-        let _ = self.engine.on_before_end_of_packet();
-        let _ = self.engine.on_after_packet();
-        Ok(())
-    }
-}
-
-/// Synchronizes all watched signals into `ValuationStore`, strictly gating every signal on BOTH
-/// `snap.is_valid` AND `engine.feed_is_valid(inst)` across all transitive feed dependencies.
-fn sync_watched_valuations(
-    engine: &MarketDataEngine,
-    watched: &[WatchedSignal],
-    valuations: &ValuationStore,
-    now_ns: u64,
-) {
-    for w in watched {
-        let feeds_ok = w.required_feeds.iter().all(|inst| engine.feed_is_valid(inst));
-        if !feeds_ok {
-            for k in &w.valuation_keys {
-                valuations.invalidate(k.clone(), "monte-inprocess:feed-invalid");
-            }
-            continue;
-        }
-        match engine.signal_snapshot(&w.signal_id) {
-            Some(snap) if snap.is_valid => {
-                if let Some(px) = snap.value.as_f64().filter(|p| p.is_finite() && *p > 0.0) {
-                    for k in &w.valuation_keys {
-                        valuations.update_with_timestamp(
-                            k.clone(),
-                            px,
-                            true,
-                            Some(now_ns),
-                            "monte-inprocess",
-                        );
-                    }
-                } else {
-                    for k in &w.valuation_keys {
-                        valuations.invalidate(k.clone(), "monte-inprocess:non-numeric");
-                    }
-                }
-            }
-            _ => {
-                for k in &w.valuation_keys {
-                    valuations.invalidate(k.clone(), "monte-inprocess:signal-invalid");
-                }
-            }
-        }
-    }
-}
-
 /// Runs the in-process CLI with Monte's built-in signals and the default [`BotModules`].
-///
-/// This is all the `monte-prop-amm-inprocess` binary does.
 pub fn run_cli() -> Result<()> {
     run_cli_with_extension(std::env::args_os(), SignalRegistry::with_builtins(), BotModules::defaults)
 }
 
 /// Runs the in-process CLI with the caller's signal registry and module assembly.
 ///
-/// The counterpart of Monte's `run_cli_with_extension` entrypoints, for downstream crates that
-/// register their own Rust signals, replace [`BotModules`], or both:
-///
-/// - `args` is the full argument list including the program name (`std::env::args_os()`).
-/// - `registry` builds the `SignalGraph`. Start from `SignalRegistry::with_builtins()` and
-///   `register` your own signal types on top.
-/// - `build_modules` receives the loaded config and the effective shadow mode. Return
-///   `BotModules::defaults(cfg, shadow_mode)` with any `.with_*()` overrides. It is not called
-///   in `--doctor` mode, which builds no publisher.
-///
-/// Call it from `main` before any thread exists: it loads `.env` into the process environment,
-/// installs the global `tracing` subscriber, and builds its own Tokio runtime.
+/// Backward-compatible wrapper around [`run_cli_with_inprocess_extension`] for downstream crates
+/// that do not need direct [`InProcessHandles`], auxiliary signals, or direct packet injection.
 pub fn run_cli_with_extension<I, T, M>(args: I, registry: SignalRegistry, build_modules: M) -> Result<()>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
     M: FnOnce(&BotConfig, ShadowMode) -> Result<BotModules>,
+{
+    let ext = InProcessExtension::new(registry, move |cfg, shadow, _handles| {
+        build_modules(cfg, shadow)
+    });
+    run_cli_with_inprocess_extension(args, ext)
+}
+
+/// Runs the in-process CLI with full ultra-low-latency extension hooks: custom `SignalRegistry`,
+/// lock-free [`InProcessHandles`] (including [`ValuationStore`], [`OffchainShortStore`],
+/// [`MarketRateStore`], [`AuxSignalStore`], and [`DirectPacketSender`]), extra watched signals,
+/// inline [`SignalObserver`], and optional NATS bypass for direct in-process CEX feeds.
+pub fn run_cli_with_inprocess_extension<I, T, M>(args: I, ext: InProcessExtension<M>) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    M: FnOnce(&BotConfig, ShadowMode, &InProcessHandles) -> Result<BotModules>,
 {
     let cli = Cli::parse_from(args);
 
@@ -844,12 +571,12 @@ where
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run(cli, registry, build_modules))
+    rt.block_on(run(cli, ext))
 }
 
-async fn run<M>(cli: Cli, registry: SignalRegistry, build_modules: M) -> Result<()>
+async fn run<M>(cli: Cli, ext: InProcessExtension<M>) -> Result<()>
 where
-    M: FnOnce(&BotConfig, ShadowMode) -> Result<BotModules>,
+    M: FnOnce(&BotConfig, ShadowMode, &InProcessHandles) -> Result<BotModules>,
 {
     let allow_zero = cli.doctor || cli.shadow_mode == Some(ShadowMode::Local);
     let cfg = BotConfig::load_with_options(&cli.config, allow_zero).or_else(|e| {
@@ -895,13 +622,15 @@ where
         channel = %channel,
         feeds = feed_instruments.len(),
         signals = strategy_cfg.signals.len(),
+        extra_aux_signals = ext.extra_watched_signals.len(),
         shadow_mode = %effective_shadow,
         doctor = cli.doctor,
+        busy_poll = cli.busy_poll,
+        pin_cpu = ?cli.pin_cpu,
+        nats_disabled = ext.disable_nats_market_data,
         "loaded Monte signal graph for in-process runner"
     );
 
-    // Map each watched SignalId -> deduplicated scoped/unscoped ValuationStore keys.
-    // Feed dependencies are resolved inside the engine thread against the real constructed `SignalGraph`!
     let defined_signals: HashSet<&str> = strategy_cfg
         .signals
         .iter()
@@ -913,12 +642,10 @@ where
             let entry = keys_by_signal.entry(SignalId::from(key)).or_default();
             entry.insert(scoped_key(tok.monte_strategy_id.as_deref(), key));
             if tok.monte_strategy_id.is_some() {
-                // Also allow unscoped inspection if no strategy collision exists.
                 entry.insert(key.to_owned());
             }
         }
     }
-    // Also watch any optional Moose taker onchain market-rate / MON signals defined in the Monte StrategyConfig!
     if cfg.taker.enabled {
         let mut register_if_defined = |sid: Option<&str>, key: &str| {
             if defined_signals.contains(key) {
@@ -957,214 +684,93 @@ where
 
     let valuations = ValuationStore::new();
     let shorts = OffchainShortStore::new();
-    // In `--doctor` mode we don't construct `PublisherService` (no keys or RPC required to verify live Monte feeds!).
+    let market_rates = MarketRateStore::new();
+    let aux_signals = AuxSignalStore::new_aux();
+    let (direct_tx, direct_rx) = direct_packet_channel(ext.direct_packet_capacity);
+
+    let handles = InProcessHandles {
+        valuations: valuations.clone(),
+        shorts: shorts.clone(),
+        market_rates: market_rates.clone(),
+        aux_signals: aux_signals.clone(),
+        direct_packets: direct_tx,
+    };
+
     let service = if cli.doctor {
         None
     } else {
-        // Disable NATS valuation ingestion in PublisherService so NATS and in-process SignalGraph never collide.
-        let modules = build_modules(&cfg, effective_shadow)?;
-        Some(PublisherService::new_with_modules(
-            cfg.clone(),
-            valuations.clone(),
-            shorts,
-            false,
-            cli.shadow_mode,
-            modules,
-        )?)
+        let modules = (ext.build_modules)(&cfg, effective_shadow, &handles)?;
+        Some(
+            PublisherService::new_with_modules(
+                cfg.clone(),
+                valuations.clone(),
+                shorts,
+                false,
+                cli.shadow_mode,
+                modules,
+            )?
+            .with_market_rates(market_rates),
+        )
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_for_thread = stop_flag.clone();
-    let nats_addr = cfg.monte.nats_addr.clone();
-    let valuations_for_thread = valuations.clone();
     let effective_silence_secs = cli
         .max_feed_silence_secs
         .unwrap_or(cfg.monte.max_feed_silence_secs);
     let stale_feed_age_ns = (effective_silence_secs.max(1.0) * 1e9) as u64;
     let feed_health: Arc<std::sync::Mutex<BTreeMap<String, bool>>> =
         Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    let feed_health_for_thread = feed_health.clone();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
 
-    // Dedicated OS thread owns the non-Send `MarketDataEngine` + `SignalGraph` + `VenueEventLoop`.
+    let thread_params = EngineThreadParams {
+        strategy_cfg,
+        registry: ext.registry,
+        feed_instruments,
+        subjects,
+        nats_addr: cfg.monte.nats_addr.clone(),
+        disable_nats_market_data: ext.disable_nats_market_data,
+        watched_signal_keys,
+        extra_watched_signals: ext.extra_watched_signals,
+        valuations: valuations.clone(),
+        aux_signals,
+        signal_observer: ext.signal_observer,
+        batch_observer: ext.batch_observer,
+        direct_rx,
+        stop_flag: stop_flag.clone(),
+        stale_feed_age_ns,
+        per_instrument_silence,
+        track_feed_health: cli.doctor,
+        feed_health: feed_health.clone(),
+        pin_cpu: cli.pin_cpu,
+        busy_poll: cli.busy_poll,
+        ready_tx,
+    };
+
     let engine_thread = std::thread::Builder::new()
         .name("monte-signal-graph".to_owned())
-        .spawn(move || {
-            let clock_config = match EventLoopClockConfig::from_signal_configs(&strategy_cfg.signals) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(anyhow!("failed to build Monte clock config: {err}")));
-                    return;
-                }
-            };
-            let mut engine = match MarketDataEngine::from_signal_configs_and_feeds(
-                &strategy_cfg.signals,
-                &strategy_cfg.feeds,
-                &registry,
-            ) {
-                Ok(e) => e,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(anyhow!("failed to build Monte MarketDataEngine: {err:?}")));
-                    return;
-                }
-            };
-            let feed_deps_map = compute_signal_feed_dependencies(
-                &strategy_cfg.signals,
-                &feed_instruments,
-                &engine.signal_graph,
-                &registry,
-            );
-            let watched_signals: Vec<WatchedSignal> = watched_signal_keys
-                .into_iter()
-                .map(|(signal_id, valuation_keys)| {
-                    let required_feeds = feed_deps_map
-                        .get(&signal_id)
-                        .cloned()
-                        .unwrap_or_else(|| feed_instruments.clone());
-                    WatchedSignal {
-                        signal_id,
-                        valuation_keys,
-                        required_feeds,
-                    }
-                })
-                .collect();
-            let _ = ready_tx.send(Ok(()));
+        .spawn(move || run_engine_thread(thread_params, compute_signal_feed_dependencies))?;
 
-            let mut event_loop = VenueEventLoop::live(clock_config);
-            let mut sequences = FeedSequences::default();
-            let mut silence = FeedSilence::new(stale_feed_age_ns, &per_instrument_silence);
-            let mut last_heartbeat = Instant::now();
-
-            while !stop_for_thread.load(Ordering::Relaxed) {
-                match NatsClient::connect(&nats_addr, "monte-prop-amm-inprocess", &subjects) {
-                    Ok(mut client) => {
-                        info!(
-                            addr = %nats_addr,
-                            feeds = subjects.len(),
-                            watched_signals = watched_signals.len(),
-                            "in-process Monte SignalGraph connected to NATS"
-                        );
-                        while !stop_for_thread.load(Ordering::Relaxed) {
-                            let now_ns = engine.set_live_now_ns(now_unix_ns());
-                            let mut state_changed = false;
-
-                            if silence.hold_silent(&mut engine, now_ns) {
-                                state_changed = true;
-                            }
-                            if sequences.release_expired_holds(&mut engine, now_ns) {
-                                state_changed = true;
-                            }
-
-                            // Fire due TimeClock ticks only once no NATS packet is waiting (packets go first).
-                            let clock_due = event_loop
-                                .next_live_clock_ns()
-                                .is_some_and(|next| next <= now_ns)
-                                && !client.has_pending_data().unwrap_or(false);
-                            if clock_due {
-                                let mut handler = InProcessEventHandler { engine: &mut engine };
-                                let _ = event_loop.process_live_clock(now_ns, &mut handler);
-                                sync_watched_valuations(&engine, &watched_signals, &valuations_for_thread, now_ns);
-                                last_heartbeat = Instant::now();
-                                continue;
-                            }
-
-                            if state_changed || last_heartbeat.elapsed() >= VALUATION_HEARTBEAT_INTERVAL {
-                                sync_watched_valuations(&engine, &watched_signals, &valuations_for_thread, now_ns);
-                                last_heartbeat = Instant::now();
-                            }
-
-                            let next_wakeup_ns = [
-                                event_loop.next_live_clock_ns(),
-                                silence.next_check_ns(),
-                                sequences.next_release_ns(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .min();
-                            let timeout = match next_wakeup_ns {
-                                Some(target_ns) => {
-                                    let wait_ns = target_ns.saturating_sub(now_ns);
-                                    Duration::from_nanos(wait_ns).clamp(Duration::from_millis(1), MAX_NATS_POLL_TIMEOUT)
-                                }
-                                None => MAX_NATS_POLL_TIMEOUT,
-                            };
-
-                            match client.next_message_timeout(timeout) {
-                                Ok(Some(msg)) => {
-                                    if let Ok(Some(env)) = parse_market_data_envelope(&msg.payload) {
-                                        let rx_ns = engine.set_live_now_ns(now_unix_ns());
-                                        sequences.observe(&mut engine, &env.meta, rx_ns);
-                                        silence.heard_envelope(&engine, &env, rx_ns);
-                                        if let Some(packet) = env.packet {
-                                            let skip_age = !silence.last_envelope_was_new(packet.instrument())
-                                                || is_unexpected_snapshot(&packet, &engine);
-                                            if !skip_age {
-                                                update_feed_age(
-                                                    &mut engine,
-                                                    &packet,
-                                                    &env.meta,
-                                                    rx_ns,
-                                                    stale_feed_age_ns,
-                                                );
-                                            }
-                                            if let Some(filtered) =
-                                                without_seeded_recorder_snapshots(packet, &engine, &mut sequences)
-                                            {
-                                                let mut handler = InProcessEventHandler { engine: &mut engine };
-                                                let _ = event_loop.process_live_packet(filtered, rx_ns, &mut handler);
-                                            }
-                                        }
-                                        sync_watched_valuations(
-                                            &engine,
-                                            &watched_signals,
-                                            &valuations_for_thread,
-                                            rx_ns,
-                                        );
-                                        if let Ok(mut fh) = feed_health_for_thread.lock() {
-                                            for inst in &feed_instruments {
-                                                fh.insert(inst.as_str().to_owned(), engine.feed_is_valid(inst));
-                                            }
-                                        }
-                                        last_heartbeat = Instant::now();
-                                    }
-                                }
-                                Ok(None) => continue,
-                                Err(err) => {
-                                    warn!(error = %err, "Monte NATS read failed; invalidating watched marks and reconnecting");
-                                    for inst in &feed_instruments {
-                                        engine.set_feed_stale(inst, true);
-                                    }
-                                    for w in &watched_signals {
-                                        for k in &w.valuation_keys {
-                                            valuations_for_thread.invalidate(k.clone(), "monte-inprocess:disconnect");
-                                        }
-                                    }
-                                    // Preserve tracked sequences & active gap holds across NATS reconnect so
-                                    // any messages dropped during the outage still trigger a real 10s gap hold!
-                                    sequences.on_reconnect(&feed_instruments);
-                                    silence = FeedSilence::new(stale_feed_age_ns, &per_instrument_silence);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, addr = %nats_addr, "failed to connect Monte NATS; retrying in 1s");
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
-        })?;
-
-    // Fail fast if Monte SignalGraph / MarketDataEngine construction failed inside worker thread.
     ready_rx
         .await
         .context("Monte engine worker exited before reporting readiness")??;
 
+    if let Some(start_feeds) = ext.on_start_feeds
+        && let Err(err) = start_feeds(&cfg, &handles)
+    {
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = engine_thread.join();
+        return Err(err);
+    }
+
     if cli.doctor {
+        let transport_label = if ext.disable_nats_market_data {
+            "direct in-process"
+        } else {
+            cfg.monte.nats_addr.as_str()
+        };
         println!(
             "=== Monte In-Process Signal Doctor ({}s on {}, channel={}) ===",
-            cli.listen_secs, cfg.monte.nats_addr, channel
+            cli.listen_secs, transport_label, channel
         );
         tokio::time::sleep(Duration::from_secs(cli.listen_secs.max(1))).await;
         stop_flag.store(true, Ordering::Relaxed);
@@ -1245,6 +851,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed_guard::FeedSequences;
+    use monte_core::BookLevel;
+    use monte_engine::{BookSnapshot, MarketDataEngine, MarketDataPacket, MarketDataUpdate};
+    use monte_market_data::live_consume::EnvelopeMeta;
+    use prop_amm_bot::state::unix_now_ns;
 
     #[test]
     fn loads_example_monte_signals_and_builds_real_market_data_engine() {
@@ -1256,7 +867,7 @@ mod tests {
         assert_eq!(loaded.strategy.signals.len(), 5);
 
         let registry = SignalRegistry::with_builtins();
-        EventLoopClockConfig::from_signal_configs(&loaded.strategy.signals)
+        monte_engine::EventLoopClockConfig::from_signal_configs(&loaded.strategy.signals)
             .expect("clock config must succeed");
         let engine = MarketDataEngine::from_signal_configs_and_feeds(
             &loaded.strategy.signals,
@@ -1347,21 +958,16 @@ mod tests {
         };
 
         let mut seqs = FeedSequences::default();
-        // 1. Clean initial message on s1 seq=0 -> not gapped
         seqs.observe(&mut engine, &meta("s1", 0), 1_000_000_000);
         assert!(!engine.feed_is_gapped(&inst));
 
-        // 2. NATS reconnect MUST preserve sequence tracking and catch gap seq 0 -> 5!
         seqs.on_reconnect(std::slice::from_ref(&inst));
         seqs.observe(&mut engine, &meta("s1", 5), 2_000_000_000);
         assert!(engine.feed_is_gapped(&inst), "gap across NATS reconnect must hold feed gapped");
 
-        // 3. Session change at seq=0 while inside 10s hold MUST NOT prematurely clear the gap hold!
         seqs.observe(&mut engine, &meta("s2", 0), 3_000_000_000);
         assert!(engine.feed_is_gapped(&inst), "session change at seq 0 must not clear active hold");
 
-        // 4. After 10s hold expires cleanly, a new session starting mid-stream at seq=3 (> 0)
-        //    MUST immediately re-enter the 10s gap hold!
         seqs.release_expired_holds(&mut engine, 13_000_000_000);
         assert!(!engine.feed_is_gapped(&inst));
         seqs.observe(&mut engine, &meta("s3", 3), 14_000_000_000);
@@ -1388,7 +994,6 @@ mod tests {
         registry.register("HiddenFeed", |cfg| -> Result<Box<dyn Signal>, BuildError> {
             Ok(Box::new(HiddenFeedSignal {
                 id: required_id(cfg)?,
-                // Hardcoded feed subscription absent from the signal JSON!
                 feeds: vec![InstrumentId::from("COINBASE.MONUSD")],
             }))
         });
@@ -1444,7 +1049,6 @@ mod tests {
         registry.register("CustomComposite", |cfg| -> Result<Box<dyn Signal>, BuildError> {
             Ok(Box::new(CustomComposite {
                 id: required_id(cfg)?,
-                // Hardcoded direct feed AND hardcoded upstream signal dep, both absent from JSON!
                 feeds: vec![InstrumentId::from("COINBASE.MONUSD")],
                 deps: vec![SignalId::from("hl_mid")],
             }))
@@ -1484,5 +1088,176 @@ mod tests {
             ]),
             "custom signal must capture BOTH direct Rust feed subscriptions AND transitive Signal::dependencies() while excluding unrelated feeds"
         );
+    }
+
+    #[test]
+    fn direct_packet_mode_updates_lock_free_valuation_aux_and_observer_without_nats() {
+        let cfg_json = r#"{
+            "feeds": [
+                { "instrument": "COINBASE.MONUSD" }
+            ],
+            "signals": [
+                { "id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD" },
+                { "id": "neg_const", "type": "Constant", "value": -2.5 }
+            ]
+        }"#;
+        let loaded = load_monte_config(cfg_json).unwrap();
+        let feed_instruments = extract_feed_instruments(&loaded.strategy);
+
+        let valuations = ValuationStore::new();
+        let aux_signals = AuxSignalStore::new_aux();
+        let mon_slot = valuations.register_slot("mon_mid");
+        let aux_slot = aux_signals.register_slot("neg_const");
+        let (direct_tx, direct_rx) = direct_packet_channel(64);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_ref = observed.clone();
+        let observer: SignalObserver = Arc::new(move |id, _idx, snap, _ts| {
+            if id.as_str() == "mon_mid" && snap.is_valid {
+                observed_ref.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let params = EngineThreadParams {
+            strategy_cfg: loaded.strategy,
+            registry: SignalRegistry::with_builtins(),
+            feed_instruments,
+            subjects: Vec::new(),
+            nats_addr: String::new(),
+            disable_nats_market_data: true,
+            watched_signal_keys: vec![(SignalId::from("mon_mid"), vec!["mon_mid".to_owned()])],
+            extra_watched_signals: vec![SignalId::from("neg_const")],
+            valuations: valuations.clone(),
+            aux_signals: aux_signals.clone(),
+            signal_observer: Some(observer),
+            batch_observer: None,
+            direct_rx,
+            stop_flag: stop_flag.clone(),
+            stale_feed_age_ns: 10_000_000_000,
+            per_instrument_silence: BTreeMap::new(),
+            track_feed_health: false,
+            feed_health: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            pin_cpu: None,
+            busy_poll: false,
+            ready_tx,
+        };
+        let handle = std::thread::spawn(move || {
+            run_engine_thread(params, compute_signal_feed_dependencies);
+        });
+        ready_rx.blocking_recv().unwrap().unwrap();
+
+        let now = unix_now_ns();
+        let snap = BookSnapshot::new(
+            now,
+            "COINBASE.MONUSD",
+            vec![BookLevel::new(0.24, 1000.0)],
+            vec![BookLevel::new(0.26, 1000.0)],
+        );
+        let pkt = MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]);
+        assert!(direct_tx.try_send_packet(pkt));
+
+        // Wait briefly for the dedicated engine thread to process the direct packet.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while mon_slot.get_fresh(Duration::from_secs(5)).is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let px = mon_slot
+            .get_fresh(Duration::from_secs(5))
+            .expect("mon_mid must populate via lock-free slot");
+        assert!((px - 0.25).abs() < 1e-9);
+        assert!(valuations.version() >= 1);
+        assert!(observed.load(Ordering::Relaxed) >= 1);
+
+        // Constant negative auxiliary signal must also populate on heartbeat or sync!
+        let deadline_aux = std::time::Instant::now() + Duration::from_secs(1);
+        while aux_slot.get_fresh(Duration::from_secs(5)).is_none()
+            && std::time::Instant::now() < deadline_aux
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(aux_slot.get_fresh(Duration::from_secs(5)), Some(-2.5));
+
+        stop_flag.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn busy_direct_feed_keeps_quiet_valuations_and_aux_fresh_and_fires_batch_observer() {
+        let raw = r#"{
+            "feeds": [{"instrument":"COINBASE.MONUSD"}],
+            "signals": [
+                {"id":"moving","type":"Midpoint","instrument":"COINBASE.MONUSD"},
+                {"id":"quiet","type":"Constant","value":1.0},
+                {"id":"basis","type":"Constant","value":-2.5}
+            ]
+        }"#;
+        let strategy_cfg = load_monte_config(raw).unwrap().strategy;
+        let valuations = ValuationStore::new();
+        let aux = AuxSignalStore::new_aux();
+        let (tx, direct_rx) = direct_packet_channel(64);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let batch_gens = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let batch_gens_cb = batch_gens.clone();
+        let batch_observer: BatchFlushObserver = Arc::new(move |batch_gen, _ts| {
+            batch_gens_cb.store(batch_gen, Ordering::Release);
+        });
+        let params = EngineThreadParams {
+            feed_instruments: extract_feed_instruments(&strategy_cfg),
+            strategy_cfg,
+            registry: SignalRegistry::with_builtins(),
+            subjects: Vec::new(),
+            nats_addr: String::new(),
+            disable_nats_market_data: true,
+            watched_signal_keys: ["moving", "quiet"]
+                .map(|key| (SignalId::from(key), vec![key.to_owned()]))
+                .to_vec(),
+            extra_watched_signals: vec![SignalId::from("basis")],
+            valuations: valuations.clone(),
+            aux_signals: aux.clone(),
+            signal_observer: None,
+            batch_observer: Some(batch_observer),
+            direct_rx,
+            stop_flag: stop_flag.clone(),
+            stale_feed_age_ns: 10_000_000_000,
+            per_instrument_silence: BTreeMap::new(),
+            track_feed_health: false,
+            feed_health: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            pin_cpu: None,
+            busy_poll: false,
+            ready_tx,
+        };
+        let handle =
+            std::thread::spawn(move || run_engine_thread(params, compute_signal_feed_dependencies));
+        ready_rx.blocking_recv().unwrap().unwrap();
+
+        let max_age = Duration::from_millis(500);
+        for step in 1..=35 {
+            let bid = 0.24 + (step as f64) / 100.0;
+            let book = BookSnapshot::new(
+                unix_now_ns(),
+                "COINBASE.MONUSD",
+                vec![BookLevel::new(bid, 1000.0)],
+                vec![BookLevel::new(bid + 0.02, 1000.0)],
+            );
+            let packet = MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(book)]);
+            assert!(tx.try_send_packet(packet));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let quiet = (
+            valuations.get_fresh("quiet", max_age),
+            aux.get_fresh("basis", max_age),
+        );
+        let moving = valuations.get_fresh("moving", max_age);
+        stop_flag.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        assert!(moving.unwrap() > 0.5);
+        assert_eq!(quiet, (Some(1.0), Some(-2.5)));
+        assert!(batch_gens.load(Ordering::Acquire) >= 2);
     }
 }

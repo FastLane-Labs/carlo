@@ -24,6 +24,9 @@ monte-engine = { path = "../../../monte/crates/engine" }
 monte-market-data = { path = "../../../monte/crates/market_data" }
 monte-signals = { path = "../../../monte/crates/signals" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [[example]]
 name = "custom_signal"
 test = true
