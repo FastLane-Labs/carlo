@@ -15,6 +15,7 @@ use crate::feed_guard::{
     FeedSequences, FeedSilence, is_unexpected_snapshot, update_feed_age,
     without_seeded_recorder_snapshots,
 };
+use crate::plan::{DoctorReport, FeedHealthStatus, SignalHealthStatus, SignalReadiness};
 use anyhow::{Result, anyhow};
 use carlo_bot::protocol::Event;
 use carlo_bot::runtime::{DirectPollResult, EventSender, InlineEventProcessor};
@@ -154,12 +155,21 @@ pub(crate) struct WatchedOutputSpec {
     pub alias_keys: Vec<String>,
     pub role: WatchedRole,
     pub feed_deps: Vec<InstrumentId>,
+    /// Whether `--doctor` / readiness diagnostics require this output to be valid & fresh.
+    pub required: bool,
+    /// Optional per-signal freshness threshold for diagnostics (defaults to stale_valuation_ms).
+    pub max_age: Option<Duration>,
 }
 
 struct ResolvedOutput {
+    signal_id: SignalId,
+    store_key: String,
+    role: WatchedRole,
     signal_index: usize,
     slot: ResolvedSlot,
     feed_deps: Vec<InstrumentId>,
+    required: bool,
+    max_age: Option<Duration>,
 }
 
 /// Configuration constructing [`MonteSignalProcessor`] directly inside Core's owning OS thread.
@@ -320,7 +330,7 @@ impl MonteSignalProcessor {
         // Pass 1: resolve every signal_id and register all canonical store_key slots first,
         // rejecting any two outputs that map different Monte signals to the same (role, store_key).
         let mut canonical_owners: HashMap<(WatchedRole, String), SignalId> = HashMap::new();
-        let mut staged: Vec<(usize, ResolvedSlot, Vec<InstrumentId>, Vec<String>)> =
+        let mut staged: Vec<(usize, ResolvedSlot, WatchedOutputSpec)> =
             Vec::with_capacity(cfg.watched_outputs.len());
         for spec in cfg.watched_outputs {
             let role_label = match spec.role {
@@ -346,17 +356,17 @@ impl MonteSignalProcessor {
             }
             canonical_owners.insert((spec.role, spec.store_key.clone()), spec.signal_id.clone());
             let slot = match spec.role {
-                WatchedRole::Valuation => {
-                    ResolvedSlot::Valuation(world.signals.register_valuation_slot(spec.store_key))
-                }
+                WatchedRole::Valuation => ResolvedSlot::Valuation(
+                    world.signals.register_valuation_slot(spec.store_key.clone()),
+                ),
                 WatchedRole::MarketRate => {
-                    ResolvedSlot::MarketRate(world.signals.register_rate_slot(spec.store_key))
+                    ResolvedSlot::MarketRate(world.signals.register_rate_slot(spec.store_key.clone()))
                 }
                 WatchedRole::Aux => {
-                    ResolvedSlot::Aux(world.signals.register_aux_slot(spec.store_key))
+                    ResolvedSlot::Aux(world.signals.register_aux_slot(spec.store_key.clone()))
                 }
             };
-            staged.push((sig_idx, slot, spec.feed_deps, spec.alias_keys));
+            staged.push((sig_idx, slot, spec));
         }
 
         // Pass 2: register all aliases AFTER canonical slots so declaration order cannot let an
@@ -364,8 +374,8 @@ impl MonteSignalProcessor {
         let mut outputs = Vec::with_capacity(staged.len());
         let mut outputs_by_sig_idx: Vec<Vec<usize>> =
             vec![Vec::new(); index_to_id.len().max(cfg.strategy.signals.len())];
-        for (sig_idx, slot, feed_deps, alias_keys) in staged {
-            for alias in alias_keys {
+        for (sig_idx, slot, spec) in staged {
+            for alias in spec.alias_keys {
                 match slot {
                     ResolvedSlot::Valuation(s) => {
                         world.signals.register_valuation_alias(alias, s)?;
@@ -380,9 +390,14 @@ impl MonteSignalProcessor {
             }
             let pos = outputs.len();
             outputs.push(ResolvedOutput {
+                signal_id: spec.signal_id,
+                store_key: spec.store_key,
+                role: spec.role,
                 signal_index: sig_idx,
                 slot,
-                feed_deps,
+                feed_deps: spec.feed_deps,
+                required: spec.required,
+                max_age: spec.max_age,
             });
             if outputs_by_sig_idx.len() <= sig_idx {
                 outputs_by_sig_idx.resize_with(sig_idx + 1, Vec::new);
@@ -419,12 +434,112 @@ impl MonteSignalProcessor {
         Ok(processor)
     }
 
-    pub(crate) fn feed_instruments(&self) -> &[InstrumentId] {
-        &self.feed_instruments
+    /// Evaluates feed health and every watched output's readiness (distinguishing never-updated,
+    /// invalid, stale, and ready, with exact unhealthy upstream feed dependencies).
+    pub(crate) fn evaluate_readiness(
+        &self,
+        world: &WorldState,
+        default_max_age: Duration,
+    ) -> DoctorReport {
+        let now = world.now;
+        let feeds = self
+            .feed_instruments
+            .iter()
+            .map(|inst| FeedHealthStatus {
+                instrument: inst.clone(),
+                valid: self.engine.feed_is_valid(inst),
+            })
+            .collect();
+
+        let signals = self
+            .outputs
+            .iter()
+            .map(|out| {
+                let max_age = out.max_age.unwrap_or(default_max_age);
+                let (entry, fresh_val) = match out.slot {
+                    ResolvedSlot::Valuation(slot) => (
+                        world.signals.get_valuation_entry(slot),
+                        world.signals.get_valuation_slot(slot, now, max_age),
+                    ),
+                    ResolvedSlot::MarketRate(slot) => (
+                        world.signals.get_rate_entry(slot),
+                        world.signals.get_rate_slot(slot, now, max_age),
+                    ),
+                    ResolvedSlot::Aux(slot) => (
+                        world.signals.get_aux_entry(slot),
+                        world.signals.get_aux_slot(slot, now, max_age),
+                    ),
+                };
+                let status = match (entry, fresh_val) {
+                    (Some(e), Some(val)) => {
+                        let age_ms = e
+                            .updated_at
+                            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+                            .unwrap_or(0);
+                        SignalReadiness::Ready { value: val, age_ms }
+                    }
+                    (None, _) => SignalReadiness::NeverUpdated,
+                    (Some(e), None) => match e.updated_at {
+                        None => SignalReadiness::NeverUpdated,
+                        Some(_) if !e.valid || !e.value.is_finite() => SignalReadiness::Invalid,
+                        Some(updated) => {
+                            let age_ms = now.saturating_duration_since(updated).as_millis() as u64;
+                            SignalReadiness::Stale {
+                                age_ms,
+                                max_age_ms: max_age.as_millis() as u64,
+                            }
+                        }
+                    },
+                };
+                let unhealthy_feeds = out
+                    .feed_deps
+                    .iter()
+                    .filter(|inst| !self.engine.feed_is_valid(inst))
+                    .cloned()
+                    .collect();
+                SignalHealthStatus {
+                    store_key: out.store_key.clone(),
+                    signal_id: out.signal_id.clone(),
+                    role: out.role,
+                    required: out.required,
+                    status,
+                    unhealthy_feeds,
+                }
+            })
+            .collect();
+
+        DoctorReport { feeds, signals }
     }
 
-    pub(crate) fn feed_is_valid(&self, inst: &InstrumentId) -> bool {
-        self.engine.feed_is_valid(inst)
+    /// Ingests an iterator of [`DirectMarketPacket`]s inline and flushes dirty (or all, on validity
+    /// transition / heartbeat) outputs into `world.signals` in one coherent batch. Shared by both
+    /// live `poll_direct` and deterministic [`crate::InProcessReplayRunner`].
+    pub(crate) fn ingest_and_flush_direct(
+        &mut self,
+        world: &mut WorldState,
+        packets: impl IntoIterator<Item = DirectMarketPacket>,
+    ) -> usize {
+        let mut processed = 0usize;
+        let mut any_validity_changed = false;
+        let mut latest_now_ns = world.now_unix_ns;
+        self.dirty.clear();
+
+        for msg in packets {
+            let (vc, ts_ns) = self.ingest_direct(msg);
+            any_validity_changed |= vc;
+            latest_now_ns = ts_ns;
+            processed += 1;
+        }
+        if processed == 0 {
+            return 0;
+        }
+        let heartbeat_due =
+            world.now.saturating_duration_since(self.last_full_refresh) >= self.heartbeat_interval;
+        if any_validity_changed || heartbeat_due {
+            self.sync_all(world, latest_now_ns)
+        } else {
+            self.sync_dirty(world, latest_now_ns)
+        }
     }
 
     fn deps_valid(&self, deps: &[InstrumentId]) -> bool {

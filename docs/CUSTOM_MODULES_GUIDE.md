@@ -269,20 +269,25 @@ Implement [`CapitalManager`](../crates/carlo-bot/src/runtime/workers.rs) (`.with
 
 ---
 
-## 7. Direct In-Process Market Data & Auxiliary Signals (`carlo-inprocess`)
+## 7. Direct In-Process Market Data, Validated Signal Bindings & Programmatic Hosting (`carlo-inprocess`)
 
-`InProcessApp` runs Monte's `MarketDataEngine` + `SignalGraph` inline on Core's OS thread and supports:
+`InProcessApp` runs Monte's `MarketDataEngine` + `SignalGraph` inline on Core's OS thread and supports both CLI and programmatic embedding inside an existing Rust/Tokio service:
 
-1. **Custom Rust Monte `Signal` types** registered on `SignalRegistry`.
-2. **Auxiliary signals** (`.with_extra_watched_signals(["my_aux"])`) supporting `0.0` and negative finite values, read directly in O(1) via `world.signals.get_aux(...)` or pre-resolved `AuxSlot`.
-3. **Zero-allocation direct packet ring & micro-batch coalescing (zero NATS hop):** Register `.with_feed_starter(|cfg, handles| { ... })` and optionally `.with_disable_nats_market_data(true)`. Your CEX WebSocket threads push `DirectMarketPacket` into `handles.direct_packets` (zero `Box<dyn Any>`, coalesced up to `runtime.max_signal_coalesce` per flush) and access `handles.runtime` in live mode. The hook runs in **both** `--doctor` and live modes.
-4. **Inline `&mut WorldState` observers:** `.with_signal_observer(|world, id, idx, snap, ts_ns| ...)` and `.with_batch_observer(|world, gen, ts_ns| ...)` fire inline on Core's OS thread so custom state can be updated directly inside `world.extensions` with zero locks.
+1. **Validated `MontePlan` with `@root` auto-binding & stable aliases:** Load `RuntimeConfig`, `StrategyConfig`, or Python `save_signal()` `ValuationSignal` JSON via `MontePlan::from_json` / `MontePlan::from_file`. Setting a token's `monte_valuation_key = "@root"` (`ROOT_VALUATION_SENTINEL`) binds automatically to the exported `valuation_id` root (so changing a Python expression never requires copying generated IDs), while `.bind_aux(alias, id)` and `.require_aux(alias, id, max_age)` expose stable O(1) `AuxSlot` aliases (`world.signals.aux_slot("imbalance")`) and enforce required-input readiness in `DoctorReport` / `--doctor`.
+2. **Programmatic async launch (no CLI takeover):** Construct `InProcessApp::from_plan(plan, strategy_factory)` and call `.run(cfg, shadow_mode, shutdown_rx).await` inside your own Tokio runtime (multiple independent instances can coexist under one runtime with separate `shutdown` watches), or call `.run_doctor(cfg, listen_dur)` to inspect structured `DoctorReport` feed/signal readiness (`Ready`, `NeverUpdated`, `Invalid`, `Stale`, plus `unhealthy_feeds`).
+3. **Custom Rust Monte `Signal` types:** Register custom `Signal` constructors on `SignalRegistry` before calling `MontePlan::from_json` / `InProcessApp::with_strategy`.
+4. **Zero-allocation direct packet ring & micro-batch coalescing (zero NATS hop):** Register one or more additive `.with_feed_starter(|cfg, handles| { ... })` hooks and optionally `.with_disable_nats_market_data(true)`. CEX WebSocket threads push `DirectMarketPacket` into `handles.direct_packets` (zero `Box<dyn Any>`, coalesced up to `runtime.max_signal_coalesce` per flush) and access `handles.runtime` in live mode.
+5. **Inline `&mut WorldState` observers & pre-resolved hot-path slots:** `.with_signal_observer(...)` and `.with_batch_observer(...)` fire inline on Core's OS thread; `WorldState::signal_bindings()` pre-resolves configured `ValSlot` / `RateSlot` handles once at startup (`store_id`-guarded) for ~6 ns zero-allocation lookups in Maker pricing, `RiskPolicy`, and `MooseTakerPlanner`.
+
+See the complete Python Monte + Rust custom policy walkthrough in [`examples/monte_custom_policy/README.md`](../examples/monte_custom_policy/README.md) and [`crates/carlo-inprocess/examples/custom_policy.rs`](../crates/carlo-inprocess/examples/custom_policy.rs).
 
 ---
 
-## 8. Deterministic Offline Testing (`ReplayRunner`) & Safe Rollout Ladder
+## 8. Deterministic Offline Testing (`ReplayRunner` & `InProcessReplayRunner`) & Safe Rollout Ladder
 
-1. **Stage 1 — Deterministic unit & replay tests (milliseconds, zero Tokio, zero network):** Construct `WorldState` + `EngineCore::new(world, my_strategy)` wrapped in [`ReplayRunner`](../crates/carlo-bot/src/replay.rs) and drive synthetic or recorded `(Instant, u64, Event)` streams. Assert exact emitted `Command` sequences, nonces, fork rollbacks, policy halts, and bit-for-bit reproducibility (see [`crates/carlo-bot/src/core_tests.rs`](../crates/carlo-bot/src/core_tests.rs)).
+1. **Stage 1 — Deterministic unit & packet-level replay tests (milliseconds, zero Tokio, zero network):**
+   - Core event replay: wrap `EngineCore::new(world, my_strategy)` in [`ReplayRunner`](../crates/carlo-bot/src/replay.rs) to replay `(Instant, u64, Event)` streams (see [`crates/carlo-bot/src/core_tests.rs`](../crates/carlo-bot/src/core_tests.rs)).
+   - Packet-level Monte + Carlo replay: construct [`InProcessReplayRunner`](../crates/carlo-inprocess/src/replay.rs) from `BotConfig` + `ValidatedMontePlan` + your `Strategy` to stream raw `MarketDataPacket`s and `ChainEvent`s through the exact inline `MonteSignalProcessor` and `EngineCore` with injected clocks (`run_streaming` / `run_collect`).
 2. **Stage 2 — Broadcaster & transport tests:** Test custom `TxTransport` + parallel `TxBroadcaster` signing, `send_at` release, and `bump_epoch` abort using an in-memory recording transport.
 3. **Stage 3 — Dual Shadow Modes (`--shadow-mode local` → `--shadow-mode onchain`):** Validate live Monte signals, simulated Maker/Taker economics, and live onchain `shadowSimulateSwap` probes while real swaps remain blocked onchain.
 4. **Stage 4 — Live Rollout (`--shadow-mode off`):** Start with tight onchain `TOKEN_CAP` / `CATEGORY_CAP` and `[runtime]` tuning (`pin_cpu`, `busy_poll`, `broadcast_workers`) while monitoring Prometheus `/metrics`.
