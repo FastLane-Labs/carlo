@@ -204,6 +204,14 @@ impl SenderPool {
         self.by_address.contains_key(address)
     }
 
+    /// O(1) lookup of an EOA's current cached native balance (wei) with zero allocation.
+    #[inline]
+    pub fn balance_of(&self, address: [u8; 20]) -> Option<u128> {
+        self.by_address
+            .get(&address)
+            .map(|&idx| self.slots[idx].balance_wei)
+    }
+
     /// Flag an EOA so the next poll refreshes its canonical RPC balance/nonce
     /// (e.g. after a FastLane bid or external/refill transfer).
     pub fn mark_needs_balance_refresh(&mut self, address: [u8; 20]) {

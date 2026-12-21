@@ -17,6 +17,8 @@ pub mod chain_feed;
 pub mod cli_tools;
 pub mod core;
 #[cfg(test)]
+mod core_regression_tests;
+#[cfg(test)]
 mod core_tests;
 pub mod leader;
 pub mod lending;

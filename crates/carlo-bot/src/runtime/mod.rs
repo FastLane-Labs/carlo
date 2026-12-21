@@ -307,12 +307,17 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 pool = pool.with_high_balance_senders(&hb);
             }
             let refiller = if cfg.senders.refill.enabled {
-                std::env::var(&cfg.senders.gas_refiller_key_env)
+                let raw = std::env::var(&cfg.senders.gas_refiller_key_env)
                     .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|raw| LocalSigner::from_hex(raw.trim()))
-                    .transpose()
-                    .context("invalid gasRefiller private key")?
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "senders.refill.enabled = true requires {} to be set",
+                            cfg.senders.gas_refiller_key_env
+                        )
+                    })?;
+                Some(LocalSigner::from_hex(&raw).context("invalid gasRefiller private key")?)
             } else {
                 None
             };
@@ -354,9 +359,13 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 3. Assemble telemetry, transport, capital manager, Moose client, and ChainFeed.
-        let telemetry: Arc<dyn TelemetrySink> = self
-            .telemetry
-            .unwrap_or_else(|| Arc::new(PrometheusTelemetry::new()));
+        let telemetry: Arc<dyn TelemetrySink> = self.telemetry.unwrap_or_else(|| {
+            if cfg.metrics.enabled {
+                Arc::new(PrometheusTelemetry::new())
+            } else {
+                Arc::new(crate::telemetry::NoopTelemetry)
+            }
+        });
         if cfg.metrics.enabled {
             let bind = cfg.metrics.bind_addr.clone();
             let sink = Arc::clone(&telemetry);
@@ -380,7 +389,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
             let client = MooseClient::new(cfg.taker.moose_api_url.clone(), agg, cfg.chain.chain_id)?;
             if let Err(err) = client.verify_config().await {
-                warn!(error = %err, "Moose /v1/config check failed at startup; continuing");
+                warn!(
+                    error = %err,
+                    "Moose /v1/config check failed at startup; gating Moose quotes until verified"
+                );
             }
             Some(client)
         } else {
@@ -464,8 +476,13 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 6. Spawn Monte NATS subscriber edge (for `carlo-bot` NATS mode, or side-control/shorts in
-        //    `carlo-inprocess` when NATS isn't disabled).
-        if !self.disable_nats_listener {
+        //    `carlo-inprocess` whenever relevant control/short/valuation subjects are configured).
+        let has_nats_subjects = !cfg.monte.strategy_status_subjects.is_empty()
+            || (self.accept_nats_valuations && !cfg.monte.valuation_subjects.is_empty())
+            || !cfg.monte.offchain_short_subjects.is_empty()
+            || !cfg.monte.side_control_subjects.is_empty()
+            || (self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.rate_subjects.is_empty());
+        if !self.disable_nats_listener && has_nats_subjects {
             let known_keys: HashSet<String> = cfg
                 .monte
                 .tokens
@@ -475,9 +492,13 @@ impl<S: Strategy> RuntimeBuilder<S> {
             let nats_cfg = MonteNatsConfig {
                 nats_addr: cfg.monte.nats_addr.clone(),
                 strategy_status_subjects: cfg.monte.strategy_status_subjects.clone(),
-                valuation_subjects: cfg.monte.valuation_subjects.clone(),
+                valuation_subjects: if self.accept_nats_valuations {
+                    cfg.monte.valuation_subjects.clone()
+                } else {
+                    Vec::new()
+                },
                 offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
-                taker_rate_subjects: if cfg.taker.enabled {
+                taker_rate_subjects: if self.accept_nats_valuations && cfg.taker.enabled {
                     cfg.taker.rate_subjects.clone()
                 } else {
                     Vec::new()
@@ -495,7 +516,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 7. Spawn primary ChainFeed + automatic HTTP RPC fallback bridge into Core's ingress.
-        let mut primary_rx = chain_feed.spawn(
+        let mut primary_rx = Some(chain_feed.spawn(
             ChainFeedContext {
                 chain_id: cfg.chain.chain_id,
                 prop_amm,
@@ -506,7 +527,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 block_time_ms: cfg.chain.block_time_ms,
             },
             shutdown.clone(),
-        );
+        ));
         {
             let tx_c = event_tx.clone();
             let rpc_c = rpc.clone();
@@ -523,7 +544,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 loop {
                     tokio::select! {
                         _ = sd.changed() => if *sd.borrow() { break; },
-                        maybe_ev = primary_rx.recv() => {
+                        maybe_ev = async {
+                            match primary_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
                             match maybe_ev {
                                 Some(ev) => {
                                     if matches!(ev, ChainEvent::Block { .. }) {
@@ -535,6 +561,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     let _ = tx_c.send(Event::Chain { event: ev, from_fallback: false });
                                 }
                                 None => {
+                                    // Disable closed primary branch so fallback polling continues cleanly
+                                    // without spamming repeated Disconnected events!
+                                    primary_rx = None;
                                     if !is_rpc_primary {
                                         in_fallback = true;
                                         let _ = tx_c.send(Event::Chain {
@@ -614,17 +643,14 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     now,
                     unix_now_ns(),
                 )?;
-                let seed_overlays = world.senders.as_ref().map(|p| p.overlay_snapshot());
-                world
-                    .chain
-                    .seed_canonical(initial_head, initial_snap, seed_overlays, true)
-                    .map_err(|e| anyhow!(e))?;
                 let mut inline_proc = match inline_factory {
                     Some(f) => Some(f(&mut world)?),
                     None => None,
                 };
                 let strategy = strategy_factory(&cfg_core, shadow_mode)?;
                 let mut core = EngineCore::new(world, strategy);
+                core.seed_initial_state(initial_head, initial_snap)
+                    .map_err(|e| anyhow!(e))?;
                 let _ = ready_tx.send(Ok(()));
 
                 let mut last_timer = Instant::now();
@@ -644,8 +670,11 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         };
                         drained += 1;
                         let ev_to_step = if let Some(proc) = inline_proc.as_mut() {
-                            core.world.now = Instant::now();
-                            core.world.now_unix_ns = unix_now_ns();
+                            let now_inst = Instant::now();
+                            let now_u = unix_now_ns();
+                            core.world.now = now_inst;
+                            core.world.now_unix_ns = now_u;
+                            core.world.signals.set_clock_unix_ns(now_u);
                             proc.preprocess(&mut core.world, ev)
                         } else {
                             Some(ev)
@@ -663,8 +692,11 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
                     // Run inline processor clock/heartbeat ticks (e.g. Monte TimeClock + 250ms refresh).
                     if let Some(proc) = inline_proc.as_mut() {
-                        core.world.now = Instant::now();
-                        core.world.now_unix_ns = unix_now_ns();
+                        let now_inst = Instant::now();
+                        let now_u = unix_now_ns();
+                        core.world.now = now_inst;
+                        core.world.now_unix_ns = now_u;
+                        core.world.signals.set_clock_unix_ns(now_u);
                         if proc.on_tick(&mut core.world) {
                             let generation = core.world.signals.generation();
                             let cmds = core.step(

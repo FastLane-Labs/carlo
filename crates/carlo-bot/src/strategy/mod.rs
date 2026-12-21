@@ -188,14 +188,18 @@ impl StandardStrategy {
         let Some(snap) = world.pool() else {
             return;
         };
+        let Ok(plan) = self.risk.evaluate_maker_prices(world) else {
+            return;
+        };
+        // Urgent side pulls (closing currently active onchain sides) MUST bypass ordinary Lane 1
+        // failure backoff so stale or halted quotes are always withdrawn immediately!
+        let is_urgent_side_pull = (snap.sides_mask & !plan.sides_mask) != 0;
         if world.shadow_mode != ShadowMode::Local
+            && !is_urgent_side_pull
             && world.publications.is_backed_off(LANE_PRICES, world.now)
         {
             return;
         }
-        let Ok(plan) = self.risk.evaluate_maker_prices(world) else {
-            return;
-        };
         let (last_sent_block, last_sent_prices, last_sides_mask) =
             if world.shadow_mode == ShadowMode::Local {
                 (

@@ -69,6 +69,7 @@ pub struct InProcessApp<S: Strategy> {
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
     disable_nats_market_data: bool,
+    disable_control_nats: bool,
 }
 
 impl InProcessApp<StandardStrategy> {
@@ -93,6 +94,7 @@ impl<S: Strategy> InProcessApp<S> {
             signal_observer: None,
             batch_observer: None,
             disable_nats_market_data: false,
+            disable_control_nats: false,
         }
     }
 
@@ -138,10 +140,18 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
-    /// Disables the Monte NATS market-data reader so `MarketDataEngine` runs purely on direct
-    /// in-process packets sent via [`FeedHandles::direct_packets`].
+    /// Disables the Monte NATS `md.*` market-data reader so `MarketDataEngine` runs purely on
+    /// direct in-process packets sent via [`FeedHandles::direct_packets`], while keeping external
+    /// NATS side-control and offchain-short subscriptions intact unless [`Self::with_disable_control_nats`]
+    /// is also enabled.
     pub fn with_disable_nats_market_data(mut self, disable: bool) -> Self {
         self.disable_nats_market_data = disable;
+        self
+    }
+
+    /// Also disables the NATS subscriber for offchain shorts and side-control risk halts.
+    pub fn with_disable_control_nats(mut self, disable: bool) -> Self {
+        self.disable_control_nats = disable;
         self
     }
 
@@ -267,7 +277,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.strategy_factory,
         )
         .with_accept_nats_valuations(false)
-        .with_disable_nats_listener(disable_nats_md)
+        .with_disable_nats_listener(self.disable_control_nats)
         .with_pin_cpu(pin_cpu)
         .with_busy_poll(Some(busy_poll))
         .with_inline_processor(move |world| {

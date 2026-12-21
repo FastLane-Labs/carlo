@@ -195,7 +195,9 @@ impl PublicationTracker {
         receipt_timeout_secs: u64,
     ) -> ConfirmedLaneUpdates {
         let reg_gen = snap.registry_generation;
-        if reg_gen != self.last_seen_gen {
+        if self.last_seen_gen == 0 {
+            self.last_seen_gen = reg_gen;
+        } else if reg_gen != self.last_seen_gen {
             self.last_seen_gen = reg_gen;
             self.highest_applied_price_seq = 0;
             self.pending_prices.clear();
@@ -334,6 +336,11 @@ impl PublicationTracker {
     /// Returns baseline `(posted_block, prices_usd, sides_mask)` for Maker cadence evaluation:
     /// prefers the latest pending Lane-1 dispatch so back-to-back ticks don't double-push the same
     /// price move, falling back to canonical Page 0 state.
+    ///
+    /// **Safety invariant (unconfirmed side pull):** If a pending Lane 1 tx tried to CLOSE/PULL
+    /// sides on an earlier block (`latest.submitted_block < snap.block_number`) and those sides
+    /// are STILL open onchain (`(snap.sides_mask & !latest.sides_mask) != 0`), report canonical
+    /// `snap.sides_mask` so cadence immediately retries the urgent side pull on the next block!
     pub fn maker_cadence_baseline(
         &self,
         snap: &DecodedPoolSnapshot,
@@ -344,10 +351,17 @@ impl PublicationTracker {
             .rev()
             .find(|p| p.registry_generation == snap.registry_generation)
         {
+            let unconfirmed_side_pull = latest.submitted_block < snap.block_number
+                && (snap.sides_mask & !latest.sides_mask) != 0;
+            let baseline_sides = if unconfirmed_side_pull {
+                snap.sides_mask
+            } else {
+                latest.sides_mask
+            };
             return (
                 Some(latest.submitted_block),
                 Some(latest.prices_usd.clone()),
-                Some(latest.sides_mask),
+                Some(baseline_sides),
             );
         }
         if snap.posted_block > 0 {

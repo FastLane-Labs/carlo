@@ -845,7 +845,9 @@ fn early_tx_inclusion_before_tx_broadcast_reconciles_cleanly_by_sender_and_nonce
     assert_eq!(dispatch.assignment.nonce, 10);
     assert_eq!(core.world.in_flight.len(), 1);
 
-    // ULTRA-FAST inclusion event arrives BEFORE Event::TxBroadcast!
+    // ULTRA-FAST full-log inclusion event arrives BEFORE Event::TxBroadcast!
+    let mut lane1_topic = [0u8; 32];
+    lane1_topic[31] = 1;
     let _ = core.step(
         Event::Chain {
             event: ChainEvent::TxIncluded(ChainTxInclusion {
@@ -857,7 +859,11 @@ fn early_tx_inclusion_before_tx_broadcast_reconciles_cleanly_by_sender_and_nonce
                 proposal_id: Some([0x10; 32]),
                 gas_used: 95_000,
                 effective_gas_price: 50_000_000_000,
-                logs: vec![],
+                logs: vec![carlo_core::chain_feed::ChainLog {
+                    address: core.world.prop_amm,
+                    topics: vec![*carlo_core::wire::topics::MAKER_PAGE_UPDATED, lane1_topic],
+                    data: vec![],
+                }],
             }),
             from_fallback: false,
         },

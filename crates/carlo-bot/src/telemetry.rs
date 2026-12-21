@@ -101,8 +101,33 @@ impl TelemetrySink for NoopTelemetry {
     fn on_shadow_swap_probe(&self, _: &str, _: f64, _: f64, _: bool) {}
 }
 
+/// Standard Maker push lanes tracked with dedicated lock-free `AtomicU64` slots (zero RwLock
+/// acquisition on the hot submission path!).
+const FAST_MAKER_LANES: [(&str, bool); 8] = [
+    ("regular", false),
+    ("regular", true),
+    ("urgent_fastlane", false),
+    ("urgent_fastlane", true),
+    ("urgent_pga", false),
+    ("urgent_pga", true),
+    ("bundled", false),
+    ("bundled", true),
+];
+
+#[inline]
+fn fast_maker_lane_slot(lane: &str, simulated: bool) -> Option<usize> {
+    let base = match lane {
+        "regular" => 0,
+        "urgent_fastlane" => 2,
+        "urgent_pga" => 4,
+        "bundled" => 6,
+        _ => return None,
+    };
+    Some(base + usize::from(simulated))
+}
+
 /// Default Prometheus/Grafana metrics sink using lock-free atomics for hot-path scalars and
-/// bounded labeled maps for per-pair/per-sender gauges.
+/// fast-lane counters, plus read-lock-only steady-state `AtomicU64` maps for dynamic labels.
 pub struct PrometheusTelemetry {
     block_number: AtomicU64,
     base_fee_gwei_bits: AtomicU64,
@@ -117,19 +142,20 @@ pub struct PrometheusTelemetry {
     taker_gas_spent_mon_bits: AtomicU64,
     taker_expected_surplus_usd_bits: AtomicU64,
     taker_net_surplus_usd_bits: AtomicU64,
+    fast_maker_pushes: [AtomicU64; 8],
     labeled: RwLock<LabeledMetrics>,
 }
 
 #[derive(Default)]
 struct LabeledMetrics {
-    maker_pushes: BTreeMap<(String, bool), u64>,
-    maker_outcomes: BTreeMap<(u8, bool), u64>,
-    taker_attempts: BTreeMap<(String, String, bool), u64>,
-    taker_outcomes: BTreeMap<(String, bool), u64>,
+    maker_pushes: BTreeMap<(String, bool), AtomicU64>,
+    maker_outcomes: BTreeMap<(u8, bool), AtomicU64>,
+    taker_attempts: BTreeMap<(String, String, bool), AtomicU64>,
+    taker_outcomes: BTreeMap<(String, bool), AtomicU64>,
     sender_balances_mon: BTreeMap<String, f64>,
     sender_in_use: BTreeMap<String, bool>,
-    capital_cycles: BTreeMap<(String, bool), u64>,
-    capital_actions: BTreeMap<String, u64>,
+    capital_cycles: BTreeMap<(String, bool), AtomicU64>,
+    capital_actions: BTreeMap<String, AtomicU64>,
     shadow_spread_bps: BTreeMap<String, f64>,
     shadow_caps_ok: BTreeMap<String, bool>,
 }
@@ -156,6 +182,7 @@ impl PrometheusTelemetry {
             taker_gas_spent_mon_bits: AtomicU64::new(0.0f64.to_bits()),
             taker_expected_surplus_usd_bits: AtomicU64::new(0.0f64.to_bits()),
             taker_net_surplus_usd_bits: AtomicU64::new(0.0f64.to_bits()),
+            fast_maker_pushes: std::array::from_fn(|_| AtomicU64::new(0)),
             labeled: RwLock::new(LabeledMetrics::default()),
         }
     }
@@ -218,10 +245,23 @@ impl TelemetrySink for PrometheusTelemetry {
         if bid_wei > 0 && !simulated {
             Self::add_f64(&self.maker_fastlane_bids_mon_bits, (bid_wei as f64) / 1e18);
         }
+        if let Some(idx) = fast_maker_lane_slot(lane, simulated) {
+            self.fast_maker_pushes[idx].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Fallback for custom lane names: read-lock fast path, write-lock only on first sighting.
+        let key = (lane.to_owned(), simulated);
+        if let Ok(g) = self.labeled.read()
+            && let Some(c) = g.maker_pushes.get(&key)
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if let Ok(mut g) = self.labeled.write() {
-            *g.maker_pushes
-                .entry((lane.to_owned(), simulated))
-                .or_insert(0) += 1;
+            g.maker_pushes
+                .entry(key)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -234,8 +274,17 @@ impl TelemetrySink for PrometheusTelemetry {
     ) {
         let gas_mon = (u128::from(gas_used).saturating_mul(effective_gas_price_wei) as f64) / 1e18;
         Self::add_f64(&self.maker_gas_spent_mon_bits, gas_mon);
+        if let Ok(g) = self.labeled.read()
+            && let Some(c) = g.maker_outcomes.get(&(lane, applied))
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if let Ok(mut g) = self.labeled.write() {
-            *g.maker_outcomes.entry((lane, applied)).or_insert(0) += 1;
+            g.maker_outcomes
+                .entry((lane, applied))
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -252,10 +301,18 @@ impl TelemetrySink for PrometheusTelemetry {
             Self::add_f64(&self.taker_expected_surplus_usd_bits, expected_surplus_usd);
             Self::add_f64(&self.taker_net_surplus_usd_bits, net_surplus_usd);
         }
+        let key = (pair.to_owned(), route.to_owned(), simulated);
+        if let Ok(g) = self.labeled.read()
+            && let Some(c) = g.taker_attempts.get(&key)
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if let Ok(mut g) = self.labeled.write() {
-            *g.taker_attempts
-                .entry((pair.to_owned(), route.to_owned(), simulated))
-                .or_insert(0) += 1;
+            g.taker_attempts
+                .entry(key)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -268,10 +325,18 @@ impl TelemetrySink for PrometheusTelemetry {
     ) {
         let gas_mon = (u128::from(gas_used).saturating_mul(effective_gas_price_wei) as f64) / 1e18;
         Self::add_f64(&self.taker_gas_spent_mon_bits, gas_mon);
+        let key = (pair.to_owned(), succeeded);
+        if let Ok(g) = self.labeled.read()
+            && let Some(c) = g.taker_outcomes.get(&key)
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if let Ok(mut g) = self.labeled.write() {
-            *g.taker_outcomes
-                .entry((pair.to_owned(), succeeded))
-                .or_insert(0) += 1;
+            g.taker_outcomes
+                .entry(key)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -287,13 +352,25 @@ impl TelemetrySink for PrometheusTelemetry {
     }
 
     fn on_capital_cycle(&self, module_name: &str, executed_actions: usize, succeeded: bool) {
+        let cycle_key = (module_name.to_owned(), succeeded);
+        let act_key = module_name.to_owned();
+        if let Ok(g) = self.labeled.read()
+            && let Some(c) = g.capital_cycles.get(&cycle_key)
+            && let Some(a) = g.capital_actions.get(&act_key)
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+            a.fetch_add(executed_actions as u64, Ordering::Relaxed);
+            return;
+        }
         if let Ok(mut g) = self.labeled.write() {
-            *g.capital_cycles
-                .entry((module_name.to_owned(), succeeded))
-                .or_insert(0) += 1;
-            *g.capital_actions
-                .entry(module_name.to_owned())
-                .or_insert(0) += executed_actions as u64;
+            g.capital_cycles
+                .entry(cycle_key)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
+            g.capital_actions
+                .entry(act_key)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(executed_actions as u64, Ordering::Relaxed);
         }
     }
 
@@ -395,15 +472,28 @@ impl TelemetrySink for PrometheusTelemetry {
         );
 
         if let Ok(g) = self.labeled.read() {
-            if !g.maker_pushes.is_empty() {
+            let has_fast_pushes = self
+                .fast_maker_pushes
+                .iter()
+                .any(|c| c.load(Ordering::Relaxed) > 0);
+            if has_fast_pushes || !g.maker_pushes.is_empty() {
                 let _ = writeln!(out, "# TYPE prop_amm_maker_price_pushes_total counter");
+                for (idx, &(lane, sim)) in FAST_MAKER_LANES.iter().enumerate() {
+                    let count = self.fast_maker_pushes[idx].load(Ordering::Relaxed);
+                    if count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "prop_amm_maker_price_pushes_total{{lane=\"{lane}\",simulated=\"{sim}\"}} {count}"
+                        );
+                    }
+                }
                 for ((lane, sim), count) in &g.maker_pushes {
                     let _ = writeln!(
                         out,
                         "prop_amm_maker_price_pushes_total{{lane=\"{}\",simulated=\"{}\"}} {}",
                         escape_prom(lane),
                         sim,
-                        count
+                        count.load(Ordering::Relaxed)
                     );
                 }
             }
@@ -413,7 +503,8 @@ impl TelemetrySink for PrometheusTelemetry {
                     let outcome = if *ok { "applied" } else { "failed" };
                     let _ = writeln!(
                         out,
-                        "prop_amm_maker_tx_outcomes_total{{lane=\"{lane}\",outcome=\"{outcome}\"}} {count}"
+                        "prop_amm_maker_tx_outcomes_total{{lane=\"{lane}\",outcome=\"{outcome}\"}} {}",
+                        count.load(Ordering::Relaxed)
                     );
                 }
             }
@@ -426,7 +517,7 @@ impl TelemetrySink for PrometheusTelemetry {
                         escape_prom(pair),
                         escape_prom(route),
                         sim,
-                        count
+                        count.load(Ordering::Relaxed)
                     );
                 }
             }
@@ -439,7 +530,7 @@ impl TelemetrySink for PrometheusTelemetry {
                         "prop_amm_taker_outcomes_total{{pair=\"{}\",outcome=\"{}\"}} {}",
                         escape_prom(pair),
                         outcome,
-                        count
+                        count.load(Ordering::Relaxed)
                     );
                 }
             }
@@ -466,16 +557,18 @@ impl TelemetrySink for PrometheusTelemetry {
                     let outcome = if *ok { "ok" } else { "error" };
                     let _ = writeln!(
                         out,
-                        "prop_amm_capital_cycles_total{{module=\"{}\",outcome=\"{outcome}\"}} {count}",
-                        escape_prom(m)
+                        "prop_amm_capital_cycles_total{{module=\"{}\",outcome=\"{outcome}\"}} {}",
+                        escape_prom(m),
+                        count.load(Ordering::Relaxed)
                     );
                 }
                 let _ = writeln!(out, "# TYPE prop_amm_capital_actions_total counter");
                 for (m, count) in &g.capital_actions {
                     let _ = writeln!(
                         out,
-                        "prop_amm_capital_actions_total{{module=\"{}\"}} {count}",
-                        escape_prom(m)
+                        "prop_amm_capital_actions_total{{module=\"{}\"}} {}",
+                        escape_prom(m),
+                        count.load(Ordering::Relaxed)
                     );
                 }
             }

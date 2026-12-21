@@ -13,11 +13,11 @@ use carlo_core::execution::{TxRouteIntent, wait_until_send_at_blocking};
 use carlo_core::signer::Eip1559Tx;
 use carlo_core::wire::encode_fastlane_flash_bid;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Pluggable raw transaction transport (default: [`RpcTxTransport`]).
 ///
@@ -60,6 +60,8 @@ pub struct TxBroadcaster {
     handles: Vec<JoinHandle<()>>,
     cursor: usize,
     active_epoch: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    event_tx: EventSender,
 }
 
 impl TxBroadcaster {
@@ -74,10 +76,12 @@ impl TxBroadcaster {
         let count = worker_count.clamp(1, 32);
         let mut workers = Vec::with_capacity(count);
         let mut handles = Vec::with_capacity(count);
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         for idx in 0..count {
             let (tx, rx) = mpsc::sync_channel::<TxDispatch>(128);
             let epoch = Arc::clone(&active_epoch);
+            let shutdown_c = Arc::clone(&shutdown);
             let transport_c = Arc::clone(&transport);
             let events_c = event_tx.clone();
             let handle_c = rt_handle.clone();
@@ -89,6 +93,7 @@ impl TxBroadcaster {
                         run_single_dispatch(
                             job,
                             &epoch,
+                            &shutdown_c,
                             spin_window,
                             transport_c.as_ref(),
                             &events_c,
@@ -107,6 +112,8 @@ impl TxBroadcaster {
             handles,
             cursor: 0,
             active_epoch,
+            shutdown,
+            event_tx,
         }
     }
 
@@ -116,19 +123,39 @@ impl TxBroadcaster {
         self.active_epoch.store(epoch, Ordering::Release);
     }
 
-    /// Dispatches a single transaction to the next worker thread (round-robin, lock-free).
-    pub fn submit(&mut self, job: TxDispatch) {
-        let idx = self.cursor % self.workers.len();
+    /// Dispatches a single transaction to the next available worker thread (round-robin, lock-free).
+    /// If every worker queue is saturated (or shutting down), emits an immediate
+    /// [`Event::TxBroadcastFailed`] so Core never leaks a reserved EOA or publication entry!
+    pub fn submit(&mut self, mut job: TxDispatch) {
+        let n = self.workers.len();
+        let start = self.cursor % n;
         self.cursor = self.cursor.wrapping_add(1);
-        if let Err(err) = self.workers[idx].try_send(job) {
-            let failed_job = match err {
-                mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
-            };
-            debug!(
-                dispatch_id = failed_job.dispatch_id,
-                "tx broadcaster worker queue saturated; dropping dispatch"
-            );
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            match self.workers[idx].try_send(job) {
+                Ok(()) => return,
+                Err(mpsc::TrySendError::Full(j)) => job = j,
+                Err(mpsc::TrySendError::Disconnected(j)) => {
+                    job = j;
+                    break;
+                }
+            }
         }
+        warn!(
+            dispatch_id = job.dispatch_id,
+            "tx broadcaster worker queues saturated; reporting failure to Core"
+        );
+        let _ = self.event_tx.try_send(Event::TxBroadcastFailed {
+            dispatch_id: job.dispatch_id,
+            sender: job.assignment.address,
+            nonce: job.assignment.nonce,
+            aborted_by_epoch: false,
+            error: "tx broadcaster worker queue saturated".to_owned(),
+            fee_cap: job.assignment.effective_fee_cap,
+            tip_cap: job.assignment.effective_tip_cap,
+            tx_hash: None,
+            sent_at: None,
+        });
     }
 
     /// Fans out a multi-leg batch concurrently across distinct worker threads.
@@ -138,7 +165,12 @@ impl TxBroadcaster {
         }
     }
 
+    /// Aborts all queued / `send_at`-held transactions immediately (bumping epoch to `u64::MAX`
+    /// and setting the shutdown flag so zero delayed sends can fire during a safety stop), closes
+    /// worker channels, and joins all worker threads cleanly without deadlocking.
     pub fn shutdown(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.active_epoch.store(u64::MAX, Ordering::Release);
         self.workers.clear();
         for h in self.handles.drain(..) {
             let _ = h.join();
@@ -146,9 +178,19 @@ impl TxBroadcaster {
     }
 }
 
+#[inline]
+fn deliver_worker_event(event_tx: &EventSender, shutdown: &AtomicBool, ev: Event) {
+    if shutdown.load(Ordering::Acquire) {
+        let _ = event_tx.try_send(ev);
+    } else {
+        let _ = event_tx.send(ev);
+    }
+}
+
 fn run_single_dispatch(
     job: TxDispatch,
     active_epoch: &AtomicU64,
+    shutdown: &AtomicBool,
     spin_window: Duration,
     transport: &dyn TxTransport,
     event_tx: &EventSender,
@@ -159,17 +201,23 @@ fn run_single_dispatch(
     let eff_fee = job.assignment.effective_fee_cap;
     let eff_tip = job.assignment.effective_tip_cap;
 
-    // 1. Pre-sign epoch check.
-    if active_epoch.load(Ordering::Acquire) != job.epoch {
-        let _ = event_tx.send(Event::TxBroadcastFailed {
-            dispatch_id: job.dispatch_id,
-            sender,
-            nonce,
-            aborted_by_epoch: true,
-            error: "aborted before signing: chain epoch advanced".to_owned(),
-            fee_cap: eff_fee,
-            tip_cap: eff_tip,
-        });
+    // 1. Pre-sign shutdown & epoch check.
+    if shutdown.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != job.epoch {
+        deliver_worker_event(
+            event_tx,
+            shutdown,
+            Event::TxBroadcastFailed {
+                dispatch_id: job.dispatch_id,
+                sender,
+                nonce,
+                aborted_by_epoch: true,
+                error: "aborted before signing: chain epoch advanced or shutting down".to_owned(),
+                fee_cap: eff_fee,
+                tip_cap: eff_tip,
+                tx_hash: None,
+                sent_at: None,
+            },
+        );
         return;
     }
 
@@ -191,55 +239,77 @@ fn run_single_dispatch(
 
     // 3. Sign EIP-1559 transaction on this OS worker thread (parallel across batch legs!).
     let signed = match job.assignment.signer.sign_eip1559(&Eip1559Tx {
-            chain_id: job.chain_id,
-            nonce,
-            max_priority_fee_per_gas: eff_tip,
-            max_fee_per_gas: eff_fee,
-            gas_limit: job.gas_limit,
-            to,
-            value,
-            data,
-            access_list: job.access_list,
-        }) {
+        chain_id: job.chain_id,
+        nonce,
+        max_priority_fee_per_gas: eff_tip,
+        max_fee_per_gas: eff_fee,
+        gas_limit: job.gas_limit,
+        to,
+        value,
+        data,
+        access_list: job.access_list,
+    }) {
         Ok(s) => s,
         Err(err) => {
-            let _ = event_tx.send(Event::TxBroadcastFailed {
-                dispatch_id: job.dispatch_id,
-                sender,
-                nonce,
-                aborted_by_epoch: false,
-                error: format!("signing failed: {err}"),
-                fee_cap: eff_fee,
-                tip_cap: eff_tip,
-            });
+            deliver_worker_event(
+                event_tx,
+                shutdown,
+                Event::TxBroadcastFailed {
+                    dispatch_id: job.dispatch_id,
+                    sender,
+                    nonce,
+                    aborted_by_epoch: false,
+                    error: format!("signing failed: {err}"),
+                    fee_cap: eff_fee,
+                    tip_cap: eff_tip,
+                    tx_hash: None,
+                    sent_at: None,
+                },
+            );
             return;
         }
     };
 
-    // 4. Optional precision `send_at` wait/spin guarded by `active_epoch`.
+    // 4. Optional precision `send_at` wait/spin guarded by `active_epoch` & `shutdown`.
     if let Some(deadline) = job.send_at {
-        if !wait_until_send_at_blocking(deadline, active_epoch, job.epoch, spin_window) {
-            let _ = event_tx.send(Event::TxBroadcastFailed {
+        if !wait_until_send_at_blocking(deadline, active_epoch, job.epoch, spin_window)
+            || shutdown.load(Ordering::Acquire)
+        {
+            deliver_worker_event(
+                event_tx,
+                shutdown,
+                Event::TxBroadcastFailed {
+                    dispatch_id: job.dispatch_id,
+                    sender,
+                    nonce,
+                    aborted_by_epoch: true,
+                    error: "aborted during send_at wait: chain epoch advanced or shutting down"
+                        .to_owned(),
+                    fee_cap: eff_fee,
+                    tip_cap: eff_tip,
+                    tx_hash: Some(signed.tx_hash),
+                    sent_at: None,
+                },
+            );
+            return;
+        }
+    } else if shutdown.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != job.epoch
+    {
+        deliver_worker_event(
+            event_tx,
+            shutdown,
+            Event::TxBroadcastFailed {
                 dispatch_id: job.dispatch_id,
                 sender,
                 nonce,
                 aborted_by_epoch: true,
-                error: "aborted during send_at wait: chain epoch advanced".to_owned(),
+                error: "aborted before broadcast: chain epoch advanced or shutting down".to_owned(),
                 fee_cap: eff_fee,
                 tip_cap: eff_tip,
-            });
-            return;
-        }
-    } else if active_epoch.load(Ordering::Acquire) != job.epoch {
-        let _ = event_tx.send(Event::TxBroadcastFailed {
-            dispatch_id: job.dispatch_id,
-            sender,
-            nonce,
-            aborted_by_epoch: true,
-            error: "aborted before broadcast: chain epoch advanced".to_owned(),
-            fee_cap: eff_fee,
-            tip_cap: eff_tip,
-        });
+                tx_hash: Some(signed.tx_hash),
+                sent_at: None,
+            },
+        );
         return;
     }
 
@@ -260,26 +330,42 @@ fn run_single_dispatch(
     let sent_at = Instant::now();
     match rt_handle.block_on(transport.send_raw_tx(&envelope)) {
         Ok(()) => {
-            let _ = event_tx.send(Event::TxBroadcast {
-                dispatch_id: job.dispatch_id,
-                sender,
+            debug!(
+                dispatch_id = job.dispatch_id,
+                sender = %carlo_core::wire::format_address(&sender),
                 nonce,
-                tx_hash: signed.tx_hash,
-                sent_at,
-                effective_fee_cap: eff_fee,
-                effective_tip_cap: eff_tip,
-            });
+                "broadcast tx succeeded"
+            );
+            deliver_worker_event(
+                event_tx,
+                shutdown,
+                Event::TxBroadcast {
+                    dispatch_id: job.dispatch_id,
+                    sender,
+                    nonce,
+                    tx_hash: signed.tx_hash,
+                    sent_at,
+                    effective_fee_cap: eff_fee,
+                    effective_tip_cap: eff_tip,
+                },
+            );
         }
         Err(err) => {
-            let _ = event_tx.send(Event::TxBroadcastFailed {
-                dispatch_id: job.dispatch_id,
-                sender,
-                nonce,
-                aborted_by_epoch: false,
-                error: err.to_string(),
-                fee_cap: eff_fee,
-                tip_cap: eff_tip,
-            });
+            deliver_worker_event(
+                event_tx,
+                shutdown,
+                Event::TxBroadcastFailed {
+                    dispatch_id: job.dispatch_id,
+                    sender,
+                    nonce,
+                    aborted_by_epoch: false,
+                    error: err.to_string(),
+                    fee_cap: eff_fee,
+                    tip_cap: eff_tip,
+                    tx_hash: Some(signed.tx_hash),
+                    sent_at: Some(sent_at),
+                },
+            );
         }
     }
 }

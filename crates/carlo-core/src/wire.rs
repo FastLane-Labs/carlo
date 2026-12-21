@@ -1051,6 +1051,22 @@ pub fn encode_moose_taker_swap_calldata(
     out
 }
 
+/// Updates `extra_spread_units` and `min_amount_out_floor` in an already ABI-encoded
+/// `PropAMMMooseTaker.executeMooseSwapCalldata(bytes,uint256,uint256)` payload while keeping the
+/// signed inner Moose `swapDirect` bytes completely untouched.
+pub fn patch_moose_taker_swap_calldata(
+    calldata: &[u8],
+    extra_spread_units: u64,
+    min_amount_out_floor: u128,
+) -> Vec<u8> {
+    let mut out = calldata.to_vec();
+    if out.len() >= 132 && out[..4] == *SEL_EXECUTE_MOOSE_SWAP {
+        out[36..68].copy_from_slice(&Word::from_u64(extra_spread_units).0);
+        out[68..100].copy_from_slice(&Word::from_u128(min_amount_out_floor).0);
+    }
+    out
+}
+
 /// ABI-encode `PropAMMMooseTaker.estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)`.
 pub fn encode_moose_taker_estimate_volume_call(
     token_in: [u8; 20],

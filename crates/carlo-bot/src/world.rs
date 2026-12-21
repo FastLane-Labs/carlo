@@ -97,13 +97,16 @@ pub struct InFlightTx {
     pub risk_meta: Option<ConfirmedRiskMeta>,
     pub taker_pair: Option<(PairKey, String)>,
     pub receipt_poll_in_flight: bool,
+    /// True after a header-only `TxIncluded` released the EOA nonce early while retaining this
+    /// entry to fetch full log evidence via `Command::CheckReceipt` (prevents double-releasing).
+    pub mined_nonce_recorded: bool,
 }
 
-/// Single-owner in-flight transaction table indexed by `dispatch_id`, `(sender, nonce)`, and
-/// `tx_hash`.
+/// Single-owner in-flight transaction table indexed deterministically by `dispatch_id`
+/// (`BTreeMap`), `(sender, nonce)`, and `tx_hash`.
 #[derive(Default, Debug)]
 pub struct InFlightTracker {
-    by_id: HashMap<u64, InFlightTx>,
+    by_id: BTreeMap<u64, InFlightTx>,
     by_sender_nonce: HashMap<([u8; 20], u64), u64>,
     by_hash: HashMap<[u8; 32], u64>,
 }
@@ -144,20 +147,49 @@ impl InFlightTracker {
         Some(tx)
     }
 
-    /// Resolves and removes a pending tx by `tx_hash` first, falling back to `(sender, nonce)`
-    /// (which handles ultra-fast `TxnEnd` inclusions arriving before `Event::TxBroadcast`!).
+    /// Resolves and removes a pending tx strictly by exact `tx_hash` (used by RPC receipt
+    /// resolutions and timeouts so a stale timeout for hash A can never evict replacement hash B!).
+    pub fn take_by_hash(&mut self, tx_hash: [u8; 32]) -> Option<InFlightTx> {
+        let id = self.by_hash.get(&tx_hash).copied()?;
+        self.remove_by_id(id)
+    }
+
+    /// Resolves a pending tx by exact `tx_hash` first, falling back to `(sender, nonce)` ONLY
+    /// when the tracked entry has no known `tx_hash` yet (genuinely early `TxnEnd` arriving before
+    /// `Event::TxBroadcast`) or matches `tx_hash`.
+    pub fn find_id_by_hash_or_unhashed_sender_nonce(
+        &self,
+        tx_hash: [u8; 32],
+        sender: [u8; 20],
+        nonce: u64,
+    ) -> Option<u64> {
+        if let Some(&id) = self.by_hash.get(&tx_hash) {
+            return Some(id);
+        }
+        if let Some(&id) = self.by_sender_nonce.get(&(sender, nonce))
+            && let Some(entry) = self.by_id.get(&id)
+            && (entry.tx_hash.is_none() || entry.tx_hash == Some(tx_hash))
+        {
+            return Some(id);
+        }
+        None
+    }
+
+    /// Resolves and removes a pending tx by `tx_hash` or unhashed `(sender, nonce)` tuple.
     pub fn take_by_hash_or_sender_nonce(
         &mut self,
         tx_hash: [u8; 32],
         sender: [u8; 20],
         nonce: u64,
     ) -> Option<InFlightTx> {
-        let id = self
-            .by_hash
-            .get(&tx_hash)
-            .copied()
-            .or_else(|| self.by_sender_nonce.get(&(sender, nonce)).copied())?;
+        let id = self.find_id_by_hash_or_unhashed_sender_nonce(tx_hash, sender, nonce)?;
         self.remove_by_id(id)
+    }
+
+    #[inline]
+    pub fn get_mut_by_hash(&mut self, tx_hash: [u8; 32]) -> Option<&mut InFlightTx> {
+        let id = self.by_hash.get(&tx_hash).copied()?;
+        self.by_id.get_mut(&id)
     }
 
     #[inline]
@@ -262,6 +294,8 @@ impl WorldState {
         );
         let chain = ProposalTree::new(cfg.runtime.proposal_tree_capacity);
         let publications = PublicationTracker::from_tuning(&cfg.runtime);
+        let mut signals = SignalState::new();
+        signals.set_clock_unix_ns(now_unix_ns);
         Ok(Self {
             cfg,
             shadow_mode,
@@ -270,7 +304,7 @@ impl WorldState {
             now,
             now_unix_ns,
             chain,
-            signals: SignalState::new(),
+            signals,
             leader: FastLaneSchedule::default(),
             senders,
             publications,
@@ -336,25 +370,29 @@ impl WorldState {
     }
 
     /// Resolves a taker pair's external onchain market rate (`tokenOut` units per 1 `tokenIn` unit)
-    /// from configured `monte_market_rate_key` or `monte_onchain_price_in_key / out_key`.
+    /// from configured `monte_market_rate_key` (honoring `invert_rate` and `monte_strategy_id`) or
+    /// `monte_onchain_price_in_key / out_key`.
     pub fn resolve_pair_market_rate(&self, pair: &TakerPairConfig) -> Option<f64> {
         let max_age = Duration::from_millis(self.cfg.taker.stale_market_rate_ms);
+        let sid = pair.monte_strategy_id.as_deref();
         if let Some(direct_key) = pair
             .monte_market_rate_key
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            return self
+            let raw = self
                 .signals
-                .get_market_rate(direct_key, self.now, max_age)
-                .filter(|r| r.is_finite() && *r > 0.0);
+                .get_market_rate_scoped(sid, direct_key, self.now, max_age)
+                .filter(|r| r.is_finite() && *r > 0.0)?;
+            let rate = if pair.invert_rate { 1.0 / raw } else { raw };
+            return (rate.is_finite() && rate > 0.0).then_some(rate);
         }
         let px_in = match pair
             .monte_onchain_price_in_key
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(k) => self.signals.get_market_rate(k, self.now, max_age)?,
+            Some(k) => self.signals.get_market_rate_scoped(sid, k, self.now, max_age)?,
             None => self
                 .cfg
                 .find_token_config(&pair.token_in)
@@ -365,7 +403,7 @@ impl WorldState {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(k) => self.signals.get_market_rate(k, self.now, max_age)?,
+            Some(k) => self.signals.get_market_rate_scoped(sid, k, self.now, max_age)?,
             None => self
                 .cfg
                 .find_token_config(&pair.token_out)

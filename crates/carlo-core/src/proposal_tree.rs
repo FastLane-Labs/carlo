@@ -13,16 +13,16 @@
 //!    never contaminate each other's pool state, nonces, or publication sequences.
 //! 2. **Atomic multi-subsystem rollback:** Rejecting `101A` prunes ONLY `101A` and its descendants.
 //!    If `102B` is active on a sibling branch, `102B` stays completely untouched. If `101A` was
-//!    active, switching tip back to parent `100` restores pool state, sender nonces, and price
-//!    sequence tracking in one O(1) pointer flip.
+//!    active, switching tip back to parent `100` restores pool state, reverted sender nonces, and
+//!    price sequence tracking atomically without RPC.
 //! 3. **Pre-`BlockEnd` `TxnEnd` isolation:** Transactions included on speculative proposal `P`
-//!    advance `P`'s overlay immediately (releasing the EOA for subsequent txs on `P`) while
-//!    leaving parent and sibling overlays untouched.
+//!    advance ONLY `P`'s overlay (buffering receipts that arrive before `P`'s block node exists
+//!    instead of mutating the active parent) while leaving parent and sibling overlays untouched.
 
 use crate::chain_feed::{ChainBlockHead, ChainLog, PoolDeltaOutcome, apply_prop_amm_log};
 use crate::snapshot::DecodedPoolSnapshot;
 use crate::wire::sequence_advances;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Stable key identifying a consensus proposal node in [`ProposalTree`].
@@ -30,7 +30,7 @@ use std::sync::Arc;
 /// Uses `head.proposal_id` (e.g. Monad permanent `BlockID` available at `BlockStart` before
 /// `BlockEnd` hashes the block) when present, falling back to `head.block_hash` (or a synthetic
 /// height-derived key for zero-hash local shadow heads).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProposalKey(pub [u8; 32]);
 
 impl ProposalKey {
@@ -71,6 +71,16 @@ pub struct SenderProposalOverlay {
     pub balance_wei: Option<u128>,
 }
 
+/// Buffered transaction inclusion received for an explicit `proposal_id` before its proposal node
+/// has been inserted into [`ProposalTree`].
+#[derive(Clone, Copy, Debug)]
+struct BufferedProposalReceipt {
+    sender: [u8; 20],
+    mined_nonce: u64,
+    balance_after_wei: Option<u128>,
+    applied_price_seq: Option<u16>,
+}
+
 /// One node in the active proposal DAG.
 #[derive(Clone, Debug)]
 pub struct ProposalNode {
@@ -80,12 +90,31 @@ pub struct ProposalNode {
     pub pool: Arc<DecodedPoolSnapshot>,
     /// Per-proposal EOA nonce/balance state (CoW via `Arc::make_mut` only on tx inclusion/update).
     pub senders: Arc<BTreeMap<[u8; 20], SenderProposalOverlay>>,
+    /// Senders whose speculative nonce/balance overlay was actually modified on THIS node
+    /// (excluding untouched senders merely inherited from ancestors).
+    pub dirty_senders: BTreeSet<[u8; 20]>,
     /// Highest Lane 1 price sequence confirmed applied on this branch.
     pub highest_applied_price_seq: u16,
     /// Whether this proposal has reached `BlockEnd` (or arrived as a complete RPC snapshot).
     pub block_ended: bool,
     /// Monotonic insertion/update counter used for bounded pruning.
     pub seq: u64,
+}
+
+/// Result of applying a [`ChainEvent::BlockFinalized`] to [`ProposalTree`].
+#[derive(Debug)]
+pub enum FinalizationOutcome {
+    /// Active branch matches or descends from the finalized proposal (or finality is older).
+    Unchanged,
+    /// Active tip lay on a conflicting sibling branch; switched atomically to the finalized node.
+    SwitchedBranch {
+        new_tip: Box<ProposalNode>,
+        reverted_senders: Vec<[u8; 20]>,
+    },
+    /// Active tip conflicted with an uncached finalized proposal; caller must fail closed and resnapshot.
+    NeedsResnapshot {
+        reverted_senders: Vec<[u8; 20]>,
+    },
 }
 
 /// Result of applying a [`ChainEvent::Block`] to [`ProposalTree`].
@@ -143,6 +172,9 @@ pub struct ProposalTree {
     /// block messages can never resurrect a rejected proposal.
     rejected_keys: HashSet<ProposalKey>,
     rejected_hashes: HashSet<[u8; 32]>,
+    /// Receipts tagged with an explicit `proposal_id` that arrived before the proposal's own
+    /// `Block` event (never applied to the active parent!).
+    pending_receipts: BTreeMap<ProposalKey, Vec<BufferedProposalReceipt>>,
     /// Monotonic chain epoch bumped on every fork, rollback, or resync invalidation.
     chain_epoch: u64,
     /// False whenever an unrecovered gap, structural mutation, or ancestor-less rejection occurs.
@@ -161,6 +193,7 @@ impl ProposalTree {
             finalized_senders: BTreeMap::new(),
             rejected_keys: HashSet::new(),
             rejected_hashes: HashSet::new(),
+            pending_receipts: BTreeMap::new(),
             chain_epoch: 1,
             synced: false,
             next_seq: 1,
@@ -264,16 +297,18 @@ impl ProposalTree {
         };
         let highest_seq = pool.price_sequence;
         let seq = self.alloc_seq();
-        let node = ProposalNode {
+        let mut node = ProposalNode {
             key,
             parent_key,
             head: head.clone(),
             pool,
             senders,
+            dirty_senders: BTreeSet::new(),
             highest_applied_price_seq: highest_seq,
             block_ended: true,
             seq,
         };
+        self.drain_buffered_receipts_into(&mut node);
         self.insert_node(node);
         self.active_key = Some(key);
         self.synced = true;
@@ -285,7 +320,7 @@ impl ProposalTree {
     ///
     /// When `snapshot` is `Some`, installs it authoritatively as a complete block node.
     /// When `snapshot` is `None`, inherits the parent proposal's `Arc<DecodedPoolSnapshot>` and
-    /// applies `logs` incrementally in O(1) via [`apply_prop_amm_log`], preserving exact
+    /// applies `logs` incrementally via [`apply_prop_amm_log`], preserving exact
     /// `parent_block_hash` lineage and never mutating parent or sibling proposals.
     pub fn apply_block(
         &mut self,
@@ -313,16 +348,18 @@ impl ProposalTree {
                 .unwrap_or_else(|| Arc::new(self.finalized_senders.clone()));
             let highest_seq = snap.price_sequence;
             let seq = self.alloc_seq();
-            let node = ProposalNode {
+            let mut node = ProposalNode {
                 key,
                 parent_key,
                 head,
                 pool: snap,
                 senders,
+                dirty_senders: BTreeSet::new(),
                 highest_applied_price_seq: highest_seq,
                 block_ended: true,
                 seq,
             };
+            self.drain_buffered_receipts_into(&mut node);
             let head_changed = self.active_key != Some(key);
             self.insert_node(node);
             self.active_key = Some(key);
@@ -336,16 +373,22 @@ impl ProposalTree {
             };
         }
 
-        // Incremental update (`snapshot == None`): must already have synced state or known parent.
-        if !self.synced && self.nodes.is_empty() {
+        // Incremental update (`snapshot == None`): refuse to advance while unsynced!
+        if !self.synced {
             return BlockApplyOutcome::NeedsResnapshot {
-                reason: "initial_snapshot_missing",
+                reason: if self.nodes.is_empty() {
+                    "initial_snapshot_missing"
+                } else {
+                    "tree_unsynced_needs_resnapshot"
+                },
                 reorg_detected: false,
             };
         }
 
         // Case 1: Updating an existing proposal node in-place (e.g. `BlockStart` -> `BlockEnd`
         // carrying final `block_hash` + logs for the SAME `proposal_id`).
+        // IMPORTANT: Updating an inactive sibling or lower-height proposal MUST stay in-place and
+        // NEVER regress or hijack `active_key`!
         if let Some(existing) = self.nodes.get(&key).cloned() {
             let mut pool_arc = Arc::clone(&existing.pool);
             let mut applied_logs = 0usize;
@@ -356,12 +399,16 @@ impl ProposalTree {
                         PoolDeltaOutcome::Applied => applied_logs += 1,
                         PoolDeltaOutcome::Ignored => {}
                         PoolDeltaOutcome::NeedsResnapshot(reason) => {
-                            self.synced = false;
-                            self.bump_epoch();
-                            return BlockApplyOutcome::NeedsResnapshot {
-                                reason,
-                                reorg_detected: false,
-                            };
+                            let is_active = self.active_key == Some(key);
+                            if is_active {
+                                self.synced = false;
+                                self.bump_epoch();
+                                return BlockApplyOutcome::NeedsResnapshot {
+                                    reason,
+                                    reorg_detected: false,
+                                };
+                            }
+                            return BlockApplyOutcome::IgnoredStale;
                         }
                     }
                 }
@@ -383,15 +430,23 @@ impl ProposalTree {
             updated.pool = pool_arc;
             updated.block_ended = true;
             updated.seq = seq;
-            let head_changed = self.active_key != Some(key);
+            self.drain_buffered_receipts_into(&mut updated);
+            let was_active = self.active_key == Some(key);
+            let activate = was_active || self.active().is_none();
             self.insert_node(updated);
-            self.active_key = Some(key);
+            if activate {
+                self.active_key = Some(key);
+            }
             self.prune_to_capacity();
-            return BlockApplyOutcome::Applied {
-                key,
-                head_changed,
-                reorg_detected: false,
-                applied_logs,
+            return if activate {
+                BlockApplyOutcome::Applied {
+                    key,
+                    head_changed: !was_active,
+                    reorg_detected: false,
+                    applied_logs,
+                }
+            } else {
+                BlockApplyOutcome::IgnoredStale
             };
         }
 
@@ -456,16 +511,18 @@ impl ProposalTree {
         }
         let highest_seq = advance_seq(parent.highest_applied_price_seq, pool_arc.price_sequence);
         let seq = self.alloc_seq();
-        let node = ProposalNode {
+        let mut node = ProposalNode {
             key,
             parent_key: Some(parent.key),
             head,
             pool: pool_arc,
             senders: Arc::clone(&parent.senders),
+            dirty_senders: BTreeSet::new(),
             highest_applied_price_seq: highest_seq,
             block_ended: true,
             seq,
         };
+        self.drain_buffered_receipts_into(&mut node);
         self.insert_node(node);
         // Advance active tip if this proposal is >= active height OR replaces the active branch.
         let should_activate = self
@@ -484,9 +541,13 @@ impl ProposalTree {
         }
     }
 
-    /// Records a speculative transaction inclusion (`TxnEnd`) on the target proposal (or active
-    /// proposal if `proposal_id` is `None`), mutating ONLY that proposal's CoW sender overlay and
-    /// optional applied price sequence. Parent and sibling proposals remain untouched!
+    /// Records a speculative transaction inclusion (`TxnEnd`) on the target proposal.
+    ///
+    /// - If `proposal_id` is `Some(pid)` (`pid != 0`) and `pid` is NOT yet in `ProposalTree`,
+    ///   buffers the receipt under `ProposalKey(pid)` so it applies automatically when that
+    ///   proposal node arrives — **NEVER** mutating the active parent node!
+    /// - Returns `true` if applied directly to the currently active tip, or `false` if buffered
+    ///   for an unseen/inactive proposal (or rejected).
     pub fn record_tx_inclusion(
         &mut self,
         proposal_id: Option<[u8; 32]>,
@@ -494,33 +555,54 @@ impl ProposalTree {
         mined_nonce: u64,
         balance_after_wei: Option<u128>,
         applied_price_seq: Option<u16>,
-    ) {
-        let target_key = proposal_id
-            .filter(|id| *id != [0u8; 32])
-            .map(ProposalKey)
-            .filter(|k| self.nodes.contains_key(k))
-            .or(self.active_key);
-        let Some(key) = target_key else {
-            return;
+    ) -> bool {
+        if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
+            let pk = ProposalKey(pid);
+            if self.is_rejected(pk, [0u8; 32]) {
+                return false;
+            }
+            if let Some(node) = self.nodes.get_mut(&pk) {
+                apply_receipt_to_node(
+                    node,
+                    sender,
+                    mined_nonce,
+                    balance_after_wei,
+                    applied_price_seq,
+                );
+                return self.active_key == Some(pk);
+            }
+            // Proposal not seen yet -> buffer safely instead of corrupting the parent/active node!
+            if self.pending_receipts.len() >= 64
+                && !self.pending_receipts.contains_key(&pk)
+                && let Some(first_key) = self.pending_receipts.keys().next().copied()
+            {
+                self.pending_receipts.remove(&first_key);
+            }
+            self.pending_receipts
+                .entry(pk)
+                .or_default()
+                .push(BufferedProposalReceipt {
+                    sender,
+                    mined_nonce,
+                    balance_after_wei,
+                    applied_price_seq,
+                });
+            return false;
+        }
+        let Some(key) = self.active_key else {
+            return false;
         };
         if let Some(node) = self.nodes.get_mut(&key) {
-            let next_nonce = mined_nonce.saturating_add(1);
-            let map = Arc::make_mut(&mut node.senders);
-            let entry = map.entry(sender).or_insert(SenderProposalOverlay {
-                next_nonce,
-                balance_wei: balance_after_wei,
-            });
-            if next_nonce >= entry.next_nonce {
-                entry.next_nonce = next_nonce;
-                if balance_after_wei.is_some() {
-                    entry.balance_wei = balance_after_wei;
-                }
-            }
-            if let Some(seq) = applied_price_seq {
-                node.highest_applied_price_seq =
-                    advance_seq(node.highest_applied_price_seq, seq);
-            }
+            apply_receipt_to_node(
+                node,
+                sender,
+                mined_nonce,
+                balance_after_wei,
+                applied_price_seq,
+            );
+            return true;
         }
+        false
     }
 
     /// Records an account balance/nonce snapshot onto the active proposal overlay (and finalized
@@ -542,8 +624,10 @@ impl ProposalTree {
         if let Some(key) = self.active_key
             && let Some(node) = self.nodes.get_mut(&key)
             && block_number >= node.head.block_number
+            && node.senders.get(&sender) != Some(&overlay)
         {
             Arc::make_mut(&mut node.senders).insert(sender, overlay);
+            node.dirty_senders.insert(sender);
         }
     }
 
@@ -557,8 +641,11 @@ impl ProposalTree {
     ) -> RejectionOutcome {
         if let Some(k) = ProposalKey::from_id_or_hash(proposal_id, block_hash) {
             self.record_rejected_marker(k, block_hash);
+            self.pending_receipts.remove(&k);
         } else if block_hash != [0u8; 32] {
-            self.record_rejected_marker(ProposalKey(block_hash), block_hash);
+            let k = ProposalKey(block_hash);
+            self.record_rejected_marker(k, block_hash);
+            self.pending_receipts.remove(&k);
         }
 
         // 1. Identify root node(s) directly matching the rejection.
@@ -657,14 +744,15 @@ impl ProposalTree {
             }
         }
 
-        let mut touched_senders: HashSet<[u8; 20]> = HashSet::new();
+        let mut touched_senders: BTreeSet<[u8; 20]> = BTreeSet::new();
         for &rk in &to_remove {
+            self.pending_receipts.remove(&rk);
             if let Some(node) = self.nodes.remove(&rk) {
                 if node.head.block_hash != [0u8; 32] {
                     self.by_block_hash.remove(&node.head.block_hash);
                     self.record_rejected_marker(rk, node.head.block_hash);
                 }
-                for &addr in node.senders.keys() {
+                for &addr in &node.dirty_senders {
                     touched_senders.insert(addr);
                 }
             }
@@ -698,44 +786,183 @@ impl ProposalTree {
         }
     }
 
-    /// Marks a block/proposal finalized, promoting its sender overlays into the permanent
-    /// finalized baseline and pruning obsolete forks below `block_number`.
+    /// Marks a block/proposal finalized, enforcing ancestry:
+    /// - Promotes the finalized node's sender overlays into `finalized_senders`.
+    /// - Prunes obsolete forks and any conflicting sibling branch not descending from the
+    ///   finalized proposal.
+    /// - If the current active tip lay on a conflicting branch, switches atomically to the
+    ///   finalized node (or marks unsynced if the finalized proposal isn't cached) and bumps epoch!
     pub fn mark_finalized(
         &mut self,
         block_number: u64,
         block_hash: [u8; 32],
         proposal_id: Option<[u8; 32]>,
-    ) {
-        if block_number <= self.finalized_block {
-            return;
+    ) -> FinalizationOutcome {
+        if block_number < self.finalized_block {
+            return FinalizationOutcome::Unchanged;
         }
         self.finalized_block = block_number;
+        let has_identity =
+            proposal_id.is_some_and(|p| p != [0u8; 32]) || block_hash != [0u8; 32];
         let fin_key = ProposalKey::from_id_or_hash(proposal_id, block_hash)
             .filter(|k| self.nodes.contains_key(k))
-            .or_else(|| self.by_block_hash.get(&block_hash).copied());
-        if let Some(fk) = fin_key
-            && let Some(node) = self.nodes.get(&fk)
-        {
-            for (&addr, &ov) in node.senders.iter() {
-                self.finalized_senders.insert(addr, ov);
+            .or_else(|| {
+                (block_hash != [0u8; 32])
+                    .then(|| self.by_block_hash.get(&block_hash).copied())
+                    .flatten()
+            });
+
+        if let Some(fk) = fin_key {
+            if let Some(node) = self.nodes.get(&fk) {
+                for (&addr, &ov) in node.senders.iter() {
+                    self.finalized_senders.insert(addr, ov);
+                }
             }
+            // Keep ONLY `fk` and nodes that descend from `fk`.
+            let keep: HashSet<ProposalKey> = self
+                .nodes
+                .keys()
+                .copied()
+                .filter(|&k| k == fk || self.is_descendant_of(k, fk))
+                .collect();
+            let active_conflicted = self.active_key.is_some_and(|ak| !keep.contains(&ak));
+            let mut reverted: BTreeSet<[u8; 20]> = BTreeSet::new();
+            let to_prune: Vec<ProposalKey> = self
+                .nodes
+                .keys()
+                .copied()
+                .filter(|k| !keep.contains(k))
+                .collect();
+            for k in to_prune {
+                self.pending_receipts.remove(&k);
+                if let Some(n) = self.nodes.remove(&k) {
+                    if n.head.block_hash != [0u8; 32] {
+                        self.by_block_hash.remove(&n.head.block_hash);
+                    }
+                    if active_conflicted {
+                        for &addr in &n.dirty_senders {
+                            reverted.insert(addr);
+                        }
+                    }
+                }
+            }
+            if active_conflicted {
+                self.bump_epoch();
+                self.active_key = Some(fk);
+                if let Some(new_tip) = self.nodes.get(&fk).cloned() {
+                    return FinalizationOutcome::SwitchedBranch {
+                        new_tip: Box::new(new_tip),
+                        reverted_senders: reverted.into_iter().collect(),
+                    };
+                }
+            }
+            return FinalizationOutcome::Unchanged;
         }
-        // Prune nodes strictly below finalized_block (keeping the finalized node itself as an
-        // ancestor anchor for children!).
+
+        // Finalized node is not in cache: check if active branch conflicts with finalized identity.
+        if has_identity
+            && let Some(cur) = self.active()
+            && cur.head.block_number >= block_number
+            && !self.active_branch_matches_identity(block_number, block_hash, proposal_id)
+        {
+            self.bump_epoch();
+            self.synced = false;
+            let mut reverted: BTreeSet<[u8; 20]> = BTreeSet::new();
+            let mut cursor = self.active_key;
+            while let Some(ck) = cursor {
+                if let Some(n) = self.nodes.get(&ck) {
+                    for &addr in &n.dirty_senders {
+                        reverted.insert(addr);
+                    }
+                    cursor = n.parent_key;
+                } else {
+                    break;
+                }
+            }
+            self.active_key = None;
+            return FinalizationOutcome::NeedsResnapshot {
+                reverted_senders: reverted.into_iter().collect(),
+            };
+        }
+
+        // Otherwise prune nodes strictly below finalized_block (keeping active tip).
         let active = self.active_key;
         let stale: Vec<ProposalKey> = self
             .nodes
             .iter()
-            .filter(|&(&k, n)| {
-                n.head.block_number < block_number && Some(k) != active && Some(k) != fin_key
-            })
+            .filter(|&(&k, n)| n.head.block_number < block_number && Some(k) != active)
             .map(|(&k, _)| k)
             .collect();
         for k in stale {
+            self.pending_receipts.remove(&k);
             if let Some(n) = self.nodes.remove(&k)
                 && n.head.block_hash != [0u8; 32]
             {
                 self.by_block_hash.remove(&n.head.block_hash);
+            }
+        }
+        FinalizationOutcome::Unchanged
+    }
+
+    fn is_descendant_of(&self, mut key: ProposalKey, ancestor: ProposalKey) -> bool {
+        let mut hops = 0usize;
+        while let Some(node) = self.nodes.get(&key) {
+            if key == ancestor {
+                return true;
+            }
+            let Some(pk) = node.parent_key else {
+                return false;
+            };
+            key = pk;
+            hops += 1;
+            if hops > self.capacity + 4 {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn active_branch_matches_identity(
+        &self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    ) -> bool {
+        let mut cursor = self.active_key;
+        let mut hops = 0usize;
+        while let Some(ck) = cursor {
+            let Some(node) = self.nodes.get(&ck) else {
+                break;
+            };
+            if node.head.block_number == block_number {
+                let id_ok = proposal_id
+                    .filter(|p| *p != [0u8; 32])
+                    .is_none_or(|p| node.head.proposal_id == Some(p) || node.key == ProposalKey(p));
+                let hash_ok = block_hash == [0u8; 32] || node.head.block_hash == block_hash;
+                return id_ok && hash_ok;
+            }
+            if node.head.block_number < block_number {
+                return false;
+            }
+            cursor = node.parent_key;
+            hops += 1;
+            if hops > self.capacity + 4 {
+                break;
+            }
+        }
+        false
+    }
+
+    fn drain_buffered_receipts_into(&mut self, node: &mut ProposalNode) {
+        if let Some(buffered) = self.pending_receipts.remove(&node.key) {
+            for r in buffered {
+                apply_receipt_to_node(
+                    node,
+                    r.sender,
+                    r.mined_nonce,
+                    r.balance_after_wei,
+                    r.applied_price_seq,
+                );
             }
         }
     }
@@ -862,6 +1089,31 @@ impl ProposalTree {
                 self.by_block_hash.remove(&removed.head.block_hash);
             }
         }
+    }
+}
+
+fn apply_receipt_to_node(
+    node: &mut ProposalNode,
+    sender: [u8; 20],
+    mined_nonce: u64,
+    balance_after_wei: Option<u128>,
+    applied_price_seq: Option<u16>,
+) {
+    let next_nonce = mined_nonce.saturating_add(1);
+    let map = Arc::make_mut(&mut node.senders);
+    let entry = map.entry(sender).or_insert(SenderProposalOverlay {
+        next_nonce,
+        balance_wei: balance_after_wei,
+    });
+    if next_nonce >= entry.next_nonce {
+        entry.next_nonce = next_nonce;
+        if balance_after_wei.is_some() {
+            entry.balance_wei = balance_after_wei;
+        }
+    }
+    node.dirty_senders.insert(sender);
+    if let Some(seq) = applied_price_seq {
+        node.highest_applied_price_seq = advance_seq(node.highest_applied_price_seq, seq);
     }
 }
 

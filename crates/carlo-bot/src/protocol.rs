@@ -68,6 +68,10 @@ pub enum Event {
         error: String,
         fee_cap: u128,
         tip_cap: u128,
+        /// Locally computed tx hash & send timestamp if signing succeeded before transport failure
+        /// (needed so `RpcErrorAction::AlreadyKnown` preserves hash & pending publication!).
+        tx_hash: Option<[u8; 32]>,
+        sent_at: Option<Instant>,
     },
     /// RPC receipt fallback resolved (or timed out) for an overdue pending transaction.
     RpcReceiptResolved {
@@ -286,6 +290,7 @@ pub struct RawTxAction {
 pub struct MooseQuoteRequest {
     pub request_id: u64,
     pub epoch: u64,
+    pub registry_generation: u32,
     pub pair_label: String,
     pub pair_key: ([u8; 20], [u8; 20]),
     pub in_idx: usize,
@@ -296,6 +301,7 @@ pub struct MooseQuoteRequest {
     pub allow_risk_credit: bool,
     pub max_risk_credit_bps: u16,
     pub taker_volume_buffer: f64,
+    pub min_trade_usd: f64,
     pub max_trade_usd: f64,
     pub head: ChainBlockHead,
     pub snap: Arc<DecodedPoolSnapshot>,

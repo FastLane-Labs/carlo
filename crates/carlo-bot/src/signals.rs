@@ -65,18 +65,49 @@ impl Default for SignalEntry {
     }
 }
 
+/// Maximum tolerated positive clock skew between a producer's UNIX source timestamp and local
+/// wall-clock time before treating a future-stamped sample as untrusted (5 seconds).
+const MAX_SOURCE_FUTURE_SKEW_NS: u64 = 5_000_000_000;
+
+#[inline]
+fn source_timestamp_is_fresh(
+    source_timestamp_ns: Option<u64>,
+    now_unix_ns: u64,
+    max_age: Duration,
+) -> bool {
+    let Some(src_ts) = source_timestamp_ns else {
+        return true;
+    };
+    if now_unix_ns == 0 {
+        return true;
+    }
+    let max_age_ns = max_age.as_nanos().min(u128::from(u64::MAX)) as u64;
+    if src_ts <= now_unix_ns {
+        now_unix_ns - src_ts <= max_age_ns
+    } else {
+        src_ts - now_unix_ns <= MAX_SOURCE_FUTURE_SKEW_NS
+    }
+}
+
 impl SignalEntry {
     #[inline]
     pub fn fresh_value(&self, now: Instant, max_age: Duration) -> Option<f64> {
+        self.fresh_value_at(now, 0, max_age)
+    }
+
+    #[inline]
+    pub fn fresh_value_at(&self, now: Instant, now_unix_ns: u64, max_age: Duration) -> Option<f64> {
         if !self.valid || !self.value.is_finite() {
             return None;
         }
         let updated = self.updated_at?;
-        if now.saturating_duration_since(updated) <= max_age {
-            Some(self.value)
-        } else {
-            None
+        if now.saturating_duration_since(updated) > max_age {
+            return None;
         }
+        if !source_timestamp_is_fresh(self.source_timestamp_ns, now_unix_ns, max_age) {
+            return None;
+        }
+        Some(self.value)
     }
 }
 
@@ -85,6 +116,7 @@ struct SideControlEntry {
     sides_mask: u64,
     valid: bool,
     updated_at: Instant,
+    source_timestamp_ns: Option<u64>,
 }
 
 /// Delta messages pushed from async NATS / external signal producers into Core's single ingress
@@ -132,6 +164,9 @@ pub enum SignalDelta {
     },
     /// Marks all unscoped/wildcard valuations & shorts stale on transport disconnect.
     InvalidateAllNats,
+    /// Coherent batch of deltas from a single envelope applied atomically before advancing
+    /// `generation` or invoking `Strategy::on_event`.
+    Batch(Vec<SignalDelta>),
 }
 
 /// Single-owner, zero-lock signal repository owned by [`crate::world::WorldState`].
@@ -151,6 +186,10 @@ pub struct SignalState {
 
     side_controls: HashMap<String, SideControlEntry>,
 
+    /// Latest injected wall-clock UNIX timestamp (ns) used to validate `source_timestamp_ns` age
+    /// and bounded future skew alongside monotonic residence time (`0` = wall-clock check disabled).
+    clock_unix_ns: u64,
+
     /// Monotonic counter incremented once per coherent market-data / delta flush.
     generation: u64,
 }
@@ -158,6 +197,17 @@ pub struct SignalState {
 impl SignalState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates the injected UNIX wall-clock timestamp (ns) used for source-age validation.
+    #[inline]
+    pub fn set_clock_unix_ns(&mut self, now_unix_ns: u64) {
+        self.clock_unix_ns = now_unix_ns;
+    }
+
+    #[inline]
+    pub fn clock_unix_ns(&self) -> u64 {
+        self.clock_unix_ns
     }
 
     #[inline]
@@ -292,17 +342,23 @@ impl SignalState {
 
     #[inline]
     pub fn get_valuation_slot(&self, slot: ValSlot, now: Instant, max_age: Duration) -> Option<f64> {
-        self.valuations.get(slot.0)?.fresh_value(now, max_age)
+        self.valuations
+            .get(slot.0)?
+            .fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
     #[inline]
     pub fn get_aux_slot(&self, slot: AuxSlot, now: Instant, max_age: Duration) -> Option<f64> {
-        self.aux.get(slot.0)?.fresh_value(now, max_age)
+        self.aux
+            .get(slot.0)?
+            .fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
     #[inline]
     pub fn get_rate_slot(&self, slot: RateSlot, now: Instant, max_age: Duration) -> Option<f64> {
-        self.rates.get(slot.0)?.fresh_value(now, max_age)
+        self.rates
+            .get(slot.0)?
+            .fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
     // ── Key-Based Writes & Scoped Lookups ─────────────────────────────────────────────────────────
@@ -382,6 +438,18 @@ impl SignalState {
         valid: bool,
         now: Instant,
     ) {
+        self.set_side_control_with_ts(key, bid, ask, valid, now, None);
+    }
+
+    pub fn set_side_control_with_ts(
+        &mut self,
+        key: &str,
+        bid: bool,
+        ask: bool,
+        valid: bool,
+        now: Instant,
+        source_timestamp_ns: Option<u64>,
+    ) {
         let mask = if valid {
             (if bid { SIDE_BID } else { 0 }) | (if ask { SIDE_ASK } else { 0 })
         } else {
@@ -393,6 +461,7 @@ impl SignalState {
                 sides_mask: mask,
                 valid,
                 updated_at: now,
+                source_timestamp_ns,
             },
         );
     }
@@ -410,17 +479,36 @@ impl SignalState {
     ) -> Option<f64> {
         let lookup = scoped_key(strategy_id, key);
         let slot = self.val_index.get(&lookup)?;
-        self.valuations[slot.0].fresh_value(now, max_age)
+        self.valuations[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
     pub fn get_aux(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
         let slot = self.aux_index.get(key)?;
-        self.aux[slot.0].fresh_value(now, max_age)
+        self.aux[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
     pub fn get_market_rate(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
         let slot = self.rate_index.get(key)?;
-        self.rates[slot.0].fresh_value(now, max_age)
+        self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
+    }
+
+    pub fn get_market_rate_scoped(
+        &self,
+        strategy_id: Option<&str>,
+        key: &str,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        let lookup = scoped_key(strategy_id, key);
+        if let Some(slot) = self.rate_index.get(&lookup) {
+            return self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age);
+        }
+        if strategy_id.is_some()
+            && let Some(slot) = self.rate_index.get(key)
+        {
+            return self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age);
+        }
+        None
     }
 
     pub fn get_short_scoped(
@@ -431,12 +519,14 @@ impl SignalState {
         max_age: Duration,
     ) -> Option<f64> {
         let lookup = scoped_key(strategy_id, instrument);
-        self.shorts.get(&lookup)?.fresh_value(now, max_age)
+        self.shorts
+            .get(&lookup)?
+            .fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
     /// Returns allowed side bits (`SIDE_BID | SIDE_ASK`) for `(strategy_id, key)`.
-    /// Unconfigured keys allow both sides; configured side controls fail closed (`0`) if invalid
-    /// or older than `max_age`.
+    /// Unconfigured keys allow both sides; configured side controls fail closed (`0`) if invalid,
+    /// older than `max_age` (monotonic OR source wall-clock), or excessively future-skewed.
     pub fn allowed_sides_scoped(
         &self,
         strategy_id: Option<&str>,
@@ -446,7 +536,10 @@ impl SignalState {
     ) -> u64 {
         let check = |k: &str| -> Option<u64> {
             let entry = self.side_controls.get(k)?;
-            if !entry.valid || now.saturating_duration_since(entry.updated_at) > max_age {
+            if !entry.valid
+                || now.saturating_duration_since(entry.updated_at) > max_age
+                || !source_timestamp_is_fresh(entry.source_timestamp_ns, self.clock_unix_ns, max_age)
+            {
                 Some(0)
             } else {
                 Some(entry.sides_mask & SIDES_BOTH)
@@ -465,9 +558,17 @@ impl SignalState {
     }
 
     /// Applies a [`SignalDelta`] pushed from an async NATS / external feed and advances
-    /// `generation` if any value or validity changed.
+    /// `generation` ONCE after all items in a delta (or `SignalDelta::Batch`) have committed.
     pub fn apply_delta(&mut self, delta: SignalDelta, now: Instant) -> bool {
-        let changed = match delta {
+        let changed = self.apply_delta_inner(delta, now);
+        if changed {
+            self.advance_generation();
+        }
+        changed
+    }
+
+    fn apply_delta_inner(&mut self, delta: SignalDelta, now: Instant) -> bool {
+        match delta {
             SignalDelta::Valuation {
                 key,
                 price_usd,
@@ -504,9 +605,9 @@ impl SignalState {
                 bid,
                 ask,
                 valid,
-                ..
+                source_timestamp_ns,
             } => {
-                self.set_side_control(&key, bid, ask, valid, now);
+                self.set_side_control_with_ts(&key, bid, ask, valid, now, source_timestamp_ns);
                 true
             }
             SignalDelta::ClearSideControl { key } => {
@@ -558,11 +659,14 @@ impl SignalState {
                 }
                 any
             }
-        };
-        if changed {
-            self.advance_generation();
+            SignalDelta::Batch(items) => {
+                let mut any = false;
+                for item in items {
+                    any |= self.apply_delta_inner(item, now);
+                }
+                any
+            }
         }
-        changed
     }
 
     pub fn valuation_keys(&self) -> Vec<String> {

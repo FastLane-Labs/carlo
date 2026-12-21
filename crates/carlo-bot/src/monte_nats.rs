@@ -375,7 +375,13 @@ async fn run_nats_session(
 
             if let Some(&kind) = sid_kinds.get(&sid) {
                 for delta in parse_nats_payload(kind, subject, &payload, tracker) {
-                    let _ = event_tx.try_send(Event::SignalDelta(delta));
+                    if !event_tx.try_send(Event::SignalDelta(delta)) {
+                        warn!(
+                            subject,
+                            "Core event queue saturated dropping Monte NATS envelope; invalidating NATS signals"
+                        );
+                        let _ = event_tx.send(Event::SignalDelta(SignalDelta::InvalidateAllNats));
+                    }
                 }
             }
         }
@@ -575,7 +581,11 @@ pub fn parse_nats_payload(
             }
         }
     }
-    out
+    if out.len() > 1 {
+        vec![SignalDelta::Batch(out)]
+    } else {
+        out
+    }
 }
 
 /// Convenience helper for unit tests and CLI diagnostics.

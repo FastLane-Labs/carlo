@@ -90,13 +90,20 @@ impl DefaultLendingCapitalManager {
         if shadow_mode != ShadowMode::Off || !cfg.lending.enabled {
             return Ok(Self { signer: None });
         }
-        let signer = std::env::var(&cfg.lending.lending_manager_key_env)
+        let raw = std::env::var(&cfg.lending.lending_manager_key_env)
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|raw| LocalSigner::from_hex(raw.trim()))
-            .transpose()
-            .context("invalid lending manager private key")?;
-        Ok(Self { signer })
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "lending.enabled = true in live mode requires {} to be set (or provide a custom CapitalManager)",
+                    cfg.lending.lending_manager_key_env
+                )
+            })?;
+        let signer = LocalSigner::from_hex(&raw).context("invalid lending manager private key")?;
+        Ok(Self {
+            signer: Some(signer),
+        })
     }
 }
 
@@ -404,6 +411,13 @@ impl AsyncWorkers {
                         let _ = w.event_tx.send(Event::MooseDepthRefreshDone);
                         return;
                     };
+                    if !moose.is_config_verified()
+                        && let Err(err) = moose.verify_config().await
+                    {
+                        warn!(error = %err, "Moose /v1/config verification pending; skipping depth refresh");
+                        let _ = w.event_tx.send(Event::MooseDepthRefreshDone);
+                        return;
+                    }
                     for pair_cfg in &w.cfg.taker.pairs {
                         let Some(tin) = w.cfg.find_token_config(&pair_cfg.token_in) else {
                             continue;
@@ -420,7 +434,9 @@ impl AsyncWorkers {
                             continue;
                         };
                         let px_in = st_in.price_usd.or(tin.fixed_price_usd).unwrap_or(1.0);
-                        let probe_raw = ((w.cfg.taker.depth_probe_usd / px_in)
+                        let depth_probe_usd =
+                            pair_cfg.depth_probe_usd.unwrap_or(w.cfg.taker.depth_probe_usd);
+                        let probe_raw = ((depth_probe_usd / px_in)
                             * 10f64.powi(i32::from(tin.decimals)))
                         .round()
                         .clamp(1.0, u128::MAX as f64) as u128;
@@ -468,7 +484,11 @@ impl AsyncWorkers {
             }
 
             Command::Custom(payload) => {
-                self.custom_effects.handle(payload, self.event_tx.clone());
+                let handler = Arc::clone(&self.custom_effects);
+                let tx = self.event_tx.clone();
+                self.rt_handle.spawn(async move {
+                    handler.handle(payload, tx);
+                });
             }
 
             Command::SubmitTx(_) | Command::SubmitBatch(_) | Command::BumpEpoch(_) => {}
@@ -492,6 +512,11 @@ async fn execute_moose_quote_request(
     let Some(moose) = w.moose.as_ref() else {
         return make_err("Moose client not initialized".to_owned());
     };
+    if !moose.is_config_verified()
+        && let Err(err) = moose.verify_config().await
+    {
+        return make_err(format!("Moose /v1/config unverified: {err}"));
+    }
     let tin = &req.snap.tokens[req.in_idx];
     let tout = &req.snap.tokens[req.out_idx];
 
@@ -509,14 +534,14 @@ async fn execute_moose_quote_request(
         Ok(q) => q,
         Err(err) => return make_err(format!("Moose /v1/quote failed: {err}")),
     };
-    let refreshed_lanes = extract_depth_lanes(&first_quote.routes, tin.decimals, w.prop_amm);
+    let mut final_lanes = extract_depth_lanes(&first_quote.routes, tin.decimals, w.prop_amm);
     let mut used_onchain_sizing = false;
     let mut planned_min_out_raw = 0u128;
 
     // Step 2: Optional onchain `PropAMMMooseTaker.estimateIdealVolume` verification.
     let mut final_quote = first_quote;
     let extra_spread_units = (req.extra_edge_bps * 100.0).round().clamp(0.0, u64::MAX as f64) as u64;
-    if req.use_onchain_sizing && !refreshed_lanes.is_empty() {
+    if req.use_onchain_sizing && !final_lanes.is_empty() {
         let rate_wad = (req.market_rate * 1e18).round().clamp(1.0, u128::MAX as f64) as u128;
         let max_in_raw = req
             .live_prices
@@ -530,7 +555,7 @@ async fn execute_moose_quote_request(
                     .clamp(1.0, u128::MAX as f64) as u128
             })
             .unwrap_or(amount_in_raw);
-        let lane_tuples: Vec<(u128, u128, u128, u128)> = refreshed_lanes
+        let lane_tuples: Vec<(u128, u128, u128, u128)> = final_lanes
             .iter()
             .map(|l| {
                 (
@@ -556,30 +581,42 @@ async fn execute_moose_quote_request(
             .eth_call_at(req.snap.taker_contract, &est_call, &req.head.block_tag())
             .await
             && let Ok(sized) = decode_moose_taker_sizing_result(&ret)
-            && sized.ideal_amount_in > 0
         {
             used_onchain_sizing = true;
-            let buffered = sized.buffered_amount_in;
+            if sized.ideal_amount_in == 0 || sized.buffered_amount_in == 0 {
+                return make_err("onchain estimateIdealVolume returned zero profitable size".to_owned());
+            }
             let quantized = quantize_xstock_representable_amount(
-                buffered,
+                sized.buffered_amount_in,
                 tin.is_rebasing,
                 tin.stored_multiplier,
             );
-            if quantized > 0 {
-                planned_min_out_raw = sized.min_amount_out;
-                if quantized != amount_in_raw {
-                    amount_in_raw = quantized;
-                    if let Ok(q2) = moose
-                        .fetch_quote(
-                            req.pair_key.0,
-                            req.pair_key.1,
-                            amount_in_raw,
-                            w.cfg.taker.moose_slippage_bps,
-                        )
-                        .await
-                    {
-                        final_quote = q2;
+            if quantized == 0 {
+                return make_err("quantized onchain trade size is zero".to_owned());
+            }
+            planned_min_out_raw = sized.min_amount_out;
+            if quantized != amount_in_raw {
+                let q2 = match moose
+                    .fetch_quote(
+                        req.pair_key.0,
+                        req.pair_key.1,
+                        quantized,
+                        w.cfg.taker.moose_slippage_bps,
+                    )
+                    .await
+                {
+                    Ok(q) => q,
+                    Err(err) => {
+                        return make_err(format!(
+                            "Moose requote at onchain-sized amount failed: {err}"
+                        ));
                     }
+                };
+                let lanes2 = extract_depth_lanes(&q2.routes, tin.decimals, w.prop_amm);
+                amount_in_raw = quantized;
+                final_quote = q2;
+                if !lanes2.is_empty() {
+                    final_lanes = lanes2;
                 }
             }
         }
@@ -591,8 +628,8 @@ async fn execute_moose_quote_request(
     let in_scale = 10f64.powi(i32::from(tin.decimals));
     let out_scale = 10f64.powi(i32::from(tout.decimals));
     let in_human = (amount_in_raw as f64) / in_scale;
-    let expected_gross_out_human = if !refreshed_lanes.is_empty() {
-        moose_modeled_output_human(in_scale, req.market_rate, &refreshed_lanes, in_human)
+    let expected_gross_out_human = if !final_lanes.is_empty() {
+        moose_modeled_output_human(in_scale, req.market_rate, &final_lanes, in_human)
     } else {
         (final_quote.min_amount_out_raw as f64) / out_scale
     };
@@ -648,7 +685,7 @@ async fn execute_moose_quote_request(
                 w.cfg.runtime.moose_fallback_exec_gas
             },
             used_onchain_sizing,
-            refreshed_lanes: (!refreshed_lanes.is_empty()).then_some(refreshed_lanes),
+            refreshed_lanes: (!final_lanes.is_empty()).then_some(final_lanes),
         }),
     }
 }
@@ -893,5 +930,272 @@ pub fn rpc_receipt_to_inclusion(
                 data: l.data,
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::event_channel;
+    use crate::telemetry::NoopTelemetry;
+    use carlo_core::config::{BotConfig, ShadowMode};
+    use carlo_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
+    use carlo_core::wire::{encode_price_usd, parse_address};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_cfg(rpc_url: String, moose_url: String) -> BotConfig {
+        let mut cfg = BotConfig::load_with_options(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config/quickstart.toml"
+            )),
+            true,
+        )
+        .unwrap();
+        cfg.chain.rpc_urls = vec![rpc_url];
+        cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+        cfg.contract.fastlane_auction_address =
+            "0x2222222222222222222222222222222222222222".to_owned();
+        cfg.taker.enabled = true;
+        cfg.taker.moose_api_url = moose_url;
+        cfg.taker.moose_aggregator_address =
+            "0xd1b844a2443704bcb2f737a7434513437438b65e".to_owned();
+        cfg
+    }
+
+    fn sample_snap() -> DecodedPoolSnapshot {
+        let mut snap = DecodedPoolSnapshot::empty_placeholder(100);
+        snap.enabled = true;
+        snap.risk_ready = true;
+        snap.wrapper_ready = true;
+        snap.token_count = 2;
+        snap.category_count = 2;
+        snap.registry_generation = 1;
+        snap.taker_contract = [0x33; 20];
+        let usdc = parse_address("0x754704Bc059F8C67012fEd69BC8A327a5aafb603").unwrap();
+        let wmon = parse_address("0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A").unwrap();
+        snap.tokens = vec![
+            DecodedTokenRecord {
+                index: 0,
+                address: usdc,
+                decimals: 6,
+                category: 0,
+                is_rebasing: false,
+                bid_spread_units: 10,
+                ask_spread_units: 10,
+                volume_rate_units: 0,
+                wrapper_kind: 0,
+                wrapper_refund_permille: 0,
+                wrapper_coeff_wad: 0,
+                enabled: true,
+                risk_ready: true,
+                wrapper_ready: true,
+                packed_price: encode_price_usd(1.0).unwrap(),
+                price_usd: Some(1.0),
+                accounted_units: 1_000_000_000,
+                physical_balance: 1_000_000_000,
+                stored_multiplier: 1_000_000_000_000_000_000,
+            },
+            DecodedTokenRecord {
+                index: 1,
+                address: wmon,
+                decimals: 18,
+                category: 1,
+                is_rebasing: false,
+                bid_spread_units: 10,
+                ask_spread_units: 10,
+                volume_rate_units: 0,
+                wrapper_kind: 0,
+                wrapper_refund_permille: 0,
+                wrapper_coeff_wad: 0,
+                enabled: true,
+                risk_ready: true,
+                wrapper_ready: true,
+                packed_price: encode_price_usd(0.05).unwrap(),
+                price_usd: Some(0.05),
+                accounted_units: 1_000_000_000_000_000_000_000,
+                physical_balance: 1_000_000_000_000_000_000_000,
+                stored_multiplier: 1_000_000_000_000_000_000,
+            },
+        ];
+        snap.categories = vec![
+            DecodedCategoryRecord {
+                category: 0,
+                external_offset_micro: 0,
+                category_spread_units: 0,
+                anchor_token_index: 0,
+                wrapper_target_micro_usd: 0,
+            },
+            DecodedCategoryRecord {
+                category: 1,
+                external_offset_micro: 0,
+                category_spread_units: 0,
+                anchor_token_index: 1,
+                wrapper_target_micro_usd: 0,
+            },
+        ];
+        snap.covariance_ticks = vec![vec![0, 0], vec![0, 0]];
+        snap
+    }
+
+    fn encode_sizing_result_hex(ideal: u128, buffered: u128, min_out: u128) -> String {
+        let mut out = [0u8; 160];
+        out[16..32].copy_from_slice(&ideal.to_be_bytes());
+        out[48..64].copy_from_slice(&buffered.to_be_bytes());
+        out[80..96].copy_from_slice(&min_out.to_be_bytes());
+        out[112..128].copy_from_slice(&min_out.to_be_bytes());
+        out[144..160].copy_from_slice(&1_000_000_000_000_000_000u128.to_be_bytes());
+        format!("0x{}", hex::encode(out))
+    }
+
+    #[test]
+    fn live_lending_enabled_fails_when_signer_env_missing() {
+        let mut cfg = sample_cfg(
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+        );
+        cfg.lending.enabled = true;
+        cfg.lending.lending_manager_key_env = "CARLO_TEST_UNSET_LENDING_SIGNER_999".to_owned();
+        let err = DefaultLendingCapitalManager::from_config(&cfg, ShadowMode::Off)
+            .err()
+            .expect("live lending.enabled without signer env must fail startup");
+        assert!(
+            err.to_string()
+                .contains("CARLO_TEST_UNSET_LENDING_SIGNER_999"),
+            "unexpected error: {err}"
+        );
+        // Shadow mode may run without a lending signer.
+        assert!(DefaultLendingCapitalManager::from_config(&cfg, ShadowMode::Local).is_ok());
+    }
+
+    #[test]
+    fn moose_worker_aborts_when_resized_requote_fails_or_ideal_volume_is_zero() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let run_case = |ideal: u128, buffered: u128, fail_second_quote: bool| async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let quote_hits = Arc::new(AtomicUsize::new(0));
+                let hits_srv = Arc::clone(&quote_hits);
+                let rpc_result_hex = encode_sizing_result_hex(ideal, buffered, 1_000_000);
+
+                let srv = tokio::spawn(async move {
+                    for _ in 0..8 {
+                        let Ok((mut sock, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let mut buf = vec![0u8; 8192];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let (status, body) = if first_line.starts_with("GET /v1/config") {
+                            (
+                                "200 OK",
+                                r#"{"chainId":143,"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","aggregator":{"address":"0xd1b844a2443704bcb2f737a7434513437438b65e"},"surplusFeeBps":0,"surplusFeeCapBps":0}"#.to_owned(),
+                            )
+                        } else if first_line.starts_with("POST /v1/quote") {
+                            let call_num = hits_srv.fetch_add(1, Ordering::SeqCst);
+                            if call_num >= 1 && fail_second_quote {
+                                ("500 Internal Server Error", r#"{"error":"upstream failed"}"#.to_owned())
+                            } else {
+                                let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
+                                (
+                                    "200 OK",
+                                    format!(
+                                        r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"100000000","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"pools":[{{"pool":"0x9999999999999999999999999999999999999999","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
+                                    ),
+                                )
+                            }
+                        } else {
+                            (
+                                "200 OK",
+                                format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{rpc_result_hex}"}}"#),
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+
+                let base_url = format!("http://{addr}");
+                let cfg = Arc::new(sample_cfg(base_url.clone(), base_url));
+                let rpc = RpcClient::new(cfg.chain.rpc_urls.clone()).unwrap();
+                let moose = MooseClient::new(
+                    cfg.taker.moose_api_url.clone(),
+                    parse_address(&cfg.taker.moose_aggregator_address).unwrap(),
+                    cfg.chain.chain_id,
+                )
+                .unwrap();
+                let (ev_tx, _ev_rx) = event_channel(16);
+                let workers = AsyncWorkers {
+                    cfg,
+                    rpc,
+                    moose: Some(moose),
+                    prop_amm: [0x11; 20],
+                    wmon: [0x22; 20],
+                    gas_refiller: None,
+                    updater_addrs: vec![],
+                    capital: Arc::new(NoopCapitalManager),
+                    telemetry: Arc::new(NoopTelemetry),
+                    custom_effects: Arc::new(NoopEffectHandler),
+                    event_tx: ev_tx,
+                    rt_handle: tokio::runtime::Handle::current(),
+                };
+                let snap = Arc::new(sample_snap());
+                let req = MooseQuoteRequest {
+                    request_id: 1,
+                    epoch: 1,
+                    registry_generation: 1,
+                    head: ChainBlockHead::new(100, [0x10; 32], None, 50_000_000_000),
+                    snap: Arc::clone(&snap),
+                    pair_label: "USDC->WMON".to_owned(),
+                    pair_key: (snap.tokens[0].address, snap.tokens[1].address),
+                    in_idx: 0,
+                    out_idx: 1,
+                    amount_in_raw: 100_000_000,
+                    market_rate: 21.0,
+                    extra_edge_bps: 0.0,
+                    allow_risk_credit: false,
+                    max_risk_credit_bps: 0,
+                    min_trade_usd: 10.0,
+                    max_trade_usd: 500.0,
+                    taker_volume_buffer: 0.1,
+                    use_onchain_sizing: true,
+                    live_prices: vec![Some(1.0), Some(0.05)],
+                };
+                let resp = execute_moose_quote_request(&workers, req).await;
+                srv.abort();
+                (resp, quote_hits.load(Ordering::SeqCst))
+            };
+
+            // Case 1: Onchain sizing changes 100M -> 50M and second Moose quote fails -> MUST return Err!
+            let (resp1, hits1) = run_case(60_000_000, 50_000_000, true).await;
+            assert!(
+                resp1.result.is_err(),
+                "failed requote after onchain resize must NEVER reuse original calldata"
+            );
+            assert_eq!(hits1, 2, "must attempt second Moose quote at resized amount");
+
+            // Case 2: Onchain sizing returns 0 -> MUST abort immediately with Err (no second quote)!
+            let (resp2, hits2) = run_case(0, 0, false).await;
+            assert!(
+                resp2.result.is_err(),
+                "zero estimateIdealVolume must abort taker quote immediately"
+            );
+            assert_eq!(hits2, 1, "zero ideal volume must not issue a second quote");
+        });
     }
 }

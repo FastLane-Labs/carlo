@@ -19,9 +19,10 @@ use carlo_core::config::ShadowMode;
 use carlo_core::execution::{SenderTier, compute_priority_fee};
 use carlo_core::taker::{
     TakerFireInputs, TakerSizingParams, compute_taker_outer_gas_limit,
-    evaluate_taker_required_out, quantize_xstock_representable_amount, size_taker_swap_local,
+    evaluate_taker_required_out, moose_modeled_output_human, quantize_xstock_representable_amount,
+    size_taker_swap_local,
 };
-use carlo_core::wire::parse_address;
+use carlo_core::wire::{parse_address, patch_moose_taker_swap_calldata};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,12 +85,20 @@ impl TakerPlanner for NoopTakerPlanner {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingQuoteMeta {
+    request_id: u64,
+    epoch: u64,
+    registry_generation: u32,
+    pair_key: ([u8; 20], [u8; 20]),
+}
+
 /// Built-in Moose taker planner: zero-lock local scoring + async quote fetch + synchronous
 /// post-quote re-validation & optional atomic `executeTakerWithPrices` bundling.
 #[derive(Default)]
 pub struct MooseTakerPlanner {
     next_request_id: u64,
-    in_flight_quote_id: Option<u64>,
+    in_flight_quote: Option<PendingQuoteMeta>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
@@ -101,7 +110,7 @@ impl MooseTakerPlanner {
     pub fn new(backoff_base_ms: u64, backoff_max_ms: u64) -> Self {
         Self {
             next_request_id: 1,
-            in_flight_quote_id: None,
+            in_flight_quote: None,
             last_fire: HashMap::new(),
             consecutive_failures: 0,
             backoff_until: None,
@@ -150,7 +159,14 @@ impl TakerPlanner for MooseTakerPlanner {
         _scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
-        if !self.is_enabled(world) || self.in_flight_quote_id.is_some() || self.is_backed_off(world.now) {
+        if let Some(meta) = self.in_flight_quote {
+            if meta.epoch != world.chain.chain_epoch() {
+                self.in_flight_quote = None;
+            } else {
+                return;
+            }
+        }
+        if !self.is_enabled(world) || self.is_backed_off(world.now) {
             return;
         }
         let Some(head) = world.head() else {
@@ -180,8 +196,6 @@ impl TakerPlanner for MooseTakerPlanner {
             }
         }
         let cooldown = Duration::from_millis(world.cfg.taker.cooldown_ms);
-        let max_trade_usd = (world.cfg.taker.max_trade_usd * overlay.max_trade_notional_scale)
-            .max(world.cfg.taker.min_trade_usd);
 
         let mut best_req: Option<(f64, MooseQuoteRequest)> = None;
 
@@ -226,6 +240,23 @@ impl TakerPlanner for MooseTakerPlanner {
             let (Some(price_in), Some(_price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
                 continue;
             };
+            let pair_min_trade_usd = pair_cfg
+                .min_trade_usd
+                .unwrap_or(world.cfg.taker.min_trade_usd);
+            let pair_max_trade_usd = pair_cfg
+                .max_trade_usd
+                .unwrap_or(world.cfg.taker.max_trade_usd)
+                * overlay.max_trade_notional_scale;
+            if !pair_max_trade_usd.is_finite()
+                || pair_max_trade_usd <= 0.0
+                || pair_max_trade_usd < pair_min_trade_usd
+            {
+                continue;
+            }
+            let pair_volume_buffer = pair_cfg
+                .taker_volume_buffer
+                .unwrap_or(world.cfg.taker.taker_volume_buffer);
+
             let Some(market_rate) = world.resolve_pair_market_rate(pair_cfg) else {
                 continue;
             };
@@ -244,9 +275,9 @@ impl TakerPlanner for MooseTakerPlanner {
                     token_in_idx: in_idx,
                     token_out_idx: out_idx,
                     market_rate,
-                    volume_buffer: world.cfg.taker.taker_volume_buffer,
-                    min_trade_usd: world.cfg.taker.min_trade_usd,
-                    max_trade_usd,
+                    volume_buffer: pair_volume_buffer,
+                    min_trade_usd: pair_min_trade_usd,
+                    max_trade_usd: pair_max_trade_usd,
                     extra_edge_bps: overlay.extra_edge_bps,
                     allow_risk_credit: overlay.allow_risk_credit,
                     max_risk_credit_bps: overlay.max_risk_credit_bps,
@@ -263,16 +294,21 @@ impl TakerPlanner for MooseTakerPlanner {
             let notional_usd = ((amount_in_raw as f64)
                 / 10f64.powi(i32::from(snap.tokens[in_idx].decimals)))
                 * price_in;
-            if notional_usd < world.cfg.taker.min_trade_usd || sized.expected_surplus_usd <= 0.0 {
+            if notional_usd < pair_min_trade_usd
+                || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
+                || sized.expected_surplus_usd <= 0.0
+            {
                 continue;
             }
 
             let label = format!("{}/{}", tok_in_cfg.symbol, tok_out_cfg.symbol);
-            let use_onchain_sizing =
-                world.shadow_mode != ShadowMode::Local && snap.taker_contract != [0u8; 20];
+            let use_onchain_sizing = world.cfg.taker.use_onchain_sizing_call
+                && world.shadow_mode != ShadowMode::Local
+                && snap.taker_contract != [0u8; 20];
             let req = MooseQuoteRequest {
                 request_id: self.next_request_id,
                 epoch: world.chain.chain_epoch(),
+                registry_generation: snap.registry_generation,
                 pair_label: label,
                 pair_key,
                 in_idx,
@@ -282,8 +318,9 @@ impl TakerPlanner for MooseTakerPlanner {
                 extra_edge_bps: overlay.extra_edge_bps,
                 allow_risk_credit: overlay.allow_risk_credit,
                 max_risk_credit_bps: overlay.max_risk_credit_bps,
-                taker_volume_buffer: world.cfg.taker.taker_volume_buffer,
-                max_trade_usd,
+                taker_volume_buffer: pair_volume_buffer,
+                min_trade_usd: pair_min_trade_usd,
+                max_trade_usd: pair_max_trade_usd,
                 head: head.clone(),
                 snap: Arc::clone(snap),
                 live_prices: live_prices.clone(),
@@ -298,7 +335,12 @@ impl TakerPlanner for MooseTakerPlanner {
         }
 
         if let Some((_score, req)) = best_req {
-            self.in_flight_quote_id = Some(req.request_id);
+            self.in_flight_quote = Some(PendingQuoteMeta {
+                request_id: req.request_id,
+                epoch: req.epoch,
+                registry_generation: req.registry_generation,
+                pair_key: req.pair_key,
+            });
             self.next_request_id = self.next_request_id.saturating_add(1);
             out.push(Action::RequestMooseQuote(req));
         }
@@ -313,8 +355,20 @@ impl TakerPlanner for MooseTakerPlanner {
         scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
-        if self.in_flight_quote_id == Some(resp.request_id) {
-            self.in_flight_quote_id = None;
+        if let Some(meta) = self.in_flight_quote {
+            if meta.request_id == resp.request_id {
+                self.in_flight_quote = None;
+                if meta.pair_key != resp.pair_key
+                    || world
+                        .pool()
+                        .is_some_and(|s| s.registry_generation != meta.registry_generation)
+                {
+                    return;
+                }
+            } else {
+                // Ignore unsolicited or older quote while a newer request is in flight.
+                return;
+            }
         }
         // Reject stale quotes from superseded epochs/forks immediately!
         if resp.epoch != world.chain.chain_epoch() {
@@ -349,6 +403,12 @@ impl TakerPlanner for MooseTakerPlanner {
         if in_idx >= snap.token_count || out_idx >= snap.token_count {
             return;
         }
+        // Guard against registry compaction / token slot reassignment during HTTP flight!
+        if snap.tokens[in_idx].address != resp.pair_key.0
+            || snap.tokens[out_idx].address != resp.pair_key.1
+        {
+            return;
+        }
         let in_cat = usize::from(snap.tokens[in_idx].category);
         let out_cat = usize::from(snap.tokens[out_idx].category);
         if compromised.get(in_cat).copied().unwrap_or(false)
@@ -359,6 +419,29 @@ impl TakerPlanner for MooseTakerPlanner {
         {
             return;
         }
+
+        // Resolve matching configured pair and re-check LIVE market rate & effective limits!
+        let pair_cfg = world.cfg.taker.pairs.iter().find(|p| {
+            let a_in = world
+                .cfg
+                .find_token_config(&p.token_in)
+                .and_then(|t| parse_address(&t.address).ok());
+            let a_out = world
+                .cfg
+                .find_token_config(&p.token_out)
+                .and_then(|t| parse_address(&t.address).ok());
+            a_in == Some(resp.pair_key.0) && a_out == Some(resp.pair_key.1)
+        });
+        let Some(pair_cfg) = pair_cfg else {
+            return;
+        };
+        let Some(live_market_rate) = world.resolve_pair_market_rate(pair_cfg) else {
+            debug!(
+                pair = %resp.pair_label,
+                "discarding Moose quote: live market rate invalidated while quote was in flight"
+            );
+            return;
+        };
 
         let mut live_prices = world.live_token_prices_usd(snap);
         if let Some(overrides) = &overlay.valuation_overrides_usd {
@@ -371,9 +454,39 @@ impl TakerPlanner for MooseTakerPlanner {
         let (Some(price_in), Some(price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
             return;
         };
-        let Some(mon_usd) = snap.tokens.iter().enumerate().find_map(|(i, t)| {
-            (t.address == world.wmon).then(|| live_prices[i]).flatten()
-        }) else {
+        let pair_min_trade_usd = pair_cfg
+            .min_trade_usd
+            .unwrap_or(world.cfg.taker.min_trade_usd);
+        let pair_max_trade_usd = pair_cfg
+            .max_trade_usd
+            .unwrap_or(world.cfg.taker.max_trade_usd)
+            * overlay.max_trade_notional_scale;
+        let in_scale = 10f64.powi(i32::from(snap.tokens[in_idx].decimals));
+        let in_human = (quote.amount_in_raw as f64) / in_scale;
+        let notional_usd = in_human * price_in;
+        if !pair_max_trade_usd.is_finite()
+            || pair_max_trade_usd < pair_min_trade_usd
+            || notional_usd < pair_min_trade_usd
+            || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
+        {
+            return;
+        }
+
+        // Resolve MON USD price via configured `taker.mon_valuation_key` first, else WMON token.
+        let val_max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
+        let mon_usd = world
+            .cfg
+            .taker
+            .mon_valuation_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .and_then(|k| world.signals.get_valuation_scoped(None, k, world.now, val_max_age))
+            .or_else(|| {
+                snap.tokens.iter().enumerate().find_map(|(i, t)| {
+                    (t.address == world.wmon).then(|| live_prices[i]).flatten()
+                })
+            });
+        let Some(mon_usd) = mon_usd.filter(|p| p.is_finite() && *p > 0.0) else {
             return;
         };
 
@@ -390,7 +503,26 @@ impl TakerPlanner for MooseTakerPlanner {
         ) else {
             return;
         };
-        let expected_surplus_usd = quote.expected_net_out_human * price_out - req.required_out_usd;
+
+        // Reprice expected output against the CURRENT live market rate & latest lanes!
+        let active_lanes = quote
+            .refreshed_lanes
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .or_else(|| {
+                world
+                    .fresh_moose_depth(resp.pair_key)
+                    .map(|d| d.lanes.as_slice())
+            });
+        let (expected_gross_out_human, expected_net_out_human) = match active_lanes {
+            Some(lanes) if !lanes.is_empty() => {
+                let gross = moose_modeled_output_human(in_scale, live_market_rate, lanes, in_human);
+                let fee_human = (quote.protocol_fee_usd / price_out).max(0.0);
+                (gross, (gross - fee_human).max(0.0))
+            }
+            _ => (quote.expected_gross_out_human, quote.expected_net_out_human),
+        };
+        let expected_surplus_usd = expected_net_out_human * price_out - req.required_out_usd;
         if !expected_surplus_usd.is_finite() || expected_surplus_usd <= 0.0 {
             return;
         }
@@ -403,11 +535,15 @@ impl TakerPlanner for MooseTakerPlanner {
                 .price_usd
                 .is_some_and(|p| ((p - price_out).abs() / price_out) < 5e-5);
         let requires_bundled_prices = !prices_match;
-        let bundled_price_plan = if world.shadow_mode == ShadowMode::Off {
-            risk.evaluate_maker_prices(world).ok()
-        } else {
-            None
-        };
+        if requires_bundled_prices && !world.cfg.taker.bundle_fresh_prices {
+            return;
+        }
+        let bundled_price_plan =
+            if world.shadow_mode == ShadowMode::Off && world.cfg.taker.bundle_fresh_prices {
+                risk.evaluate_maker_prices(world).ok()
+            } else {
+                None
+            };
         if requires_bundled_prices
             && world.shadow_mode == ShadowMode::Off
             && bundled_price_plan.is_none()
@@ -422,7 +558,7 @@ impl TakerPlanner for MooseTakerPlanner {
             world.cfg.gas.priority_fee_pct_of_base_fee,
             world.cfg.gas.min_priority_fee_gwei,
         );
-        let wrapper_overhead = world.cfg.cadence.fastlane.gas_overhead;
+        let wrapper_overhead = world.cfg.taker.wrapper_gas_overhead;
         let bundles = bundled_price_plan.is_some();
         let gas_for = |fl: bool| {
             compute_taker_outer_gas_limit(
@@ -505,14 +641,25 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
 
+        // Embed the final post-quote floor & policy extra spread directly into `taker_calldata`!
+        let final_min_out = req.min_amount_out_raw.max(quote.planned_min_amount_out_raw);
+        let extra_spread_units = (overlay.extra_edge_bps * 100.0)
+            .round()
+            .clamp(0.0, u64::MAX as f64) as u64;
+        let final_taker_calldata = patch_moose_taker_swap_calldata(
+            &quote.taker_calldata,
+            extra_spread_units,
+            final_min_out,
+        );
+
         out.push(Action::ExecuteTaker(Box::new(TakerAction {
             pair_label: resp.pair_label.clone(),
             pair_key: resp.pair_key,
             tokens_touched: vec![resp.pair_key.0, resp.pair_key.1],
             amount_in_raw: quote.amount_in_raw,
-            planned_min_amount_out_raw: req.min_amount_out_raw.max(quote.planned_min_amount_out_raw),
-            expected_gross_out_human: quote.expected_gross_out_human,
-            expected_net_out_human: quote.expected_net_out_human,
+            planned_min_amount_out_raw: final_min_out,
+            expected_gross_out_human,
+            expected_net_out_human,
             protocol_fee_usd: quote.protocol_fee_usd,
             expected_surplus_usd,
             decision,
@@ -522,7 +669,7 @@ impl TakerPlanner for MooseTakerPlanner {
             send_at: sched.send_at,
             bid_funded_by_contract: false,
             sender_tier: SenderTier::Any,
-            taker_calldata: quote.taker_calldata.clone(),
+            taker_calldata: final_taker_calldata,
             used_onchain_sizing: quote.used_onchain_sizing,
             target_block: sched.target_block,
             valid_until_block: sched.valid_until_block,

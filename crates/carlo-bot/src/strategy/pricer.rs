@@ -82,7 +82,7 @@ impl ExecutionPricer for DefaultExecutionPricer {
             UpdateRoute::UrgentPgaFallback { .. } => {
                 let pga_tip = compute_priority_fee(
                     base_fee,
-                    gas.priority_fee_pct_of_base_fee,
+                    gas.pga_priority_fee_pct_of_base_fee,
                     gas.min_pga_priority_fee_gwei,
                 )
                 .max(tip);

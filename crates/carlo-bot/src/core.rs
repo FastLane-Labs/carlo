@@ -19,7 +19,9 @@ use crate::world::{CachedPairDepth, InFlightTx, WorldState};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::config::ShadowMode;
 use carlo_core::execution::{SenderStatusMetric, TxKind, TxRouteIntent};
-use carlo_core::proposal_tree::{BlockApplyOutcome, RejectionOutcome};
+use carlo_core::proposal_tree::{
+    BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, RejectionOutcome,
+};
 use carlo_core::sender_pool::RpcErrorAction;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerPayment;
@@ -27,7 +29,7 @@ use carlo_core::wire::{
     encode_execute_taker_call, encode_execute_taker_with_prices_call, encode_single_bytes_call,
     encode_sync_multipliers_call, next_price_sequence, pack_prices_payload,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -50,8 +52,15 @@ pub struct EngineCore<S: Strategy> {
     /// Pending `SenderAssignment`s indexed by `dispatch_id` so broadcast errors can feed back into
     /// `SenderPool::on_rpc_send_error` / `cancel_assignment` accurately.
     active_assignments: HashMap<u64, carlo_core::sender_pool::SenderAssignment>,
+    /// Pre-`BlockEnd` `TxnEnd` inclusions that arrived for an unseen or inactive `proposal_id`,
+    /// replayed cleanly once that proposal becomes active (or discarded on rejection/finality).
+    buffered_inclusions: BTreeMap<ProposalKey, Vec<ChainTxInclusion>>,
     resnap_in_flight: bool,
+    active_resnap: Option<QueuedResnap>,
     queued_resnap: Option<QueuedResnap>,
+    retry_resnap: Option<QueuedResnap>,
+    next_resnap_retry_at: Option<Instant>,
+    resnap_failures: u32,
     capital_in_flight: bool,
     refill_in_flight: bool,
     xstock_check_in_flight: bool,
@@ -74,8 +83,13 @@ impl<S: Strategy> EngineCore<S> {
             actions_buf: ActionBuf::with_capacity(8),
             next_dispatch_id: 1,
             active_assignments: HashMap::new(),
+            buffered_inclusions: BTreeMap::new(),
             resnap_in_flight: false,
+            active_resnap: None,
             queued_resnap: None,
+            retry_resnap: None,
+            next_resnap_retry_at: None,
+            resnap_failures: 0,
             capital_in_flight: false,
             refill_in_flight: false,
             xstock_check_in_flight: false,
@@ -91,6 +105,22 @@ impl<S: Strategy> EngineCore<S> {
         }
     }
 
+    /// Unified canonical startup initializer: seeds `ProposalTree`, reconciles `PublicationTracker`
+    /// (`registry_generation`, `price_sequence`, `risk_sequence`, `wrapper_sequence`), and emits
+    /// initial block telemetry before processing any live or replayed event.
+    pub fn seed_initial_state(
+        &mut self,
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+    ) -> Result<(), &'static str> {
+        let sender_overlays = self.world.senders.as_ref().map(|p| p.overlay_snapshot());
+        self.world
+            .chain
+            .seed_canonical(head.clone(), Arc::clone(&snap), sender_overlays, true)?;
+        self.on_canonical_head_accepted(&head, &snap, false);
+        Ok(())
+    }
+
     /// If a fail-closed safety invariant was violated (e.g. `shadowMode() == false` onchain while
     /// running `--shadow-mode onchain`), returns the fatal reason and refuses further trading.
     #[inline]
@@ -101,6 +131,9 @@ impl<S: Strategy> EngineCore<S> {
     /// Next monotonic wakeup deadline requested by either the active [`Strategy`] or Core timers.
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.strategy.next_timer(&self.world);
+        if let Some(retry_at) = self.next_resnap_retry_at {
+            earliest = Some(earliest.map_or(retry_at, |e| e.min(retry_at)));
+        }
         // If any tx is pending, wake before its RPC receipt fallback defer threshold.
         if !self.world.in_flight.is_empty() {
             let poll_wait = Duration::from_millis(250);
@@ -115,6 +148,7 @@ impl<S: Strategy> EngineCore<S> {
     pub fn step(&mut self, event: Event, now: Instant, now_unix_ns: u64) -> Vec<Command> {
         self.world.now = now;
         self.world.now_unix_ns = now_unix_ns;
+        self.world.signals.set_clock_unix_ns(now_unix_ns);
         let mut cmds = Vec::new();
         if self.fatal_error.is_some() {
             return cmds;
@@ -170,6 +204,7 @@ impl<S: Strategy> EngineCore<S> {
                 allow_lower_height,
             } => {
                 self.resnap_in_flight = false;
+                self.active_resnap = None;
                 if *epoch != self.world.chain.chain_epoch() {
                     warn!(
                         resnap_epoch = epoch,
@@ -205,6 +240,10 @@ impl<S: Strategy> EngineCore<S> {
                     self.flush_queued_resnap(cmds);
                     return false;
                 }
+                self.retry_resnap = None;
+                self.next_resnap_retry_at = None;
+                self.resnap_failures = 0;
+                self.buffered_inclusions.clear();
                 self.world.using_fallback_rpc = *from_fallback;
                 self.on_canonical_head_accepted(head, snap, *from_fallback);
                 if *refresh_senders {
@@ -216,8 +255,26 @@ impl<S: Strategy> EngineCore<S> {
 
             Event::ResnapshotFailed { epoch, reason } => {
                 self.resnap_in_flight = false;
+                let failed = self.active_resnap.take();
                 warn!(epoch, reason = %reason, "background resnapshot failed");
-                self.flush_queued_resnap(cmds);
+                if self.queued_resnap.is_some() {
+                    self.flush_queued_resnap(cmds);
+                } else if !self.world.is_chain_ready() {
+                    // Retain the recovery requirement under bounded backoff so contiguous blocks or
+                    // timer ticks retry automatically until canonical sync is restored!
+                    self.resnap_failures = self.resnap_failures.saturating_add(1).min(8);
+                    let shift = self.resnap_failures.saturating_sub(1).min(3);
+                    let delay_ms = 250u64.saturating_mul(1u64 << shift).min(2_000);
+                    self.retry_resnap = Some(failed.unwrap_or(QueuedResnap {
+                        target_head: None,
+                        from_fallback: self.world.using_fallback_rpc,
+                        refresh_senders: true,
+                        allow_lower_height: true,
+                        reason: "resnapshot_retry_after_failure",
+                    }));
+                    self.next_resnap_retry_at =
+                        Some(self.world.now + Duration::from_millis(delay_ms));
+                }
                 false
             }
 
@@ -242,7 +299,13 @@ impl<S: Strategy> EngineCore<S> {
                 effective_fee_cap,
                 effective_tip_cap,
             } => {
-                if let Some(assign) = self.active_assignments.get(dispatch_id).cloned()
+                let already_mined = self
+                    .world
+                    .in_flight
+                    .get_by_id(*dispatch_id)
+                    .is_some_and(|t| t.mined_nonce_recorded);
+                if !already_mined
+                    && let Some(assign) = self.active_assignments.get(dispatch_id).cloned()
                     && let Some(pool) = self.world.senders.as_mut()
                 {
                     let target_block = self
@@ -288,11 +351,10 @@ impl<S: Strategy> EngineCore<S> {
                 error,
                 fee_cap,
                 tip_cap,
+                tx_hash,
+                sent_at,
             } => {
                 let assign = self.active_assignments.remove(dispatch_id);
-                let removed = self.world.in_flight.remove_by_id(*dispatch_id);
-                self.world.publications.remove_dispatch(*dispatch_id);
-
                 if let Some(assign) = assign
                     && let Some(pool) = self.world.senders.as_mut()
                 {
@@ -302,11 +364,31 @@ impl<S: Strategy> EngineCore<S> {
                         let action = pool.on_rpc_send_error(&assign, error, *fee_cap, *tip_cap);
                         match action {
                             RpcErrorAction::AlreadyKnown => {
-                                // Keep pending if mempool already has the exact tx.
-                                if let Some(tx) = removed {
-                                    self.world.in_flight.insert(tx);
-                                    self.active_assignments.insert(*dispatch_id, assign);
+                                // Mempool already holds this exact signed transaction: KEEP the
+                                // pending publication & in-flight entry AND attach its locally
+                                // computed tx_hash + sent_at so receipt sweeping tracks it cleanly!
+                                let target_block = self
+                                    .world
+                                    .in_flight
+                                    .get_by_id(*dispatch_id)
+                                    .map(|t| t.target_block)
+                                    .unwrap_or(0);
+                                if let Some(h) = *tx_hash {
+                                    let ts = sent_at.unwrap_or(self.world.now);
+                                    pool.mark_submitted(
+                                        &assign,
+                                        h,
+                                        target_block,
+                                        *fee_cap,
+                                        *tip_cap,
+                                    );
+                                    self.world.publications.attach_tx_hash(*dispatch_id, h);
+                                    let _ = self
+                                        .world
+                                        .in_flight
+                                        .attach_broadcast(*dispatch_id, h, ts);
                                 }
+                                self.active_assignments.insert(*dispatch_id, assign);
                                 return false;
                             }
                             RpcErrorAction::NeedsNonceResync
@@ -323,6 +405,8 @@ impl<S: Strategy> EngineCore<S> {
                     }
                 }
 
+                let removed = self.world.in_flight.remove_by_id(*dispatch_id);
+                self.world.publications.remove_dispatch(*dispatch_id);
                 if let Some(meta) = removed
                     && !*aborted_by_epoch
                 {
@@ -340,38 +424,32 @@ impl<S: Strategy> EngineCore<S> {
             Event::RpcReceiptResolved {
                 tx_hash,
                 sender,
-                nonce,
+                nonce: _,
                 inclusion,
                 timed_out,
             } => {
                 if let Some(inc) = inclusion {
-                    self.reconcile_tx_inclusion(inc, cmds);
+                    self.reconcile_tx_inclusion(inc, true, cmds);
                 } else if *timed_out {
-                    if let Some(meta) = self
-                        .world
-                        .in_flight
-                        .take_by_hash_or_sender_nonce(*tx_hash, *sender, *nonce)
-                    {
+                    // Match strictly by exact `tx_hash` so a stale timeout for hash A can NEVER
+                    // remove a newer replacement tx with hash B on the same (sender, nonce)!
+                    if let Some(meta) = self.world.in_flight.take_by_hash(*tx_hash) {
                         self.active_assignments.remove(&meta.dispatch_id);
                         self.world.publications.remove_dispatch(meta.dispatch_id);
                         if let Some((pair_key, _)) = meta.taker_pair {
                             self.strategy
                                 .on_taker_confirmed(pair_key, false, self.world.now);
                         }
-                    }
-                    if let Some(head) = self.world.head() {
-                        cmds.push(Command::PollSenders {
-                            targets: vec![(*sender, None)],
-                            block_number: head.block_number,
-                        });
-                    }
-                } else {
-                    // Receipt not ready yet; clear in-flight poll flag so sweeper can retry later.
-                    for tx in self.world.in_flight.values_mut() {
-                        if tx.tx_hash == Some(*tx_hash) {
-                            tx.receipt_poll_in_flight = false;
+                        if let Some(head) = self.world.head() {
+                            cmds.push(Command::PollSenders {
+                                targets: vec![(*sender, None)],
+                                block_number: head.block_number,
+                            });
                         }
                     }
+                } else if let Some(tx) = self.world.in_flight.get_mut_by_hash(*tx_hash) {
+                    // Receipt not ready yet; clear in-flight poll flag so sweeper can retry later.
+                    tx.receipt_poll_in_flight = false;
                 }
                 false
             }
@@ -449,7 +527,8 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             Event::MooseQuoteReady(resp) => {
-                if let Ok(q) = &resp.result
+                if resp.epoch == self.world.chain.chain_epoch()
+                    && let Ok(q) = &resp.result
                     && let Some(refreshed) = &q.refreshed_lanes
                 {
                     self.world.moose_depths.insert(
@@ -495,6 +574,23 @@ impl<S: Strategy> EngineCore<S> {
                     self.fatal_error = Some(err.to_string());
                     return false;
                 }
+                // Partial heads-only feed (no pool events and no embedded snapshot): suspend
+                // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
+                if snap_arc.is_none() && !self.world.feed_caps.provides_pool_events {
+                    let epoch = self.world.chain.mark_unsynced();
+                    cmds.push(Command::BumpEpoch(epoch));
+                    self.request_resnapshot(
+                        QueuedResnap {
+                            target_head: Some(head.clone()),
+                            from_fallback,
+                            refresh_senders: false,
+                            allow_lower_height: false,
+                            reason: "heads_only_feed_requires_snapshot",
+                        },
+                        cmds,
+                    );
+                    return false;
+                }
                 let prev_active_senders = self
                     .world
                     .chain
@@ -505,46 +601,48 @@ impl<S: Strategy> EngineCore<S> {
                     .chain
                     .apply_block(self.world.prop_amm, head.clone(), logs, snap_arc)
                 {
-                    BlockApplyOutcome::Applied { reorg_detected, .. } => {
+                    BlockApplyOutcome::Applied {
+                        key,
+                        reorg_detected,
+                        head_changed,
+                        ..
+                    } => {
                         if reorg_detected {
-                            cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
                             if let Some(new_tip) = self.world.chain.active().cloned() {
-                                self.world.publications.on_rollback(
-                                    &new_tip.pool,
-                                    new_tip.highest_applied_price_seq,
+                                let reverted = diff_sender_overlays(
+                                    prev_active_senders.as_deref(),
+                                    &new_tip.senders,
                                 );
-                                if let Some(prev_senders) = prev_active_senders
-                                    && !Arc::ptr_eq(&prev_senders, &new_tip.senders)
-                                    && let Some(pool) = self.world.senders.as_mut()
+                                self.apply_branch_switch(&new_tip, &reverted, cmds);
+                            } else {
+                                cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+                            }
+                        } else if head_changed
+                            && let Some(new_tip) = self.world.chain.active().cloned()
+                            && !new_tip.dirty_senders.is_empty()
+                            && let Some(pool) = self.world.senders.as_mut()
+                        {
+                            // Buffered pre-proposal `TxnEnd` receipts drained onto this newly
+                            // active proposal -> advance active SenderPool nonces to match!
+                            for &addr in &new_tip.dirty_senders {
+                                if let Some(ov) = new_tip.senders.get(&addr)
+                                    && ov.next_nonce > 0
                                 {
-                                    let mut reverted = Vec::new();
-                                    for (addr, prev_ov) in prev_senders.iter() {
-                                        if new_tip.senders.get(addr) != Some(prev_ov) {
-                                            reverted.push(*addr);
-                                        }
-                                    }
-                                    for addr in new_tip.senders.keys() {
-                                        if !prev_senders.contains_key(addr) {
-                                            reverted.push(*addr);
-                                        }
-                                    }
-                                    if !reverted.is_empty() {
-                                        let need_rpc = pool.restore_from_proposal_rollback(
-                                            &new_tip.senders,
-                                            self.world.chain.finalized_senders(),
-                                            &reverted,
-                                            new_tip.head.block_number,
-                                        );
-                                        if need_rpc > 0 {
-                                            self.emit_sender_poll(
-                                                new_tip.head.block_number,
-                                                false,
-                                                false,
-                                                cmds,
-                                            );
-                                        }
-                                    }
+                                    pool.mark_mined_for_proposal(
+                                        addr,
+                                        ov.next_nonce - 1,
+                                        0,
+                                        new_tip.head.block_number,
+                                        new_tip.head.proposal_id,
+                                    );
                                 }
+                            }
+                        }
+                        if self.world.chain.active_key() == Some(key)
+                            && let Some(buffered) = self.buffered_inclusions.remove(&key)
+                        {
+                            for inc in &buffered {
+                                self.reconcile_tx_inclusion(inc, false, cmds);
                             }
                         }
                         if let Some(snap) = self.world.pool().cloned() {
@@ -597,6 +695,12 @@ impl<S: Strategy> EngineCore<S> {
                 );
                 self.strategy
                     .on_proposal_rejected(*block_number, *block_hash, *proposal_id);
+                if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
+                    self.buffered_inclusions.remove(&ProposalKey(pid));
+                }
+                if *block_hash != [0u8; 32] {
+                    self.buffered_inclusions.remove(&ProposalKey(*block_hash));
+                }
                 match self
                     .world
                     .chain
@@ -608,27 +712,7 @@ impl<S: Strategy> EngineCore<S> {
                         reverted_senders,
                         ..
                     } => {
-                        cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
-                        self.world.publications.on_rollback(
-                            &new_tip.pool,
-                            new_tip.highest_applied_price_seq,
-                        );
-                        if let Some(pool) = self.world.senders.as_mut() {
-                            let need_rpc = pool.restore_from_proposal_rollback(
-                                &new_tip.senders,
-                                self.world.chain.finalized_senders(),
-                                &reverted_senders,
-                                new_tip.head.block_number,
-                            );
-                            if need_rpc > 0 {
-                                self.emit_sender_poll(
-                                    new_tip.head.block_number,
-                                    false,
-                                    false,
-                                    cmds,
-                                );
-                            }
-                        }
+                        self.apply_branch_switch(&new_tip, &reverted_senders, cmds);
                         true
                     }
                     RejectionOutcome::NeedsResnapshot { .. } => {
@@ -656,14 +740,51 @@ impl<S: Strategy> EngineCore<S> {
                 block_hash,
                 proposal_id,
             } => {
-                self.world
+                match self
+                    .world
                     .chain
-                    .mark_finalized(*block_number, *block_hash, *proposal_id);
-                false
+                    .mark_finalized(*block_number, *block_hash, *proposal_id)
+                {
+                    FinalizationOutcome::Unchanged => false,
+                    FinalizationOutcome::SwitchedBranch {
+                        new_tip,
+                        reverted_senders,
+                    } => {
+                        warn!(
+                            finalized_block = block_number,
+                            "BlockFinalized conflicted with active branch; switched atomically to finalized lineage"
+                        );
+                        self.apply_branch_switch(&new_tip, &reverted_senders, cmds);
+                        true
+                    }
+                    FinalizationOutcome::NeedsResnapshot { reverted_senders } => {
+                        warn!(
+                            finalized_block = block_number,
+                            "BlockFinalized conflicted with active branch (finalized node uncached); suspending trading for resnapshot"
+                        );
+                        cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+                        if !reverted_senders.is_empty()
+                            && let Some(pool) = self.world.senders.as_mut()
+                        {
+                            pool.mark_reorg_resync_for_proposal(*block_number, None);
+                        }
+                        self.request_resnapshot(
+                            QueuedResnap {
+                                target_head: None,
+                                from_fallback,
+                                refresh_senders: true,
+                                allow_lower_height: true,
+                                reason: "finalized_branch_conflict",
+                            },
+                            cmds,
+                        );
+                        false
+                    }
+                }
             }
 
             ChainEvent::TxIncluded(inc) => {
-                self.reconcile_tx_inclusion(inc, cmds);
+                self.reconcile_tx_inclusion(inc, false, cmds);
                 false
             }
 
@@ -738,49 +859,141 @@ impl<S: Strategy> EngineCore<S> {
             .on_block(head.block_number, head.base_fee_wei, snap, from_fallback);
     }
 
-    fn reconcile_tx_inclusion(&mut self, inc: &ChainTxInclusion, _cmds: &mut Vec<Command>) {
-        // Ignore late inclusions from already-rejected proposals, and keep inactive sibling
-        // proposals isolated to their own ProposalTree CoW overlay without mutating active EOA state.
-        if let Some(pid) = inc.proposal_id.filter(|id| *id != [0u8; 32]) {
+    /// Unified active-branch transition helper ensuring epoch bump, publication rollback, and
+    /// reverted-sender restoration ALWAYS execute atomically together across direct reorgs,
+    /// `ProposalRejected` rollbacks, and conflicting `BlockFinalized` switches.
+    fn apply_branch_switch(
+        &mut self,
+        new_tip: &ProposalNode,
+        reverted_senders: &[[u8; 20]],
+        cmds: &mut Vec<Command>,
+    ) {
+        cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+        self.world
+            .publications
+            .on_rollback(&new_tip.pool, new_tip.highest_applied_price_seq);
+        if !reverted_senders.is_empty()
+            && let Some(pool) = self.world.senders.as_mut()
+        {
+            let need_rpc = pool.restore_from_proposal_rollback(
+                &new_tip.senders,
+                self.world.chain.finalized_senders(),
+                reverted_senders,
+                new_tip.head.block_number,
+            );
+            if need_rpc > 0 {
+                self.emit_sender_poll(new_tip.head.block_number, false, false, cmds);
+            }
+        }
+    }
+
+    fn reconcile_tx_inclusion(
+        &mut self,
+        inc: &ChainTxInclusion,
+        from_rpc_receipt: bool,
+        cmds: &mut Vec<Command>,
+    ) {
+        // Ignore late inclusions from already-rejected proposals, and isolate BOTH known inactive
+        // siblings AND unseen future `proposal_id`s inside `ProposalTree` without mutating the
+        // active parent or `SenderPool`!
+        if !from_rpc_receipt
+            && let Some(pid) = inc.proposal_id.filter(|id| *id != [0u8; 32])
+        {
             let pkey = carlo_core::proposal_tree::ProposalKey(pid);
             if self.world.chain.is_rejected(pkey, [0u8; 32]) {
                 return;
             }
-            if self.world.chain.node(pkey).is_some()
-                && self.world.chain.active_key() != Some(pkey)
-            {
-                self.world.chain.record_tx_inclusion(
+            if self.world.chain.active_key() != Some(pkey) {
+                let _ = self.world.chain.record_tx_inclusion(
                     inc.proposal_id,
                     inc.sender,
                     inc.nonce,
                     None,
                     None,
                 );
+                if self.buffered_inclusions.len() >= 64
+                    && !self.buffered_inclusions.contains_key(&pkey)
+                    && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
+                {
+                    self.buffered_inclusions.remove(&first_key);
+                }
+                self.buffered_inclusions
+                    .entry(pkey)
+                    .or_default()
+                    .push(inc.clone());
                 return;
             }
         }
-        self.strategy.on_tx_included(inc, self.world.now);
-        let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
+
+        let matched_id = if from_rpc_receipt {
+            self.world
+                .in_flight
+                .get_mut_by_hash(inc.tx_hash)
+                .map(|t| t.dispatch_id)
+        } else {
+            self.world
+                .in_flight
+                .find_id_by_hash_or_unhashed_sender_nonce(inc.tx_hash, inc.sender, inc.nonce)
+        };
+        let already_recorded_nonce = matched_id
+            .and_then(|id| self.world.in_flight.get_by_id(id))
+            .is_some_and(|t| t.mined_nonce_recorded);
+
         let mut balance_after = None;
-        if let Some(pool) = self.world.senders.as_mut() {
-            pool.mark_mined_for_proposal(
-                inc.sender,
-                inc.nonce,
-                gas_spent,
-                inc.block_number,
-                inc.proposal_id,
-            );
-            balance_after = pool
-                .statuses()
-                .into_iter()
-                .find(|s| s.address == inc.sender)
-                .map(|s| s.balance_wei);
+        if !already_recorded_nonce {
+            self.strategy.on_tx_included(inc, self.world.now);
+            let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.mark_mined_for_proposal(
+                    inc.sender,
+                    inc.nonce,
+                    gas_spent,
+                    inc.block_number,
+                    inc.proposal_id,
+                );
+                balance_after = pool.balance_of(inc.sender);
+            }
         }
 
-        let taken = self
-            .world
-            .in_flight
-            .take_by_hash_or_sender_nonce(inc.tx_hash, inc.sender, inc.nonce);
+        // Header-only receipt from a fast execution-events feed (status == true, logs == empty):
+        // release the EOA nonce immediately (above!), keep the in-flight entry alive, and schedule
+        // an RPC receipt lookup so Maker lane application & Taker fill evidence are verified from
+        // full logs exactly once!
+        if !from_rpc_receipt
+            && inc.status
+            && inc.logs.is_empty()
+            && let Some(id) = matched_id
+            && let Some(entry) = self.world.in_flight.get_by_id(id)
+            && (entry.publication_lane.is_some() || entry.taker_pair.is_some())
+        {
+            if entry.tx_hash.is_none() {
+                let _ = self
+                    .world
+                    .in_flight
+                    .attach_broadcast(id, inc.tx_hash, self.world.now);
+                self.world.publications.attach_tx_hash(id, inc.tx_hash);
+            }
+            if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
+                e.mined_nonce_recorded = true;
+                e.receipt_poll_in_flight = true;
+            }
+            let _ = self.world.chain.record_tx_inclusion(
+                inc.proposal_id,
+                inc.sender,
+                inc.nonce,
+                balance_after,
+                None,
+            );
+            cmds.push(Command::CheckReceipt {
+                tx_hash: inc.tx_hash,
+                sender: inc.sender,
+                nonce: inc.nonce,
+                timed_out: false,
+            });
+            return;
+        }
+
+        let taken = matched_id.and_then(|id| self.world.in_flight.remove_by_id(id));
         let applied_price_seq = taken.as_ref().and_then(|t| {
             (t.publication_lane == Some(LANE_PRICES)
                 && inc.status
@@ -788,13 +1001,15 @@ impl<S: Strategy> EngineCore<S> {
             .then_some(t.publication_seq)
             .flatten()
         });
-        self.world.chain.record_tx_inclusion(
-            inc.proposal_id,
-            inc.sender,
-            inc.nonce,
-            balance_after,
-            applied_price_seq,
-        );
+        if !already_recorded_nonce {
+            let _ = self.world.chain.record_tx_inclusion(
+                inc.proposal_id,
+                inc.sender,
+                inc.nonce,
+                balance_after,
+                applied_price_seq,
+            );
+        }
 
         let Some(meta) = taken else {
             return;
@@ -880,14 +1095,28 @@ impl<S: Strategy> EngineCore<S> {
                 if let (Some(head), Some(snap)) =
                     (self.world.head().cloned(), self.world.pool().cloned())
                 {
-                    let prices = self.world.live_token_prices_usd(&snap);
-                    let offchain_shorts = snapshot_offchain_shorts(
+                    let offchain_shorts = match snapshot_offchain_shorts(
                         &self.world.cfg,
                         &snap,
                         &self.world.signals,
                         self.world.now,
-                    )
-                    .unwrap_or_default();
+                    ) {
+                        Ok(shorts) => shorts,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "aborting async Lane 2 risk build: required offchain hedge position missing/stale"
+                            );
+                            let fail_ev = Event::RiskBuildFailed {
+                                epoch: self.world.chain.chain_epoch(),
+                                error: err.to_string(),
+                            };
+                            let mut ignored = ActionBuf::default();
+                            self.strategy.on_event(&self.world, &fail_ev, &mut ignored);
+                            return;
+                        }
+                    };
+                    let prices = self.world.live_token_prices_usd(&snap);
                     self.world.publications.last_hedge_risk_attempt = Some(self.world.now);
                     cmds.push(Command::BuildRiskPayload {
                         epoch: self.world.chain.chain_epoch(),
@@ -1025,6 +1254,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
+            mined_nonce_recorded: false,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
@@ -1108,6 +1338,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: Some(risk_meta),
             taker_pair: None,
             receipt_poll_in_flight: false,
+            mined_nonce_recorded: false,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
@@ -1178,6 +1409,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
+            mined_nonce_recorded: false,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
@@ -1244,6 +1476,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
+            mined_nonce_recorded: false,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
@@ -1452,6 +1685,7 @@ impl<S: Strategy> EngineCore<S> {
                 risk_meta: None,
                 taker_pair: Some((act.pair_key, act.pair_label.clone())),
                 receipt_poll_in_flight: false,
+            mined_nonce_recorded: false,
             });
             self.active_assignments
                 .insert(dispatch_id, assignment.clone());
@@ -1538,6 +1772,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
+            mined_nonce_recorded: false,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
@@ -1563,6 +1798,18 @@ impl<S: Strategy> EngineCore<S> {
     // ── Phase 3: Periodic Maintenance & Helpers ───────────────────────────────────────────────────
 
     fn schedule_maintenance(&mut self, cmds: &mut Vec<Command>) {
+        // 0. Retry pending recovery resnapshot even while unsynced (never stall recovery!).
+        if !self.world.is_chain_ready()
+            && !self.resnap_in_flight
+            && self
+                .next_resnap_retry_at
+                .is_none_or(|retry_at| self.world.now >= retry_at)
+            && let Some(req) = self.retry_resnap.take().or_else(|| self.queued_resnap.take())
+        {
+            self.next_resnap_retry_at = None;
+            self.request_resnapshot(req, cmds);
+        }
+
         // 1. Overdue receipt fallback sweeper (runs even during quiet windows so stuck txs clear).
         let defer = if self.world.feed_caps.provides_tx_receipts && !self.world.using_fallback_rpc {
             Duration::from_millis(self.world.cfg.runtime.receipt_rpc_defer_ms)
@@ -1756,7 +2003,18 @@ impl<S: Strategy> EngineCore<S> {
             self.queued_resnap = Some(req);
             return;
         }
+        if req.reason == "chain_unsynced_awaiting_resnapshot"
+            && self
+                .next_resnap_retry_at
+                .is_some_and(|retry_at| self.world.now < retry_at)
+        {
+            self.retry_resnap = Some(req);
+            return;
+        }
         self.resnap_in_flight = true;
+        self.active_resnap = Some(req.clone());
+        self.retry_resnap = None;
+        self.next_resnap_retry_at = None;
         cmds.push(Command::Resnapshot {
             epoch: self.world.chain.chain_epoch(),
             target_head: req.target_head,
@@ -1825,4 +2083,25 @@ impl<S: Strategy> EngineCore<S> {
         self.next_dispatch_id = self.next_dispatch_id.saturating_add(1);
         id
     }
+}
+
+fn diff_sender_overlays(
+    prev: Option<&std::collections::BTreeMap<[u8; 20], carlo_core::proposal_tree::SenderProposalOverlay>>,
+    next: &std::collections::BTreeMap<[u8; 20], carlo_core::proposal_tree::SenderProposalOverlay>,
+) -> Vec<[u8; 20]> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for (addr, prev_ov) in prev {
+        if next.get(addr) != Some(prev_ov) {
+            changed.push(*addr);
+        }
+    }
+    for addr in next.keys() {
+        if !prev.contains_key(addr) {
+            changed.push(*addr);
+        }
+    }
+    changed
 }
