@@ -2,6 +2,7 @@
 //! exclusively by [`crate::core::EngineCore`] on a single pinned OS thread (zero locks!).
 
 use crate::leader::LeaderBlockInfo;
+use crate::moose::MooseRoute;
 use crate::signals::{RateSlot, SignalState, ValSlot};
 use crate::telemetry::{NoopTelemetry, TelemetrySink};
 use crate::tracker::{ConfirmedRiskMeta, PublicationTracker};
@@ -95,9 +96,27 @@ impl FastLaneSchedule {
 #[derive(Clone, Debug)]
 pub struct CachedPairDepth {
     pub lanes: Vec<MooseLaneDepth>,
+    /// Raw Moose routes (with per-hop `[u8; 20]` pool addresses and per-pool curves) preserved from
+    /// `/v1/quote` so downstream strategies can inspect routed pools without polling Moose again.
+    pub routes: Vec<MooseRoute>,
+    /// Block number at which Moose simulated this quote (`0` if omitted by the API).
+    pub simulation_block: u64,
     pub est_tx_gas: u64,
     pub est_execution_gas: u64,
     pub updated_at: Instant,
+}
+
+impl CachedPairDepth {
+    /// Zero-allocation iterator over every `[u8; 20]` pool address appearing across all routes and
+    /// hops in this cached quote (may yield duplicates when multiple routes share a pool).
+    #[inline]
+    pub fn pool_addresses(&self) -> impl Iterator<Item = [u8; 20]> + '_ {
+        self.routes
+            .iter()
+            .flat_map(|r| r.hops.iter())
+            .flat_map(|h| h.pools.iter())
+            .map(|p| p.pool)
+    }
 }
 
 /// Virtual shadow-mode state tracked locally in `ShadowMode::Local` (zero onchain txs).

@@ -103,9 +103,13 @@ impl TelemetrySink for NoopTelemetry {
 
 /// Standard Maker push lanes tracked with dedicated lock-free `AtomicU64` slots (zero RwLock
 /// acquisition on the hot submission path!).
-const FAST_MAKER_LANES: [(&str, bool); 8] = [
+const FAST_MAKER_LANES: [(&str, bool); 12] = [
     ("regular", false),
     ("regular", true),
+    ("fastlane", false),
+    ("fastlane", true),
+    ("pga_fallback", false),
+    ("pga_fallback", true),
     ("urgent_fastlane", false),
     ("urgent_fastlane", true),
     ("urgent_pga", false),
@@ -118,9 +122,11 @@ const FAST_MAKER_LANES: [(&str, bool); 8] = [
 fn fast_maker_lane_slot(lane: &str, simulated: bool) -> Option<usize> {
     let base = match lane {
         "regular" => 0,
-        "urgent_fastlane" => 2,
-        "urgent_pga" => 4,
-        "bundled" => 6,
+        "fastlane" => 2,
+        "pga_fallback" => 4,
+        "urgent_fastlane" => 6,
+        "urgent_pga" => 8,
+        "bundled" => 10,
         _ => return None,
     };
     Some(base + usize::from(simulated))
@@ -142,7 +148,7 @@ pub struct PrometheusTelemetry {
     taker_gas_spent_mon_bits: AtomicU64,
     taker_expected_surplus_usd_bits: AtomicU64,
     taker_net_surplus_usd_bits: AtomicU64,
-    fast_maker_pushes: [AtomicU64; 8],
+    fast_maker_pushes: [AtomicU64; FAST_MAKER_LANES.len()],
     labeled: RwLock<LabeledMetrics>,
 }
 
@@ -664,5 +670,53 @@ mod tests {
         assert!(text.contains("prop_amm_block_number 42"));
         assert!(text.contains("prop_amm_maker_price_pushes_total{lane=\"fastlane\",simulated=\"false\"} 1"));
         assert!(text.contains("prop_amm_taker_attempts_total{pair=\"USDC/WMON\",route=\"fastlane\",simulated=\"false\"} 1"));
+    }
+
+    #[test]
+    fn prometheus_telemetry_all_builtin_maker_lanes_use_lock_free_fast_path() {
+        let prom = PrometheusTelemetry::new();
+        let builtin_lanes = [
+            "regular",
+            "fastlane",
+            "pga_fallback",
+            "urgent_fastlane",
+            "urgent_pga",
+            "bundled",
+        ];
+        for lane in builtin_lanes {
+            prom.on_maker_price_push(lane, 300_000, 0, 1_000, 0x3, false);
+            prom.on_maker_price_push(lane, 300_000, 0, 1_000, 0x3, true);
+        }
+        assert!(
+            prom.labeled.read().unwrap().maker_pushes.is_empty(),
+            "all built-in maker lanes must stay on the lock-free atomic fast path without touching labeled map"
+        );
+
+        // Custom lane names continue to fall back cleanly to the dynamic map.
+        prom.on_maker_price_push("custom_lane", 300_000, 0, 1_000, 0x3, false);
+        assert_eq!(prom.labeled.read().unwrap().maker_pushes.len(), 1);
+
+        let text = prom.render_snapshot();
+        for lane in builtin_lanes {
+            let live_series =
+                format!("prop_amm_maker_price_pushes_total{{lane=\"{lane}\",simulated=\"false\"}} 1");
+            let sim_series =
+                format!("prop_amm_maker_price_pushes_total{{lane=\"{lane}\",simulated=\"true\"}} 1");
+            assert_eq!(
+                text.matches(&live_series).count(),
+                1,
+                "missing or duplicated live series for {lane}"
+            );
+            assert_eq!(
+                text.matches(&sim_series).count(),
+                1,
+                "missing or duplicated simulated series for {lane}"
+            );
+        }
+        assert_eq!(
+            text.matches("prop_amm_maker_price_pushes_total{lane=\"custom_lane\",simulated=\"false\"} 1")
+                .count(),
+            1
+        );
     }
 }

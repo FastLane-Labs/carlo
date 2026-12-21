@@ -134,7 +134,7 @@ pub struct ChainLog {
 
 /// Confirmed transaction inclusion & execution outcome (from execution events `TxnEnd`+`TxnLog`
 /// or RPC `eth_getTransactionReceipt`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChainTxInclusion {
     pub tx_hash: [u8; 32],
     pub sender: [u8; 20],
@@ -149,9 +149,33 @@ pub struct ChainTxInclusion {
     pub gas_used: u64,
     pub effective_gas_price: u128,
     pub logs: Vec<ChainLog>,
+    /// Optional transaction destination (`None` for contract creations or receipt-only feeds).
+    pub to: Option<[u8; 20]>,
+    /// Optional declared transaction gas limit (used on chains such as Monad that bill `gas_limit`).
+    pub gas_limit: Option<u64>,
+    /// Optional EIP-1559 `maxFeePerGas` (or legacy `gasPrice`) in wei.
+    pub max_fee_per_gas: Option<u128>,
+    /// Optional EIP-1559 `maxPriorityFeePerGas` in wei.
+    pub max_priority_fee_per_gas: Option<u128>,
+    /// Optional native value transferred in wei.
+    pub value_wei: Option<u128>,
+    /// Optional transaction calldata bytes (`None` when omitted by the feed; zero allocation).
+    pub input: Option<Vec<u8>>,
 }
 
 impl ChainTxInclusion {
+    /// Effective billed gas for this transaction.
+    ///
+    /// On chains that charge the transaction's declared `gas_limit` (such as Monad), returns
+    /// `gas_limit.max(gas_used)` when `gas_limit` is supplied and non-zero, falling back to
+    /// `gas_used` when `gas_limit` is omitted (e.g. standard `eth_getTransactionReceipt`).
+    #[inline]
+    pub fn billed_gas(&self) -> u64 {
+        self.gas_limit
+            .filter(|&g| g > 0)
+            .map_or(self.gas_used, |g| g.max(self.gas_used))
+    }
+
     pub fn has_maker_page_updated(&self, prop_amm: &[u8; 20], lane: u8) -> bool {
         let topic0 = *topics::MAKER_PAGE_UPDATED;
         let mut lane_topic = [0u8; 32];

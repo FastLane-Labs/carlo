@@ -127,11 +127,20 @@ Publish tagged JSON envelopes (`"type"` discriminator; encode wei fields as deci
   "status": true,
   "block_number": 42000,
   "proposal_id": "0x...",
+  "tx_index": 0,
   "gas_used": 91234,
   "effective_gas_price": "55000000000",
-  "logs": []
+  "logs": [],
+  "to": "0x...",
+  "gas_limit": 120000,
+  "max_fee_per_gas": "60000000000",
+  "max_priority_fee_per_gas": "5000000000",
+  "value_wei": "0",
+  "input": "0x..."
 }
 ```
+
+The `to`, `gas_limit`, `max_fee_per_gas`, `max_priority_fee_per_gas`, `value_wei`, and `input` fields are all optional and default to `None` when omitted. Feeds that stream third-party block transactions via `ChainEvent::TxIncluded` have non-tracked senders forwarded straight to `Strategy::on_tx_included` without polluting `ProposalTree` or `SenderPool`.
 
 ```json
 {

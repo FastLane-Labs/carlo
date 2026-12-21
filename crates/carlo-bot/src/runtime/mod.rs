@@ -32,6 +32,7 @@ use carlo_core::sender_pool::SenderPool;
 use carlo_core::signer::LocalSigner;
 use carlo_core::wire::parse_address;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -220,13 +221,16 @@ impl SignalFence {
 /// - **Internal outcome lane** (`send_outcome`): wait-free unbounded lane reserved strictly for
 ///   Core-originated `TxBroadcaster` completions/rejections so external queue saturation can never
 ///   drop a reservation outcome or block `TxBroadcaster::shutdown`.
-/// - **High-priority lane** (`send_high` / `try_send_high`): chain heads, block starts, reorgs,
-///   resnapshots, RPC receipt resolutions, and **risk halts / side controls / invalidations**
-///   (automatically promoted by `send`/`try_send` so a later block can never overtake an earlier
-///   risk halt, with monotonic ingress sequencing ensuring older queued normal-lane deltas can
-///   never revive an invalidated signal!).
-/// - **Normal-priority lane** (`send` / `try_send`): routine valid market-data deltas, leader
-///   schedule refreshes, background worker completions, and custom events.
+/// - **High-priority lane** (`send_high` / `try_send_high` / `send_custom_high` /
+///   `try_send_custom_high`): chain heads, block starts, reorgs, resnapshots, RPC receipt
+///   resolutions, latency-critical custom events (delivered in strict FIFO order alongside
+///   `Event::Chain`), and **risk halts / side controls / invalidations** (automatically promoted
+///   by `send`/`try_send` so a later block can never overtake an earlier risk halt, with monotonic
+///   ingress sequencing ensuring older queued normal-lane deltas can never revive an invalidated
+///   signal!).
+/// - **Normal-priority lane** (`send` / `try_send` / `send_custom` / `try_send_custom`):
+///   routine valid market-data deltas, leader schedule refreshes, background worker completions,
+///   and routine custom events.
 #[derive(Clone)]
 pub struct EventSender {
     outcome_tx: Sender<Event>,
@@ -314,6 +318,36 @@ impl EventSender {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             false
         }
+    }
+
+    /// Non-blocking send of a typed [`Event::Custom`] payload on the normal-priority lane.
+    #[inline]
+    pub fn try_send_custom<T: Any + Send + 'static>(&self, payload: T) -> bool {
+        self.try_send(Event::Custom(Box::new(payload)))
+    }
+
+    /// Blocking send of a typed [`Event::Custom`] payload on the normal-priority lane.
+    #[inline]
+    pub fn send_custom<T: Any + Send + 'static>(&self, payload: T) -> bool {
+        self.send(Event::Custom(Box::new(payload)))
+    }
+
+    /// Non-blocking send of a typed [`Event::Custom`] payload on the high-priority lane.
+    ///
+    /// Preserves strict FIFO causal ordering with [`Event::Chain`] events on the high-priority
+    /// lane and drains ahead of normal-lane market-data traffic.
+    #[inline]
+    pub fn try_send_custom_high<T: Any + Send + 'static>(&self, payload: T) -> bool {
+        self.try_send_high(Event::Custom(Box::new(payload)))
+    }
+
+    /// Blocking send of a typed [`Event::Custom`] payload on the high-priority lane.
+    ///
+    /// Preserves strict FIFO causal ordering with [`Event::Chain`] events on the high-priority
+    /// lane and drains ahead of normal-lane market-data traffic.
+    #[inline]
+    pub fn send_custom_high<T: Any + Send + 'static>(&self, payload: T) -> bool {
+        self.send_high(Event::Custom(Box::new(payload)))
     }
 
     #[inline]

@@ -114,6 +114,11 @@ impl<S: Strategy> EngineCore<S> {
         self.fatal_error.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffered_inclusions_len(&self) -> usize {
+        self.buffered_inclusions.len()
+    }
+
     /// Next monotonic wakeup deadline requested by either the active [`Strategy`] or Core timers.
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.strategy.next_timer(&self.world);
@@ -313,6 +318,8 @@ impl<S: Strategy> EngineCore<S> {
             Event::MooseDepthUpdated {
                 pair,
                 lanes,
+                routes,
+                simulation_block,
                 est_tx_gas,
                 est_execution_gas,
             } => {
@@ -320,6 +327,8 @@ impl<S: Strategy> EngineCore<S> {
                     *pair,
                     CachedPairDepth {
                         lanes: lanes.clone(),
+                        routes: routes.clone(),
+                        simulation_block: *simulation_block,
                         est_tx_gas: *est_tx_gas,
                         est_execution_gas: *est_execution_gas,
                         updated_at: self.world.now,
@@ -347,6 +356,8 @@ impl<S: Strategy> EngineCore<S> {
                         resp.pair_key,
                         CachedPairDepth {
                             lanes: refreshed.clone(),
+                            routes: q.routes.clone(),
+                            simulation_block: q.simulation_block,
                             est_tx_gas: q.est_tx_gas,
                             est_execution_gas: q.est_execution_gas,
                             updated_at: self.world.now,

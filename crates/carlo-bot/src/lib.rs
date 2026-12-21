@@ -40,6 +40,7 @@ pub mod world;
 pub use carlo_core;
 pub use core::EngineCore;
 pub use leader::LeaderBlockInfo;
+pub use moose::{MooseClient, MooseRoute, MooseRouteHop, MooseRoutePool};
 pub use protocol::{
     Action, ActionBuf, CancelSelector, Command, Event, SignedTxEnvelope, TxDispatch,
 };
@@ -58,7 +59,7 @@ pub use strategy::{
     StandardStrategy, Strategy, TakerPlanner, TakerPolicyOverlay,
 };
 pub use telemetry::{NoopTelemetry, PrometheusTelemetry, TelemetrySink};
-pub use world::{PairRateBinding, SignalBindings, TokenSignalBinding, WorldState};
+pub use world::{CachedPairDepth, PairRateBinding, SignalBindings, TokenSignalBinding, WorldState};
 
 /// Loads a `BotConfig` for running the bot, automatically permitting a placeholder zero
 /// `prop_amm_address` when running in `ShadowMode::Local`.

@@ -173,6 +173,7 @@ impl MooseClient {
             bail!("taker.moose_api_url cannot be empty");
         }
         let http = reqwest::Client::builder()
+            .tcp_nodelay(true)
             .timeout(Duration::from_millis(2500))
             .build()?;
         Ok(Self {

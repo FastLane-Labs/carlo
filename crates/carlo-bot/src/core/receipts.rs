@@ -202,36 +202,18 @@ impl<S: Strategy> EngineCore<S> {
         from_rpc_receipt: bool,
         cmds: &mut Vec<Command>,
     ) {
-        // Ignore late inclusions from already-rejected proposals, and isolate BOTH known inactive
-        // siblings AND unseen future `proposal_id`s inside `ProposalTree` without mutating the
-        // active parent or `SenderPool`!
-        if !from_rpc_receipt
-            && let Some(pid) = inc.proposal_id.filter(|id| *id != [0u8; 32])
+        let non_zero_proposal = if !from_rpc_receipt {
+            inc.proposal_id
+                .filter(|id| *id != [0u8; 32])
+                .map(carlo_core::proposal_tree::ProposalKey)
+        } else {
+            None
+        };
+        // Ignore late inclusions from already-rejected proposals.
+        if let Some(pkey) = non_zero_proposal
+            && self.world.chain.is_rejected(pkey, [0u8; 32])
         {
-            let pkey = carlo_core::proposal_tree::ProposalKey(pid);
-            if self.world.chain.is_rejected(pkey, [0u8; 32]) {
-                return;
-            }
-            if self.world.chain.active_key() != Some(pkey) {
-                let _ = self.world.chain.record_tx_inclusion(
-                    inc.proposal_id,
-                    inc.sender,
-                    inc.nonce,
-                    None,
-                    None,
-                );
-                if self.buffered_inclusions.len() >= 64
-                    && !self.buffered_inclusions.contains_key(&pkey)
-                    && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
-                {
-                    self.buffered_inclusions.remove(&first_key);
-                }
-                self.buffered_inclusions
-                    .entry(pkey)
-                    .or_default()
-                    .push(inc.clone());
-                return;
-            }
+            return;
         }
 
         let matched_id = if from_rpc_receipt {
@@ -244,14 +226,56 @@ impl<S: Strategy> EngineCore<S> {
                 .in_flight
                 .find_id_by_hash_or_unhashed_sender_nonce(inc.tx_hash, inc.sender, inc.nonce)
         };
+
+        // Fast path for non-tracked third-party block transactions (e.g. when a ChainFeed
+        // streams full block transactions for ordering/execution analytics): forward straight
+        // to `Strategy::on_tx_included` without polluting `ProposalTree` overlays or
+        // `buffered_inclusions` with unrelated external addresses.
+        let is_tracked_sender = matched_id.is_some()
+            || self
+                .world
+                .senders
+                .as_ref()
+                .is_some_and(|pool| pool.contains_address(&inc.sender));
+        if !from_rpc_receipt && !is_tracked_sender {
+            self.strategy.on_tx_included(inc, self.world.now);
+            return;
+        }
+
+        // Isolate BOTH known inactive siblings AND unseen future `proposal_id`s inside
+        // `ProposalTree` without mutating the active parent or `SenderPool`.
+        if let Some(pkey) = non_zero_proposal
+            && self.world.chain.active_key() != Some(pkey)
+        {
+            let _ = self.world.chain.record_tx_inclusion(
+                inc.proposal_id,
+                inc.sender,
+                inc.nonce,
+                None,
+                None,
+            );
+            if self.buffered_inclusions.len() >= 64
+                && !self.buffered_inclusions.contains_key(&pkey)
+                && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
+            {
+                self.buffered_inclusions.remove(&first_key);
+            }
+            self.buffered_inclusions
+                .entry(pkey)
+                .or_default()
+                .push(inc.clone());
+            return;
+        }
+
         let already_recorded_nonce = matched_id
             .and_then(|id| self.world.in_flight.get_by_id(id))
             .is_some_and(|t| t.mined_nonce_recorded);
 
+        let billed_gas = inc.billed_gas();
         let mut balance_after = None;
         if !already_recorded_nonce {
             self.strategy.on_tx_included(inc, self.world.now);
-            let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
+            let gas_spent = u128::from(billed_gas).saturating_mul(inc.effective_gas_price);
             if let Some(pool) = self.world.senders.as_mut() {
                 pool.mark_mined_for_proposal(
                     inc.sender,
@@ -376,7 +400,7 @@ impl<S: Strategy> EngineCore<S> {
             self.world.telemetry.on_maker_tx_outcome(
                 lane,
                 applied,
-                inc.gas_used,
+                billed_gas,
                 inc.effective_gas_price,
             );
             if applied {
@@ -410,7 +434,7 @@ impl<S: Strategy> EngineCore<S> {
             self.world.telemetry.on_taker_outcome(
                 &pair_label,
                 filled,
-                inc.gas_used,
+                billed_gas,
                 inc.effective_gas_price,
             );
         }

@@ -252,6 +252,8 @@ fn setup_taker_world(
                 slope_wad_per_input: 100_000, // ~1 bps per $1,000 USDC
                 quad_wad_per_input2: 0,
             }],
+            routes: vec![],
+            simulation_block: 0,
             est_tx_gas: 250_000,
             est_execution_gas: 180_000,
             updated_at: t0,
@@ -407,6 +409,8 @@ fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
                 est_execution_gas: 180_000,
                 used_onchain_sizing: false,
                 refreshed_lanes: None,
+                routes: vec![],
+                simulation_block: 0,
             }),
         }),
         t0 + Duration::from_millis(20),
@@ -497,6 +501,8 @@ fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
                 est_execution_gas: 180_000,
                 used_onchain_sizing: false,
                 refreshed_lanes: None,
+                routes: vec![],
+                simulation_block: 0,
             }),
         }),
         t0 + Duration::from_millis(5),
@@ -1173,6 +1179,7 @@ fn pre_proposal_tx_inclusion_isolates_rejection_and_reconciles_on_acceptance() {
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![lane1_log(core.world.prop_amm)],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -1220,6 +1227,7 @@ fn pre_proposal_tx_inclusion_isolates_rejection_and_reconciles_on_acceptance() {
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![lane1_log(core.world.prop_amm)],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -1299,6 +1307,7 @@ fn delayed_old_sibling_block_end_never_regresses_active_tip() {
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -1419,6 +1428,7 @@ fn conflicting_block_finalized_switches_atomically_or_suspends_trading() {
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -1847,6 +1857,7 @@ fn header_only_tx_inclusion_releases_nonce_and_checks_rpc_receipt() {
                 gas_used: 95_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -1884,6 +1895,7 @@ fn header_only_tx_inclusion_releases_nonce_and_checks_rpc_receipt() {
                 gas_used: 95_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![lane1_log(core.world.prop_amm)],
+                ..Default::default()
             }),
             timed_out: false,
         },
@@ -3617,6 +3629,7 @@ fn exclusive_pair_safety_caps_proportional_tip_early_receipt_and_cancel_selector
                 gas_used: 50_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -4489,6 +4502,7 @@ fn tx_included_cancels_held_replacements_and_unhashed_pending_work() {
                 gas_used: 21_000,
                 effective_gas_price: 1,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -4532,6 +4546,7 @@ fn tx_included_cancels_held_replacements_and_unhashed_pending_work() {
                 gas_used: 21_000,
                 effective_gas_price: 1,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -5023,4 +5038,370 @@ fn signal_aliases_enforce_immutable_ownership_and_stale_copied_bindings_expire()
         None,
         "copied pair binding from old store must not read unrelated slot"
     );
+}
+
+// =============================================================================
+// 35. MooseDepthUpdated & MooseQuoteReady preserve routes + simulation_block
+// =============================================================================
+
+#[test]
+fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
+    use crate::moose::{MooseRoute, MooseRouteHop, MooseRoutePool};
+    use carlo_core::taker::MooseCurveRaw;
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let pair = ([0x01; 20], [0x02; 20]);
+    let pool_a = [0xa1; 20];
+    let pool_b = [0xb2; 20];
+    let pool_c = [0xc3; 20];
+    let dummy_curve = MooseCurveRaw {
+        input_scale: 1_000_000.0,
+        output_scale: Some(1_000_000_000_000_000_000.0),
+        r0_wad: 1_000_000_000_000_000_000.0,
+        r1_wad: -1_000_000.0,
+        r2_wad: 0.0,
+        max_input_raw: 5_000_000_000,
+    };
+    let lane = MooseLaneDepth {
+        max_input_raw: 5_000_000_000,
+        start_offset_wad: 0,
+        slope_wad_per_input: 100_000,
+        quad_wad_per_input2: 0,
+    };
+    let routes_v1 = vec![MooseRoute {
+        curve: dummy_curve.clone(),
+        hops: vec![
+            MooseRouteHop {
+                pools: vec![MooseRoutePool {
+                    pool: pool_a,
+                    curve: dummy_curve.clone(),
+                }],
+            },
+            MooseRouteHop {
+                pools: vec![MooseRoutePool {
+                    pool: pool_b,
+                    curve: dummy_curve.clone(),
+                }],
+            },
+        ],
+    }];
+
+    let _ = core.step(
+        Event::MooseDepthUpdated {
+            pair,
+            lanes: vec![lane.clone()],
+            routes: routes_v1,
+            simulation_block: 42_100,
+            est_tx_gas: 250_000,
+            est_execution_gas: 180_000,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    let cached = core
+        .world
+        .moose_depths
+        .get(&pair)
+        .expect("MooseDepthUpdated must populate world.moose_depths");
+    assert_eq!(cached.simulation_block, 42_100);
+    assert_eq!(cached.routes.len(), 1);
+    let addrs: Vec<[u8; 20]> = cached.pool_addresses().collect();
+    assert_eq!(addrs, vec![pool_a, pool_b]);
+
+    // Current-epoch MooseQuoteReady with refreshed_lanes updates routes & simulation_block atomically.
+    let routes_v2 = vec![MooseRoute {
+        curve: dummy_curve.clone(),
+        hops: vec![MooseRouteHop {
+            pools: vec![MooseRoutePool {
+                pool: pool_c,
+                curve: dummy_curve,
+            }],
+        }],
+    }];
+    let cur_epoch = core.world.chain.chain_epoch();
+    let _ = core.step(
+        Event::MooseQuoteReady(MooseQuoteResponse {
+            request_id: 1,
+            epoch: cur_epoch,
+            pair_label: "USDC->WMON".to_owned(),
+            pair_key: pair,
+            in_idx: 0,
+            out_idx: 1,
+            result: Ok(MooseQuoteData {
+                amount_in_raw: 1_000_000,
+                planned_min_amount_out_raw: 900,
+                expected_gross_out_human: 20.0,
+                expected_net_out_human: 19.9,
+                protocol_fee_usd: 0.01,
+                taker_calldata: vec![0xaa],
+                est_tx_gas: 260_000,
+                est_execution_gas: 190_000,
+                used_onchain_sizing: false,
+                refreshed_lanes: Some(vec![lane]),
+                routes: routes_v2,
+                simulation_block: 42_105,
+            }),
+        }),
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    let cached2 = core.world.moose_depths.get(&pair).unwrap();
+    assert_eq!(cached2.simulation_block, 42_105);
+    assert_eq!(cached2.pool_addresses().collect::<Vec<_>>(), vec![pool_c]);
+}
+
+// =============================================================================
+// 36. EventSender custom-event priority helpers preserve FIFO with ChainEvent
+// =============================================================================
+
+#[test]
+fn event_sender_priority_custom_helpers_preserve_fifo_with_chain_and_beat_normal_burst() {
+    let (tx, mut rx) = crate::runtime::event_channel(64);
+    let t0 = Instant::now();
+
+    assert!(tx.try_send_custom(100u32));
+    assert!(tx.send_custom(101u32));
+    assert!(tx.try_send_high(Event::Chain {
+        event: ChainEvent::BlockStart(head_id(200, 0x20, 0x19, t0)),
+        from_fallback: false,
+    }));
+    assert!(tx.try_send_custom_high(1u32));
+    assert!(tx.send_custom_high(2u32));
+
+    // High-priority lane drains first in strict FIFO order (BlockStart -> custom 1 -> custom 2).
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Event::Chain {
+            event: ChainEvent::BlockStart(h),
+            ..
+        } if h.block_number == 200
+    ));
+    match rx.try_recv().unwrap() {
+        Event::Custom(p) => assert_eq!(*p.downcast::<u32>().unwrap(), 1),
+        _ => panic!("expected high custom 1"),
+    }
+    match rx.try_recv().unwrap() {
+        Event::Custom(p) => assert_eq!(*p.downcast::<u32>().unwrap(), 2),
+        _ => panic!("expected high custom 2"),
+    }
+
+    // Normal-priority custom events drain afterward in FIFO order.
+    match rx.try_recv().unwrap() {
+        Event::Custom(p) => assert_eq!(*p.downcast::<u32>().unwrap(), 100),
+        _ => panic!("expected normal custom 100"),
+    }
+    match rx.try_recv().unwrap() {
+        Event::Custom(p) => assert_eq!(*p.downcast::<u32>().unwrap(), 101),
+        _ => panic!("expected normal custom 101"),
+    }
+}
+
+// =============================================================================
+// 37. Third-party ChainTxInclusion forwards metadata without polluting state,
+//     and tracked inclusions deduct billed_gas() (gas_limit on Monad)
+// =============================================================================
+
+#[test]
+fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked_uses_billed_gas() {
+    struct RecordingStrategy {
+        seen: Vec<ChainTxInclusion>,
+    }
+    impl Strategy for RecordingStrategy {
+        fn name(&self) -> &'static str {
+            "recording-tx-strategy"
+        }
+        fn on_event(&mut self, _world: &WorldState, _event: &Event, _actions: &mut ActionBuf) {}
+        fn on_tx_included(&mut self, inc: &ChainTxInclusion, _observed_at: Instant) {
+            self.seen.push(inc.clone());
+        }
+    }
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 4, 100);
+    let tracked_sender = addrs[0];
+    let external_sender = [0xef; 20];
+    let target_contract = [0xab; 20];
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, RecordingStrategy { seen: Vec::new() });
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // 1. Third-party tx for an in-progress proposal (0x20, not yet active) forwards immediately
+    //    with full optional metadata and NEVER pollutes ProposalTree or buffered_inclusions.
+    let external_inc = ChainTxInclusion {
+        tx_hash: [0x11; 32],
+        sender: external_sender,
+        nonce: 99,
+        status: true,
+        block_number: 101,
+        proposal_id: Some([0x20; 32]),
+        tx_index: Some(0),
+        gas_used: 85_000,
+        effective_gas_price: 55_000_000_000,
+        logs: vec![],
+        to: Some(target_contract),
+        gas_limit: Some(200_000),
+        max_fee_per_gas: Some(60_000_000_000),
+        max_priority_fee_per_gas: Some(5_000_000_000),
+        value_wei: Some(0),
+        input: Some(vec![0x12, 0x34, 0x56, 0x78]),
+    };
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(external_inc.clone()),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(2),
+        now_ns + 2_000_000,
+    );
+    assert_eq!(core.strategy.seen.len(), 1);
+    assert_eq!(core.strategy.seen[0], external_inc);
+    assert!(
+        !core
+            .world
+            .chain
+            .active()
+            .unwrap()
+            .senders
+            .contains_key(&external_sender),
+        "third-party sender must never be inserted into ProposalTree"
+    );
+    assert_eq!(
+        core.buffered_inclusions_len(),
+        0,
+        "third-party inclusions must never bloat buffered_inclusions"
+    );
+
+    // Confirm subsequent arrival of proposal 0x20 does NOT double-deliver the external inclusion.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x20, 0x10, t0 + Duration::from_millis(2)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(2),
+        now_ns + 2_500_000,
+    );
+    assert_eq!(
+        core.strategy.seen.len(),
+        1,
+        "third-party inclusion must not be double-delivered when its proposal activates"
+    );
+
+    // 2. Late third-party inclusion tagged with an already-rejected proposal is ignored.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: [0x21; 32],
+                proposal_id: Some([0x21; 32]),
+                reason: "timeout".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(3),
+        now_ns + 3_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x12; 32],
+                sender: external_sender,
+                nonce: 100,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0x21; 32]),
+                gas_used: 21_000,
+                effective_gas_price: 50_000_000_000,
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(4),
+        now_ns + 4_000_000,
+    );
+    assert_eq!(
+        core.strategy.seen.len(),
+        1,
+        "late inclusion for an already-rejected proposal must be ignored"
+    );
+
+    // 3. Tracked sender inclusion deducts billed_gas() (gas_limit = 150_000, not gas_used = 90_000).
+    let bal_before = core
+        .world
+        .senders
+        .as_ref()
+        .unwrap()
+        .balance_of(tracked_sender)
+        .unwrap();
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x33; 32],
+                sender: tracked_sender,
+                nonce: 4,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0x20; 32]),
+                tx_index: Some(1),
+                gas_used: 90_000,
+                effective_gas_price: 50_000_000_000,
+                gas_limit: Some(150_000),
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    let bal_after = core
+        .world
+        .senders
+        .as_ref()
+        .unwrap()
+        .balance_of(tracked_sender)
+        .unwrap();
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 5);
+    assert_eq!(
+        bal_before - bal_after,
+        150_000u128 * 50_000_000_000u128,
+        "tracked sender deduction must use billed_gas() (gas_limit when provided)"
+    );
+    assert_eq!(core.strategy.seen.len(), 2);
 }

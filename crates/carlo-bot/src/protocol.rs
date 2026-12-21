@@ -2,6 +2,7 @@
 //! single-threaded deterministic [`crate::core::EngineCore`], and pluggable [`crate::strategy::Strategy`]s.
 
 use crate::leader::LeaderBlockInfo;
+use crate::moose::MooseRoute;
 use crate::planning::PricePlan;
 use crate::signals::SignalDelta;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
@@ -119,6 +120,10 @@ pub enum Event {
     MooseDepthUpdated {
         pair: ([u8; 20], [u8; 20]),
         lanes: Vec<MooseLaneDepth>,
+        /// Raw Moose routes (pool addresses + per-pool curves) preserved from `/v1/quote`.
+        routes: Vec<MooseRoute>,
+        /// Block number at which Moose simulated this quote (`0` if omitted).
+        simulation_block: u64,
         est_tx_gas: u64,
         est_execution_gas: u64,
     },
@@ -370,6 +375,10 @@ pub struct MooseQuoteData {
     pub est_execution_gas: u64,
     pub used_onchain_sizing: bool,
     pub refreshed_lanes: Option<Vec<MooseLaneDepth>>,
+    /// Raw Moose routes (pool addresses + per-pool curves) preserved from `/v1/quote`.
+    pub routes: Vec<MooseRoute>,
+    /// Block number at which Moose simulated this quote (`0` if omitted).
+    pub simulation_block: u64,
 }
 
 /// Pre-assigned, ready-to-sign transaction dispatched from [`crate::core::EngineCore`] to the

@@ -474,6 +474,8 @@ impl AsyncWorkers {
                         let _ = w.event_tx.send(Event::MooseDepthUpdated {
                             pair: (addr_in, addr_out),
                             lanes,
+                            routes: resp.routes,
+                            simulation_block: resp.simulation_block,
                             est_tx_gas,
                             est_execution_gas: est_exec_gas,
                         });
@@ -692,6 +694,8 @@ async fn execute_moose_quote_request(
             },
             used_onchain_sizing,
             refreshed_lanes: (!final_lanes.is_empty()).then_some(final_lanes),
+            routes: final_quote.routes,
+            simulation_block: final_quote.simulation_block,
         }),
     }
 }
@@ -937,6 +941,7 @@ pub fn rpc_receipt_to_inclusion(
                 data: l.data,
             })
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -1203,6 +1208,149 @@ mod tests {
                 "zero estimateIdealVolume must abort taker quote immediately"
             );
             assert_eq!(hits2, 1, "zero ideal volume must not issue a second quote");
+        });
+    }
+
+    #[test]
+    fn moose_depth_refresh_and_quote_worker_preserve_routes_and_simulation_block() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("GET /v1/config") {
+                        r#"{"chainId":143,"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","aggregator":{"address":"0xd1b844a2443704bcb2f737a7434513437438b65e"},"surplusFeeBps":0,"surplusFeeCapBps":0}"#.to_owned()
+                    } else {
+                        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
+                        format!(
+                            r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","simulationBlock":{{"blockNumber":42123}},"trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"100000000","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"pools":[{{"pool":"0x9999999999999999999999999999999999999999","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let base_url = format!("http://{addr}");
+            let mut cfg = sample_cfg(base_url.clone(), base_url);
+            cfg.taker.pairs = vec![carlo_core::config::TakerPairConfig {
+                token_in: "USDC".to_owned(),
+                token_out: "WMON".to_owned(),
+                monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+                monte_onchain_price_in_key: None,
+                monte_onchain_price_out_key: None,
+                invert_rate: false,
+                monte_strategy_id: None,
+                taker_volume_buffer: Some(0.0),
+                min_trade_usd: Some(10.0),
+                max_trade_usd: Some(500.0),
+                depth_probe_usd: Some(100.0),
+            }];
+            let cfg = Arc::new(cfg);
+            let rpc = RpcClient::new(cfg.chain.rpc_urls.clone()).unwrap();
+            let moose = MooseClient::new(
+                cfg.taker.moose_api_url.clone(),
+                parse_address(&cfg.taker.moose_aggregator_address).unwrap(),
+                cfg.chain.chain_id,
+            )
+            .unwrap();
+            let (ev_tx, mut ev_rx) = event_channel(16);
+            let workers = AsyncWorkers {
+                cfg,
+                rpc,
+                moose: Some(moose),
+                prop_amm: [0x11; 20],
+                wmon: [0x22; 20],
+                gas_refiller: None,
+                updater_addrs: vec![],
+                capital: Arc::new(NoopCapitalManager),
+                telemetry: Arc::new(NoopTelemetry),
+                custom_effects: Arc::new(NoopEffectHandler),
+                event_tx: ev_tx,
+                rt_handle: tokio::runtime::Handle::current(),
+            };
+            let snap = Arc::new(sample_snap());
+
+            // 1. RefreshMooseDepths emits Event::MooseDepthUpdated with routes + simulation_block.
+            workers.dispatch(Command::RefreshMooseDepths {
+                head: ChainBlockHead::new(100, [0x10; 32], None, 50_000_000_000),
+                snap: Arc::clone(&snap),
+            });
+            let mut got_depth = false;
+            for _ in 0..2 {
+                let ev = tokio::task::spawn_blocking(move || {
+                    let res = ev_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    (ev_rx, res)
+                })
+                .await
+                .unwrap();
+                ev_rx = ev.0;
+                match ev.1.unwrap() {
+                    Event::MooseDepthUpdated {
+                        routes,
+                        simulation_block,
+                        lanes,
+                        ..
+                    } => {
+                        assert!(!lanes.is_empty());
+                        assert_eq!(simulation_block, 42_123);
+                        assert_eq!(routes.len(), 1);
+                        assert_eq!(routes[0].hops[0].pools[0].pool, [0x99; 20]);
+                        got_depth = true;
+                    }
+                    Event::MooseDepthRefreshDone => {}
+                    _ => panic!("unexpected event from RefreshMooseDepths"),
+                }
+            }
+            assert!(got_depth, "RefreshMooseDepth must emit MooseDepthUpdated");
+
+            // 2. execute_moose_quote_request also preserves routes + simulation_block.
+            let req = MooseQuoteRequest {
+                request_id: 2,
+                epoch: 1,
+                registry_generation: 1,
+                head: ChainBlockHead::new(100, [0x10; 32], None, 50_000_000_000),
+                snap: Arc::clone(&snap),
+                pair_label: "USDC->WMON".to_owned(),
+                pair_key: (snap.tokens[0].address, snap.tokens[1].address),
+                in_idx: 0,
+                out_idx: 1,
+                amount_in_raw: 100_000_000,
+                market_rate: 21.0,
+                extra_edge_bps: 0.0,
+                allow_risk_credit: false,
+                max_risk_credit_bps: 0,
+                min_trade_usd: 10.0,
+                max_trade_usd: 500.0,
+                taker_volume_buffer: 0.0,
+                use_onchain_sizing: false,
+                live_prices: vec![Some(1.0), Some(0.05)],
+            };
+            let quote_resp = execute_moose_quote_request(&workers, req).await;
+            let q = quote_resp.result.expect("quote must succeed");
+            assert_eq!(q.simulation_block, 42_123);
+            assert_eq!(q.routes.len(), 1);
+            assert_eq!(q.routes[0].hops[0].pools[0].pool, [0x99; 20]);
+
+            srv.abort();
         });
     }
 }

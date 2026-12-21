@@ -459,6 +459,7 @@ fn proposal_rollback_restores_sender_nonce_without_rpc_and_late_sibling_reject_p
                 gas_used: 21_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -617,6 +618,7 @@ fn direct_sibling_replacement_reorg_restores_sender_nonce_without_rpc() {
                 gas_used: 21_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
+                ..Default::default()
             }),
             from_fallback: false,
         },
@@ -788,6 +790,8 @@ fn stale_moose_quote_from_superseded_epoch_is_discarded() {
                 est_execution_gas: 180_000,
                 used_onchain_sizing: false,
                 refreshed_lanes: None,
+                routes: vec![],
+                simulation_block: 0,
             }),
         }),
         t0,
@@ -868,6 +872,7 @@ fn early_tx_inclusion_before_tx_broadcast_reconciles_cleanly_by_sender_and_nonce
                     topics: vec![*carlo_core::wire::topics::MAKER_PAGE_UPDATED, lane1_topic],
                     data: vec![],
                 }],
+                ..Default::default()
             }),
             from_fallback: false,
         },
