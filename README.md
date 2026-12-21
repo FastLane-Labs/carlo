@@ -1,26 +1,20 @@
-# THIS IS AN UNAUDITED, UNTESTED CODEBASE THAT IS ONLY BEING MADE PUBLIC FOR THE SOLICITATION OF FEATURE REQUESTS AND INTEGRATION FEEDBACK. UNDER NO CIRCUMSTANCES SHOULD YOU DEPLOY OR RUN THIS AT THIS TIME.
-
----
-
 # Carlo
 
-Carlo helps an algorithmic trading strategy make two decisions about the **same pool of tokens** on Monad:
+**Carlo** is an open-source, low-latency onchain execution engine and smart-contract stack for **Monad**, built to run alongside **[Monte](https://github.com/monad-xyz/monte)**.
 
-- **Make a price.** If someone wants to trade with your pool, what price should you offer?
-- **Take a price.** If another pool offers a better price, is trading there still worthwhile after costs?
+Together, Monte and Carlo split market intelligence from onchain execution:
 
-Four pieces work together:
-
-- **Monte** estimates what each token is worth from market data.
-- **Carlo** decides which quotes to offer and which external trades to take or skip.
-- **PropAMM** holds the tokens onchain and enforces your pool's pricing and risk rules.
-- **Moose** finds a route through external pools on Monad when Carlo wants to take a price elsewhere.
+- **[Monte](https://github.com/monad-xyz/monte)** handles the market-data, valuation, and signal work: ingesting CEX/DEX feeds, computing fair values, onchain market rates, auxiliary signals, and offchain hedge/position inputs (authored in Python or Rust).
+- **Carlo** turns Monte's signals into live onchain execution against a **single shared pool of tokens**, bringing together:
+  - **Maker (`PropAMM`)**: your own onchain proprietary AMM contract on Monad that holds pool inventory, quotes incoming swaps from Monte's fair values plus your spreads/risk rules, and enforces inventory caps.
+  - **Taker (`Moose`)**: Carlo's built-in active taker (`MooseTakerPlanner` + `PropAMMMooseTaker`) that checks external liquidity against Monte's signals and gas costs, routes swaps through Moose using that **same pool inventory**, and reconciles pool balances atomically.
+  - **Monad execution infrastructure**: a single-threaded deterministic core, fork-safe `ProposalTree` rollbacks, rotating EOA nonce management, parallel EIP-1559 signing/broadcasting, FastLane vs. PGA pricing, and offline replay / shadow modes.
 
 ```text
   Market Data ──► Monte (fair-value estimates & signals)
                          │
                          ▼
-                 Carlo Engine (make/take decisions)
+                 Carlo (onchain execution)
                   ┌──────┴──────┐
                   ▼             ▼
         PropAMM (Maker)    Moose (Taker routing)
@@ -29,20 +23,18 @@ Four pieces work together:
         swaps onchain      inventory & updates balances
 ```
 
-> **Note on the warning above:** This codebase is unaudited and pre-release — **do not deploy it or risk real funds.** To learn how Carlo works right now, read the worked examples directly on the page below, or inspect and run the offline unit tests and synthetic replay fixtures locally.
-
 ---
 
 ## Start Here (Recommended Learning Path)
 
-Follow these steps in order if you are new to Carlo, Monte, or Moose:
+Follow these steps in order if you are new to Monte and Carlo:
 
 1. **Understand one real decision (no install needed):** Read **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — walks through a single concrete USDC/WMON trade showing how Maker quotes work and why Carlo accepts or skips a Moose Taker opportunity.
 2. **See a rule change quoting permissions:** Read **[`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md)** — explains a simulated balanced → imbalanced → balanced order book (`[15, 3, 15]`) and lets you predict what happens when you change the valuation formula vs. the risk threshold.
 3. **Choose your next step:**
    - **Strategy author (customize signals, risk, or taking):** [`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md#which-hook-should-i-customize) · [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md#tldr-for-beginners)
    - **Engine / infrastructure integrator:** [`docs/MODULES.md`](docs/MODULES.md) · [`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md)
-   - **Contract / operations reference (advanced / unaudited):** [`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md) · [`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md) · [`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md)
+   - **Contract / operations reference (advanced):** [`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md) · [`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md) · [`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md)
 
 ---
 
@@ -88,7 +80,7 @@ Every guide in [`docs/`](docs/README.md) answers one focused question:
 
 | If you want to… | Read |
 | --- | --- |
-| Understand Monte, Carlo, PropAMM, and Moose on one worked trade | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) |
+| Understand how Monte and Carlo (Maker `PropAMM` + Moose Taker) work on one worked trade | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) |
 | Walk through and modify a simulated quoting decision | [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) |
 | Pick which Rust hook or adapter to replace | [`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md#which-hook-should-i-customize) |
 | Understand spreads, inventory skew, caps, and wrappers | [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md) |
