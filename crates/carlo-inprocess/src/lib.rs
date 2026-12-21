@@ -2,49 +2,51 @@
 //! single pinned OS thread** (`carlo-inprocess`).
 //!
 //! Downstream crates with custom Rust Monte `Signal` types, custom strategies, or direct
-//! in-process CEX WebSocket feeds call [`InProcessApp`] instead of forking:
-//! - Monte's `!Send` `MarketDataEngine` + `VenueEventLoop` live directly inside Core's OS thread
-//!   with zero seqlocks, zero locks, and zero cross-thread signal hops.
-//! - Supports `runtime.json` (`RuntimeConfig`), `strategy.json` (`StrategyConfig`), and
-//!   `valuation.json` (`monte.fitting.save_signal()` output).
-//! - Supports `--doctor` diagnostics for BOTH NATS-fed and direct-only feeds (via
-//!   [`InProcessApp::with_feed_starter`]).
+//! in-process CEX WebSocket feeds can either:
+//! - Embed Carlo programmatically inside their own Tokio runtime via [`MontePlan`] +
+//!   [`InProcessApp::from_plan`] + [`InProcessApp::run`] (supporting multiple independent instances
+//!   under one runtime, host-owned shutdown, and structured [`DoctorReport`] checks),
+//! - Drive deterministic offline packet replay via [`InProcessReplayRunner`] using the exact same
+//!   inline Monte engine and strategy logic as live/shadow mode, or
+//! - Launch a standalone binary via the thin [`InProcessApp::run_cli`] adapter.
 
 mod feed_guard;
 mod monte_processor;
+pub mod plan;
+pub mod replay;
 
 pub use monte_processor::{
     BatchFlushObserver, DirectMarketPacket, DirectPacketSender, SignalObserver, WatchedRole,
 };
+pub use plan::{
+    DoctorReport, FeedHealthStatus, MontePlan, ROOT_VALUATION_SENTINEL, SignalHealthStatus,
+    SignalReadiness, ValidatedMontePlan,
+};
+pub use replay::{InProcessReplayRunner, ReplayStepInput, ReplaySummary};
 
-use anyhow::{Context, Result, anyhow, bail};
-use carlo_bot::protocol::Event;
+use anyhow::{Result, anyhow, bail};
 use carlo_bot::runtime::{
     EventSender, InlineEventProcessor, RuntimeBuilder, RuntimeContext, event_channel,
 };
-use carlo_bot::signals::{scoped_key, unix_now_ns};
+use carlo_bot::signals::unix_now_ns;
 use carlo_bot::strategy::{StandardStrategy, Strategy};
 use carlo_bot::world::WorldState;
 use carlo_bot::{load_config_for_run, load_dotenv_file};
 use carlo_core::chain_feed::ChainFeedCapabilities;
 use carlo_core::config::{BotConfig, ShadowMode};
 use clap::Parser;
-use monte_config::{FeedConfig, OnchainBlocks, RuntimeConfig, SignalConfig, StrategyConfig};
-use monte_core::{InstrumentId, SignalId};
-use monte_market_data::live_consume::market_data_subject_for_instrument;
-use monte_signals::{BuildError, SignalGraph, SignalRegistry};
-use monte_processor::{
-    MonteProcessorConfig, MonteSignalProcessor, WatchedOutputSpec, spawn_monte_nats_reader,
-};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use monte_core::SignalId;
+use monte_signals::SignalRegistry;
+use monte_processor::{MonteProcessorConfig, MonteSignalProcessor, spawn_monte_nats_reader};
+use plan::AuxBindingSpec;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Handles exposed to [`InProcessApp::with_feed_starter`] in BOTH `--doctor` and live modes.
 #[derive(Clone)]
@@ -65,24 +67,40 @@ pub type FeedStarterHook = Box<dyn FnOnce(&BotConfig, &FeedHandles) -> Result<()
 pub type RuntimeCustomizer<S> =
     Box<dyn FnOnce(RuntimeBuilder<S>) -> Result<RuntimeBuilder<S>> + Send>;
 
+enum MonteSource {
+    Registry(SignalRegistry),
+    Validated(Box<ValidatedMontePlan>),
+}
+
 /// Clean builder launching Carlo with Monte's `MarketDataEngine` + `SignalGraph` inline on Core's
-/// pinned OS thread.
+/// pinned OS thread — programmatically via [`Self::run`] / [`Self::run_doctor`] or via
+/// [`Self::run_cli`].
 pub struct InProcessApp<S: Strategy> {
-    registry: SignalRegistry,
+    monte: MonteSource,
     strategy_factory: StrategyFactory<S>,
     customize_runtime: Option<RuntimeCustomizer<S>>,
     feed_starters: Vec<FeedStarterHook>,
-    extra_watched_signals: Vec<SignalId>,
+    valuation_bindings: BTreeMap<String, SignalId>,
+    aux_bindings: Vec<AuxBindingSpec>,
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
     disable_nats_market_data: bool,
     disable_control_nats: bool,
+    channel_override: Option<String>,
+    max_feed_silence_override: Option<f64>,
+    pin_cpu_override: Option<usize>,
+    busy_poll_override: Option<bool>,
 }
 
 impl InProcessApp<StandardStrategy> {
     /// Starts with Monte's `registry` and Carlo's default [`StandardStrategy`].
     pub fn standard(registry: SignalRegistry) -> Self {
         Self::with_strategy(registry, |cfg, _| Ok(StandardStrategy::defaults(cfg)))
+    }
+
+    /// Starts with a pre-validated [`ValidatedMontePlan`] and Carlo's default [`StandardStrategy`].
+    pub fn standard_from_plan(plan: ValidatedMontePlan) -> Self {
+        Self::from_plan(plan, |cfg, _| Ok(StandardStrategy::defaults(cfg)))
     }
 }
 
@@ -93,21 +111,51 @@ impl<S: Strategy> InProcessApp<S> {
         F: FnOnce(&BotConfig, ShadowMode) -> Result<S> + Send + 'static,
     {
         Self {
-            registry,
+            monte: MonteSource::Registry(registry),
             strategy_factory: Box::new(factory),
             customize_runtime: None,
             feed_starters: Vec::new(),
-            extra_watched_signals: Vec::new(),
+            valuation_bindings: BTreeMap::new(),
+            aux_bindings: Vec::new(),
             signal_observer: None,
             batch_observer: None,
             disable_nats_market_data: false,
             disable_control_nats: false,
+            channel_override: None,
+            max_feed_silence_override: None,
+            pin_cpu_override: None,
+            busy_poll_override: None,
+        }
+    }
+
+    /// Starts with an already-validated [`ValidatedMontePlan`] and a custom [`Strategy`] factory
+    /// (ideal for programmatic embedding via [`Self::run`] or [`Self::run_doctor`]).
+    pub fn from_plan<F>(plan: ValidatedMontePlan, factory: F) -> Self
+    where
+        F: FnOnce(&BotConfig, ShadowMode) -> Result<S> + Send + 'static,
+    {
+        Self {
+            monte: MonteSource::Validated(Box::new(plan)),
+            strategy_factory: Box::new(factory),
+            customize_runtime: None,
+            feed_starters: Vec::new(),
+            valuation_bindings: BTreeMap::new(),
+            aux_bindings: Vec::new(),
+            signal_observer: None,
+            batch_observer: None,
+            disable_nats_market_data: false,
+            disable_control_nats: false,
+            channel_override: None,
+            max_feed_silence_override: None,
+            pin_cpu_override: None,
+            busy_poll_override: None,
         }
     }
 
     /// Customizes the underlying [`RuntimeBuilder`] (e.g. `.with_chain_feed(...)`,
     /// `.with_transport(...)`, `.with_capital_manager(...)`, `.with_telemetry(...)`,
-    /// `.with_effect_handler(...)`).
+    /// `.with_effect_handler(...)`). Startup hooks added inside the customizer compose additively
+    /// after Carlo's built-in Monte feed startup.
     pub fn with_runtime_customizer<F>(mut self, f: F) -> Self
     where
         F: FnOnce(RuntimeBuilder<S>) -> Result<RuntimeBuilder<S>> + Send + 'static,
@@ -127,14 +175,83 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
-    /// Exports additional `SignalGraph` signals into `WorldState.signals` as O(1) auxiliary slots
-    /// (accepting `0.0` and negative finite values).
+    /// Binds a configured token valuation key (or token symbol) to a specific Monte `SignalId`
+    /// (or [`ROOT_VALUATION_SENTINEL`] `"@root"`). Applied when building a plan from registry/JSON.
+    pub fn with_valuation_binding(
+        mut self,
+        store_key: impl Into<String>,
+        signal_id: impl Into<SignalId>,
+    ) -> Self {
+        self.valuation_bindings
+            .insert(store_key.into(), signal_id.into());
+        self
+    }
+
+    /// Registers an optional auxiliary signal exposed under stable `alias` (and raw `signal_id`).
+    pub fn with_aux_binding(
+        mut self,
+        alias: impl Into<String>,
+        signal_id: impl Into<SignalId>,
+    ) -> Self {
+        self.aux_bindings.push(AuxBindingSpec {
+            alias: alias.into(),
+            signal_id: signal_id.into(),
+            required: false,
+            max_age: None,
+        });
+        self
+    }
+
+    /// Registers a **required** auxiliary signal exposed under stable `alias` (failing `--doctor`
+    /// and [`DoctorReport::is_healthy`] if missing, invalid, or older than `max_age`).
+    pub fn with_required_aux_binding(
+        mut self,
+        alias: impl Into<String>,
+        signal_id: impl Into<SignalId>,
+        max_age: Option<Duration>,
+    ) -> Self {
+        self.aux_bindings.push(AuxBindingSpec {
+            alias: alias.into(),
+            signal_id: signal_id.into(),
+            required: true,
+            max_age,
+        });
+        self
+    }
+
+    /// Exports additional optional `SignalGraph` signals into `WorldState.signals` as O(1)
+    /// auxiliary slots under their raw `SignalId`s (accepting `0.0` and negative finite values).
     pub fn with_extra_watched_signals(
         mut self,
         signals: impl IntoIterator<Item = impl Into<SignalId>>,
     ) -> Self {
-        self.extra_watched_signals
-            .extend(signals.into_iter().map(Into::into));
+        for sig in signals {
+            let sid: SignalId = sig.into();
+            self.aux_bindings.push(AuxBindingSpec {
+                alias: sid.as_str().to_owned(),
+                signal_id: sid,
+                required: false,
+                max_age: None,
+            });
+        }
+        self
+    }
+
+    /// Exports additional **required** `SignalGraph` signals into `WorldState.signals` as O(1)
+    /// auxiliary slots that must be healthy for `--doctor` / [`DoctorReport::is_healthy`] to pass.
+    pub fn with_required_watched_signals(
+        mut self,
+        signals: impl IntoIterator<Item = impl Into<SignalId>>,
+    ) -> Self {
+        for sig in signals {
+            let sid: SignalId = sig.into();
+            self.aux_bindings.push(AuxBindingSpec {
+                alias: sid.as_str().to_owned(),
+                signal_id: sid,
+                required: true,
+                max_age: None,
+            });
+        }
         self
     }
 
@@ -163,8 +280,423 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
-    /// Parses standard `carlo-inprocess` CLI arguments and runs `--doctor` or live/shadow mode.
-    pub fn run_cli<I, T>(self, args: I) -> Result<()>
+    pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
+        self.channel_override = Some(channel.into());
+        self
+    }
+
+    pub fn with_max_feed_silence_secs(mut self, secs: f64) -> Self {
+        self.max_feed_silence_override = Some(secs);
+        self
+    }
+
+    pub fn with_pin_cpu(mut self, cpu: Option<usize>) -> Self {
+        self.pin_cpu_override = cpu;
+        self
+    }
+
+    pub fn with_busy_poll(mut self, busy_poll: bool) -> Self {
+        self.busy_poll_override = Some(busy_poll);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_plan(
+        monte: MonteSource,
+        cfg: &BotConfig,
+        raw_json: Option<&str>,
+        monte_path: Option<&Path>,
+        valuation_bindings: BTreeMap<String, SignalId>,
+        aux_bindings: Vec<AuxBindingSpec>,
+        channel_override: Option<String>,
+        max_feed_silence_override: Option<f64>,
+    ) -> Result<ValidatedMontePlan> {
+        match monte {
+            MonteSource::Validated(plan) => Ok(*plan),
+            MonteSource::Registry(registry) => {
+                let mut plan = if let Some(json) = raw_json {
+                    MontePlan::from_json(cfg, json, registry)?
+                } else {
+                    let path = monte_path
+                        .map(Path::to_path_buf)
+                        .or_else(|| cfg.monte.monte_strategy_json.as_ref().map(PathBuf::from))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "missing Monte config path: pass --monte-strategy, call run_with_json / from_plan, or set [monte].monte_strategy_json"
+                            )
+                        })?;
+                    MontePlan::from_file(cfg, &path, registry)?
+                };
+                for (k, sid) in valuation_bindings {
+                    plan = plan.bind_valuation(k, sid);
+                }
+                for aux in aux_bindings {
+                    if aux.required {
+                        plan = plan.require_aux(aux.alias, aux.signal_id, aux.max_age);
+                    } else {
+                        plan = plan.bind_aux(aux.alias, aux.signal_id);
+                    }
+                }
+                if let Some(ch) = channel_override {
+                    plan = plan.with_channel(ch);
+                }
+                if let Some(secs) = max_feed_silence_override {
+                    plan = plan.with_max_feed_silence_secs(secs);
+                }
+                plan.validate()
+            }
+        }
+    }
+
+    /// Programmatic async launch inside the caller's existing Tokio runtime (no CLI parsing, no
+    /// `.env` mutation, no global logger init, no Ctrl-C handler override).
+    ///
+    /// Supports running multiple independent `InProcessApp` instances concurrently under one Tokio
+    /// runtime with separate `shutdown` watches.
+    pub async fn run(
+        self,
+        cfg: BotConfig,
+        shadow_mode: ShadowMode,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let plan = Self::resolve_plan(
+            self.monte,
+            &cfg,
+            None,
+            None,
+            self.valuation_bindings,
+            self.aux_bindings,
+            self.channel_override,
+            self.max_feed_silence_override,
+        )?;
+        Self::run_validated(
+            cfg,
+            plan,
+            shadow_mode,
+            shutdown,
+            self.strategy_factory,
+            self.customize_runtime,
+            self.feed_starters,
+            self.signal_observer,
+            self.batch_observer,
+            self.disable_nats_market_data,
+            self.disable_control_nats,
+            self.pin_cpu_override,
+            self.busy_poll_override,
+        )
+        .await
+    }
+
+    /// Programmatic async launch parsing `monte_json` against `cfg` and running inside the
+    /// caller's existing Tokio runtime.
+    pub async fn run_with_json(
+        self,
+        cfg: BotConfig,
+        monte_json: &str,
+        shadow_mode: ShadowMode,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let plan = Self::resolve_plan(
+            self.monte,
+            &cfg,
+            Some(monte_json),
+            None,
+            self.valuation_bindings,
+            self.aux_bindings,
+            self.channel_override,
+            self.max_feed_silence_override,
+        )?;
+        Self::run_validated(
+            cfg,
+            plan,
+            shadow_mode,
+            shutdown,
+            self.strategy_factory,
+            self.customize_runtime,
+            self.feed_starters,
+            self.signal_observer,
+            self.batch_observer,
+            self.disable_nats_market_data,
+            self.disable_control_nats,
+            self.pin_cpu_override,
+            self.busy_poll_override,
+        )
+        .await
+    }
+
+    /// Runs programmatic readiness diagnostics over all upstream feeds, configured token
+    /// valuations, and declared auxiliary signals (returning a structured [`DoctorReport`]).
+    pub fn run_doctor(self, cfg: BotConfig, listen_dur: Duration) -> Result<DoctorReport> {
+        let plan = Self::resolve_plan(
+            self.monte,
+            &cfg,
+            None,
+            None,
+            self.valuation_bindings,
+            self.aux_bindings,
+            self.channel_override,
+            self.max_feed_silence_override,
+        )?;
+        Self::run_doctor_validated(
+            cfg,
+            plan,
+            listen_dur,
+            self.feed_starters,
+            self.signal_observer,
+            self.batch_observer,
+            self.disable_nats_market_data,
+            self.busy_poll_override.unwrap_or(false),
+        )
+    }
+
+    /// Runs programmatic readiness diagnostics using an in-memory Monte JSON string.
+    pub fn run_doctor_with_json(
+        self,
+        cfg: BotConfig,
+        monte_json: &str,
+        listen_dur: Duration,
+    ) -> Result<DoctorReport> {
+        let plan = Self::resolve_plan(
+            self.monte,
+            &cfg,
+            Some(monte_json),
+            None,
+            self.valuation_bindings,
+            self.aux_bindings,
+            self.channel_override,
+            self.max_feed_silence_override,
+        )?;
+        Self::run_doctor_validated(
+            cfg,
+            plan,
+            listen_dur,
+            self.feed_starters,
+            self.signal_observer,
+            self.batch_observer,
+            self.disable_nats_market_data,
+            self.busy_poll_override.unwrap_or(false),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_validated(
+        cfg: BotConfig,
+        plan: ValidatedMontePlan,
+        shadow_mode: ShadowMode,
+        shutdown: watch::Receiver<bool>,
+        strategy_factory: StrategyFactory<S>,
+        customize_runtime: Option<RuntimeCustomizer<S>>,
+        feed_starters: Vec<FeedStarterHook>,
+        signal_observer: Option<SignalObserver>,
+        batch_observer: Option<BatchFlushObserver>,
+        disable_nats_market_data: bool,
+        disable_control_nats: bool,
+        pin_cpu_override: Option<usize>,
+        busy_poll_override: Option<bool>,
+    ) -> Result<()> {
+        let pin_cpu = pin_cpu_override.or(cfg.runtime.pin_cpu);
+        let busy_poll = busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
+
+        info!(
+            source = plan.source_kind,
+            feeds = plan.feed_instruments.len(),
+            valuations = plan.valuation_count(),
+            rates = plan.rate_count(),
+            aux = plan.aux_count(),
+            channel = %plan.channel,
+            nats_enabled = !disable_nats_market_data,
+            "configured inline Monte SignalGraph"
+        );
+
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
+            cfg.runtime.event_queue_capacity.max(256),
+        );
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let nats_subjects = plan.nats_subjects;
+        let proc_cfg = MonteProcessorConfig {
+            strategy: plan.strategy,
+            registry: plan.registry,
+            feed_instruments: plan.feed_instruments,
+            watched_outputs: plan.watched_outputs,
+            per_instrument_silence_secs: plan.max_feed_silence_seconds,
+            default_silence_secs: plan.default_silence_secs,
+            gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
+            fresh_feed_age_ns: cfg.runtime.fresh_feed_age_ms.saturating_mul(1_000_000),
+            heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
+            signal_observer,
+            batch_observer,
+            direct_rx: Some(direct_rx),
+            wake_armed: Arc::clone(&wake_armed),
+        };
+
+        let stop_nats = Arc::new(AtomicBool::new(false));
+        let stop_nats_c = Arc::clone(&stop_nats);
+        let nats_addr = cfg.monte.nats_addr.clone();
+        let cfg_for_hook = cfg.clone();
+
+        let mut builder = RuntimeBuilder::with_strategy_factory(cfg, shadow_mode, strategy_factory)
+            .with_accept_nats_valuations(false)
+            .with_disable_nats_listener(disable_control_nats)
+            .with_pin_cpu(pin_cpu)
+            .with_busy_poll(Some(busy_poll))
+            .with_inline_processor(move |world| {
+                let proc = MonteSignalProcessor::build(proc_cfg, world)?;
+                Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
+            })
+            .with_on_started_ctx(move |ctx| {
+                if !disable_nats_market_data && !nats_subjects.is_empty() {
+                    let _ = spawn_monte_nats_reader(
+                        nats_addr,
+                        nats_subjects,
+                        busy_poll,
+                        ctx.event_tx.clone(),
+                        stop_nats_c,
+                    );
+                }
+                if !feed_starters.is_empty() {
+                    let handles = FeedHandles {
+                        direct_packets: DirectPacketSender::from_parts(
+                            direct_tx,
+                            ctx.event_tx.clone(),
+                            wake_armed,
+                        ),
+                        events: ctx.event_tx.clone(),
+                        runtime: Some(ctx),
+                    };
+                    for starter in feed_starters {
+                        starter(&cfg_for_hook, &handles)?;
+                    }
+                }
+                Ok(())
+            });
+
+        if let Some(customizer) = customize_runtime {
+            builder = customizer(builder)?;
+        }
+
+        let res = builder.run(shutdown).await;
+        stop_nats.store(true, Ordering::Release);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_doctor_validated(
+        cfg: BotConfig,
+        plan: ValidatedMontePlan,
+        listen_dur: Duration,
+        feed_starters: Vec<FeedStarterHook>,
+        signal_observer: Option<SignalObserver>,
+        batch_observer: Option<BatchFlushObserver>,
+        disable_nats: bool,
+        busy_poll: bool,
+    ) -> Result<DoctorReport> {
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
+            cfg.runtime.event_queue_capacity.max(256),
+        );
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let nats_subjects = plan.nats_subjects;
+        let proc_cfg = MonteProcessorConfig {
+            strategy: plan.strategy,
+            registry: plan.registry,
+            feed_instruments: plan.feed_instruments,
+            watched_outputs: plan.watched_outputs,
+            per_instrument_silence_secs: plan.max_feed_silence_seconds,
+            default_silence_secs: plan.default_silence_secs,
+            gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
+            fresh_feed_age_ns: cfg.runtime.fresh_feed_age_ms.saturating_mul(1_000_000),
+            heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
+            signal_observer,
+            batch_observer,
+            direct_rx: Some(direct_rx),
+            wake_armed: Arc::clone(&wake_armed),
+        };
+
+        let (ev_tx, mut ev_rx) = event_channel(cfg.runtime.event_queue_capacity);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            Instant::now(),
+            unix_now_ns(),
+        )?;
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world)?;
+        let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
+
+        let nats_handle = if !disable_nats && !nats_subjects.is_empty() {
+            Some(spawn_monte_nats_reader(
+                cfg.monte.nats_addr.clone(),
+                nats_subjects,
+                busy_poll,
+                ev_tx.clone(),
+                Arc::clone(&stop),
+            ))
+        } else {
+            None
+        };
+        if !feed_starters.is_empty() {
+            let handles = FeedHandles {
+                direct_packets: DirectPacketSender::from_parts(
+                    direct_tx,
+                    ev_tx.clone(),
+                    wake_armed,
+                ),
+                events: ev_tx.clone(),
+                runtime: None,
+            };
+            for starter in feed_starters {
+                starter(&cfg, &handles)?;
+            }
+        }
+
+        let deadline = Instant::now() + listen_dur;
+        while Instant::now() < deadline {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
+                continue;
+            }
+            if let Ok(ev) = ev_rx.try_recv() {
+                let _ = proc.preprocess(&mut world, ev);
+                continue;
+            }
+            let _ = proc.on_tick(&mut world);
+            proc.arm_wake(true);
+            if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
+                proc.arm_wake(false);
+                continue;
+            }
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            if let Ok(ev) = ev_rx.recv_timeout(rem) {
+                proc.arm_wake(false);
+                world.now = Instant::now();
+                world.now_unix_ns = unix_now_ns();
+                world.signals.set_clock_unix_ns(world.now_unix_ns);
+                let _ = proc.preprocess(&mut world, ev);
+            } else {
+                proc.arm_wake(false);
+            }
+        }
+        stop.store(true, Ordering::Release);
+        if let Some(h) = nats_handle {
+            let _ = h.join();
+        }
+
+        world.now = Instant::now();
+        world.now_unix_ns = unix_now_ns();
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+        Ok(proc.evaluate_readiness(&world, max_age))
+    }
+
+    /// Thin CLI adapter parsing standard `carlo-inprocess` arguments and running `--doctor` or
+    /// live/shadow mode via [`Self::run_doctor`] / [`Self::run`].
+    pub fn run_cli<I, T>(mut self, args: I) -> Result<()>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
@@ -189,171 +721,139 @@ impl<S: Strategy> InProcessApp<S> {
         let cfg = load_config_for_run(&cli.config, effective_shadow)?;
         let shadow_mode = cli.shadow_mode.unwrap_or(cfg.shadow.mode);
 
-        let monte_path = cli
-            .monte_strategy
-            .or_else(|| cfg.monte.monte_strategy_json.as_ref().map(PathBuf::from))
-            .ok_or_else(|| {
-                anyhow!("missing Monte config path: pass --monte-strategy or set [monte].monte_strategy_json")
-            })?;
-        let raw_json = std::fs::read_to_string(&monte_path)
-            .with_context(|| format!("failed reading Monte JSON {}", monte_path.display()))?;
-        let loaded = load_monte_config(&raw_json)?;
-        let feed_instruments = extract_feed_instruments(&loaded.strategy);
-
-        // Pre-build a throwaway SignalGraph on the startup thread to validate config and resolve
-        // exact transitive signal -> feed dependencies before launching Core.
-        let temp_graph = SignalGraph::from_configs(&loaded.strategy.signals, &self.registry)
-            .map_err(|e| anyhow!("invalid Monte SignalGraph: {e:?}"))?;
-        let feed_deps_map = compute_signal_feed_dependencies(
-            &loaded.strategy.signals,
-            &feed_instruments,
-            &temp_graph,
-            &self.registry,
-        );
-        drop(temp_graph);
-
-        let watched_outputs = build_watched_specs(
-            &cfg,
-            &feed_deps_map,
-            &feed_instruments,
-            &self.extra_watched_signals,
-        );
-        let n_val = watched_outputs
-            .iter()
-            .filter(|o| o.role == WatchedRole::Valuation)
-            .count();
-        let n_rate = watched_outputs
-            .iter()
-            .filter(|o| o.role == WatchedRole::MarketRate)
-            .count();
-        let n_aux = watched_outputs
-            .iter()
-            .filter(|o| o.role == WatchedRole::Aux)
-            .count();
-
-        let channel = cli.channel.unwrap_or_else(|| match loaded.onchain_blocks {
-            Some(OnchainBlocks::Proposed) => "proposed".to_owned(),
-            _ => "default".to_owned(),
-        });
-        let nats_subjects: Vec<String> = feed_instruments
-            .iter()
-            .map(|inst| market_data_subject_for_instrument(inst, &channel))
-            .collect();
-        let default_silence = cli
-            .max_feed_silence_secs
-            .unwrap_or(cfg.monte.max_feed_silence_secs);
-        let pin_cpu = cli.pin_cpu.or(cfg.runtime.pin_cpu);
-        let busy_poll = cli.busy_poll || cfg.runtime.busy_poll;
-
-        info!(
-            source = loaded.source_kind,
-            feeds = feed_instruments.len(),
-            valuations = n_val,
-            rates = n_rate,
-            aux = n_aux,
-            channel = %channel,
-            nats_enabled = !self.disable_nats_market_data,
-            "configured inline Monte SignalGraph"
-        );
-
-        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
-            cfg.runtime.event_queue_capacity.max(256),
-        );
-        let wake_armed = Arc::new(AtomicBool::new(false));
-        let proc_cfg = MonteProcessorConfig {
-            strategy: loaded.strategy,
-            registry: self.registry,
-            feed_instruments: feed_instruments.clone(),
-            watched_outputs,
-            per_instrument_silence_secs: loaded.max_feed_silence_seconds,
-            default_silence_secs: default_silence,
-            gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
-            fresh_feed_age_ns: cfg.runtime.fresh_feed_age_ms.saturating_mul(1_000_000),
-            heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
-            signal_observer: self.signal_observer,
-            batch_observer: self.batch_observer,
-            direct_rx: Some(direct_rx),
-            wake_armed: Arc::clone(&wake_armed),
-        };
-
-        if cli.doctor {
-            return run_inprocess_doctor(
-                cfg,
-                proc_cfg,
-                direct_tx,
-                wake_armed,
-                nats_subjects,
-                self.disable_nats_market_data,
-                busy_poll,
-                Duration::from_secs(cli.listen_secs.max(1)),
-                self.feed_starters,
-            );
+        if let Some(ch) = cli.channel {
+            self.channel_override = Some(ch);
+        }
+        if let Some(secs) = cli.max_feed_silence_secs {
+            self.max_feed_silence_override = Some(secs);
+        }
+        if let Some(cpu) = cli.pin_cpu {
+            self.pin_cpu_override = Some(cpu);
+        }
+        if cli.busy_poll {
+            self.busy_poll_override = Some(true);
         }
 
-        let stop_nats = Arc::new(AtomicBool::new(false));
-        let stop_nats_c = Arc::clone(&stop_nats);
-        let disable_nats_md = self.disable_nats_market_data;
-        let nats_addr = cfg.monte.nats_addr.clone();
-        let feed_starters = self.feed_starters;
-        let cfg_for_hook = cfg.clone();
+        let plan = Self::resolve_plan(
+            self.monte,
+            &cfg,
+            None,
+            cli.monte_strategy.as_deref(),
+            self.valuation_bindings,
+            self.aux_bindings,
+            self.channel_override,
+            self.max_feed_silence_override,
+        )?;
 
-        let mut builder = RuntimeBuilder::with_strategy_factory(
-            cfg,
-            shadow_mode,
-            self.strategy_factory,
-        )
-        .with_accept_nats_valuations(false)
-        .with_disable_nats_listener(self.disable_control_nats)
-        .with_pin_cpu(pin_cpu)
-        .with_busy_poll(Some(busy_poll))
-        .with_inline_processor(move |world| {
-            let proc = MonteSignalProcessor::build(proc_cfg, world)?;
-            Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
-        })
-        .with_on_started_ctx(move |ctx| {
-            if !disable_nats_md && !nats_subjects.is_empty() {
-                let _ = spawn_monte_nats_reader(
-                    nats_addr,
-                    nats_subjects,
-                    busy_poll,
-                    ctx.event_tx.clone(),
-                    stop_nats_c,
+        if cli.doctor {
+            let report = Self::run_doctor_validated(
+                cfg.clone(),
+                plan,
+                Duration::from_secs(cli.listen_secs.max(1)),
+                self.feed_starters,
+                self.signal_observer,
+                self.batch_observer,
+                self.disable_nats_market_data,
+                self.busy_poll_override.unwrap_or(cfg.runtime.busy_poll),
+            )?;
+            print_doctor_report(&cfg, &report);
+            if !report.is_healthy() {
+                bail!(
+                    "in-process doctor reported {} unhealthy feed(s) and {} unhealthy required signal(s)",
+                    report.unhealthy_feed_count(),
+                    report.unhealthy_required_signal_count()
                 );
             }
-            if !feed_starters.is_empty() {
-                let handles = FeedHandles {
-                    direct_packets: DirectPacketSender::from_parts(
-                        direct_tx,
-                        ctx.event_tx.clone(),
-                        wake_armed,
-                    ),
-                    events: ctx.event_tx.clone(),
-                    runtime: Some(ctx),
-                };
-                for starter in feed_starters {
-                    starter(&cfg_for_hook, &handles)?;
-                }
-            }
-            Ok(())
-        });
-
-        if let Some(customizer) = self.customize_runtime {
-            builder = customizer(builder)?;
+            return Ok(());
         }
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        let res = rt.block_on(async move {
+        rt.block_on(async move {
             let (tx, rx) = watch::channel(false);
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
                 let _ = tx.send(true);
             });
-            builder.run(rx).await
-        });
-        stop_nats.store(true, Ordering::Release);
-        res
+            Self::run_validated(
+                cfg,
+                plan,
+                shadow_mode,
+                rx,
+                self.strategy_factory,
+                self.customize_runtime,
+                self.feed_starters,
+                self.signal_observer,
+                self.batch_observer,
+                self.disable_nats_market_data,
+                self.disable_control_nats,
+                self.pin_cpu_override,
+                self.busy_poll_override,
+            )
+            .await
+        })
+    }
+}
+
+fn print_doctor_report(cfg: &BotConfig, report: &DoctorReport) {
+    println!("In-process Monte doctor summary:");
+    for feed in &report.feeds {
+        println!("  feed {:<28} valid={}", feed.instrument.as_str(), feed.valid);
+    }
+    for tok in &cfg.monte.tokens {
+        if let Some(fixed) = tok.fixed_price_usd {
+            println!("  valuation {:<12} FIXED ${fixed:.6}", tok.symbol);
+        }
+    }
+    for sig in &report.signals {
+        let role = match sig.role {
+            WatchedRole::Valuation => "valuation",
+            WatchedRole::MarketRate => "rate",
+            WatchedRole::Aux => "aux",
+        };
+        let req = if sig.required { "required" } else { "optional" };
+        match sig.status {
+            SignalReadiness::Ready { value, age_ms } => {
+                println!(
+                    "  {role:<9} {:<16} (id='{}', {req}) = {value:.6} [OK, age={age_ms}ms]",
+                    sig.store_key,
+                    sig.signal_id.as_str()
+                );
+            }
+            SignalReadiness::NeverUpdated => {
+                let deps: Vec<&str> = sig.unhealthy_feeds.iter().map(|i| i.as_str()).collect();
+                let tag = if sig.required { "FAIL" } else { "WARN" };
+                println!(
+                    "  {role:<9} {:<16} (id='{}', {req}) = NEVER_UPDATED [{tag}, unhealthy_feeds={deps:?}]",
+                    sig.store_key,
+                    sig.signal_id.as_str()
+                );
+                if !sig.required {
+                    warn!(key = %sig.store_key, id = %sig.signal_id, "optional signal never updated");
+                }
+            }
+            SignalReadiness::Invalid => {
+                let deps: Vec<&str> = sig.unhealthy_feeds.iter().map(|i| i.as_str()).collect();
+                let tag = if sig.required { "FAIL" } else { "WARN" };
+                println!(
+                    "  {role:<9} {:<16} (id='{}', {req}) = INVALID [{tag}, unhealthy_feeds={deps:?}]",
+                    sig.store_key,
+                    sig.signal_id.as_str()
+                );
+                if !sig.required {
+                    warn!(key = %sig.store_key, id = %sig.signal_id, "optional signal invalid");
+                }
+            }
+            SignalReadiness::Stale { age_ms, max_age_ms } => {
+                let tag = if sig.required { "FAIL" } else { "WARN" };
+                println!(
+                    "  {role:<9} {:<16} (id='{}', {req}) = STALE [{tag}, age={age_ms}ms > {max_age_ms}ms]",
+                    sig.store_key,
+                    sig.signal_id.as_str()
+                );
+            }
+        }
     }
 }
 
@@ -388,507 +888,129 @@ struct Cli {
     busy_poll: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_inprocess_doctor(
-    cfg: BotConfig,
-    proc_cfg: MonteProcessorConfig,
-    direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
-    wake_armed: Arc<AtomicBool>,
-    nats_subjects: Vec<String>,
-    disable_nats: bool,
-    busy_poll: bool,
-    listen_dur: Duration,
-    feed_starters: Vec<FeedStarterHook>,
-) -> Result<()> {
-    let (ev_tx, mut ev_rx) = event_channel(cfg.runtime.event_queue_capacity);
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut world = WorldState::new(
-        Arc::new(cfg.clone()),
-        ShadowMode::Local,
-        None,
-        ChainFeedCapabilities::rpc_polling(),
-        None,
-        Instant::now(),
-        unix_now_ns(),
-    )?;
-    let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world)?;
-    let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
-
-    let nats_handle = if !disable_nats && !nats_subjects.is_empty() {
-        Some(spawn_monte_nats_reader(
-            cfg.monte.nats_addr.clone(),
-            nats_subjects,
-            busy_poll,
-            ev_tx.clone(),
-            Arc::clone(&stop),
-        ))
-    } else {
-        None
-    };
-    if !feed_starters.is_empty() {
-        let handles = FeedHandles {
-            direct_packets: DirectPacketSender::from_parts(direct_tx, ev_tx.clone(), wake_armed),
-            events: ev_tx.clone(),
-            runtime: None,
-        };
-        for starter in feed_starters {
-            starter(&cfg, &handles)?;
-        }
-    }
-
-    let deadline = Instant::now() + listen_dur;
-    while Instant::now() < deadline {
-        world.now = Instant::now();
-        world.now_unix_ns = unix_now_ns();
-        if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
-            continue;
-        }
-        proc.arm_wake(true);
-        if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
-            proc.arm_wake(false);
-            continue;
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        let recv_res = ev_rx.recv_timeout(rem.min(Duration::from_millis(50)));
-        proc.arm_wake(false);
-        match recv_res {
-            Ok(Event::Wake) => {}
-            Ok(ev) => {
-                world.now = Instant::now();
-                world.now_unix_ns = unix_now_ns();
-                let _ = proc.preprocess(&mut world, ev);
-            }
-            Err(_) => {
-                world.now = Instant::now();
-                world.now_unix_ns = unix_now_ns();
-                let _ = proc.on_tick(&mut world);
-            }
-        }
-    }
-    stop.store(true, Ordering::Release);
-    if let Some(h) = nats_handle {
-        let _ = h.join();
-    }
-
-    let now = Instant::now();
-    let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
-    let mut missing = 0usize;
-    println!("=== Carlo In-Process Signal Doctor ({:.1}s) ===", listen_dur.as_secs_f64());
-    for inst in proc.feed_instruments() {
-        let valid = proc.feed_is_valid(inst);
-        println!("  feed {:<28} valid={valid}", inst.as_str());
-        if !valid {
-            missing += 1;
-        }
-    }
-    for tok in &cfg.monte.tokens {
-        if let Some(fixed) = tok.fixed_price_usd {
-            println!("  valuation {:<12} FIXED ${fixed:.6}", tok.symbol);
-        } else if let Some(key) = tok.monte_valuation_key.as_deref() {
-            match world
-                .signals
-                .get_valuation_scoped(tok.monte_strategy_id.as_deref(), key, now, max_age)
-            {
-                Some(px) => println!("  valuation {:<12} '{}' = ${px:.6} [OK]", tok.symbol, key),
-                None => {
-                    println!("  valuation {:<12} '{}' = MISSING/STALE", tok.symbol, key);
-                    missing += 1;
-                }
-            }
-        }
-    }
-    if missing > 0 {
-        bail!("in-process doctor reported {missing} unseeded feed(s)/signal(s)");
-    }
-    Ok(())
-}
-
-fn build_watched_specs(
-    cfg: &BotConfig,
-    feed_deps_map: &HashMap<SignalId, Vec<InstrumentId>>,
-    all_feeds: &[InstrumentId],
-    extra_aux: &[SignalId],
-) -> Vec<WatchedOutputSpec> {
-    let mut outputs = Vec::new();
-    for tok in &cfg.monte.tokens {
-        if tok.fixed_price_usd.is_some() {
-            continue;
-        }
-        if let Some(key) = tok.monte_valuation_key.as_deref() {
-            let sid = SignalId::from(key);
-            let deps = feed_deps_map
-                .get(&sid)
-                .cloned()
-                .unwrap_or_else(|| all_feeds.to_vec());
-            outputs.push(WatchedOutputSpec {
-                signal_id: sid,
-                store_key: scoped_key(tok.monte_strategy_id.as_deref(), key),
-                alias_keys: Vec::new(),
-                role: WatchedRole::Valuation,
-                feed_deps: deps,
-            });
-        }
-    }
-
-    let mut seen_rates = HashSet::new();
-    if cfg.taker.enabled {
-        for pair in &cfg.taker.pairs {
-            for maybe_key in [
-                pair.monte_market_rate_key.as_deref(),
-                pair.monte_onchain_price_in_key.as_deref(),
-                pair.monte_onchain_price_out_key.as_deref(),
-            ] {
-                if let Some(k) = maybe_key.filter(|s| !s.trim().is_empty())
-                    && seen_rates.insert(k.to_owned())
-                {
-                    let sid = SignalId::from(k);
-                    let deps = feed_deps_map
-                        .get(&sid)
-                        .cloned()
-                        .unwrap_or_else(|| all_feeds.to_vec());
-                    outputs.push(WatchedOutputSpec {
-                        signal_id: sid,
-                        store_key: k.to_owned(),
-                        alias_keys: Vec::new(),
-                        role: WatchedRole::MarketRate,
-                        feed_deps: deps,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut seen_aux = HashSet::new();
-    for sid in extra_aux {
-        if seen_aux.insert(sid.as_str().to_owned()) {
-            let deps = feed_deps_map
-                .get(sid)
-                .cloned()
-                .unwrap_or_else(|| all_feeds.to_vec());
-            outputs.push(WatchedOutputSpec {
-                signal_id: sid.clone(),
-                store_key: sid.as_str().to_owned(),
-                alias_keys: Vec::new(),
-                role: WatchedRole::Aux,
-                feed_deps: deps,
-            });
-        }
-    }
-
-    outputs
-}
-
-#[derive(Clone, Debug)]
-struct LoadedMonteConfig {
-    strategy: StrategyConfig,
-    source_kind: &'static str,
-    onchain_blocks: Option<OnchainBlocks>,
-    max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
-}
-
-fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
-    let mut val: Value = serde_json::from_str(raw).context("invalid JSON in Monte config file")?;
-    let obj = val
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("Monte config JSON root must be an object"))?;
-
-    if obj.contains_key("strategy") {
-        if let Some(strat_obj) = obj.get_mut("strategy").and_then(Value::as_object_mut)
-            && !strat_obj.contains_key("pnl_monitor_params")
-        {
-            strat_obj.insert(
-                "pnl_monitor_params".to_owned(),
-                Value::Object(serde_json::Map::new()),
-            );
-        }
-        let rt: RuntimeConfig =
-            serde_json::from_value(val).context("failed to parse Monte RuntimeConfig JSON")?;
-        return Ok(LoadedMonteConfig {
-            strategy: rt.strategy,
-            source_kind: "RuntimeConfig",
-            onchain_blocks: Some(rt.onchain_blocks),
-            max_feed_silence_seconds: rt.max_feed_silence_seconds,
-        });
-    }
-
-    if (obj.contains_key("valuation_id") || obj.contains_key("valuation_signal_id"))
-        && !obj.contains_key("feeds")
-    {
-        let signals_val = obj
-            .get("signals")
-            .cloned()
-            .ok_or_else(|| anyhow!("valuation JSON is missing `signals` array"))?;
-        let signals: Vec<SignalConfig> = serde_json::from_value(signals_val)
-            .context("failed to parse `signals` in valuation JSON")?;
-        let feeds = synthesize_feeds_from_signals(&signals);
-        let strategy: StrategyConfig = serde_json::from_value(serde_json::json!({
-            "pnl_monitor_params": {},
-            "feeds": feeds.iter().map(|f| Value::Object(f.params.clone())).collect::<Vec<_>>(),
-            "signals": obj.get("signals").cloned().unwrap_or(Value::Array(vec![])),
-        }))
-        .context("failed to build StrategyConfig from valuation JSON")?;
-        return Ok(LoadedMonteConfig {
-            strategy,
-            source_kind: "ValuationSignal",
-            onchain_blocks: None,
-            max_feed_silence_seconds: BTreeMap::new(),
-        });
-    }
-
-    if !obj.contains_key("pnl_monitor_params") {
-        obj.insert(
-            "pnl_monitor_params".to_owned(),
-            Value::Object(serde_json::Map::new()),
-        );
-    }
-    let mut strategy: StrategyConfig =
-        serde_json::from_value(val).context("failed to parse Monte StrategyConfig JSON")?;
-    if strategy.feeds.is_empty() && !strategy.signals.is_empty() {
-        strategy.feeds = synthesize_feeds_from_signals(&strategy.signals);
-    }
-    Ok(LoadedMonteConfig {
-        strategy,
-        source_kind: "StrategyConfig",
-        onchain_blocks: None,
-        max_feed_silence_seconds: BTreeMap::new(),
-    })
-}
-
-fn synthesize_feeds_from_signals(signals: &[SignalConfig]) -> Vec<FeedConfig> {
-    let mut seen = BTreeSet::new();
-    let mut feeds = Vec::new();
-    for sig in signals {
-        if let Some(inst) = sig.params.get("instrument").and_then(|v| v.as_str())
-            && !inst.trim().is_empty()
-            && seen.insert(inst.to_owned())
-        {
-            let mut params = serde_json::Map::new();
-            params.insert("instrument".to_owned(), Value::String(inst.to_owned()));
-            feeds.push(FeedConfig { params });
-        }
-    }
-    feeds
-}
-
-fn extract_feed_instruments(strategy_cfg: &StrategyConfig) -> Vec<InstrumentId> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for feed in &strategy_cfg.feeds {
-        if let Some(inst_str) = feed.params.get("instrument").and_then(|v| v.as_str()) {
-            let inst = InstrumentId::from(inst_str);
-            if seen.insert(inst.clone()) {
-                out.push(inst);
-            }
-        }
-    }
-    out
-}
-
-fn compute_signal_feed_dependencies(
-    signals: &[SignalConfig],
-    feed_instruments: &[InstrumentId],
-    signal_graph: &SignalGraph,
-    registry: &SignalRegistry,
-) -> HashMap<SignalId, Vec<InstrumentId>> {
-    let feed_set: HashSet<&str> = feed_instruments.iter().map(|i| i.as_str()).collect();
-    let sig_set: HashSet<&str> = signals
-        .iter()
-        .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
-        .collect();
-    let cfg_by_id: HashMap<SignalId, &SignalConfig> = signals
-        .iter()
-        .filter_map(|s| s.id.clone().map(|id| (id, s)))
-        .collect();
-
-    let mut direct_feeds: HashMap<SignalId, BTreeSet<InstrumentId>> = HashMap::new();
-    let mut direct_sigs: HashMap<SignalId, BTreeSet<SignalId>> = HashMap::new();
-    let mut sig_types: HashMap<SignalId, String> = HashMap::new();
-    let mut fallback_all_feeds: HashSet<SignalId> = HashSet::new();
-
-    for inst in feed_instruments {
-        let subs = signal_graph.feed_subscriptions(inst);
-        for sig_id in subs
-            .book_update_subscribers()
-            .iter()
-            .chain(subs.trade_update_subscribers().iter())
-        {
-            direct_feeds
-                .entry(sig_id.clone())
-                .or_default()
-                .insert(inst.clone());
-        }
-    }
-
-    for sig in signals {
-        let Some(id) = sig.id.clone() else { continue };
-        if let Some(st) = sig.signal_type.as_deref() {
-            sig_types.insert(id.clone(), st.to_owned());
-        }
-        let mut feeds = direct_feeds.remove(&id).unwrap_or_default();
-        let mut deps = Vec::new();
-        collect_json_refs(
-            &Value::Object(sig.params.clone()),
-            &feed_set,
-            &sig_set,
-            &id,
-            &mut feeds,
-            &mut deps,
-        );
-        direct_feeds.insert(id.clone(), feeds);
-        direct_sigs.entry(id).or_default().extend(deps);
-    }
-
-    let builtin_types: HashSet<String> = SignalRegistry::with_builtins()
-        .signal_types()
-        .map(str::to_owned)
-        .collect();
-    for sig in signals {
-        let Some(id) = sig.id.clone() else { continue };
-        let is_custom = sig
-            .signal_type
-            .as_deref()
-            .is_none_or(|st| !builtin_types.contains(st));
-        if !is_custom {
-            continue;
-        }
-        let mut included: BTreeSet<SignalId> = BTreeSet::new();
-        let mut seed_stack = vec![id.clone()];
-        while let Some(cur) = seed_stack.pop() {
-            if !included.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(ds) = direct_sigs.get(&cur) {
-                for d in ds {
-                    if cfg_by_id.contains_key(d) && !included.contains(d) {
-                        seed_stack.push(d.clone());
-                    }
-                }
-            }
-        }
-        let max_iters = signals.len().saturating_add(1);
-        let mut resolved_cleanly = false;
-        for _ in 0..max_iters {
-            let subset: Vec<SignalConfig> = included
-                .iter()
-                .filter_map(|sid| cfg_by_id.get(sid).map(|c| (*c).clone()))
-                .collect();
-            match SignalGraph::from_configs(&subset, registry) {
-                Ok(_) => {
-                    resolved_cleanly = true;
-                    break;
-                }
-                Err(BuildError::UnknownDependency { signal, dependency }) => {
-                    direct_sigs
-                        .entry(signal)
-                        .or_default()
-                        .insert(dependency.clone());
-                    if !cfg_by_id.contains_key(&dependency) || !included.insert(dependency) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if !resolved_cleanly {
-            fallback_all_feeds.insert(id);
-        }
-    }
-
-    let mut resolved = HashMap::new();
-    for sig in signals {
-        let Some(id) = sig.id.clone() else { continue };
-        let mut visited_sigs: HashSet<SignalId> = HashSet::new();
-        let mut stack = vec![id.clone()];
-        let mut feeds: BTreeSet<InstrumentId> = BTreeSet::new();
-        let mut force_all = false;
-        while let Some(cur) = stack.pop() {
-            if !visited_sigs.insert(cur.clone()) {
-                continue;
-            }
-            if fallback_all_feeds.contains(&cur) {
-                force_all = true;
-                break;
-            }
-            if let Some(f) = direct_feeds.get(&cur) {
-                feeds.extend(f.iter().cloned());
-            }
-            if let Some(ds) = direct_sigs.get(&cur) {
-                for dep in ds {
-                    if !visited_sigs.contains(dep) {
-                        stack.push(dep.clone());
-                    }
-                }
-            }
-        }
-        let is_constant = sig_types
-            .get(&id)
-            .is_some_and(|t| t.eq_ignore_ascii_case("Constant"));
-        let final_feeds = if force_all || (feeds.is_empty() && !is_constant) {
-            feed_instruments.to_vec()
-        } else {
-            feeds.into_iter().collect()
-        };
-        resolved.insert(id, final_feeds);
-    }
-    resolved
-}
-
-fn collect_json_refs(
-    val: &Value,
-    feed_set: &HashSet<&str>,
-    sig_set: &HashSet<&str>,
-    self_id: &SignalId,
-    out_feeds: &mut BTreeSet<InstrumentId>,
-    out_sigs: &mut Vec<SignalId>,
-) {
-    match val {
-        Value::String(s) => {
-            if feed_set.contains(s.as_str()) {
-                out_feeds.insert(InstrumentId::from(s.as_str()));
-            }
-            if sig_set.contains(s.as_str()) && s.as_str() != self_id.as_str() {
-                out_sigs.push(SignalId::from(s.as_str()));
-            }
-            for token in
-                s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
-            {
-                if token.is_empty() || token == s {
-                    continue;
-                }
-                if feed_set.contains(token) {
-                    out_feeds.insert(InstrumentId::from(token));
-                }
-                if sig_set.contains(token) && token != self_id.as_str() {
-                    out_sigs.push(SignalId::from(token));
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                collect_json_refs(item, feed_set, sig_set, self_id, out_feeds, out_sigs);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if feed_set.contains(k.as_str()) {
-                    out_feeds.insert(InstrumentId::from(k.as_str()));
-                }
-                if sig_set.contains(k.as_str()) && k.as_str() != self_id.as_str() {
-                    out_sigs.push(SignalId::from(k.as_str()));
-                }
-                collect_json_refs(v, feed_set, sig_set, self_id, out_feeds, out_sigs);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monte_processor::WatchedOutputSpec;
+    use crate::plan::load_monte_config;
+    use carlo_bot::protocol::Event;
+    use carlo_bot::{AuxSlot, DefaultRiskPolicy, RiskPolicy};
+    use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
     use carlo_core::config::BotConfig;
-    use monte_core::BookLevel;
+    use carlo_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
+    use carlo_core::wire::{SLOT_CATEGORY_CAP, SLOT_TOKEN_CAP, Word, encode_price_usd, parse_address};
+    use monte_config::OnchainBlocks;
+    use monte_core::{BookLevel, InstrumentId};
     use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate};
+    use std::sync::Mutex;
+
+    fn quickstart_cfg() -> BotConfig {
+        let mut cfg = BotConfig::load_with_options(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config/quickstart.toml"
+            )),
+            true,
+        )
+        .unwrap();
+        cfg.metrics.enabled = false;
+        cfg.cadence.fastlane.enabled = false;
+        cfg.taker.enabled = false;
+        cfg.contract.prop_amm_address = "0x0000000000000000000000000000000000000000".to_owned();
+        cfg
+    }
+
+    fn make_two_token_snap(block_number: u64) -> DecodedPoolSnapshot {
+        let mut snap = DecodedPoolSnapshot::empty_placeholder(block_number);
+        snap.paused = false;
+        snap.enabled = true;
+        snap.risk_ready = true;
+        snap.wrapper_ready = true;
+        snap.shadow_mode = false;
+        snap.token_count = 2;
+        snap.category_count = 2;
+        snap.price_sequence = 1;
+        snap.posted_block = block_number as u32;
+        snap.sides_mask = 0b1111;
+        snap.max_age = 20;
+        snap.registry_generation = 1;
+        snap.risk_sequence = 1;
+        snap.wrapper_sequence = 1;
+        snap.token_enabled_mask = 0b11;
+        snap.token_risk_ready_mask = 0b11;
+        snap.token_wrapper_ready_mask = 0b11;
+        snap.base_fee_per_gas = 50_000_000_000;
+        snap.tokens = vec![
+            DecodedTokenRecord {
+                index: 0,
+                address: parse_address("0x754704Bc059F8C67012fEd69BC8A327a5aafb603").unwrap(),
+                decimals: 6,
+                category: 0,
+                is_rebasing: false,
+                bid_spread_units: 100,
+                ask_spread_units: 100,
+                volume_rate_units: 0,
+                wrapper_kind: 0,
+                wrapper_refund_permille: 0,
+                wrapper_coeff_wad: 0,
+                enabled: true,
+                risk_ready: true,
+                wrapper_ready: true,
+                packed_price: encode_price_usd(1.0).unwrap(),
+                price_usd: Some(1.0),
+                physical_balance: 1_000_000,
+                accounted_units: 1_000_000,
+                stored_multiplier: 1_000_000_000_000_000_000,
+            },
+            DecodedTokenRecord {
+                index: 1,
+                address: parse_address("0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A").unwrap(),
+                decimals: 18,
+                category: 1,
+                is_rebasing: false,
+                bid_spread_units: 100,
+                ask_spread_units: 100,
+                volume_rate_units: 0,
+                wrapper_kind: 0,
+                wrapper_refund_permille: 0,
+                wrapper_coeff_wad: 0,
+                enabled: true,
+                risk_ready: true,
+                wrapper_ready: true,
+                packed_price: encode_price_usd(0.05).unwrap(),
+                price_usd: Some(0.05),
+                physical_balance: 1_000_000_000_000_000_000,
+                accounted_units: 1_000_000_000_000_000_000,
+                stored_multiplier: 1_000_000_000_000_000_000,
+            },
+        ];
+        snap.categories = vec![
+            DecodedCategoryRecord {
+                category: 0,
+                external_offset_micro: 0,
+                category_spread_units: 0,
+                anchor_token_index: 0,
+                wrapper_target_micro_usd: 0,
+            },
+            DecodedCategoryRecord {
+                category: 1,
+                external_offset_micro: 0,
+                category_spread_units: 0,
+                anchor_token_index: 1,
+                wrapper_target_micro_usd: 0,
+            },
+        ];
+        snap.covariance_ticks = vec![vec![0, 0], vec![0, 0]];
+        for slot in [
+            SLOT_TOKEN_CAP,
+            SLOT_TOKEN_CAP + 1,
+            SLOT_CATEGORY_CAP,
+            SLOT_CATEGORY_CAP + 1,
+        ] {
+            snap.page_words[usize::from(slot)] = Word([0xff; 32]);
+        }
+        snap
+    }
 
     #[test]
     fn loads_runtime_and_valuation_json_formats() {
@@ -913,11 +1035,15 @@ mod tests {
         );
 
         let val_json = r#"{
-            "valuation_id": "mon_mid",
-            "signals": [{"id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}]
+            "valuation_id": "expr_generated_root_42",
+            "signals": [{"id": "expr_generated_root_42", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}]
         }"#;
         let loaded_v = load_monte_config(val_json).unwrap();
         assert_eq!(loaded_v.source_kind, "ValuationSignal");
+        assert_eq!(
+            loaded_v.valuation_root_id.as_ref().map(|s| s.as_str()),
+            Some("expr_generated_root_42")
+        );
         assert_eq!(loaded_v.strategy.feeds.len(), 1);
 
         let example_path = Path::new(concat!(
@@ -931,6 +1057,403 @@ mod tests {
     }
 
     #[test]
+    fn monte_plan_root_auto_binding_aliases_and_required_aux_doctor() {
+        let mut cfg = quickstart_cfg();
+        // Bind WMON token to `@root` so changing generated `valuation_id` never requires config edits!
+        cfg.monte.tokens[1].monte_valuation_key = Some(ROOT_VALUATION_SENTINEL.to_owned());
+
+        let val_json = r#"{
+            "valuation_id": "generated_expr_9a8b",
+            "signals": [
+                {"id": "raw_micro_77", "type": "Microprice", "instrument": "COINBASE.MONUSD"},
+                {"id": "raw_mid_88", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "generated_expr_9a8b", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "never_valid_opt", "type": "Midpoint", "instrument": "BINANCE.MONUSD"}
+            ]
+        }"#;
+
+        // 1. Validate `@root` + stable aliases ("micro", "mid") + optional unseeded aux -> doctor fails
+        //    if a REQUIRED aux signal never becomes valid!
+        let plan_req_fail = MontePlan::from_json(&cfg, val_json, SignalRegistry::with_builtins())
+            .unwrap()
+            .require_aux("bad_req", "never_valid_opt", None)
+            .validate()
+            .unwrap();
+        assert_eq!(
+            plan_req_fail.valuation_root_id().map(|s| s.as_str()),
+            Some("generated_expr_9a8b")
+        );
+        let report_fail = InProcessApp::standard_from_plan(plan_req_fail)
+            .with_disable_nats_market_data(true)
+            .with_feed_starter(|_, h| {
+                let snap = BookSnapshot::new(
+                    unix_now_ns(),
+                    InstrumentId::from("COINBASE.MONUSD"),
+                    vec![BookLevel::new(0.99, 100.0)],
+                    vec![BookLevel::new(1.01, 100.0)],
+                );
+                let _ = h.direct_packets.try_send(DirectMarketPacket {
+                    packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                    received_ns: None,
+                    stale_override: Some(false),
+                });
+                Ok(())
+            })
+            .run_doctor(cfg.clone(), Duration::from_millis(80))
+            .unwrap();
+        assert!(
+            !report_fail.is_healthy(),
+            "doctor MUST fail when a required auxiliary signal stays invalid"
+        );
+        let bad = report_fail
+            .signals
+            .iter()
+            .find(|s| s.store_key == "bad_req")
+            .unwrap();
+        assert!(bad.required);
+        assert!(!bad.status.is_ready());
+        assert_eq!(bad.unhealthy_feeds, vec![InstrumentId::from("BINANCE.MONUSD")]);
+
+        // 2. Same graph with only COINBASE.MONUSD + required stable aliases ("micro", "mid") +
+        //    optional invalid aux (feed healthy, signal optional): doctor succeeds!
+        let single_feed_json = r#"{
+            "valuation_id": "generated_expr_v2_ff00",
+            "signals": [
+                {"id": "raw_micro_77", "type": "Microprice", "instrument": "COINBASE.MONUSD"},
+                {"id": "raw_mid_88", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "generated_expr_v2_ff00", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "zero_const", "type": "Constant", "value": -1.5}
+            ]
+        }"#;
+        let plan_ok =
+            MontePlan::from_json(&cfg, single_feed_json, SignalRegistry::with_builtins())
+                .unwrap()
+                .require_aux("micro", "raw_micro_77", None)
+                .require_aux("mid", "raw_mid_88", None)
+                .bind_aux("offset", "zero_const")
+                .validate()
+                .unwrap();
+        let report_ok = InProcessApp::standard_from_plan(plan_ok)
+            .with_disable_nats_market_data(true)
+            .with_feed_starter(|_, h| {
+                let snap = BookSnapshot::new(
+                    unix_now_ns(),
+                    InstrumentId::from("COINBASE.MONUSD"),
+                    vec![BookLevel::new(0.99, 100.0)],
+                    vec![BookLevel::new(1.01, 100.0)],
+                );
+                let _ = h.direct_packets.try_send(DirectMarketPacket {
+                    packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                    received_ns: None,
+                    stale_override: Some(false),
+                });
+                Ok(())
+            })
+            .run_doctor(cfg.clone(), Duration::from_millis(80))
+            .unwrap();
+        assert!(report_ok.is_healthy(), "report={report_ok:?}");
+        assert!(report_ok
+            .signals
+            .iter()
+            .any(|s| s.store_key == "@root" && s.status.is_ready()));
+        assert!(report_ok
+            .signals
+            .iter()
+            .any(|s| s.store_key == "micro" && s.status.is_ready()));
+
+        // 3. Multiple tokens using `@root` must be rejected explicitly!
+        let mut multi_cfg = cfg.clone();
+        multi_cfg.monte.tokens[0].fixed_price_usd = None;
+        multi_cfg.monte.tokens[0].monte_valuation_key = Some(ROOT_VALUATION_SENTINEL.to_owned());
+        assert!(
+            MontePlan::from_json(&multi_cfg, single_feed_json, SignalRegistry::with_builtins())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_programmatic_inprocess_apps_coexist_and_stop_independently() {
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some(ROOT_VALUATION_SENTINEL.to_owned());
+        let val_json = r#"{
+            "valuation_id": "root_mid",
+            "signals": [
+                {"id": "root_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+            ]
+        }"#;
+
+        let seen_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tx_a_holder: Arc<Mutex<Option<DirectPacketSender>>> = Arc::new(Mutex::new(None));
+        let tx_b_holder: Arc<Mutex<Option<DirectPacketSender>>> = Arc::new(Mutex::new(None));
+
+        let plan_a = MontePlan::from_json(&cfg, val_json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let plan_b = MontePlan::from_json(&cfg, val_json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let (sd_a_tx, sd_a_rx) = watch::channel(false);
+        let (sd_b_tx, sd_b_rx) = watch::channel(false);
+
+        let tx_a_c = Arc::clone(&tx_a_holder);
+        let seen_a_c = Arc::clone(&seen_a);
+        let app_a = InProcessApp::standard_from_plan(plan_a)
+            .with_disable_nats_market_data(true)
+            .with_disable_control_nats(true)
+            .with_feed_starter(move |_, h| {
+                *tx_a_c.lock().unwrap() = Some(h.direct_packets.clone());
+                Ok(())
+            })
+            .with_batch_observer(Arc::new(move |w, _, _| {
+                if w.signals
+                    .get_valuation_scoped(None, ROOT_VALUATION_SENTINEL, w.now, Duration::from_secs(5))
+                    .is_some()
+                {
+                    seen_a_c.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+
+        let tx_b_c = Arc::clone(&tx_b_holder);
+        let seen_b_c = Arc::clone(&seen_b);
+        let app_b = InProcessApp::standard_from_plan(plan_b)
+            .with_disable_nats_market_data(true)
+            .with_disable_control_nats(true)
+            .with_feed_starter(move |_, h| {
+                *tx_b_c.lock().unwrap() = Some(h.direct_packets.clone());
+                Ok(())
+            })
+            .with_batch_observer(Arc::new(move |w, _, _| {
+                if w.signals
+                    .get_valuation_scoped(None, ROOT_VALUATION_SENTINEL, w.now, Duration::from_secs(5))
+                    .is_some()
+                {
+                    seen_b_c.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+
+        let cfg_a = cfg.clone();
+        let cfg_b = cfg.clone();
+        let handle_a = tokio::spawn(async move { app_a.run(cfg_a, ShadowMode::Local, sd_a_rx).await });
+        let handle_b = tokio::spawn(async move { app_b.run(cfg_b, ShadowMode::Local, sd_b_rx).await });
+
+        // Wait until both apps have started their direct feeds.
+        for _ in 0..100 {
+            if tx_a_holder.lock().unwrap().is_some() && tx_b_holder.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let tx_a = tx_a_holder.lock().unwrap().clone().expect("app A started");
+        let tx_b = tx_b_holder.lock().unwrap().clone().expect("app B started");
+
+        let push = |tx: &DirectPacketSender, px: f64| {
+            let snap = BookSnapshot::new(
+                unix_now_ns(),
+                InstrumentId::from("COINBASE.MONUSD"),
+                vec![BookLevel::new(px - 0.001, 100.0)],
+                vec![BookLevel::new(px + 0.001, 100.0)],
+            );
+            assert!(tx.try_send(DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                received_ns: None,
+                stale_override: Some(false),
+            }));
+        };
+        push(&tx_a, 1.00);
+        push(&tx_b, 2.00);
+        for _ in 0..50 {
+            if seen_a.load(Ordering::Acquire) > 0 && seen_b.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen_a.load(Ordering::Acquire) > 0);
+        assert!(seen_b.load(Ordering::Acquire) > 0);
+
+        // Stop app A cleanly while app B continues processing new packets!
+        let _ = sd_a_tx.send(true);
+        handle_a.await.unwrap().unwrap();
+
+        let before_b = seen_b.load(Ordering::Acquire);
+        push(&tx_b, 2.50);
+        for _ in 0..50 {
+            if seen_b.load(Ordering::Acquire) > before_b {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            seen_b.load(Ordering::Acquire) > before_b,
+            "app B must continue receiving packets after app A stops"
+        );
+
+        let _ = sd_b_tx.send(true);
+        handle_b.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn packet_level_replay_runner_drives_custom_policy_deterministically() {
+        #[derive(Default)]
+        struct SkewGuard {
+            defaults: DefaultRiskPolicy,
+            slots: Option<(AuxSlot, AuxSlot)>,
+        }
+        impl RiskPolicy for SkewGuard {
+            fn name(&self) -> &'static str {
+                "skew-guard"
+            }
+            fn compute_compromised_categories(&mut self, w: &WorldState) -> Vec<bool> {
+                let mut blocked = self.defaults.compute_compromised_categories(w);
+                let (micro, mid) = match self.slots {
+                    Some(s) => s,
+                    None => {
+                        let Some(m) = w.signals.aux_slot("micro") else {
+                            return blocked;
+                        };
+                        let Some(p) = w.signals.aux_slot("mid") else {
+                            return blocked;
+                        };
+                        self.slots = Some((m, p));
+                        (m, p)
+                    }
+                };
+                let ttl = Duration::from_millis(w.cfg.risk.stale_valuation_ms);
+                let tilt_bps = w
+                    .signals
+                    .get_aux_slot(micro, w.now, ttl)
+                    .zip(w.signals.get_aux_slot(mid, w.now, ttl))
+                    .filter(|(_, p)| *p > 0.0)
+                    .map(|(m, p)| 10_000.0 * (m / p - 1.0));
+                if tilt_bps.is_none_or(|v| !v.is_finite() || v.abs() > 30.0)
+                    && let Some(cat1) = blocked.get_mut(1)
+                {
+                    *cat1 = true;
+                }
+                blocked
+            }
+        }
+
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some(ROOT_VALUATION_SENTINEL.to_owned());
+        cfg.cadence.regular.price_move_bps = Some(1.0);
+        let val_json = r#"{
+            "valuation_id": "expr_root_v1",
+            "signals": [
+                {"id": "s_micro", "type": "Microprice", "instrument": "COINBASE.MONUSD"},
+                {"id": "s_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "expr_root_v1", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+            ]
+        }"#;
+
+        let run_once = || -> Vec<u64> {
+            let plan = MontePlan::from_json(&cfg, val_json, SignalRegistry::with_builtins())
+                .unwrap()
+                .require_aux("micro", "s_micro", None)
+                .require_aux("mid", "s_mid", None)
+                .validate()
+                .unwrap();
+            let t0 = Instant::now();
+            let base_ns = 1_750_000_000_000_000_000u64;
+            let strat = StandardStrategy::defaults(&cfg).with_risk_policy(SkewGuard::default());
+            let mut runner = InProcessReplayRunner::new(
+                cfg.clone(),
+                plan,
+                ShadowMode::Local,
+                None,
+                ChainFeedCapabilities::rpc_polling(),
+                strat,
+                t0,
+                base_ns,
+                None,
+                None,
+            )
+            .unwrap();
+            let head = ChainBlockHead {
+                block_number: 100,
+                block_hash: [0x10; 32],
+                parent_hash: Some([0x09; 32]),
+                proposal_id: Some([0x10; 32]),
+                base_fee_wei: 50_000_000_000,
+                timestamp: Some(1_750_000_000),
+                round: Some(100),
+                proposer: None,
+                proposal_epoch_ns: Some(base_ns),
+                received_at: Some(t0),
+            };
+            runner
+                .core
+                .seed_initial_state(head, Arc::new(make_two_token_snap(100)))
+                .unwrap();
+
+            let mk_pkt = |i: u64, bid_sz: f64, ask_sz: f64| {
+                let ts = base_ns + i * 50_000_000;
+                let snap = BookSnapshot::new(
+                    ts,
+                    InstrumentId::from("COINBASE.MONUSD"),
+                    vec![BookLevel::new(0.99, bid_sz)],
+                    vec![BookLevel::new(1.01, ask_sz)],
+                );
+                ReplayStepInput::MarketPacket {
+                    at: t0 + Duration::from_millis(i * 50),
+                    unix_ns: ts,
+                    packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                    stale_override: Some(false),
+                }
+            };
+            let inputs = vec![
+                mk_pkt(1, 100.0, 100.0), // balanced -> open (15)
+                ReplayStepInput::core_event(
+                    t0 + Duration::from_millis(60),
+                    base_ns + 60_000_000,
+                    Event::Chain {
+                        event: ChainEvent::Block {
+                            head: ChainBlockHead {
+                                block_number: 101,
+                                block_hash: [0x11; 32],
+                                parent_hash: Some([0x10; 32]),
+                                proposal_id: Some([0x11; 32]),
+                                base_fee_wei: 50_000_000_000,
+                                timestamp: Some(1_750_000_001),
+                                round: Some(101),
+                                proposer: None,
+                                proposal_epoch_ns: Some(base_ns + 60_000_000),
+                                received_at: Some(t0 + Duration::from_millis(60)),
+                            },
+                            logs: vec![],
+                            snapshot: Some(Box::new(make_two_token_snap(101))),
+                        },
+                        from_fallback: false,
+                    },
+                ),
+                mk_pkt(2, 900.0, 100.0), // skewed -> hold cat 1 (3)
+                mk_pkt(3, 100.0, 100.0), // balanced again -> reopen (15)
+            ];
+            let mut masks = Vec::new();
+            let summary = runner.run_streaming(inputs, |_, w, _| {
+                if let Some(m) = w.virtual_shadow.sides_mask
+                    && masks.last().copied() != Some(m)
+                {
+                    masks.push(m);
+                }
+            });
+            assert_eq!(summary.market_packets_processed, 3);
+            assert!(runner.evaluate_readiness().is_healthy());
+            masks
+        };
+
+        let first = run_once();
+        let second = run_once();
+        assert_eq!(first, vec![15, 3, 15], "expected open -> hold -> open masks");
+        assert_eq!(first, second, "replay must be bit-for-bit deterministic");
+    }
+
+    #[test]
     fn inline_monte_processor_updates_valuations_aux_and_keeps_quiet_signals_fresh() {
         let strat_json = r#"{
             "feeds": [{"instrument": "COINBASE.MONUSD"}],
@@ -941,11 +1464,7 @@ mod tests {
             ]
         }"#;
         let loaded = load_monte_config(strat_json).unwrap();
-        let cfg = BotConfig::load_with_options(
-            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/quickstart.toml")),
-            true,
-        )
-        .unwrap();
+        let cfg = quickstart_cfg();
         let t0 = Instant::now();
         let mut world = WorldState::new(
             Arc::new(cfg),
@@ -978,6 +1497,8 @@ mod tests {
                     alias_keys: vec![],
                     role: WatchedRole::Valuation,
                     feed_deps: vec![inst.clone()],
+                    required: true,
+                    max_age: None,
                 },
                 WatchedOutputSpec {
                     signal_id: SignalId::from("const_val"),
@@ -985,6 +1506,8 @@ mod tests {
                     alias_keys: vec![],
                     role: WatchedRole::Valuation,
                     feed_deps: vec![],
+                    required: true,
+                    max_age: None,
                 },
                 WatchedOutputSpec {
                     signal_id: SignalId::from("neg_aux"),
@@ -992,6 +1515,8 @@ mod tests {
                     alias_keys: vec![],
                     role: WatchedRole::Aux,
                     feed_deps: vec![],
+                    required: false,
+                    max_age: None,
                 },
             ],
             per_instrument_silence_secs: BTreeMap::new(),
@@ -1010,8 +1535,6 @@ mod tests {
         let now_ns = unix_now_ns();
         let _ = proc.sync_all(&mut world, now_ns);
 
-        // Drive continuous busy packets through the zero-alloc direct ring past the 50ms heartbeat;
-        // quiet constant valuation & negative aux signal must stay fresh with ZERO expiry!
         let mut t = t0;
         for step in 1..=6u64 {
             t += Duration::from_millis(20);
@@ -1060,11 +1583,7 @@ mod tests {
             ]
         }"#;
         let loaded = load_monte_config(strat_json).unwrap();
-        let cfg = BotConfig::load_with_options(
-            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/quickstart.toml")),
-            true,
-        )
-        .unwrap();
+        let cfg = quickstart_cfg();
         let t0 = Instant::now();
         let now_ns = unix_now_ns();
         let mut world = WorldState::new(
@@ -1096,6 +1615,8 @@ mod tests {
                 alias_keys: vec![],
                 role: WatchedRole::Valuation,
                 feed_deps: vec![inst.clone()],
+                required: true,
+                max_age: None,
             }],
             per_instrument_silence_secs: BTreeMap::new(),
             default_silence_secs: 10.0,
@@ -1120,10 +1641,8 @@ mod tests {
             wake_armed,
         };
         let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
-        // Reset startup sync_all counter before testing micro-batch coalescing.
         world.extensions.get_mut::<ObservedStats>().unwrap().batch_flushes = 0;
 
-        // Arm wake before pushing burst -> exactly ONE Event::Wake must be sent!
         proc.arm_wake(true);
         for step in 1..=10u64 {
             let ts = now_ns + step * 1_000_000;
@@ -1141,9 +1660,8 @@ mod tests {
             }));
         }
         assert!(matches!(ev_rx.try_recv(), Ok(Event::Wake)));
-        assert!(ev_rx.try_recv().is_err(), "burst must coalesce to at most one Event::Wake");
+        assert!(ev_rx.try_recv().is_err());
 
-        // ONE poll_direct drains all 10 packets and flushes ONCE into WorldState & extensions!
         world.now = t0 + Duration::from_millis(15);
         world.now_unix_ns = now_ns + 15_000_000;
         let res = proc.poll_direct(&mut world, 16);
@@ -1155,7 +1673,7 @@ mod tests {
             .unwrap();
         assert!((mid - 1.10).abs() < 1e-6);
         let stats = world.extensions.get::<ObservedStats>().unwrap();
-        assert_eq!(stats.batch_flushes, 1, "10 packets must coalesce into 1 batch flush");
+        assert_eq!(stats.batch_flushes, 1);
         assert_eq!(stats.signal_updates, 1);
         assert!((stats.last_mid - 1.10).abs() < 1e-6);
     }
@@ -1169,11 +1687,7 @@ mod tests {
             ]
         }"#;
         let loaded = load_monte_config(strat_json).unwrap();
-        let cfg = BotConfig::load_with_options(
-            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/quickstart.toml")),
-            true,
-        )
-        .unwrap();
+        let cfg = quickstart_cfg();
         let t0 = Instant::now();
         let now_ns = unix_now_ns();
         let mut world = WorldState::new(
@@ -1203,6 +1717,8 @@ mod tests {
                 alias_keys: vec![],
                 role: WatchedRole::Valuation,
                 feed_deps: vec![inst.clone()],
+                required: true,
+                max_age: None,
             }],
             per_instrument_silence_secs: BTreeMap::new(),
             default_silence_secs: 10.0,
@@ -1230,20 +1746,16 @@ mod tests {
             }));
         };
 
-        // Seed initial price 1.00.
         push_px(1.00, now_ns + 1);
         let seed_res = proc.poll_direct(&mut world, 64);
         assert_eq!(seed_res.consumed, 1);
         assert!(seed_res.dirty > 0);
 
-        // Queue 128 unchanged packets followed by 1 genuine price move to 1.25.
         for i in 1..=128u64 {
             push_px(1.00, now_ns + 100 + i);
         }
         push_px(1.25, now_ns + 500);
 
-        // With max_coalesce = 64, polls 1 and 2 MUST report consumed == 64 (even with dirty == 0)
-        // so Core's loop does not park while packet #129 is still queued!
         let r1 = proc.poll_direct(&mut world, 64);
         assert_eq!(r1.consumed, 64);
         let r2 = proc.poll_direct(&mut world, 64);
