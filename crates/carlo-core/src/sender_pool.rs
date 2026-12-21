@@ -324,7 +324,7 @@ impl SenderPool {
     }
 
     /// Returns `(address, observed_assignment_id)` pairs needing an RPC nonce/balance poll.
-    /// Passing `observed_assignment_id` back to [`reconcile_rpc_snapshot_for_assignment`] prevents
+    /// Passing `observed_assignment_id` back to [`Self::reconcile_rpc_snapshot_for_assignment`] prevents
     /// an asynchronous RPC poll started before a new acquisition from expiring that newer submission.
     pub fn poll_targets(&self, head_block: u64, include_all: bool) -> Vec<([u8; 20], u64)> {
         self.poll_targets_with_options(head_block, include_all, true)
@@ -381,7 +381,7 @@ impl SenderPool {
         self.reconcile_rpc_snapshot_for_assignment(snap, None);
     }
 
-    /// Same as [`reconcile_rpc_snapshot`], scoped to the `observed_assignment_id` that was active
+    /// Same as [`Self::reconcile_rpc_snapshot`], scoped to the `observed_assignment_id` that was active
     /// when the asynchronous RPC poll began so a stale pre-acquisition poll can never release a
     /// freshly acquired or newly broadcast sender assignment!
     pub fn reconcile_rpc_snapshot_for_assignment(
@@ -1066,7 +1066,7 @@ impl SenderPool {
         flagged
     }
 
-    /// Captures all initialized senders into a [`ProposalTree`] overlay map (used when seeding a
+    /// Captures all initialized senders into a [`crate::proposal_tree::ProposalTree`] overlay map (used when seeding a
     /// canonical root or updating finalized baseline state).
     pub fn overlay_snapshot(&self) -> BTreeMap<[u8; 20], SenderProposalOverlay> {
         self.slots
@@ -1084,7 +1084,7 @@ impl SenderPool {
             .collect()
     }
 
-    /// Restores reverted senders directly from a surviving ancestor's [`ProposalTree`] overlay
+    /// Restores reverted senders directly from a surviving ancestor's [`crate::proposal_tree::ProposalTree`] overlay
     /// after an active-branch rollback — reverting speculative nonce advances in O(1) with ZERO
     /// RPC calls whenever the ancestor baseline is known, and flagging `needs_resync` only for
     /// senders lacking an ancestor baseline.

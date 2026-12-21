@@ -102,7 +102,7 @@ pub struct ProposalNode {
     pub seq: u64,
 }
 
-/// Result of applying a [`ChainEvent::BlockFinalized`] to [`ProposalTree`].
+/// Result of applying a [`crate::chain_feed::ChainEvent::BlockFinalized`] to [`ProposalTree`].
 #[derive(Debug)]
 pub enum FinalizationOutcome {
     /// Active branch matches or descends from the finalized proposal (or finality is older).
@@ -118,7 +118,7 @@ pub enum FinalizationOutcome {
     },
 }
 
-/// Result of applying a [`ChainEvent::Block`] to [`ProposalTree`].
+/// Result of applying a [`crate::chain_feed::ChainEvent::Block`] to [`ProposalTree`].
 #[derive(Debug)]
 pub enum BlockApplyOutcome {
     /// Proposal applied cleanly and is now the active tip.

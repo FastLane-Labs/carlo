@@ -5,6 +5,8 @@
 #   - `config/monte_signals.example.json`
 #   - `../monte/docker/docker-compose.yml` (local zero-API-key MON NATS sandbox!)
 #
+# New to Carlo, Monte, and Moose?
+#   -> docs/HOW_IT_WORKS.md
 # Full parameter tuning reference & risk model warnings:
 #   -> config/prop_amm.example.toml
 #   -> docs/RISK_MODEL.md

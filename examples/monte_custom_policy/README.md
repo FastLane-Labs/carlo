@@ -1,27 +1,35 @@
-# Monte + Carlo Custom Policy Starter
+# Starter Tutorial: Python Monte Signal + Custom Rust Policy
 
-This starter demonstrates the shortest path from authoring a signal expression in Python (Monte) to running custom Rust trading logic in Carlo — without dealing with transaction signing, nonce management, chain recovery, or hand-copied generated signal IDs.
+This is the fastest way to go from writing a pricing signal in **Monte** to running custom trading logic in **Carlo** — with zero wallet keys, zero manual signal-ID copying, and zero boilerplate for signing, nonces, or reorgs.
 
-## What It Demonstrates
+> New to how Monte, Carlo, and Moose fit together? Read [`docs/HOW_IT_WORKS.md`](../../docs/HOW_IT_WORKS.md) first.
 
-1. **Author & export a signal in Python** ([`export_signal.py`](./export_signal.py)): builds a `Microprice` + `Midpoint` valuation expression and writes its dependency closure with Monte's `save_signal()`, attaching stable aliases (`micro`, `mid`) in `metadata.aliases`.
-2. **Auto-bind `@root` and required aliases in Rust** ([`custom_policy.rs`](../../crates/carlo-inprocess/examples/custom_policy.rs)): loads the artifact via `MontePlan::from_json(...).require_aux(...).validate()`, binding the token's valuation key to `@root` (`ROOT_VALUATION_SENTINEL`) so changing the Python expression never requires updating generated IDs in TOML or Rust.
-3. **Customize one narrow policy hook**: overrides `RiskPolicy::compute_compromised_categories` using pre-resolved `AuxSlot`s (`"micro"`, `"mid"`) to hold category 1 when book tilt exceeds an illustrative threshold.
-4. **Verify identically in offline packet replay & local shadow mode**: drives the exact same strategy through `InProcessReplayRunner` (deterministic injected clocks, zero network) and programmatic `InProcessApp::from_plan(...).run(...)` in `ShadowMode::Local`.
+## What This Example Does
+
+1. **Defines a valuation in Python ([`export_signal.py`](./export_signal.py)):** Combines `Microprice` and `Midpoint` into a fair-value `Expression`, exports the graph via Monte's `save_signal()`, and records stable names (`micro`, `mid`) in `metadata.aliases`.
+2. **Auto-binds signals in Rust ([`custom_policy.rs`](../../crates/carlo-inprocess/examples/custom_policy.rs)):** Loads the JSON with `MontePlan::from_json(...).require_aux(...).validate()`. The token's valuation key is set to `@root`, so editing the Python expression never requires copying new generated IDs into TOML or Rust.
+3. **Customizes one risk hook (`BookImbalanceGuard`):** Overrides `RiskPolicy::compute_compromised_categories` using fast `AuxSlot` reads (`"micro"`, `"mid"`) to hold category 1 whenever order-book tilt exceeds an illustrative threshold.
+4. **Verifies `[15, 3, 15]` quote-mask transitions twice:**
+   - Balanced book → both categories open (`mask = 15`)
+   - Skewed book → category 1 held (`mask = 3`)
+   - Balanced book again → reopened (`mask = 15`)
+   Runs identically in deterministic offline replay (`InProcessReplayRunner`) and programmatic local shadow mode (`InProcessApp::from_plan(...).run(...)`).
 
 ## Run It
 
-### Option A: Zero-dependency run (embedded sample graph)
+### Option A — Instant Run (No Python or `../monte` Checkout Needed)
 
-```bash
+Uses an embedded sample graph:
+
+```sh
 cargo run -p carlo-inprocess --example custom_policy
 ```
 
-### Option B: Export a fresh graph from Python Monte and run against it
+### Option B — Export a Fresh Graph From Python Monte
 
-Assuming the `monte` repository sits alongside this checkout (`../monte`):
+With a sibling `../monte` checkout:
 
-```bash
+```sh
 PYTHONPATH=../monte/src python3 examples/monte_custom_policy/export_signal.py \
   --out /tmp/mon_valuation.json
 
@@ -29,4 +37,6 @@ cargo run -p carlo-inprocess --example custom_policy -- \
   --valuation /tmp/mon_valuation.json
 ```
 
-Try changing the expression weights in `export_signal.py`, re-running the export script, and re-running `cargo run`: the generated `valuation_id` changes, and Carlo rebinds `@root` and `micro`/`mid` automatically without editing Rust or TOML.
+Try changing the expression weights or passing `--instrument COINBASE.BTCUSD` to `export_signal.py` and re-running `custom_policy`: the generated `valuation_id` and instrument change automatically without editing Rust or TOML.
+
+**Next step:** See [`docs/CUSTOM_MODULES_GUIDE.md`](../../docs/CUSTOM_MODULES_GUIDE.md) to customize pricing, send scheduling, taker venues, relays, or chain feeds.

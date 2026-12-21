@@ -860,7 +860,7 @@ impl Default for EulerMaintenanceConfig {
 pub struct TakerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Moose Spot Trading API base URL (default: "https://api.moose.trade").
+    /// Moose Spot Trading API base URL (default: `<https://api.moose.trade>`).
     #[serde(default = "default_moose_api_url")]
     pub moose_api_url: String,
     /// Expected MooseAggregator proxy address verified against `/v1/config` & `/v1/quote`.

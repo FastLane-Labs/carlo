@@ -7,9 +7,10 @@
 //! 2. **1 unified [`Strategy`] trait + composable [`StandardStrategy`]**: drop-in users swap any
 //!    of 4 pure `&mut self` sub-traits (`RiskPolicy`, `ExecutionPricer`, `SendScheduler`,
 //!    `TakerPlanner`), while bespoke HFT teams implement [`Strategy`] directly with zero locks.
-//! 3. **Parallel [`TxBroadcaster`] pool + async edges**: parallel secp256k1 signing, precision
-//!    `send_at` spin release guarded by `AtomicU64` epoch, pluggable [`TxTransport`], pluggable
-//!    [`ChainFeed`], pluggable [`CapitalManager`], and pluggable [`TelemetrySink`].
+//! 3. **Parallel [`runtime::TxBroadcaster`] pool + async edges**: parallel secp256k1 signing,
+//!    precision `send_at` spin release guarded by `AtomicU64` epoch, pluggable [`TxTransport`],
+//!    pluggable [`chain_feed::ChainFeed`], pluggable [`CapitalManager`], and pluggable
+//!    [`TelemetrySink`].
 //! 4. **Deterministic offline [`ReplayRunner`]**: replays recorded `Event` streams through the
 //!    exact production `EngineCore` & `Strategy` with zero Tokio runtime and zero network I/O.
 

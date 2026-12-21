@@ -24,8 +24,8 @@ impl<S: Strategy> EngineCore<S> {
     /// and unique — only signed/broadcast transactions can be polled/reconciled after restart),
     /// advances Core's dispatch-ID allocator strictly past every restored ID, resets process-local
     /// `receipt_poll_in_flight` / `cancel` state, reserves each still-pending sender nonce and
-    /// historical replacement fee floor in [`SenderPool`], and reconstructs pending Maker lane
-    /// sequence tracking in [`PublicationTracker`].
+    /// historical replacement fee floor in [`carlo_core::sender_pool::SenderPool`], and
+    /// reconstructs pending Maker lane sequence tracking in [`crate::tracker::PublicationTracker`].
     pub fn restore_in_flight(&mut self, txs: Vec<InFlightTx>) -> anyhow::Result<()> {
         let mut seen_ids = std::collections::HashSet::with_capacity(txs.len());
         let mut seen_hashes = std::collections::HashSet::with_capacity(txs.len());

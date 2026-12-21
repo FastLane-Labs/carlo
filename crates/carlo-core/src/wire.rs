@@ -533,7 +533,7 @@ pub struct RiskParamsInput {
 }
 
 /// Rounds a symmetric PSD covariance matrix into int16 ticks (`1e9` scale) while preserving
-/// PSD via diagonal dominance (exact ThogAMM rounding rule).
+/// positive semi-definiteness via diagonal dominance.
 pub fn encode_psd_covariance(matrix: &[Vec<f64>]) -> Result<Vec<i16>> {
     let n = matrix.len();
     if n == 0 || n > MAX_CATEGORIES {
