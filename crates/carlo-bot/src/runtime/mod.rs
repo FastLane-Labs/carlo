@@ -714,6 +714,16 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
     /// Runs the Carlo node until `shutdown` signals `true` or a fail-closed safety violation exits.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        // Fast-exit if the caller's shutdown watch is already `true` or already closed.
+        let already_stopped = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => true,
+            _ = std::future::ready(()) => false,
+        };
+        if already_stopped {
+            return Ok(());
+        }
+
         let cfg = Arc::new(self.cfg);
         let shadow_mode = self.shadow_mode;
         let prop_amm = parse_address(&cfg.contract.prop_amm_address).unwrap_or([0u8; 20]);
@@ -721,19 +731,25 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let synthetic_local = shadow_mode == ShadowMode::Local && prop_amm == [0u8; 20];
         let quiet_window = Arc::new(AtomicBool::new(false));
 
-        // Internal shutdown watch bridged from caller's `shutdown` so an early startup-hook
-        // failure or fail-closed Core exit cleanly terminates every runtime-owned background task.
+        // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
+        // failure, fail-closed Core exit, or host future cancellation/abort ALL cleanly terminate
+        // Core's OS thread and every runtime-owned background task.
         let (internal_sd_tx, internal_sd_rx) = watch::channel(*shutdown.borrow());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut stop_guard = RuntimeStopGuard {
+            internal_sd_tx: internal_sd_tx.clone(),
+            stop_flag: Arc::clone(&stop_flag),
+            event_tx: None,
+            start_tx: None,
+        };
         {
             let mut ext_sd = shutdown.clone();
             let int_tx = internal_sd_tx.clone();
+            let stop_c = Arc::clone(&stop_flag);
             tokio::spawn(async move {
-                while ext_sd.changed().await.is_ok() {
-                    if *ext_sd.borrow() {
-                        let _ = int_tx.send(true);
-                        break;
-                    }
-                }
+                wait_for_shutdown(&mut ext_sd).await;
+                let _ = int_tx.send(true);
+                stop_c.store(true, Ordering::Release);
             });
         }
 
@@ -910,6 +926,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
         // 4. Create Core's two-lane lock-free ingress, work-stealing TxBroadcaster, and AsyncWorkers.
         let (event_tx, mut event_rx) = event_channel(cfg.runtime.event_queue_capacity);
+        stop_guard.event_tx = Some(event_tx.clone());
         let active_epoch = Arc::new(AtomicU64::new(1));
         let rt_handle = tokio::runtime::Handle::current();
 
@@ -966,7 +983,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         });
                     }
                     tokio::select! {
-                        _ = sd.changed() => if *sd.borrow() { break; },
+                        _ = wait_for_shutdown(&mut sd) => break,
                         _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
                     }
                 }
@@ -1039,7 +1056,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 let mut ticker = tokio::time::interval(poll_interval);
                 loop {
                     tokio::select! {
-                        _ = sd.changed() => if *sd.borrow() { break; },
+                        _ = wait_for_shutdown(&mut sd) => break,
                         _ = ticker.tick() => {
                             let now_ms = origin.elapsed().as_millis() as u64;
                             let last_ms = last_block_ms.load(Ordering::Acquire);
@@ -1067,7 +1084,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 8. Spawn Core's dedicated pinned OS thread!
-        let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_c = Arc::clone(&stop_flag);
         let pin_cpu = self.pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = self.busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
@@ -1082,6 +1098,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let quiet_core = Arc::clone(&quiet_window);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        stop_guard.start_tx = Some(start_tx);
 
         info!(
             chain_feed = feed_name,
@@ -1156,7 +1173,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 while !stop_flag_c.load(Ordering::Acquire) {
                     // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal).
                     let mut drained = 0usize;
-                    while drained < max_drain {
+                    while drained < max_drain && !stop_flag_c.load(Ordering::Acquire) {
                         let ev = match event_rx.try_recv() {
                             Ok(Event::Wake) => continue,
                             Ok(ev) => ev,
@@ -1166,6 +1183,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 break;
                             }
                         };
+                        if stop_flag_c.load(Ordering::Acquire) {
+                            break;
+                        }
                         drained += 1;
                         let now_inst = Instant::now();
                         let now_u = unix_now_ns();
@@ -1187,6 +1207,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 bail!("{err}");
                             }
                         }
+                    }
+
+                    if stop_flag_c.load(Ordering::Acquire) {
+                        break;
                     }
 
                     // 2. Drain zero-alloc direct inline packet ring (coalescing up to `max_coalesce`
@@ -1219,7 +1243,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 bail!("{err}");
                             }
                         }
-                        if proc.on_tick(&mut core.world) {
+                        if !stop_flag_c.load(Ordering::Acquire) && proc.on_tick(&mut core.world) {
                             let generation = core.world.signals.generation();
                             core.step_into(
                                 Event::SignalsUpdated {
@@ -1232,7 +1256,15 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             );
                             quiet_core.store(core.is_quiet_window(), Ordering::Release);
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                            if let Some(err) = core.fatal_error() {
+                                broadcaster.shutdown();
+                                bail!("{err}");
+                            }
                         }
+                    }
+
+                    if stop_flag_c.load(Ordering::Acquire) {
+                        break;
                     }
 
                     // 3. Run Strategy/Core deadline timer when due.
@@ -1275,7 +1307,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 let res = proc.poll_direct(&mut core.world, max_coalesce);
                                 if res.consumed > 0 {
                                     proc.arm_wake(false);
-                                    if res.dirty > 0 {
+                                    if res.dirty > 0 && !stop_flag_c.load(Ordering::Acquire) {
                                         let generation = core.world.signals.generation();
                                         core.step_into(
                                             Event::SignalsUpdated {
@@ -1296,9 +1328,18 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     continue;
                                 }
                             }
+                            if stop_flag_c.load(Ordering::Acquire) {
+                                if let Some(proc) = inline_proc.as_ref() {
+                                    proc.arm_wake(false);
+                                }
+                                break;
+                            }
                             let recv_res = event_rx.recv_timeout(sleep_for);
                             if let Some(proc) = inline_proc.as_ref() {
                                 proc.arm_wake(false);
+                            }
+                            if stop_flag_c.load(Ordering::Acquire) {
+                                break;
                             }
                             match recv_res {
                                 Ok(Event::Wake) => {}
@@ -1335,41 +1376,45 @@ impl<S: Strategy> RuntimeBuilder<S> {
             })
             .context("failed spawning carlo-core OS thread")?;
 
-        // Wait for Core initialization before firing optional downstream startup hook.
+        // Wait for Core initialization before firing optional downstream startup hooks.
         if let Err(err) = ready_rx
             .await
             .context("carlo-core terminated before ready")
             .and_then(|inner| inner)
         {
-            let _ = internal_sd_tx.send(true);
-            let _ = start_tx.send(false);
+            stop_guard.trigger();
             let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
             return Err(err);
+        }
+        if *shutdown.borrow() || stop_flag.load(Ordering::Acquire) {
+            stop_guard.trigger();
+            let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
+            return Ok(());
         }
         if let Err(err) = self
             .on_started
             .into_iter()
             .try_for_each(|hook| hook(runtime_ctx.clone()))
         {
-            let _ = internal_sd_tx.send(true);
-            stop_flag.store(true, Ordering::Release);
-            let _ = start_tx.send(false);
-            let _ = event_tx.try_send_high(Event::Wake);
+            stop_guard.trigger();
             let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
             return Err(err);
         }
-        let _ = start_tx.send(true);
+        if *shutdown.borrow() || stop_flag.load(Ordering::Acquire) {
+            stop_guard.trigger();
+            let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
+            return Ok(());
+        }
+        if let Some(tx) = stop_guard.start_tx.take() {
+            let _ = tx.send(true);
+        }
 
-        // Wait for shutdown signal or Core thread exit.
+        // Wait for shutdown signal (`true` or closed watch) or Core thread exit.
         let join_fut = tokio::task::spawn_blocking(move || core_thread.join());
         tokio::pin!(join_fut);
         let res = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    let _ = internal_sd_tx.send(true);
-                    stop_flag.store(true, Ordering::Release);
-                    let _ = event_tx.try_send_high(Event::Wake);
-                }
+            _ = wait_for_shutdown(&mut shutdown) => {
+                stop_guard.trigger();
                 match join_fut.await {
                     Ok(Ok(res)) => res,
                     Ok(Err(_)) => bail!("carlo-core OS thread panicked"),
@@ -1377,7 +1422,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 }
             }
             res = &mut join_fut => {
-                let _ = internal_sd_tx.send(true);
+                stop_guard.trigger();
                 match res {
                     Ok(Ok(inner)) => inner,
                     Ok(Err(_)) => bail!("carlo-core OS thread panicked"),
@@ -1385,8 +1430,49 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 }
             }
         };
-        let _ = internal_sd_tx.send(true);
+        stop_guard.trigger();
         res
+    }
+}
+
+/// Resolves when a shutdown `watch::Receiver<bool>` becomes `true` OR when all senders are dropped
+/// (ignoring redundant `false` updates and succeeding immediately if already `true`).
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+/// RAII teardown guard ensuring normal exit, startup failure, or dropped/aborted host futures
+/// immediately stop Core's OS thread and every runtime-owned background task.
+struct RuntimeStopGuard {
+    internal_sd_tx: watch::Sender<bool>,
+    stop_flag: Arc<AtomicBool>,
+    event_tx: Option<EventSender>,
+    start_tx: Option<std::sync::mpsc::SyncSender<bool>>,
+}
+
+impl RuntimeStopGuard {
+    fn trigger(&mut self) {
+        let _ = self.internal_sd_tx.send(true);
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(tx) = self.start_tx.take() {
+            let _ = tx.send(false);
+        }
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.try_send_high(Event::Wake);
+        }
+    }
+}
+
+impl Drop for RuntimeStopGuard {
+    fn drop(&mut self) {
+        self.trigger();
     }
 }
 

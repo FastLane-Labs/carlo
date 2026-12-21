@@ -1,4 +1,4 @@
-//! Packet-level deterministic replay runner tying Monte's real [`MonteSignalProcessor`] directly
+//! Packet-level deterministic replay runner tying Monte's real `MonteSignalProcessor` directly
 //! to Carlo's [`EngineCore`] with injected clocks (zero Tokio, zero NATS, zero wall-clock drift).
 //!
 //! Runs the exact same inline signal graph, feed silence/staleness guards, observers, and strategy
@@ -6,8 +6,7 @@
 //! collecting them for regression assertions.
 
 use crate::monte_processor::{
-    BatchFlushObserver, DirectMarketPacket, MonteProcessorConfig, MonteSignalProcessor,
-    SignalObserver,
+    BatchFlushObserver, DirectMarketPacket, MonteSignalProcessor, SignalObserver,
 };
 use crate::plan::{DoctorReport, ValidatedMontePlan};
 use anyhow::Result;
@@ -100,12 +99,13 @@ pub struct ReplaySummary {
     pub commands_emitted: usize,
 }
 
-/// Deterministic offline runner executing Monte's inline [`MarketDataEngine`] + Carlo's
+/// Deterministic offline runner executing Monte's inline `MarketDataEngine` + Carlo's
 /// [`EngineCore`] together on the caller's thread with injected clocks.
 pub struct InProcessReplayRunner<S: Strategy> {
     pub core: EngineCore<S>,
     processor: MonteSignalProcessor,
     cmds_buf: Vec<Command>,
+    step_scratch: Vec<Command>,
 }
 
 impl<S: Strategy> InProcessReplayRunner<S> {
@@ -124,6 +124,7 @@ impl<S: Strategy> InProcessReplayRunner<S> {
         signal_observer: Option<SignalObserver>,
         batch_observer: Option<BatchFlushObserver>,
     ) -> Result<Self> {
+        plan.validate_config_compatibility(&cfg)?;
         let mut world = WorldState::new(
             Arc::new(cfg.clone()),
             shadow_mode,
@@ -133,40 +134,52 @@ impl<S: Strategy> InProcessReplayRunner<S> {
             start_at,
             start_unix_ns,
         )?;
-        let proc_cfg = MonteProcessorConfig {
-            strategy: plan.strategy,
-            registry: plan.registry,
-            feed_instruments: plan.feed_instruments,
-            watched_outputs: plan.watched_outputs,
-            per_instrument_silence_secs: plan.max_feed_silence_seconds,
-            default_silence_secs: plan.default_silence_secs,
-            gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
-            fresh_feed_age_ns: cfg.runtime.fresh_feed_age_ms.saturating_mul(1_000_000),
-            heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
+        let (_, proc_cfg) = plan.into_processor_config(
+            &cfg,
             signal_observer,
             batch_observer,
-            direct_rx: None,
-            wake_armed: Arc::new(AtomicBool::new(false)),
-        };
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
         let processor = MonteSignalProcessor::build(proc_cfg, &mut world)?;
         let core = EngineCore::new(world, strategy);
         Ok(Self {
             core,
             processor,
             cmds_buf: Vec::with_capacity(8),
+            step_scratch: Vec::with_capacity(8),
         })
     }
 
     /// Evaluates current feed & watched-signal readiness (identical diagnostics to `--doctor`).
     pub fn evaluate_readiness(&self) -> DoctorReport {
-        let default_max_age = Duration::from_millis(self.core.world.cfg.risk.stale_valuation_ms);
+        let val_max_age = Duration::from_millis(self.core.world.cfg.risk.stale_valuation_ms);
+        let rate_max_age = Duration::from_millis(self.core.world.cfg.taker.stale_market_rate_ms);
         self.processor
-            .evaluate_readiness(&self.core.world, default_max_age)
+            .evaluate_readiness(&self.core.world, val_max_age, rate_max_age)
+    }
+
+    #[inline]
+    fn step_core_appending(
+        &mut self,
+        ev: Event,
+        at: Instant,
+        unix_ns: u64,
+        cmds: &mut Vec<Command>,
+    ) {
+        if self.core.fatal_error().is_some() {
+            return;
+        }
+        self.core.step_into(ev, at, unix_ns, &mut self.step_scratch);
+        cmds.append(&mut self.step_scratch);
     }
 
     /// Processes a single deterministic [`ReplayStepInput`] and appends emitted [`Command`]s into
-    /// `cmds`.
+    /// `cmds`. Returns immediately without stepping once `core.fatal_error()` is set.
     pub fn step(&mut self, input: ReplayStepInput, cmds: &mut Vec<Command>) {
+        if self.core.fatal_error().is_some() {
+            return;
+        }
         match input {
             ReplayStepInput::MarketPacket {
                 at,
@@ -190,7 +203,7 @@ impl<S: Strategy> InProcessReplayRunner<S> {
                         generation: self.core.world.signals.generation(),
                         dirty_count: dirty,
                     };
-                    self.core.step_into(ev, at, unix_ns, cmds);
+                    self.step_core_appending(ev, at, unix_ns, cmds);
                 }
             }
             ReplayStepInput::MarketBatch {
@@ -215,7 +228,7 @@ impl<S: Strategy> InProcessReplayRunner<S> {
                         generation: self.core.world.signals.generation(),
                         dirty_count: dirty,
                     };
-                    self.core.step_into(ev, at, unix_ns, cmds);
+                    self.step_core_appending(ev, at, unix_ns, cmds);
                 }
             }
             ReplayStepInput::CoreEvent { at, unix_ns, event } => {
@@ -228,10 +241,12 @@ impl<S: Strategy> InProcessReplayRunner<S> {
                         generation: self.core.world.signals.generation(),
                         dirty_count: 1,
                     };
-                    self.core.step_into(sig_ev, at, unix_ns, cmds);
+                    self.step_core_appending(sig_ev, at, unix_ns, cmds);
                 }
-                if let Some(ev) = self.processor.preprocess(&mut self.core.world, event) {
-                    self.core.step_into(ev, at, unix_ns, cmds);
+                if self.core.fatal_error().is_none()
+                    && let Some(ev) = self.processor.preprocess(&mut self.core.world, event)
+                {
+                    self.step_core_appending(ev, at, unix_ns, cmds);
                 }
             }
         }
@@ -239,7 +254,7 @@ impl<S: Strategy> InProcessReplayRunner<S> {
 
     /// Streams an arbitrary iterator of [`ReplayStepInput`]s through the runner, invoking
     /// `on_step(step_index, &WorldState, &[Command])` after every step with zero unbounded history
-    /// retention.
+    /// retention. Halts immediately if `EngineCore` enters a fail-closed `fatal_error`.
     pub fn run_streaming<I, F>(&mut self, inputs: I, mut on_step: F) -> ReplaySummary
     where
         I: IntoIterator<Item = ReplayStepInput>,
@@ -247,6 +262,9 @@ impl<S: Strategy> InProcessReplayRunner<S> {
     {
         let mut summary = ReplaySummary::default();
         for (idx, input) in inputs.into_iter().enumerate() {
+            if self.core.fatal_error().is_some() {
+                break;
+            }
             match &input {
                 ReplayStepInput::MarketPacket { .. } => summary.market_packets_processed += 1,
                 ReplayStepInput::MarketBatch { packets, .. } => {
@@ -261,20 +279,30 @@ impl<S: Strategy> InProcessReplayRunner<S> {
             summary.commands_emitted += cmds.len();
             on_step(idx, &self.core.world, &cmds);
             self.cmds_buf = cmds;
+            if self.core.fatal_error().is_some() {
+                break;
+            }
         }
         summary
     }
 
     /// Convenience helper collecting emitted commands per step (useful for concise unit tests).
+    /// Halts immediately if `EngineCore` enters a fail-closed `fatal_error`.
     pub fn run_collect<I>(&mut self, inputs: I) -> Vec<Vec<Command>>
     where
         I: IntoIterator<Item = ReplayStepInput>,
     {
         let mut out = Vec::new();
         for input in inputs {
+            if self.core.fatal_error().is_some() {
+                break;
+            }
             let mut cmds = Vec::new();
             self.step(input, &mut cmds);
             out.push(cmds);
+            if self.core.fatal_error().is_some() {
+                break;
+            }
         }
         out
     }

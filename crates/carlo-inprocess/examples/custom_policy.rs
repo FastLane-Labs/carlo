@@ -32,8 +32,7 @@ use monte_core::{BookLevel, InstrumentId};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate};
 use monte_signals::SignalRegistry;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -134,18 +133,43 @@ fn load_example_config() -> Result<BotConfig> {
 fn build_plan_from_json(cfg: &BotConfig, raw_json: &str) -> Result<carlo_inprocess::ValidatedMontePlan> {
     let parsed: serde_json::Value = serde_json::from_str(raw_json)?;
     let mut plan = MontePlan::from_json(cfg, raw_json, SignalRegistry::with_builtins())?;
-    if let Some(aliases) = parsed
+    let aliases = parsed
         .get("metadata")
         .and_then(|m| m.get("aliases"))
         .and_then(serde_json::Value::as_object)
-    {
-        for (alias, id_val) in aliases {
-            if let Some(sig_id) = id_val.as_str() {
-                plan = plan.require_aux(alias.clone(), sig_id, None);
-            }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "valuation JSON must contain metadata.aliases defining required `micro` and `mid` signals"
+            )
+        })?;
+    for required in ["micro", "mid"] {
+        let sig_id = aliases
+            .get(required)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("metadata.aliases is missing required alias `{required}`")
+            })?;
+        plan = plan.require_aux(required, sig_id, None);
+    }
+    for (alias, id_val) in aliases {
+        if alias != "micro"
+            && alias != "mid"
+            && let Some(sig_id) = id_val.as_str()
+        {
+            plan = plan.require_aux(alias.clone(), sig_id, None);
         }
     }
     plan.validate()
+}
+
+fn single_feed_instrument(plan: &carlo_inprocess::ValidatedMontePlan) -> Result<InstrumentId> {
+    match plan.feed_instruments() {
+        [inst] => Ok(inst.clone()),
+        feeds => anyhow::bail!(
+            "custom_policy example expects exactly 1 feed instrument, found {:?}",
+            feeds
+        ),
+    }
 }
 
 fn synthetic_two_token_snap(block_number: u64) -> DecodedPoolSnapshot {
@@ -242,6 +266,7 @@ fn synthetic_two_token_snap(block_number: u64) -> DecodedPoolSnapshot {
 
 fn run_offline_replay(cfg: &BotConfig, raw_json: &str) -> Result<Vec<u64>> {
     let plan = build_plan_from_json(cfg, raw_json)?;
+    let feed_inst = single_feed_instrument(&plan)?;
     let t0 = Instant::now();
     let base_ns = 1_750_000_000_000_000_000u64;
     let strategy = StandardStrategy::defaults(cfg).with_risk_policy(BookImbalanceGuard::new(30.0));
@@ -280,7 +305,7 @@ fn run_offline_replay(cfg: &BotConfig, raw_json: &str) -> Result<Vec<u64>> {
         let ts = base_ns + step * 50_000_000;
         let book = BookSnapshot::new(
             ts,
-            InstrumentId::from("COINBASE.MONUSD"),
+            feed_inst.clone(),
             vec![BookLevel::new(0.99, bid_sz)],
             vec![BookLevel::new(1.01, ask_sz)],
         );
@@ -353,8 +378,9 @@ async fn main() -> Result<()> {
 
     // Programmatic local shadow run inside our own Tokio runtime with explicit shutdown.
     let plan = build_plan_from_json(&cfg, &raw_json)?;
-    let last_mask = Arc::new(AtomicU64::new(u64::MAX));
-    let last_mask_c = Arc::clone(&last_mask);
+    let feed_inst = single_feed_instrument(&plan)?;
+    let shadow_masks = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let shadow_masks_c = Arc::clone(&shadow_masks);
     let (sd_tx, sd_rx) = watch::channel(false);
     let sd_tx_feed = sd_tx.clone();
 
@@ -374,7 +400,7 @@ async fn main() -> Result<()> {
                 };
                 let snap = BookSnapshot::new(
                     unix_now_ns(),
-                    InstrumentId::from("COINBASE.MONUSD"),
+                    feed_inst.clone(),
                     vec![BookLevel::new(0.99, b)],
                     vec![BookLevel::new(1.01, a)],
                 );
@@ -383,21 +409,29 @@ async fn main() -> Result<()> {
                     received_ns: None,
                     stale_override: Some(false),
                 });
-                std::thread::sleep(Duration::from_millis(35));
+                std::thread::sleep(Duration::from_millis(40));
             }
             let _ = sd_tx_feed.send(true);
         });
         Ok(())
     })
     .with_batch_observer(Arc::new(move |w, _, _| {
-        if let Some(mask) = w.virtual_shadow.sides_mask
-            && last_mask_c.swap(mask, Ordering::Relaxed) != mask
-        {
-            println!("Local shadow mask transition -> {mask}");
+        if let Some(mask) = w.virtual_shadow.sides_mask {
+            let mut list = shadow_masks_c.lock().expect("shadow_masks mutex");
+            if list.last().copied() != Some(mask) {
+                println!("Local shadow mask transition -> {mask}");
+                list.push(mask);
+            }
         }
     }));
 
     app.run(cfg, ShadowMode::Local, sd_rx).await?;
+    let observed = shadow_masks.lock().expect("shadow_masks mutex").clone();
+    println!("Local shadow mask transitions: {observed:?}");
+    anyhow::ensure!(
+        observed == vec![15, 3, 15],
+        "expected local shadow mask sequence [15, 3, 15], got {observed:?}"
+    );
     Ok(())
 }
 
@@ -411,19 +445,26 @@ mod tests {
         let masks = run_offline_replay(&cfg, SAMPLE_VALUATION_JSON).unwrap();
         assert_eq!(masks, vec![15, 3, 15]);
 
-        // Swap the generated root `valuation_id` cleanly — zero Rust or TOML edits required!
-        let edited_json = SAMPLE_VALUATION_JSON.replace("mon_fair_root", "expr_v2_deadbeef");
+        // Swap the generated root `valuation_id` AND instrument cleanly — zero Rust or TOML edits!
+        let edited_json = SAMPLE_VALUATION_JSON
+            .replace("mon_fair_root", "expr_v2_deadbeef")
+            .replace("COINBASE.MONUSD", "COINBASE.BTCUSD");
         let masks_v2 = run_offline_replay(&cfg, &edited_json).unwrap();
         assert_eq!(masks_v2, vec![15, 3, 15]);
 
+        // Missing required alias in metadata must fail loudly instead of silently holding all ticks.
+        let missing_alias = SAMPLE_VALUATION_JSON.replace(r#""mid": "mon_midpoint""#, r#""other": "mon_midpoint""#);
+        assert!(build_plan_from_json(&cfg, &missing_alias).is_err());
+
         // Programmatic doctor verifies feeds + `@root` valuation + required aux aliases.
         let plan = build_plan_from_json(&cfg, &edited_json).unwrap();
+        let feed_inst = single_feed_instrument(&plan).unwrap();
         let report = InProcessApp::standard_from_plan(plan)
             .with_disable_nats_market_data(true)
-            .with_feed_starter(|_, h| {
+            .with_feed_starter(move |_, h| {
                 let snap = BookSnapshot::new(
                     unix_now_ns(),
-                    InstrumentId::from("COINBASE.MONUSD"),
+                    feed_inst,
                     vec![BookLevel::new(0.99, 100.0)],
                     vec![BookLevel::new(1.01, 100.0)],
                 );

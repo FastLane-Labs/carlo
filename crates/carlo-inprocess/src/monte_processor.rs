@@ -439,7 +439,8 @@ impl MonteSignalProcessor {
     pub(crate) fn evaluate_readiness(
         &self,
         world: &WorldState,
-        default_max_age: Duration,
+        default_val_max_age: Duration,
+        default_rate_max_age: Duration,
     ) -> DoctorReport {
         let now = world.now;
         let feeds = self
@@ -455,7 +456,11 @@ impl MonteSignalProcessor {
             .outputs
             .iter()
             .map(|out| {
-                let max_age = out.max_age.unwrap_or(default_max_age);
+                let role_default = match out.role {
+                    WatchedRole::MarketRate => default_rate_max_age,
+                    WatchedRole::Valuation | WatchedRole::Aux => default_val_max_age,
+                };
+                let max_age = out.max_age.unwrap_or(role_default);
                 let (entry, fresh_val) = match out.slot {
                     ResolvedSlot::Valuation(slot) => (
                         world.signals.get_valuation_entry(slot),
@@ -511,6 +516,28 @@ impl MonteSignalProcessor {
         DoctorReport { feeds, signals }
     }
 
+    /// Advances Monte's internal signal clocks, releases expired sequence-gap holds, and enforces
+    /// per-feed silence timeouts at `now_ns`. Returns `true` if any feed validity changed.
+    fn advance_live_clocks_and_guards(&mut self, now_ns: u64) -> bool {
+        let now_ns = self.engine.set_live_now_ns(now_ns);
+        if self
+            .event_loop
+            .next_live_clock_ns()
+            .is_some_and(|next| next <= now_ns)
+        {
+            let mut handler = GraphApplyHandler {
+                engine: &mut self.engine,
+                dirty: &mut self.dirty,
+            };
+            let _ = self.event_loop.process_live_clock(now_ns, &mut handler);
+        }
+        let mut validity_changed = self
+            .sequences
+            .release_expired_holds(&mut self.engine, now_ns);
+        validity_changed |= self.silence.hold_silent(&mut self.engine, now_ns);
+        validity_changed
+    }
+
     /// Ingests an iterator of [`DirectMarketPacket`]s inline and flushes dirty (or all, on validity
     /// transition / heartbeat) outputs into `world.signals` in one coherent batch. Shared by both
     /// live `poll_direct` and deterministic [`crate::InProcessReplayRunner`].
@@ -533,6 +560,7 @@ impl MonteSignalProcessor {
         if processed == 0 {
             return 0;
         }
+        any_validity_changed |= self.advance_live_clocks_and_guards(latest_now_ns);
         let heartbeat_due =
             world.now.saturating_duration_since(self.last_full_refresh) >= self.heartbeat_interval;
         if any_validity_changed || heartbeat_due {
@@ -664,6 +692,7 @@ impl MonteSignalProcessor {
                 .process_live_packet(packet, now_ns, &mut handler);
         }
         validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+        validity_changed |= self.advance_live_clocks_and_guards(now_ns);
         if validity_changed {
             self.sync_all(world, now_ns)
         } else {
@@ -672,7 +701,8 @@ impl MonteSignalProcessor {
     }
 
     /// Single unified value extraction & slot write shared by both dirty-only and full refresh.
-    /// Preserves positive-only semantics for valuations/rates vs arbitrary finite signed aux values.
+    /// Preserves positive-only semantics for valuations/rates vs arbitrary finite signed aux values,
+    /// and avoids stamping `updated_at` onto never-populated invalid slots at startup.
     #[inline]
     fn sync_output(
         &self,
@@ -694,6 +724,14 @@ impl MonteSignalProcessor {
                     }
                     _ => (0.0, false),
                 };
+                if !ok
+                    && world
+                        .signals
+                        .get_valuation_entry(slot)
+                        .is_none_or(|e| e.updated_at.is_none())
+                {
+                    return false;
+                }
                 world
                     .signals
                     .set_valuation_slot(slot, val, ok, now, Some(now_ns))
@@ -708,6 +746,14 @@ impl MonteSignalProcessor {
                     }
                     _ => (0.0, false),
                 };
+                if !ok
+                    && world
+                        .signals
+                        .get_rate_entry(slot)
+                        .is_none_or(|e| e.updated_at.is_none())
+                {
+                    return false;
+                }
                 world
                     .signals
                     .set_rate_slot(slot, val, ok, now, Some(now_ns))
@@ -722,6 +768,14 @@ impl MonteSignalProcessor {
                     }
                     _ => (0.0, false),
                 };
+                if !ok
+                    && world
+                        .signals
+                        .get_aux_entry(slot)
+                        .is_none_or(|e| e.updated_at.is_none())
+                {
+                    return false;
+                }
                 world
                     .signals
                     .set_aux_slot(slot, val, ok, now, Some(now_ns))
@@ -875,6 +929,7 @@ impl InlineEventProcessor for MonteSignalProcessor {
         if processed == 0 {
             return DirectPollResult::default();
         }
+        any_validity_changed |= self.advance_live_clocks_and_guards(latest_now_ns);
         let heartbeat_due =
             world.now.saturating_duration_since(self.last_full_refresh) >= self.heartbeat_interval;
         let dirty = if any_validity_changed || heartbeat_due {
@@ -893,23 +948,9 @@ impl InlineEventProcessor for MonteSignalProcessor {
     }
 
     fn on_tick(&mut self, world: &mut WorldState) -> bool {
-        let now_ns = self.engine.set_live_now_ns(world.now_unix_ns);
         self.dirty.clear();
-        if self
-            .event_loop
-            .next_live_clock_ns()
-            .is_some_and(|next| next <= now_ns)
-        {
-            let mut handler = GraphApplyHandler {
-                engine: &mut self.engine,
-                dirty: &mut self.dirty,
-            };
-            let _ = self.event_loop.process_live_clock(now_ns, &mut handler);
-        }
-        let mut validity_changed = self
-            .sequences
-            .release_expired_holds(&mut self.engine, now_ns);
-        validity_changed |= self.silence.hold_silent(&mut self.engine, now_ns);
+        let now_ns = world.now_unix_ns;
+        let validity_changed = self.advance_live_clocks_and_guards(now_ns);
 
         if validity_changed
             || world.now.saturating_duration_since(self.last_full_refresh)
@@ -1005,8 +1046,10 @@ pub(crate) fn spawn_monte_nats_reader(
                         warn!(error = %err, addr = %nats_addr, "Monte NATS connect failed; retrying in 1s");
                     }
                 }
-                if !stop_flag.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_secs(1));
+                let retry_deadline = Instant::now() + Duration::from_secs(1);
+                while !stop_flag.load(Ordering::Acquire) && Instant::now() < retry_deadline {
+                    let rem = retry_deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(rem.min(Duration::from_millis(20)));
                 }
             }
         })

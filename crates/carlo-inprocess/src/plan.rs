@@ -1,7 +1,10 @@
 //! Validated inline Monte plan, root auto-binding (`@root`), stable signal aliases, and
 //! input-aware readiness diagnostics (`DoctorReport`).
 
-use crate::monte_processor::{WatchedOutputSpec, WatchedRole};
+use crate::monte_processor::{
+    BatchFlushObserver, DirectMarketPacket, MonteProcessorConfig, SignalObserver,
+    WatchedOutputSpec, WatchedRole,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_bot::signals::scoped_key;
 use carlo_core::config::BotConfig;
@@ -12,6 +15,8 @@ use monte_signals::{BuildError, SignalGraph, SignalRegistry};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Sentinel valuation key that automatically resolves to the exported root `valuation_id` /
@@ -251,6 +256,7 @@ impl MontePlan {
         let default_silence_secs = self
             .max_feed_silence_override
             .unwrap_or(self.cfg.monte.max_feed_silence_secs);
+        let config_fingerprint = PlanConfigFingerprint::from_config(&self.cfg);
 
         Ok(ValidatedMontePlan {
             strategy: self.loaded.strategy,
@@ -263,7 +269,52 @@ impl MontePlan {
             default_silence_secs,
             channel,
             nats_subjects,
+            config_fingerprint,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanConfigFingerprint {
+    token_valuations: Vec<(String, String, Option<String>)>,
+    taker_rate_keys: BTreeSet<String>,
+}
+
+impl PlanConfigFingerprint {
+    fn from_config(cfg: &BotConfig) -> Self {
+        let token_valuations = cfg
+            .monte
+            .tokens
+            .iter()
+            .filter(|t| t.fixed_price_usd.is_none())
+            .map(|t| {
+                let scoped = t
+                    .monte_valuation_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(|k| scoped_key(t.monte_strategy_id.as_deref(), k));
+                (t.symbol.clone(), t.address.to_ascii_lowercase(), scoped)
+            })
+            .collect();
+        let mut taker_rate_keys = BTreeSet::new();
+        if cfg.taker.enabled {
+            for pair in &cfg.taker.pairs {
+                for maybe_key in [
+                    pair.monte_market_rate_key.as_deref(),
+                    pair.monte_onchain_price_in_key.as_deref(),
+                    pair.monte_onchain_price_out_key.as_deref(),
+                ] {
+                    if let Some(k) = maybe_key.map(str::trim).filter(|s| !s.is_empty()) {
+                        taker_rate_keys.insert(k.to_owned());
+                    }
+                }
+            }
+        }
+        Self {
+            token_valuations,
+            taker_rate_keys,
+        }
     }
 }
 
@@ -280,6 +331,7 @@ pub struct ValidatedMontePlan {
     pub(crate) default_silence_secs: f64,
     pub(crate) channel: String,
     pub(crate) nats_subjects: Vec<String>,
+    config_fingerprint: PlanConfigFingerprint,
 }
 
 impl ValidatedMontePlan {
@@ -326,6 +378,59 @@ impl ValidatedMontePlan {
             .map(|o| (o.store_key.as_str(), &o.signal_id, o.role, o.required))
             .collect()
     }
+
+    /// Verifies that a runtime [`BotConfig`]'s token valuation keys and enabled taker market-rate
+    /// keys match those validated when this plan was constructed.
+    pub fn validate_config_compatibility(&self, cfg: &BotConfig) -> Result<()> {
+        let actual = PlanConfigFingerprint::from_config(cfg);
+        if actual.token_valuations != self.config_fingerprint.token_valuations {
+            bail!(
+                "runtime BotConfig token valuation keys do not match ValidatedMontePlan (expected {:?}, got {:?}); rebuild MontePlan against the runtime config",
+                self.config_fingerprint.token_valuations,
+                actual.token_valuations
+            );
+        }
+        if !actual
+            .taker_rate_keys
+            .is_subset(&self.config_fingerprint.taker_rate_keys)
+        {
+            let missing: Vec<&String> = actual
+                .taker_rate_keys
+                .difference(&self.config_fingerprint.taker_rate_keys)
+                .collect();
+            bail!(
+                "runtime BotConfig requires taker market-rate keys {missing:?} not validated in ValidatedMontePlan; rebuild MontePlan against the runtime config"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_processor_config(
+        self,
+        cfg: &BotConfig,
+        signal_observer: Option<SignalObserver>,
+        batch_observer: Option<BatchFlushObserver>,
+        direct_rx: Option<crossbeam_channel::Receiver<DirectMarketPacket>>,
+        wake_armed: Arc<AtomicBool>,
+    ) -> (Vec<String>, MonteProcessorConfig) {
+        let nats_subjects = self.nats_subjects;
+        let proc_cfg = MonteProcessorConfig {
+            strategy: self.strategy,
+            registry: self.registry,
+            feed_instruments: self.feed_instruments,
+            watched_outputs: self.watched_outputs,
+            per_instrument_silence_secs: self.max_feed_silence_seconds,
+            default_silence_secs: self.default_silence_secs,
+            gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
+            fresh_feed_age_ns: cfg.runtime.fresh_feed_age_ms.saturating_mul(1_000_000),
+            heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
+            signal_observer,
+            batch_observer,
+            direct_rx,
+            wake_armed,
+        };
+        (nats_subjects, proc_cfg)
+    }
 }
 
 fn resolve_signal_ref(
@@ -354,20 +459,35 @@ fn resolve_watched_outputs(
     all_feeds: &[InstrumentId],
 ) -> Result<Vec<WatchedOutputSpec>> {
     let mut outputs = Vec::new();
+    let mut canonical_owners: HashMap<(WatchedRole, String), SignalId> = HashMap::new();
+    let mut used_overrides: HashSet<String> = HashSet::new();
     let mut root_bound_tokens = 0usize;
 
     for tok in &cfg.monte.tokens {
         if tok.fixed_price_usd.is_some() {
             continue;
         }
-        let Some(key) = tok.monte_valuation_key.as_deref() else {
+        let Some(key) = tok
+            .monte_valuation_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
             continue;
         };
         let store_key = scoped_key(tok.monte_strategy_id.as_deref(), key);
-        let override_sid = valuation_overrides
-            .get(&store_key)
-            .or_else(|| valuation_overrides.get(key))
-            .or_else(|| valuation_overrides.get(&tok.symbol));
+        let override_sid = if let Some(ov) = valuation_overrides.get(&store_key) {
+            used_overrides.insert(store_key.clone());
+            Some(ov)
+        } else if let Some(ov) = valuation_overrides.get(key) {
+            used_overrides.insert(key.to_owned());
+            Some(ov)
+        } else if let Some(ov) = valuation_overrides.get(&tok.symbol) {
+            used_overrides.insert(tok.symbol.clone());
+            Some(ov)
+        } else {
+            None
+        };
 
         let sid = if let Some(ov) = override_sid {
             resolve_signal_ref(
@@ -379,7 +499,7 @@ fn resolve_watched_outputs(
             root_bound_tokens += 1;
             if root_bound_tokens > 1 {
                 bail!(
-                    "multiple tokens reference `{ROOT_VALUATION_SENTINEL}`; bind each asset explicitly with MontePlan::bind_valuation"
+                    "multiple tokens reference `{ROOT_VALUATION_SENTINEL}`; configure distinct `monte_valuation_key` values per asset and bind them with MontePlan::bind_valuation"
                 );
             }
             resolve_signal_ref(key, valuation_root_id, &format!("token '{}'", tok.symbol))?
@@ -394,23 +514,42 @@ fn resolve_watched_outputs(
                 tok.symbol
             );
         }
+        if let Some(prev) = canonical_owners.get(&(WatchedRole::Valuation, store_key.clone())) {
+            if prev != &sid {
+                bail!(
+                    "conflicting valuation destination key '{}': mapped to both '{}' and '{}'; configure distinct `monte_valuation_key` values per asset",
+                    store_key,
+                    prev,
+                    sid
+                );
+            }
+            continue;
+        }
+        canonical_owners.insert((WatchedRole::Valuation, store_key.clone()), sid.clone());
         let deps = feed_deps_map
             .get(&sid)
             .cloned()
             .unwrap_or_else(|| all_feeds.to_vec());
-        let mut alias_keys = Vec::new();
-        if sid.as_str() != store_key {
-            alias_keys.push(sid.as_str().to_owned());
-        }
         outputs.push(WatchedOutputSpec {
             signal_id: sid,
             store_key,
-            alias_keys,
+            alias_keys: Vec::new(),
             role: WatchedRole::Valuation,
             feed_deps: deps,
             required: true,
             max_age: None,
         });
+    }
+
+    let unused_overrides: Vec<&str> = valuation_overrides
+        .keys()
+        .filter(|k| !used_overrides.contains(k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unused_overrides.is_empty() {
+        bail!(
+            "unused valuation binding override(s): {unused_overrides:?} (matched no non-fixed configured token)"
+        );
     }
 
     let mut seen_rates = HashSet::new();
@@ -421,7 +560,7 @@ fn resolve_watched_outputs(
                 pair.monte_onchain_price_in_key.as_deref(),
                 pair.monte_onchain_price_out_key.as_deref(),
             ] {
-                if let Some(k) = maybe_key.filter(|s| !s.trim().is_empty())
+                if let Some(k) = maybe_key.map(str::trim).filter(|s| !s.is_empty())
                     && seen_rates.insert(k.to_owned())
                 {
                     let sid = SignalId::from(k);
@@ -431,6 +570,7 @@ fn resolve_watched_outputs(
                             sid
                         );
                     }
+                    canonical_owners.insert((WatchedRole::MarketRate, k.to_owned()), sid.clone());
                     let deps = feed_deps_map
                         .get(&sid)
                         .cloned()
@@ -481,25 +621,38 @@ fn resolve_watched_outputs(
             };
             continue;
         }
+        canonical_owners.insert((WatchedRole::Aux, spec.alias.clone()), sid.clone());
         let deps = feed_deps_map
             .get(&sid)
             .cloned()
             .unwrap_or_else(|| all_feeds.to_vec());
-        let mut alias_keys = Vec::new();
-        if sid.as_str() != spec.alias {
-            alias_keys.push(sid.as_str().to_owned());
-        }
         let pos = outputs.len();
         aux_pos_by_alias.insert(spec.alias.clone(), pos);
         outputs.push(WatchedOutputSpec {
             signal_id: sid,
             store_key: spec.alias.clone(),
-            alias_keys,
+            alias_keys: Vec::new(),
             role: WatchedRole::Aux,
             feed_deps: deps,
             required: spec.required,
             max_age: spec.max_age,
         });
+    }
+
+    // Pass 2: attach optional raw-ID convenience aliases ONLY when they do not collide with any
+    // canonical destination key or earlier alias in the same role namespace.
+    let mut alias_owners: HashMap<(WatchedRole, String), SignalId> = HashMap::new();
+    for out in &mut outputs {
+        let raw_id = out.signal_id.as_str();
+        if raw_id == out.store_key {
+            continue;
+        }
+        let key = (out.role, raw_id.to_owned());
+        if canonical_owners.contains_key(&key) || alias_owners.contains_key(&key) {
+            continue;
+        }
+        alias_owners.insert(key, out.signal_id.clone());
+        out.alias_keys.push(raw_id.to_owned());
     }
 
     Ok(outputs)
@@ -756,10 +909,20 @@ fn compute_signal_feed_dependencies(
                 }
             }
         }
-        let is_constant = sig_types
-            .get(&id)
-            .is_some_and(|t| t.eq_ignore_ascii_case("Constant"));
-        let final_feeds = if force_all || (feeds.is_empty() && !is_constant) {
+        let all_leaves_feedless = !visited_sigs.is_empty()
+            && visited_sigs.iter().all(|s| {
+                let has_sig_deps = direct_sigs.get(s).is_some_and(|d| !d.is_empty());
+                if has_sig_deps {
+                    sig_types
+                        .get(s)
+                        .is_some_and(|t| builtin_types.contains(t.as_str()))
+                } else {
+                    sig_types.get(s).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("Constant") || t.eq_ignore_ascii_case("Invalid")
+                    })
+                }
+            });
+        let final_feeds = if force_all || (feeds.is_empty() && !all_leaves_feedless) {
             feed_instruments.to_vec()
         } else {
             feeds.into_iter().collect()
