@@ -1,6 +1,6 @@
 # Modular Architecture & Zero-Fork Customization
 
-`monte-prop-amm` is designed so operators can start running immediately with simple, battle-tested defaults and later drop in proprietary strategies — custom MEV bidding, slot-aware send timing, non-Moose taker venues, CEX/DeFi capital hedgers, future Monad private relays, execution-events feeds, or custom Grafana/Datadog telemetry — **without forking the repository, without extra microservices, and without sacrificing latency**.
+Carlo is designed so operators can start running immediately with simple, battle-tested defaults and later drop in proprietary Maker and Taker strategies — custom risk/wrapper policies, MEV bidding, slot-aware send timing, non-Moose taker venues, CEX/DeFi capital hedgers, future Monad private relays, execution-events feeds, or custom Grafana/Datadog telemetry — **without forking the repository, without extra microservices, and without sacrificing latency**.
 
 > **Looking for the step-by-step cookbook?** See **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** for full trait signatures, end-to-end architecture call order, invariants, companion Solidity `takerContract` templates, direct in-process signal injection, and copy-paste replacement recipes for the pluggable modules.
 
@@ -10,7 +10,7 @@ Hot-path decisions like policy/risk evaluation (`PolicyModule`), MEV bid sizing 
 
 Instead, `prop-amm-bot` is both a ready-to-run binary **and a Rust library crate**:
 
-1. Keep `monte-prop-amm` as a pinned git dependency in a tiny private wrapper crate (~30 lines of Rust).
+1. Keep Carlo (`prop-amm-bot` / `prop-amm-core`) as a pinned git dependency in a tiny private wrapper crate (~30 lines of Rust).
 2. Construct `BotModules::defaults(&cfg, shadow_mode)?` to inherit all 8 upstream defaults.
 3. Replace **only** the subsystem(s) you want with `.with_*_module(...)`.
 4. Call `run_bot_with_modules(cfg, shadow_mode, modules, shutdown)`.
@@ -39,7 +39,7 @@ Hot-path trait calls (`PolicyModule` price/taker/wrapper checks, `ExecutionPrici
 
 ## Minimal Zero-Fork Example (Replace Only Execution Pricing)
 
-Create a tiny private repo with two files — **no fork of `monte-prop-amm` required**:
+Create a tiny private repo with two files — **no fork of `carlo` required**:
 
 ### `Cargo.toml`
 
@@ -53,8 +53,8 @@ edition = "2024"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-prop-amm-bot = { git = "https://github.com/FastLane-Labs/monte-prop-amm.git", branch = "main" }
-prop-amm-core = { git = "https://github.com/FastLane-Labs/monte-prop-amm.git", branch = "main" }
+prop-amm-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+prop-amm-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
 ```
 
 ### `src/main.rs`
@@ -177,7 +177,7 @@ Add a Prometheus scrape job for Grafana:
 
 ```yaml
 scrape_configs:
-  - job_name: "monte-prop-amm"
+  - job_name: "carlo"
     scrape_interval: 2s
     static_configs:
       - targets: ["127.0.0.1:9108"]

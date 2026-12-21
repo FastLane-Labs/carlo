@@ -1,6 +1,6 @@
 # Risk & Quoting Model
 
-This document explains the complete pricing, inventory, covariance, wrapper, cap, execution-defense, cadence, and lending-maintenance risk model of `monte-prop-amm`.
+This document explains the complete pricing, inventory, covariance, wrapper, cap, execution-defense, cadence, and lending-maintenance risk model of Carlo.
 
 For per-field defaults, hard min/max bounds, dependencies, tuning effects, and misconfiguration warnings for every TOML key, see the annotated reference in [`config/prop_amm.example.toml`](../config/prop_amm.example.toml).
 

@@ -699,7 +699,7 @@ pub struct TakerConfig {
     #[serde(default = "default_taker_volume_buffer")]
     pub taker_volume_buffer: f64,
     /// Inclusion hurdle multiplier on raw transaction gas cost (`surplus_usd > gas_cost_usd * multiplier`),
-    /// matching takerbot's simplified fire gate (default: 1.20).
+    /// enforcing the default taker fire gate (default: 1.20).
     #[serde(default = "default_required_surplus_gas_multiplier")]
     pub required_surplus_gas_multiplier: f64,
     /// Minimum net surplus in USD required above the gas hurdle before firing (default: 0.0).

@@ -1,6 +1,6 @@
 # Smart Contract Architecture & Security Model
 
-This document describes the Solidity contract topology, upgradeability boundaries, role-based access control, reentrancy protections, official implementation lifecycle, and aggregator integration interfaces for `monte-prop-amm`.
+This document describes the Solidity contract topology, upgradeability boundaries, role-based access control, reentrancy protections, official implementation lifecycle, and aggregator integration interfaces for Carlo.
 
 For exact Page 0 slot and bit encodings, see [`STORAGE_LAYOUT.md`](./STORAGE_LAYOUT.md). For pricing math, categories, wrappers, Kelly covariance, and caps, see [`RISK_MODEL.md`](./RISK_MODEL.md). For taker contract custody rules, see [`TAKER_SECURITY.md`](./TAKER_SECURITY.md).
 
@@ -100,7 +100,7 @@ All contracts use OpenZeppelin's EIP-1153 transient storage guard (`ReentrancyGu
   - Every `PropAMMBeacon.upgradeTo(newImpl)` atomically calls `PropAMMFactory.onPropAMMUpgrade(propAMM, prevImpl, newImpl)` (reverts if called by anyone other than `beaconOf[propAMM]`) before updating proxy slot 127. Strict factory invocation avoids accidental low-gas tainting on legitimate upgrades; if the factory is ever bricked or hostile, the owner can still upgrade unconditionally via `PropAMMBeacon.emergencyUpgradeWithoutFactory(newImpl)` (which permanently sets `beacon.hasUsedUnsupportedImpl = true`).
   - For canonical `upgradeTo` calls, if `newImpl` is **not `Supported`** (unknown/custom or deprecated) **OR** has a **strictly lower `implementationVersion`** than the pool's current/highest official version (`newVer < highestOfficialVersionOf[propAMM]`), the factory permanently flags `hasUsedUnsupportedImpl(propAMM) == true` and emits `PropAMMUnsupportedUpgrade(...)` (with accurate `previousVersion` and `newVersion`; `highestOfficialVersionOf` tracks the highest official version ever used, including deprecated official versions).
   - **Irreversible once tainted:** `PropAMMFactory.hasUsedUnsupportedImpl(propAMM)` ORs the factory's taint mapping with `PropAMMBeacon.hasUsedUnsupportedImpl()`. Even if a tainted pool later upgrades back to (or forward to) a `Supported` official implementation — or if a rogue implementation directly tampers with slot 127 — `hasUsedUnsupportedImpl(propAMM)` stays `true` and `isValidPropAMM(propAMM)` returns `false` forever.
-- **Cold-start discovery for Takerbot / Moose / aggregators:**
+- **Cold-start discovery for aggregators and external taker engines:**
   - Maintain the offchain list of deployed `PropAMM` addresses from `PropAMMDeployed` events.
   - On cold start, call `factory.isValidPropAMM(propAMM)` (or batch `factory.isValidPropAMMs(list)` in one `eth_call`). Returns `true` iff:
     1. `propAMM` was canonically deployed by the factory (`deployedImplementationOf[propAMM] != address(0)`),

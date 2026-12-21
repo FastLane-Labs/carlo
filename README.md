@@ -2,9 +2,9 @@
 
 ---
 
-# Monte PropAMM
+# Carlo
 
-A clean, configurable, open-source starter stack for launching and operating your own **Proprietary AMM (Maker)** and **Moose Adaptive Taker** on **Monad**, powered by **[Monte](https://monte.trade)** valuations, onchain market-rate signals, and risk inputs.
+**Carlo** is a modular, low-latency **Maker + Taker** execution framework and MIP-8 **Proprietary AMM** stack on **Monad**, powered by **[Monte](https://monte.trade)** valuations, auxiliary signals, onchain market-rate signals, and risk inputs.
 
 Every Prop AMM is deployed from a single permissionless, **UUPS-upgradeable** factory (`PropAMMFactory` behind `ERC1967Proxy`) as a self-owned **Page-0-backed `PropAMMProxy`** (storing its live implementation in MIP-8 Page 0 slot 127 for zero hot-path beacon calls) paired with its own **`PropAMMBeacon`** (2-step `Ownable2Step` `UpgradeableBeacon` with `renounceOwnership()` disabled and mandatory factory upgrade attestation) owned directly by your `admin` key — the factory retains **zero authority or upgrade privileges** over any deployed Prop AMM after deployment, while permanently flagging `hasUsedUnsupportedImpl` if a pool ever upgrades to an unsupported, deprecated, or older implementation.
 
@@ -33,7 +33,7 @@ cd ../monte
 docker compose -f docker/docker-compose.yml up -d
 
 # 2. Verify live in-process Monte signals (COINBASE.MONUSD, HYPERLIQUID.MONUSDCP, KURU2.MONUSDC)
-cd ../monte-prop-amm
+cd ../carlo
 cargo run --release -p monte-prop-amm-inprocess -- \
   --config config/quickstart.toml \
   --doctor --listen-secs 5
@@ -171,7 +171,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 
 ## Key Architecture & Properties
 
-- **Upgradeable Factory, Official Implementation Registry & Self-Owned Beacon Proxies:** `PropAMMFactory` (UUPS `ERC1967Proxy`) tracks official aggregator-supported `PropAMM` implementations in an append-only array + status map (`Supported` / `Deprecated`), deploys new pools with `latestImplementation` without ever touching existing pools, and exposes cold-start / live validation views (`isValidPropAMM`, `isValidPropAMMs`, `isSupportedImpl`, `isLatestImpl`, `getLatestImpl`) alongside `PropAMMDeployed(...)` events for zero-restart discovery by Takerbot and Moose.
+- **Upgradeable Factory, Official Implementation Registry & Self-Owned Beacon Proxies:** `PropAMMFactory` (UUPS `ERC1967Proxy`) tracks official aggregator-supported `PropAMM` implementations in an append-only array + status map (`Supported` / `Deprecated`), deploys new pools with `latestImplementation` without ever touching existing pools, and exposes cold-start / live validation views (`isValidPropAMM`, `isValidPropAMMs`, `isSupportedImpl`, `isLatestImpl`, `getLatestImpl`) alongside `PropAMMDeployed(...)` events for zero-restart discovery by aggregators and external taker engines.
 - **MIP-8 Single-Page Storage (`slots 0..127`):** All hot quoting, swapping, and proxy-dispatch state — including up to **20 dynamically registered tokens**, directed pair enablement masks, configurable execution defenses, onchain `SHADOW_MODE_BIT`, inventory accounting, xStock multipliers, and `PropAMMProxy`'s live implementation address in slot `127` — resides strictly inside the first 128 storage slots (one Monad MIP-8 page). See [docs/STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md).
 - **Documented End-to-End Risk & Quoting Model:** Categories vs. token wrappers (`wrapper_kind = 0/1/2`), portfolio Kelly covariance penalties, quadratic size fees, block-age spread widening, gross inventory caps, execution defenses, and automated Neverland/Euler health ladders are detailed in [docs/RISK_MODEL.md](docs/RISK_MODEL.md), with every parameter's bounds and warnings inline in [config/prop_amm.example.toml](config/prop_amm.example.toml).
 - **ThogAMM Interface & Event Parity:** Implements `IPropAMM` (`makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`), ERC-7815 (`price`, `swap`, `getLimits`, `getCapabilities`, `getTokens`, `getPoolIds`), and `IPropAMMRegistry` (`getPoolData`, `addNewToken`, `retireToken`, `replaceToken`).
@@ -180,7 +180,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 - **Standard Crypto Tokens + Rebasing xStocks:** Supports ordinary ERC-20s and rebasing xStocks (`addNewTokenWithRebasing`), including share accounting, `transferDust`, stale-multiplier checks, and automated permissionless `syncMultipliers`.
 - **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults (plus optional automated maintenance via `lendingManager`), offchain shorts from Monte, or both.
 - **Configurable Taker Contract & Default Moose Taker Module (`TakerModule`):** Hold shared inventory that your own deployed taker contract can trade with, atomically reconciling onchain inventory and updating maker quotes. **`MooseTakerModule` is the default taker module** (idles cleanly when `[[taker.pairs]]` is empty; disables via `enabled = false`, or swaps cleanly for your own venue/router via `BotModules::with_taker_module(...)`). Includes `PropAMMMooseTaker.sol` computing inventory leans, Kelly risk, volume-rate, wrapper curves, and `minAmountOut` onchain using the exact Maker formulae, sizing from Monte's onchain market rate + Moose liquidity depth + `taker_volume_buffer`, and firing via `required_surplus_gas_multiplier`. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
-- **7 Pluggable Modules (Zero-Fork, Zero-IPC-Latency Customization):** Every trading subsystem is wired behind a clean Rust trait in `BotModules` with the repo's existing logic active as the default: **`ChainFeed`** (HTTP RPC or custom execution events), **`TakerModule`** (default: Moose), **`ExecutionPricingModule`** (MEV bids & priority gas fees), **`SendTimingModule`** (block/bps/spread cadence with zero validator-specific timing logic), **`CapitalManagementModule`** (Neverland/Euler lending or custom CEX hedgers), **`TxExecutionModule`** (FastLane `flashExecutionBid` vs. direct all-pay PGA; placeholder for future Monad private relays), and **`MetricsPublisherModule`** (lock-free Prometheus `/metrics` & `/healthz` exporter for Grafana on `127.0.0.1:9108` by default). Downstream teams can swap any module from a tiny private crate depending on `prop-amm-bot` without forking. See [docs/MODULES.md](docs/MODULES.md), the step-by-step cookbook in [docs/CUSTOM_MODULES_GUIDE.md](docs/CUSTOM_MODULES_GUIDE.md), and [`crates/prop-amm-bot/examples/custom_modules.rs`](crates/prop-amm-bot/examples/custom_modules.rs).
+- **8 Pluggable Modules (Zero-Fork, Zero-IPC-Latency Customization):** Every trading subsystem is wired behind a clean Rust trait in `BotModules` with the repo's existing logic active as the default: **`ChainFeed`** (HTTP RPC or custom execution events), **`TakerModule`** (default: Moose, with multi-trade parallel batch support), **`ExecutionPricingModule`** (MEV bids & priority gas fees), **`SendTimingModule`** (event-driven wakeups, quiet windows, precision release deadlines, and block/bps/spread cadence), **`CapitalManagementModule`** (Neverland/Euler lending or custom CEX hedgers), **`TxExecutionModule`** (FastLane `flashExecutionBid` vs. direct all-pay PGA, independent per-leg batch execution, placeholder for future Monad private relays), **`MetricsPublisherModule`** (lock-free Prometheus `/metrics` & `/healthz` exporter for Grafana on `127.0.0.1:9108` by default), and **`PolicyModule`** (unified Maker + Taker risk, pricing, wrapper, and halt controls). Downstream teams can swap any module from a tiny private crate depending on `prop-amm-bot` without forking. See [docs/MODULES.md](docs/MODULES.md), the step-by-step cookbook in [docs/CUSTOM_MODULES_GUIDE.md](docs/CUSTOM_MODULES_GUIDE.md), and [`crates/prop-amm-bot/examples/custom_modules.rs`](crates/prop-amm-bot/examples/custom_modules.rs).
 - **Simple, Configurable Cadence + FastLane / PGA Fallback:** Default **3 blocks** (300ms each), **6 bps**, or **30% of spread** — with **zero validator-specific timing or latency tracking**. Uses separate FastLane trigger thresholds, polls the FastLane leader schedule API, and falls back to PGA automatically on non-FastLane leaders.
 - **Pluggable Chain Ingestion (Execution Events OR RPC Polling):** Works out of the box on hosted HTTP JSON-RPC (`RpcPollingChainFeed`), OR plugs directly into any user-operated Monad execution-events feed — either in-process in Rust (`ChainFeed` / `ChannelChainFeed` via `PublisherService::with_chain_feed`) or out-of-process over NATS JSON (`[chain.exec_events]`) — with O(1) incremental Page 0 log updates, instant `TxnEnd` nonce release, and automatic HTTP RPC failover on disconnects/reorgs. See [docs/CHAIN_FEED.md](docs/CHAIN_FEED.md).
 - **Auto-Scaling Gas Limits, EOA Rotation & Least-Privilege Refills:** Automatically scales gas limits as tokens are added/retired, recovers from EOA nonce desyncs under hosted RPC polling, and executes atomic single-tx refills (`PropAMM.refillUpdaters`) via `gasRefiller`.
@@ -193,8 +193,8 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 
 ```sh
 # Smart contracts (Solc 0.8.28)
-git clone --recursive https://github.com/FastLane-Labs/monte-prop-amm.git
-cd monte-prop-amm/contracts
+git clone --recursive https://github.com/FastLane-Labs/carlo.git
+cd carlo/contracts
 forge test -vv
 forge test --network monad
 ./script/check_monad_size.sh
@@ -209,8 +209,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 | Guide | What It Covers |
 | --- | --- |
-| **[`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md)** | **Hands-on cookbook for replacing any of the 7 modules** (`Taker`, `Pricing`, `Timing`, `Capital`, `Execution`, `Metrics`, `ChainFeed`), direct in-process signal injection, bespoke Solidity `takerContract` templates, invariants, and testing/rollout ladder |
-| **[`docs/MODULES.md`](docs/MODULES.md)** | High-level 7-module architecture overview and complete Prometheus / Grafana metric reference |
+| **[`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md)** | **Hands-on cookbook for replacing any of the 8 modules** (`Taker`, `Pricing`, `Timing`, `Capital`, `Execution`, `Metrics`, `ChainFeed`, `Policy`), direct in-process signal injection, bespoke Solidity `takerContract` templates, invariants, and testing/rollout ladder |
+| **[`docs/MODULES.md`](docs/MODULES.md)** | High-level 8-module architecture overview and complete Prometheus / Grafana metric reference |
 | **[`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md)** | Solidity topology (`PropAMMFactory` / `PropAMMBeacon` / `PropAMM` / `PropAMMMooseTaker`), role matrix, transient reentrancy model, official implementation lifecycle, and aggregator validation |
 | **[`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md)** | Every CLI subcommand & flag, day-2 token/inventory/refill/lending runbooks, Grafana alerts, and emergency incident playbook |
 | **[`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)** | Complete swap quote waterfall, Categories vs. Wrappers, Kelly covariance math, caps, execution defenses, and Neverland/Euler health ladders |
@@ -243,8 +243,8 @@ cargo clippy --workspace --all-targets -- -D warnings
     ├── CHAIN_FEED.md            # Plugging in custom execution-events listeners vs. HTTP RPC polling
     ├── CLI_AND_OPERATIONS.md    # Complete CLI reference, day-2 runbooks, alerts & emergency playbook
     ├── CONTRACT_ARCHITECTURE.md # Contract topology, role matrix, reentrancy model & upgrade registry
-    ├── CUSTOM_MODULES_GUIDE.md  # Step-by-step cookbook for replacing all 7 modules + custom takerContract
-    ├── MODULES.md               # Zero-fork 7-module architecture overview & Prometheus/Grafana metrics
+    ├── CUSTOM_MODULES_GUIDE.md  # Step-by-step cookbook for replacing all 8 modules + custom takerContract
+    ├── MODULES.md               # Zero-fork 8-module architecture overview & Prometheus/Grafana metrics
     ├── RISK_MODEL.md            # Complete quoting, Category vs. Wrapper, Kelly, caps, defense & lending risk model
     ├── STORAGE_LAYOUT.md        # Exact MIP-8 Page 0 slot & bit specification (Layout v9 / Wire v9)
     └── TAKER_SECURITY.md        # Critical security guide for configurable takerContract

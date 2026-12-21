@@ -1,5 +1,5 @@
 # =============================================================================
-# Monte PropAMM Publisher — Blank-Slate Configuration & Parameter Reference
+# Carlo — Blank-Slate Maker + Taker Configuration & Parameter Reference
 # =============================================================================
 # This template wires your deployed PropAMM BeaconProxy to your Monte fair-value
 # models, risk parameters, cadence/FastLane triggers, gas settings, EOA rotation,
@@ -1655,7 +1655,7 @@ moose_slippage_bps = 1000
 #   Decrease: larger fills when depth & rates are exact, higher revert risk if liquidity shifts.
 taker_volume_buffer = 0.25
 
-# required_surplus_gas_multiplier — Simplified takerbot fire gate multiplier on raw inclusion
+# required_surplus_gas_multiplier — Simplified taker fire gate multiplier on raw inclusion
 #   gas cost (`expected_surplus_usd > raw_gas_cost_usd * required_surplus_gas_multiplier`).
 #   Default: 1.20 (requires >= 1.20x raw gas cost in economic surplus before firing).
 #   Range: > 0.0 (practical: 1.15-2.50).
