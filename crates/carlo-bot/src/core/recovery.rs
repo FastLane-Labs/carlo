@@ -1,0 +1,681 @@
+//! Proposal lineage, branch transitions, crash-recovery restoration, and resnapshot scheduling.
+
+use super::{EngineCore, QueuedResnap};
+use crate::planning::validate_shadow_mode_snapshot;
+use crate::protocol::Command;
+use crate::strategy::Strategy;
+use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS, PendingLaneTx, PendingPriceTx};
+use crate::world::InFlightTx;
+use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
+use carlo_core::proposal_tree::{
+    BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, RejectionOutcome,
+    SenderProposalOverlay,
+};
+use carlo_core::snapshot::DecodedPoolSnapshot;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{error, warn};
+
+impl<S: Strategy> EngineCore<S> {
+    /// Fallible crash-recovery restoration for previously dispatched pending transactions.
+    ///
+    /// Validates `dispatch_id` (non-zero, strictly `< u64::MAX`, unique) and `tx_hash` (required
+    /// and unique — only signed/broadcast transactions can be polled/reconciled after restart),
+    /// advances Core's dispatch-ID allocator strictly past every restored ID, resets process-local
+    /// `receipt_poll_in_flight` / `cancel` state, reserves each still-pending sender nonce and
+    /// historical replacement fee floor in [`SenderPool`], and reconstructs pending Maker lane
+    /// sequence tracking in [`PublicationTracker`].
+    pub fn restore_in_flight(&mut self, txs: Vec<InFlightTx>) -> anyhow::Result<()> {
+        let mut seen_ids = std::collections::HashSet::with_capacity(txs.len());
+        let mut seen_hashes = std::collections::HashSet::with_capacity(txs.len());
+        for tx in &txs {
+            if tx.dispatch_id == 0 {
+                anyhow::bail!("restored InFlightTx has invalid dispatch_id 0");
+            }
+            if tx.dispatch_id == u64::MAX {
+                anyhow::bail!(
+                    "restored InFlightTx has dispatch_id u64::MAX which exhausts the allocator"
+                );
+            }
+            if !seen_ids.insert(tx.dispatch_id)
+                || self.world.in_flight.get_by_id(tx.dispatch_id).is_some()
+            {
+                anyhow::bail!(
+                    "duplicate dispatch_id {} in restored in-flight transactions",
+                    tx.dispatch_id
+                );
+            }
+            let Some(h) = tx.tx_hash else {
+                anyhow::bail!(
+                    "restored InFlightTx {} has no tx_hash; only signed/broadcast transactions can be restored",
+                    tx.dispatch_id
+                );
+            };
+            if !seen_hashes.insert(h) || self.world.in_flight.contains_hash(&h) {
+                anyhow::bail!("duplicate tx_hash in restored in-flight transactions");
+            }
+        }
+        let default_reg_gen = self
+            .world
+            .pool()
+            .map(|p| p.registry_generation)
+            .unwrap_or(self.world.publications.last_seen_gen);
+        for mut tx in txs {
+            tx.receipt_poll_in_flight = false;
+            tx.cancel = None;
+            self.next_dispatch_id = self
+                .next_dispatch_id
+                .max(tx.dispatch_id.saturating_add(1));
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.reserve_restored_in_flight(
+                    tx.sender,
+                    tx.nonce,
+                    tx.tx_hash,
+                    tx.target_block,
+                    tx.effective_fee_cap,
+                    tx.effective_tip_cap,
+                );
+            }
+            let reg_gen = tx
+                .publication_registry_generation
+                .unwrap_or(default_reg_gen);
+            match tx.publication_lane {
+                Some(LANE_PRICES) => {
+                    if let Some(seq) = tx.publication_seq {
+                        self.world.publications.register_price_dispatch(PendingPriceTx {
+                            dispatch_id: tx.dispatch_id,
+                            tx_hash: tx.tx_hash,
+                            sender: tx.sender,
+                            nonce: tx.nonce,
+                            sequence: seq,
+                            registry_generation: reg_gen,
+                            valid_until_block: tx
+                                .publication_valid_until_block
+                                .unwrap_or_else(|| tx.target_block.max(1)),
+                            submitted_block: tx.target_block.saturating_sub(1),
+                            sides_mask: tx.publication_sides_mask.unwrap_or(0),
+                            prices_usd: Vec::new(),
+                        });
+                    }
+                }
+                Some(LANE_RISK) => {
+                    if let Some(seq) = tx.publication_lane_seq {
+                        let replace = self
+                            .world
+                            .publications
+                            .pending_risk
+                            .as_ref()
+                            .is_none_or(|cur| seq >= cur.sequence);
+                        if replace {
+                            self.world.publications.pending_risk = Some(PendingLaneTx {
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                submitted_at: tx.broadcast_at.unwrap_or(tx.created_at),
+                                risk_meta: tx.risk_meta,
+                            });
+                        }
+                    }
+                }
+                Some(LANE_WRAPPERS) => {
+                    if let Some(seq) = tx.publication_lane_seq {
+                        let replace = self
+                            .world
+                            .publications
+                            .pending_wrapper
+                            .as_ref()
+                            .is_none_or(|cur| seq >= cur.sequence);
+                        if replace {
+                            self.world.publications.pending_wrapper = Some(PendingLaneTx {
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                submitted_at: tx.broadcast_at.unwrap_or(tx.created_at),
+                                risk_meta: None,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.world.in_flight.insert(tx);
+        }
+        Ok(())
+    }
+
+    /// Unified canonical startup initializer: seeds `ProposalTree`, reconciles `PublicationTracker`
+    /// (`registry_generation`, `price_sequence`, `risk_sequence`, `wrapper_sequence`), and emits
+    /// initial block telemetry before processing any live or replayed event.
+    pub fn seed_initial_state(
+        &mut self,
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
+    ) -> Result<(), &'static str> {
+        let sender_overlays = self.world.senders.as_ref().map(|p| p.overlay_snapshot());
+        self.world
+            .chain
+            .seed_canonical(head.clone(), Arc::clone(&snap), sender_overlays, true)?;
+        self.on_canonical_head_accepted(&head, &snap, false);
+        Ok(())
+    }
+
+    /// If a fail-closed safety invariant was violated (e.g. `shadowMode() == false` onchain while
+    /// running `--shadow-mode onchain`), returns the fatal reason and refuses further trading.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_resnapshot_loaded(
+        &mut self,
+        epoch: u64,
+        head: &ChainBlockHead,
+        snap: &Arc<DecodedPoolSnapshot>,
+        from_fallback: bool,
+        refresh_senders: bool,
+        allow_lower_height: bool,
+        cmds: &mut Vec<Command>,
+    ) -> bool {
+        self.resnap_in_flight = false;
+        self.active_resnap = None;
+        if epoch != self.world.chain.chain_epoch() {
+            warn!(
+                resnap_epoch = epoch,
+                cur_epoch = self.world.chain.chain_epoch(),
+                block = head.block_number,
+                "discarding stale background resnapshot from superseded chain epoch"
+            );
+            self.flush_queued_resnap(cmds);
+            return false;
+        }
+        if let Err(err) = validate_shadow_mode_snapshot(
+            self.world.shadow_mode,
+            self.world.prop_amm,
+            snap,
+            &self.world.cfg.chain.rpc_urls,
+        ) {
+            error!(error = %err, "fail-closed shadow mode violation on resnapshot");
+            self.fatal_error = Some(err.to_string());
+            return false;
+        }
+        let sender_overlays = self
+            .world
+            .senders
+            .as_ref()
+            .map(|p| p.overlay_snapshot());
+        if let Err(reason) = self.world.chain.seed_canonical(
+            head.clone(),
+            Arc::clone(snap),
+            sender_overlays,
+            allow_lower_height,
+        ) {
+            warn!(reason, block = head.block_number, "rejected resnapshot seed");
+            self.flush_queued_resnap(cmds);
+            return false;
+        }
+        self.retry_resnap = None;
+        self.next_resnap_retry_at = None;
+        self.resnap_failures = 0;
+        self.buffered_inclusions.clear();
+        self.world.using_fallback_rpc = from_fallback;
+        self.on_canonical_head_accepted(head, snap, from_fallback);
+        if refresh_senders {
+            self.emit_sender_poll(head.block_number, true, false, cmds);
+        }
+        self.flush_queued_resnap(cmds);
+        true
+    }
+
+    pub(super) fn handle_resnapshot_failed(
+        &mut self,
+        epoch: u64,
+        reason: &str,
+        cmds: &mut Vec<Command>,
+    ) -> bool {
+        self.resnap_in_flight = false;
+        let failed = self.active_resnap.take();
+        warn!(epoch, reason = %reason, "background resnapshot failed");
+        if self.queued_resnap.is_some() {
+            self.flush_queued_resnap(cmds);
+        } else if !self.world.is_chain_ready() {
+            // Retain the recovery requirement under bounded backoff so contiguous blocks or
+            // timer ticks retry automatically until canonical sync is restored!
+            self.resnap_failures = self.resnap_failures.saturating_add(1).min(8);
+            let shift = self.resnap_failures.saturating_sub(1).min(3);
+            let delay_ms = 250u64.saturating_mul(1u64 << shift).min(2_000);
+            self.retry_resnap = Some(failed.unwrap_or(QueuedResnap {
+                target_head: None,
+                from_fallback: self.world.using_fallback_rpc,
+                refresh_senders: true,
+                allow_lower_height: true,
+                reason: "resnapshot_retry_after_failure",
+            }));
+            self.next_resnap_retry_at = Some(self.world.now + Duration::from_millis(delay_ms));
+        }
+        false
+    }
+
+    pub(super) fn apply_chain_event(
+        &mut self,
+        chain_ev: &ChainEvent,
+        from_fallback: bool,
+        cmds: &mut Vec<Command>,
+    ) -> bool {
+        match chain_ev {
+            ChainEvent::BlockStart(_)
+            | ChainEvent::BlockQc { .. }
+            | ChainEvent::StorageUpdated { .. } => {
+                // Early consensus proposal start, QC, and tracked storage writes wake Strategy
+                // immediately without altering the completed pool snapshot in ProposalTree.
+                true
+            }
+
+            ChainEvent::Block {
+                head,
+                logs,
+                snapshot,
+            } => {
+                self.world.using_fallback_rpc = from_fallback;
+                let snap_arc = snapshot.as_ref().map(|b| Arc::new((**b).clone()));
+                if let Some(s) = &snap_arc
+                    && let Err(err) = validate_shadow_mode_snapshot(
+                        self.world.shadow_mode,
+                        self.world.prop_amm,
+                        s,
+                        &self.world.cfg.chain.rpc_urls,
+                    )
+                {
+                    error!(error = %err, "fail-closed shadow mode violation on block");
+                    self.fatal_error = Some(err.to_string());
+                    return false;
+                }
+                // Partial heads-only feed (no pool events and no embedded snapshot): suspend
+                // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
+                if snap_arc.is_none() && !self.world.feed_caps.provides_pool_events {
+                    let epoch = self.world.chain.mark_unsynced();
+                    cmds.push(Command::BumpEpoch(epoch));
+                    self.request_resnapshot(
+                        QueuedResnap {
+                            target_head: Some(head.clone()),
+                            from_fallback,
+                            refresh_senders: false,
+                            allow_lower_height: false,
+                            reason: "heads_only_feed_requires_snapshot",
+                        },
+                        cmds,
+                    );
+                    return false;
+                }
+                let prev_active_senders = self
+                    .world
+                    .chain
+                    .active()
+                    .map(|n| Arc::clone(&n.senders));
+                match self
+                    .world
+                    .chain
+                    .apply_block(self.world.prop_amm, head.clone(), logs, snap_arc)
+                {
+                    BlockApplyOutcome::Applied {
+                        key,
+                        reorg_detected,
+                        head_changed,
+                        drained_accounts,
+                        ..
+                    } => {
+                        if reorg_detected {
+                            if let Some(new_tip) = self.world.chain.active().cloned() {
+                                let reverted = diff_sender_overlays(
+                                    prev_active_senders.as_deref(),
+                                    &new_tip.senders,
+                                );
+                                self.apply_branch_switch(&new_tip, &reverted, cmds);
+                            } else {
+                                cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+                            }
+                            if !drained_accounts.is_empty()
+                                && let Some(pool) = self.world.senders.as_mut()
+                            {
+                                for acct in drained_accounts {
+                                    pool.reconcile_rpc_snapshot(acct);
+                                }
+                            }
+                        } else if head_changed
+                            && let Some(new_tip) = self.world.chain.active().cloned()
+                            && let Some(pool) = self.world.senders.as_mut()
+                        {
+                            // Apply buffered pre-proposal full account snapshots directly (preserving
+                            // exact balance, latest_nonce, and pending_nonce identically to post-block
+                            // `AccountUpdated` events), and advance nonces for receipt-only overlays.
+                            let mut acct_updated_addrs =
+                                std::collections::HashSet::with_capacity(drained_accounts.len());
+                            for acct in drained_accounts {
+                                acct_updated_addrs.insert(acct.address);
+                                pool.reconcile_rpc_snapshot(acct);
+                            }
+                            for &addr in &new_tip.dirty_senders {
+                                if acct_updated_addrs.contains(&addr) {
+                                    continue;
+                                }
+                                if let Some(ov) = new_tip.senders.get(&addr)
+                                    && ov.next_nonce > 0
+                                {
+                                    pool.mark_mined_for_proposal(
+                                        addr,
+                                        ov.next_nonce - 1,
+                                        0,
+                                        new_tip.head.block_number,
+                                        new_tip.head.proposal_id,
+                                    );
+                                }
+                            }
+                        }
+                        if self.world.chain.active_key() == Some(key)
+                            && let Some(buffered) = self.buffered_inclusions.remove(&key)
+                        {
+                            for inc in &buffered {
+                                self.reconcile_tx_inclusion(inc, false, cmds);
+                            }
+                        }
+                        if let Some(snap) = self.world.pool().cloned() {
+                            if let Err(err) = validate_shadow_mode_snapshot(
+                                self.world.shadow_mode,
+                                self.world.prop_amm,
+                                &snap,
+                                &self.world.cfg.chain.rpc_urls,
+                            ) {
+                                error!(error = %err, "fail-closed shadow mode turned off live");
+                                self.fatal_error = Some(err.to_string());
+                                return false;
+                            }
+                            self.on_canonical_head_accepted(head, &snap, from_fallback);
+                        }
+                        true
+                    }
+                    BlockApplyOutcome::IgnoredStale => false,
+                    BlockApplyOutcome::NeedsResnapshot {
+                        reason,
+                        reorg_detected,
+                    } => {
+                        let epoch = self.world.chain.chain_epoch();
+                        cmds.push(Command::BumpEpoch(epoch));
+                        self.request_resnapshot(
+                            QueuedResnap {
+                                target_head: Some(head.clone()),
+                                from_fallback,
+                                refresh_senders: reorg_detected,
+                                allow_lower_height: reorg_detected,
+                                reason,
+                            },
+                            cmds,
+                        );
+                        false
+                    }
+                }
+            }
+
+            ChainEvent::ProposalRejected {
+                block_number,
+                block_hash,
+                proposal_id,
+                reason,
+            } => {
+                warn!(
+                    block = block_number,
+                    reason = %reason,
+                    "consensus proposal rejected"
+                );
+                self.strategy
+                    .on_proposal_rejected(*block_number, *block_hash, *proposal_id);
+                if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
+                    self.buffered_inclusions.remove(&ProposalKey(pid));
+                }
+                if *block_hash != [0u8; 32] {
+                    self.buffered_inclusions.remove(&ProposalKey(*block_hash));
+                }
+                match self
+                    .world
+                    .chain
+                    .reject(*block_number, *block_hash, *proposal_id)
+                {
+                    RejectionOutcome::InactiveBranchPruned { .. } => false,
+                    RejectionOutcome::RolledBack {
+                        new_tip,
+                        reverted_senders,
+                        ..
+                    } => {
+                        self.apply_branch_switch(&new_tip, &reverted_senders, cmds);
+                        true
+                    }
+                    RejectionOutcome::NeedsResnapshot { .. } => {
+                        cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+                        if let Some(pool) = self.world.senders.as_mut() {
+                            pool.mark_reorg_resync_for_proposal(*block_number, *proposal_id);
+                        }
+                        self.request_resnapshot(
+                            QueuedResnap {
+                                target_head: None,
+                                from_fallback,
+                                refresh_senders: true,
+                                allow_lower_height: true,
+                                reason: "proposal_rejected_no_ancestor",
+                            },
+                            cmds,
+                        );
+                        false
+                    }
+                }
+            }
+
+            ChainEvent::BlockFinalized {
+                block_number,
+                block_hash,
+                proposal_id,
+            } => {
+                match self
+                    .world
+                    .chain
+                    .mark_finalized(*block_number, *block_hash, *proposal_id)
+                {
+                    FinalizationOutcome::Unchanged => false,
+                    FinalizationOutcome::SwitchedBranch {
+                        new_tip,
+                        reverted_senders,
+                    } => {
+                        warn!(
+                            finalized_block = block_number,
+                            "BlockFinalized conflicted with active branch; switched atomically to finalized lineage"
+                        );
+                        self.apply_branch_switch(&new_tip, &reverted_senders, cmds);
+                        true
+                    }
+                    FinalizationOutcome::NeedsResnapshot { reverted_senders } => {
+                        warn!(
+                            finalized_block = block_number,
+                            "BlockFinalized conflicted with active branch (finalized node uncached); suspending trading for resnapshot"
+                        );
+                        cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+                        if !reverted_senders.is_empty()
+                            && let Some(pool) = self.world.senders.as_mut()
+                        {
+                            pool.mark_reorg_resync_for_proposal(*block_number, None);
+                        }
+                        self.request_resnapshot(
+                            QueuedResnap {
+                                target_head: None,
+                                from_fallback,
+                                refresh_senders: true,
+                                allow_lower_height: true,
+                                reason: "finalized_branch_conflict",
+                            },
+                            cmds,
+                        );
+                        false
+                    }
+                }
+            }
+
+            ChainEvent::TxIncluded(inc) => {
+                self.reconcile_tx_inclusion(inc, false, cmds);
+                false
+            }
+
+            ChainEvent::AccountUpdated {
+                snapshot: snap,
+                proposal_id,
+            } => {
+                let applied_to_active = self
+                    .world
+                    .chain
+                    .record_account_snapshot_for_proposal(*proposal_id, snap.clone());
+                if applied_to_active && let Some(pool) = self.world.senders.as_mut() {
+                    pool.reconcile_rpc_snapshot(snap.clone());
+                }
+                false
+            }
+
+            ChainEvent::ResyncRequired { reason } => {
+                warn!(reason = %reason, "chain feed requested full resync");
+                let epoch = self.world.chain.mark_unsynced();
+                cmds.push(Command::BumpEpoch(epoch));
+                self.request_resnapshot(
+                    QueuedResnap {
+                        target_head: None,
+                        from_fallback,
+                        refresh_senders: true,
+                        allow_lower_height: true,
+                        reason: "feed_resync_required",
+                    },
+                    cmds,
+                );
+                false
+            }
+
+            ChainEvent::Disconnected { reason } => {
+                warn!(reason = %reason, "chain feed disconnected; switching to fallback");
+                self.world.using_fallback_rpc = true;
+                false
+            }
+        }
+    }
+
+    fn on_canonical_head_accepted(
+        &mut self,
+        head: &ChainBlockHead,
+        snap: &DecodedPoolSnapshot,
+        from_fallback: bool,
+    ) {
+        let confirmed = self.world.publications.reconcile_canonical(
+            snap,
+            head.block_number,
+            self.world.now,
+            self.world.cfg.runtime.receipt_timeout_secs,
+        );
+        if let Some((risk_seq, meta)) = confirmed.risk {
+            if let Some(m) = meta {
+                if let Some(rev) = m.shorts_rev {
+                    self.world.publications.last_risk_shorts_rev =
+                        self.world.publications.last_risk_shorts_rev.max(rev);
+                }
+                if m.clears_capital_refresh {
+                    self.world.publications.pending_capital_risk_refresh = false;
+                }
+            }
+            self.strategy.on_risk_confirmed(risk_seq, head.block_number);
+        }
+        if let Some(wrapper_seq) = confirmed.wrapper_seq {
+            self.strategy
+                .on_wrappers_confirmed(wrapper_seq, head.block_number);
+        }
+        self.world
+            .telemetry
+            .on_block(head.block_number, head.base_fee_wei, snap, from_fallback);
+    }
+
+    /// Unified active-branch transition helper ensuring epoch bump, publication rollback, and
+    /// reverted-sender restoration ALWAYS execute atomically together across direct reorgs,
+    /// `ProposalRejected` rollbacks, and conflicting `BlockFinalized` switches.
+    fn apply_branch_switch(
+        &mut self,
+        new_tip: &ProposalNode,
+        reverted_senders: &[[u8; 20]],
+        cmds: &mut Vec<Command>,
+    ) {
+        cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+        self.world
+            .publications
+            .on_rollback(&new_tip.pool, new_tip.highest_applied_price_seq);
+        if !reverted_senders.is_empty()
+            && let Some(pool) = self.world.senders.as_mut()
+        {
+            let need_rpc = pool.restore_from_proposal_rollback(
+                &new_tip.senders,
+                self.world.chain.finalized_senders(),
+                reverted_senders,
+                new_tip.head.block_number,
+            );
+            if need_rpc > 0 {
+                self.emit_sender_poll(new_tip.head.block_number, false, false, cmds);
+            }
+        }
+    }
+
+    pub(super) fn request_resnapshot(&mut self, req: QueuedResnap, cmds: &mut Vec<Command>) {
+        if self.resnap_in_flight {
+            self.queued_resnap = Some(req);
+            return;
+        }
+        if req.reason == "chain_unsynced_awaiting_resnapshot"
+            && self
+                .next_resnap_retry_at
+                .is_some_and(|retry_at| self.world.now < retry_at)
+        {
+            self.retry_resnap = Some(req);
+            return;
+        }
+        self.resnap_in_flight = true;
+        self.active_resnap = Some(req.clone());
+        self.retry_resnap = None;
+        self.next_resnap_retry_at = None;
+        cmds.push(Command::Resnapshot {
+            epoch: self.world.chain.chain_epoch(),
+            target_head: req.target_head,
+            from_fallback: req.from_fallback,
+            refresh_senders: req.refresh_senders,
+            allow_lower_height: req.allow_lower_height,
+            reason: req.reason,
+        });
+    }
+
+    fn flush_queued_resnap(&mut self, cmds: &mut Vec<Command>) {
+        if !self.resnap_in_flight
+            && let Some(next) = self.queued_resnap.take()
+        {
+            self.request_resnapshot(next, cmds);
+        }
+    }
+}
+
+fn diff_sender_overlays(
+    prev: Option<&BTreeMap<[u8; 20], SenderProposalOverlay>>,
+    next: &BTreeMap<[u8; 20], SenderProposalOverlay>,
+) -> Vec<[u8; 20]> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for (addr, prev_ov) in prev {
+        if next.get(addr) != Some(prev_ov) {
+            changed.push(*addr);
+        }
+    }
+    for addr in next.keys() {
+        if !prev.contains_key(addr) {
+            changed.push(*addr);
+        }
+    }
+    changed
+}

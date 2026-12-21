@@ -4758,3 +4758,269 @@ async fn startup_hooks_compose_in_order_and_nonce_group_handles_multi_candidates
     assert_eq!(all_ids, vec![15, 20, 25]);
     assert!(tracker.is_empty());
 }
+
+// =============================================================================
+// 41. Pre-resolved SignalBindings parity, store_id isolation, scoped invalidation,
+//     and zero-alloc pair spread lookup
+// =============================================================================
+
+#[test]
+fn signal_bindings_match_scoped_lookups_and_guard_store_identity() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.monte
+        .pair_spreads_bps
+        .insert("USDC/WMON".to_owned(), 7.5);
+    cfg.taker.enabled = true;
+    cfg.taker.mon_valuation_key = Some("custom_mon_usd".to_owned());
+    cfg.taker.pairs = vec![TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        monte_strategy_id: Some("strat_alpha".to_owned()),
+        invert_rate: true,
+        taker_volume_buffer: None,
+        min_trade_usd: None,
+        max_trade_usd: None,
+        depth_probe_usd: None,
+    }];
+
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world
+        .signals
+        .set_valuation("usdc_fair_usd", 1.0, true, t0, Some(now_ns));
+    world
+        .signals
+        .set_valuation("mon_fair_usd", 0.055, true, t0, Some(now_ns));
+    world
+        .signals
+        .set_valuation("custom_mon_usd", 0.062, true, t0, Some(now_ns));
+    // Bare rate fallback must work when scoped rate has never been written.
+    world
+        .signals
+        .set_market_rate("usdc_wmon_rate", 0.05, true, t0, Some(now_ns));
+
+    let snap = two_token_snap(100, 1);
+    let prices = world.live_token_prices_usd(&snap);
+    assert_eq!(prices, vec![Some(1.0), Some(0.055)]);
+    assert_eq!(world.resolve_taker_mon_usd(&snap, &prices), Some(0.062));
+
+    let r_idx = world.resolve_pair_market_rate_idx(0).unwrap();
+    let r_ref = world
+        .resolve_pair_market_rate(&world.cfg.taker.pairs[0])
+        .unwrap();
+    assert!((r_idx - 20.0).abs() < 1e-9);
+    assert!((r_ref - 20.0).abs() < 1e-9);
+
+    // Explicit scoped invalidation MUST stay fail-closed (never fall back to bare rate!).
+    world
+        .signals
+        .set_market_rate("strat_alpha::usdc_wmon_rate", 0.0, false, t0, Some(now_ns));
+    assert!(
+        world.resolve_pair_market_rate_idx(0).is_none(),
+        "explicit scoped rate invalidation must not fall back to bare rate"
+    );
+    assert!(
+        world
+            .signals
+            .get_market_rate_scoped(Some("strat_alpha"), "usdc_wmon_rate", t0, Duration::from_secs(5))
+            .is_none()
+    );
+
+    // Bound vs unbound price plans (including configured pair_spreads_bps) must match bit-for-bit!
+    let c_bound = crate::planning::compute_compromised_categories_bound(
+        &world.cfg,
+        world.signal_bindings(),
+        &snap,
+        &world.signals,
+        t0,
+    );
+    let c_free = crate::planning::compute_compromised_categories(
+        &world.cfg,
+        &snap,
+        &world.signals,
+        t0,
+    );
+    assert_eq!(c_bound, c_free);
+    let p_bound = crate::planning::build_price_plan_bound(
+        &world.cfg,
+        world.signal_bindings(),
+        &snap,
+        &world.signals,
+        t0,
+        &c_bound,
+    )
+    .unwrap();
+    let p_free = crate::planning::build_price_plan_with_compromised(
+        &world.cfg,
+        &snap,
+        &world.signals,
+        t0,
+        &c_free,
+    )
+    .unwrap();
+    assert_eq!(p_bound.packed_prices, p_free.packed_prices);
+    assert_eq!(p_bound.sides_mask, p_free.sides_mask);
+    assert_eq!(p_bound.effective_spreads_bps, p_free.effective_spreads_bps);
+
+    // Replacing `world.signals` changes `store_id`: cached bindings must NOT read unrelated indices,
+    // and `WorldState` falls back safely until `rebind_signals()` is called!
+    let old_store_id = world.signal_bindings().store_id();
+    world.signals = crate::signals::SignalState::new();
+    world.signals.set_clock_unix_ns(now_ns);
+    assert_ne!(world.signals.store_id(), old_store_id);
+    assert!(!world.signal_bindings().matches_store(&world.signals));
+    // Register an unrelated valuation at slot 0 in the new store — must NOT alias to USDC/MON!
+    world
+        .signals
+        .set_valuation("unrelated_key", 999.0, true, t0, Some(now_ns));
+    assert_eq!(world.live_token_prices_usd(&snap), vec![Some(1.0), None]);
+    // Rebinding restores fast slot binding cleanly.
+    world.rebind_signals();
+    assert!(world.signal_bindings().matches_store(&world.signals));
+    world
+        .signals
+        .set_valuation("mon_fair_usd", 0.081, true, t0, Some(now_ns));
+    assert_eq!(world.live_token_prices_usd(&snap), vec![Some(1.0), Some(0.081)]);
+}
+
+#[test]
+fn signal_aliases_enforce_immutable_ownership_and_stale_copied_bindings_expire() {
+    let mut cfg = base_config();
+    cfg.taker.pairs = vec![TakerPairConfig {
+        token_in: "USDC".into(),
+        token_out: "WMON".into(),
+        monte_market_rate_key: Some("usdc_wmon_rate".into()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        monte_strategy_id: None,
+        invert_rate: false,
+        taker_volume_buffer: None,
+        min_trade_usd: Some(10.0),
+        max_trade_usd: Some(500.0),
+        depth_probe_usd: None,
+    }];
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let ttl = Duration::from_secs(1);
+    let mut w = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mon_addr = parse_address(&w.cfg.monte.tokens[1].address).unwrap();
+
+    // 1. Conflicting valuation alias cannot overwrite an existing canonical key, so invalidating
+    //    the canonical key always reaches the pre-resolved pricing slot.
+    w.signals
+        .set_valuation("mon_fair_usd", 1.25, true, t0, Some(now_ns));
+    let other_val = w.signals.register_valuation_slot("other_val");
+    assert!(
+        w.signals
+            .register_valuation_alias("mon_fair_usd", other_val)
+            .is_err(),
+        "re-binding an already-owned valuation key to a different slot must fail"
+    );
+    // Out-of-bounds slot is also rejected.
+    assert!(
+        w.signals
+            .register_valuation_alias("oob_val", crate::signals::ValSlot(999))
+            .is_err()
+    );
+    // Non-conflicting new alias + idempotent repeat succeed and share the exact same slot.
+    let mon_slot = w.signals.valuation_slot("mon_fair_usd").unwrap();
+    w.signals
+        .register_valuation_alias("mon_alias", mon_slot)
+        .unwrap();
+    w.signals
+        .register_valuation_alias("mon_alias", mon_slot)
+        .unwrap();
+    w.signals
+        .set_valuation("mon_alias", 2.0, true, t0, Some(now_ns));
+    assert_eq!(
+        w.signals.get_valuation_scoped(None, "mon_fair_usd", t0, ttl),
+        Some(2.0)
+    );
+    w.signals
+        .set_valuation("mon_fair_usd", 0.0, false, t0, Some(now_ns));
+    let b = w.signal_bindings();
+    assert_eq!(
+        b.resolve_token_binding(b.token_binding(&mon_addr).unwrap(), &w.signals, t0, ttl),
+        None,
+        "invalidation through configured key must reach the pricing slot"
+    );
+
+    // 2. Same immutable-ownership guarantee for market-rate and auxiliary aliases.
+    w.signals
+        .set_market_rate("usdc_wmon_rate", 2.0, true, t0, Some(now_ns));
+    assert_eq!(w.resolve_pair_market_rate_idx(0), Some(2.0));
+    let other_rate = w.signals.register_rate_slot("other_rate");
+    assert!(
+        w.signals
+            .register_rate_alias("usdc_wmon_rate", other_rate)
+            .is_err()
+    );
+    assert!(
+        w.signals
+            .register_rate_alias("oob_rate", crate::signals::RateSlot(999))
+            .is_err()
+    );
+    w.signals
+        .set_market_rate("usdc_wmon_rate", 0.0, false, t0, Some(now_ns));
+    assert_eq!(w.resolve_pair_market_rate_idx(0), None);
+
+    let aux_a = w.signals.register_aux_slot("aux_a");
+    let aux_b = w.signals.register_aux_slot("aux_b");
+    assert!(w.signals.register_aux_alias("aux_a", aux_b).is_err());
+    assert!(
+        w.signals
+            .register_aux_alias("oob_aux", crate::signals::AuxSlot(999))
+            .is_err()
+    );
+    w.signals.register_aux_alias("aux_a_alias", aux_a).unwrap();
+    w.signals.register_aux_alias("aux_a_alias", aux_a).unwrap();
+
+    // 3. Copied TokenSignalBinding & PairRateBinding handles expire when world.signals is replaced
+    //    and rebind_signals() is called (never aliasing an unrelated slot of the new store).
+    let cached_tok = *w.signal_bindings().token_binding(&mon_addr).unwrap();
+    let cached_pair = *w.signal_bindings().pair_binding(0).unwrap();
+    w.signals = crate::signals::SignalState::new();
+    w.signals.set_clock_unix_ns(now_ns);
+    w.signals
+        .set_valuation("unrelated_val", 99.0, true, t0, Some(now_ns));
+    w.signals
+        .set_market_rate("unrelated_rate", 77.0, true, t0, Some(now_ns));
+    w.rebind_signals();
+    let nb = w.signal_bindings();
+    assert_eq!(
+        nb.resolve_token_binding(nb.token_binding(&mon_addr).unwrap(), &w.signals, t0, ttl),
+        None
+    );
+    assert_eq!(
+        nb.resolve_token_binding(&cached_tok, &w.signals, t0, ttl),
+        None,
+        "copied token binding from old store must not read unrelated slot"
+    );
+    assert_eq!(
+        nb.resolve_pair_binding(&cached_pair, &w.signals, t0, ttl),
+        None,
+        "copied pair binding from old store must not read unrelated slot"
+    );
+}

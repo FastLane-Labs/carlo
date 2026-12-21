@@ -2,7 +2,7 @@
 //! exclusively by [`crate::core::EngineCore`] on a single pinned OS thread (zero locks!).
 
 use crate::leader::LeaderBlockInfo;
-use crate::signals::SignalState;
+use crate::signals::{RateSlot, SignalState, ValSlot};
 use crate::telemetry::{NoopTelemetry, TelemetrySink};
 use crate::tracker::{ConfirmedRiskMeta, PublicationTracker};
 use carlo_core::chain_feed::{ChainBlockHead, ChainFeedCapabilities};
@@ -422,6 +422,289 @@ impl Extensions {
     }
 }
 
+/// Pre-resolved O(1) valuation slot handle for one configured token (`BotConfig.monte.tokens`).
+///
+/// Tagged with the owning [`SignalState::store_id`] so a cached handle copied before
+/// `world.rebind_signals()` can never alias an unrelated slot in a replacement store.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenSignalBinding {
+    store_id: u64,
+    address: [u8; 20],
+    config_index: usize,
+    fixed_price_usd: Option<f64>,
+    val_slot: Option<ValSlot>,
+}
+
+impl TokenSignalBinding {
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    #[inline]
+    pub fn address(&self) -> [u8; 20] {
+        self.address
+    }
+
+    #[inline]
+    pub fn config_index(&self) -> usize {
+        self.config_index
+    }
+
+    #[inline]
+    pub fn fixed_price_usd(&self) -> Option<f64> {
+        self.fixed_price_usd
+    }
+
+    #[inline]
+    pub fn val_slot(&self) -> Option<ValSlot> {
+        self.val_slot
+    }
+}
+
+/// Pre-resolved O(1) market-rate slot handle for one configured taker pair (`BotConfig.taker.pairs`).
+///
+/// Tagged with the owning [`SignalState::store_id`] so a cached handle copied before
+/// `world.rebind_signals()` can never alias an unrelated slot in a replacement store.
+#[derive(Clone, Copy, Debug)]
+pub struct PairRateBinding {
+    store_id: u64,
+    pair_key: Option<PairKey>,
+    direct_scoped: Option<RateSlot>,
+    direct_bare: Option<RateSlot>,
+    in_scoped: Option<RateSlot>,
+    in_bare: Option<RateSlot>,
+    fixed_in: Option<f64>,
+    out_scoped: Option<RateSlot>,
+    out_bare: Option<RateSlot>,
+    fixed_out: Option<f64>,
+    invert_rate: bool,
+}
+
+impl PairRateBinding {
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    #[inline]
+    pub fn pair_key(&self) -> Option<PairKey> {
+        self.pair_key
+    }
+
+    #[inline]
+    pub fn invert_rate(&self) -> bool {
+        self.invert_rate
+    }
+}
+
+/// Pre-resolved signal slot table owned by [`WorldState`] and bound to a specific
+/// [`SignalState::store_id`], eliminating per-tick string formatting and hash-map lookups on the
+/// hot Maker and Taker pricing paths while preventing silent aliasing if `signals` is replaced.
+#[derive(Clone, Debug)]
+pub struct SignalBindings {
+    store_id: u64,
+    tokens: Vec<TokenSignalBinding>,
+    pairs: Vec<PairRateBinding>,
+    taker_mon_val_slot: Option<ValSlot>,
+}
+
+impl SignalBindings {
+    /// Pre-registers and resolves every configured token valuation, taker pair market rate, and
+    /// taker MON valuation key against `signals` ONCE at startup.
+    pub fn build(cfg: &BotConfig, signals: &mut SignalState) -> Self {
+        let store_id = signals.store_id();
+        let mut tokens = Vec::with_capacity(cfg.monte.tokens.len());
+        for (config_index, ct) in cfg.monte.tokens.iter().enumerate() {
+            let Ok(address) = parse_address(&ct.address) else {
+                continue;
+            };
+            let val_slot = if ct.fixed_price_usd.is_some() {
+                None
+            } else {
+                ct.monte_valuation_key
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .map(|k| signals.register_valuation_slot_scoped(ct.monte_strategy_id.as_deref(), k))
+            };
+            tokens.push(TokenSignalBinding {
+                store_id,
+                address,
+                config_index,
+                fixed_price_usd: ct.fixed_price_usd.filter(|p| p.is_finite() && *p > 0.0),
+                val_slot,
+            });
+        }
+
+        let reg_rate_pair = |signals: &mut SignalState,
+                             sid: Option<&str>,
+                             maybe_key: Option<&str>|
+         -> (Option<RateSlot>, Option<RateSlot>) {
+            let Some(k) = maybe_key.filter(|s| !s.trim().is_empty()) else {
+                return (None, None);
+            };
+            let has_sid = sid.map(str::trim).filter(|s| !s.is_empty()).is_some();
+            if has_sid {
+                let scoped = signals.register_rate_slot_scoped(sid, k);
+                let bare = signals.register_rate_slot(k);
+                (Some(scoped), Some(bare))
+            } else {
+                let bare = signals.register_rate_slot(k);
+                (Some(bare), None)
+            }
+        };
+
+        let mut pairs = Vec::with_capacity(cfg.taker.pairs.len());
+        for pair in &cfg.taker.pairs {
+            let sid = pair.monte_strategy_id.as_deref();
+            let pair_key = cfg
+                .find_token_config(&pair.token_in)
+                .and_then(|t| parse_address(&t.address).ok())
+                .zip(
+                    cfg.find_token_config(&pair.token_out)
+                        .and_then(|t| parse_address(&t.address).ok()),
+                );
+            let (direct_scoped, direct_bare) =
+                reg_rate_pair(signals, sid, pair.monte_market_rate_key.as_deref());
+            let (in_scoped, in_bare) =
+                reg_rate_pair(signals, sid, pair.monte_onchain_price_in_key.as_deref());
+            let (out_scoped, out_bare) =
+                reg_rate_pair(signals, sid, pair.monte_onchain_price_out_key.as_deref());
+            let fixed_in = cfg
+                .find_token_config(&pair.token_in)
+                .and_then(|t| t.fixed_price_usd)
+                .filter(|p| p.is_finite() && *p > 0.0);
+            let fixed_out = cfg
+                .find_token_config(&pair.token_out)
+                .and_then(|t| t.fixed_price_usd)
+                .filter(|p| p.is_finite() && *p > 0.0);
+            pairs.push(PairRateBinding {
+                store_id,
+                pair_key,
+                direct_scoped,
+                direct_bare,
+                in_scoped,
+                in_bare,
+                fixed_in,
+                out_scoped,
+                out_bare,
+                fixed_out,
+                invert_rate: pair.invert_rate,
+            });
+        }
+
+        let taker_mon_val_slot = cfg
+            .taker
+            .mon_valuation_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| signals.register_valuation_slot(k));
+
+        Self {
+            store_id,
+            tokens,
+            pairs,
+            taker_mon_val_slot,
+        }
+    }
+
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    #[inline]
+    pub fn matches_store(&self, signals: &SignalState) -> bool {
+        self.store_id == signals.store_id()
+    }
+
+    /// Binary 20-byte address match (zero hex parsing, zero hashing).
+    #[inline]
+    pub fn token_binding(&self, addr: &[u8; 20]) -> Option<&TokenSignalBinding> {
+        self.tokens.iter().find(|b| b.address == *addr)
+    }
+
+    /// Reads the live USD price for `binding` directly from its pre-resolved [`ValSlot`] (~6 ns).
+    /// Returns `None` if `binding` or `self` does not belong to `signals`.
+    #[inline]
+    pub fn resolve_token_binding(
+        &self,
+        binding: &TokenSignalBinding,
+        signals: &SignalState,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        if binding.store_id != self.store_id || !self.matches_store(signals) {
+            return None;
+        }
+        if let Some(fixed) = binding.fixed_price_usd {
+            return Some(fixed);
+        }
+        let slot = binding.val_slot?;
+        let px = signals.get_valuation_slot(slot, now, max_age)?;
+        (px.is_finite() && px > 0.0).then_some(px)
+    }
+
+    /// Reads the live market rate for `binding` directly from its pre-resolved [`RateSlot`]s.
+    /// Returns `None` if `binding` or `self` does not belong to `signals`.
+    #[inline]
+    pub fn resolve_pair_binding(
+        &self,
+        binding: &PairRateBinding,
+        signals: &SignalState,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        if binding.store_id != self.store_id || !self.matches_store(signals) {
+            return None;
+        }
+        if let Some(scoped) = binding.direct_scoped {
+            let raw = signals
+                .get_rate_slot_with_fallback(scoped, binding.direct_bare, now, max_age)
+                .filter(|r| r.is_finite() && *r > 0.0)?;
+            let rate = if binding.invert_rate { 1.0 / raw } else { raw };
+            return (rate.is_finite() && rate > 0.0).then_some(rate);
+        }
+        let px_in = match binding.in_scoped {
+            Some(scoped) => {
+                signals.get_rate_slot_with_fallback(scoped, binding.in_bare, now, max_age)?
+            }
+            None => binding.fixed_in?,
+        };
+        let px_out = match binding.out_scoped {
+            Some(scoped) => {
+                signals.get_rate_slot_with_fallback(scoped, binding.out_bare, now, max_age)?
+            }
+            None => binding.fixed_out?,
+        };
+        if !px_in.is_finite() || !px_out.is_finite() || px_in <= 0.0 || px_out <= 0.0 {
+            return None;
+        }
+        let rate = px_in / px_out;
+        (rate.is_finite() && rate > 0.0).then_some(rate)
+    }
+
+    #[inline]
+    pub fn pair_binding(&self, pair_idx: usize) -> Option<&PairRateBinding> {
+        self.pairs.get(pair_idx)
+    }
+
+    #[inline]
+    pub fn resolve_taker_mon_usd(
+        &self,
+        signals: &SignalState,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        if !self.matches_store(signals) {
+            return None;
+        }
+        let slot = self.taker_mon_val_slot?;
+        let px = signals.get_valuation_slot(slot, now, max_age)?;
+        (px.is_finite() && px > 0.0).then_some(px)
+    }
+}
+
 /// Single-owner coherent world state owned by [`crate::core::EngineCore`].
 pub struct WorldState {
     pub cfg: Arc<BotConfig>,
@@ -432,6 +715,7 @@ pub struct WorldState {
     pub now_unix_ns: u64,
     pub chain: ProposalTree,
     pub signals: SignalState,
+    signal_bindings: SignalBindings,
     pub leader: FastLaneSchedule,
     pub senders: Option<SenderPool>,
     pub publications: PublicationTracker,
@@ -465,6 +749,7 @@ impl WorldState {
         let publications = PublicationTracker::from_tuning(&cfg.runtime);
         let mut signals = SignalState::new();
         signals.set_clock_unix_ns(now_unix_ns);
+        let signal_bindings = SignalBindings::build(&cfg, &mut signals);
         Ok(Self {
             cfg,
             shadow_mode,
@@ -474,6 +759,7 @@ impl WorldState {
             now_unix_ns,
             chain,
             signals,
+            signal_bindings,
             leader: FastLaneSchedule::default(),
             senders,
             publications,
@@ -521,12 +807,35 @@ impl WorldState {
             .is_fastlane_enabled(target_block, self.now, max_stale)
     }
 
-    /// Resolves live USD valuation for every token in `snap` from `self.signals` (or fixed price).
+    /// Returns the pre-resolved signal slot bindings for this world's config and `SignalState`.
+    #[inline]
+    pub fn signal_bindings(&self) -> &SignalBindings {
+        &self.signal_bindings
+    }
+
+    /// Rebuilds cached slot bindings against the current `self.cfg` and `self.signals` (call only
+    /// if a host manually replaces `self.signals` or `self.cfg` after construction).
+    pub fn rebind_signals(&mut self) {
+        self.signal_bindings = SignalBindings::build(&self.cfg, &mut self.signals);
+    }
+
+    /// Resolves live USD valuation for every token in `snap` using pre-resolved [`ValSlot`]s (~6 ns
+    /// per token, zero string allocations and zero hash lookups).
     pub fn live_token_prices_usd(&self, snap: &DecodedPoolSnapshot) -> Vec<Option<f64>> {
         let max_age = Duration::from_millis(self.cfg.risk.stale_valuation_ms);
+        let use_slots = self.signal_bindings.matches_store(&self.signals);
         snap.tokens
             .iter()
             .map(|t| {
+                if use_slots {
+                    let binding = self.signal_bindings.token_binding(&t.address)?;
+                    return self.signal_bindings.resolve_token_binding(
+                        binding,
+                        &self.signals,
+                        self.now,
+                        max_age,
+                    );
+                }
                 let ct = self.cfg.find_token_by_address(&t.address)?;
                 if let Some(fixed) = ct.fixed_price_usd {
                     return (fixed.is_finite() && fixed > 0.0).then_some(fixed);
@@ -538,11 +847,54 @@ impl WorldState {
             .collect()
     }
 
+    /// Resolves taker pair `pair_idx`'s external market rate via pre-resolved [`RateSlot`]s (~6 ns,
+    /// zero string allocations and zero hash lookups).
+    #[inline]
+    pub fn resolve_pair_market_rate_idx(&self, pair_idx: usize) -> Option<f64> {
+        let max_age = Duration::from_millis(self.cfg.taker.stale_market_rate_ms);
+        if self.signal_bindings.matches_store(&self.signals)
+            && let Some(binding) = self.signal_bindings.pair_binding(pair_idx)
+        {
+            return self.signal_bindings.resolve_pair_binding(
+                binding,
+                &self.signals,
+                self.now,
+                max_age,
+            );
+        }
+        let pair = self.cfg.taker.pairs.get(pair_idx)?;
+        self.resolve_pair_market_rate_slow(pair, max_age)
+    }
+
     /// Resolves a taker pair's external onchain market rate (`tokenOut` units per 1 `tokenIn` unit)
     /// from configured `monte_market_rate_key` (honoring `invert_rate` and `monte_strategy_id`) or
     /// `monte_onchain_price_in_key / out_key`.
     pub fn resolve_pair_market_rate(&self, pair: &TakerPairConfig) -> Option<f64> {
         let max_age = Duration::from_millis(self.cfg.taker.stale_market_rate_ms);
+        if self.signal_bindings.matches_store(&self.signals)
+            && let Some(idx) = self
+                .cfg
+                .taker
+                .pairs
+                .iter()
+                .position(|p| std::ptr::eq(p, pair))
+            && let Some(binding) = self.signal_bindings.pair_binding(idx)
+        {
+            return self.signal_bindings.resolve_pair_binding(
+                binding,
+                &self.signals,
+                self.now,
+                max_age,
+            );
+        }
+        self.resolve_pair_market_rate_slow(pair, max_age)
+    }
+
+    fn resolve_pair_market_rate_slow(
+        &self,
+        pair: &TakerPairConfig,
+        max_age: Duration,
+    ) -> Option<f64> {
         let sid = pair.monte_strategy_id.as_deref();
         if let Some(direct_key) = pair
             .monte_market_rate_key
@@ -583,6 +935,36 @@ impl WorldState {
         }
         let rate = px_in / px_out;
         (rate.is_finite() && rate > 0.0).then_some(rate)
+    }
+
+    /// Resolves MON USD price via pre-resolved `taker.mon_valuation_key` slot, falling back to
+    /// the WMON token's live valuation in `live_prices`.
+    #[inline]
+    pub fn resolve_taker_mon_usd(
+        &self,
+        snap: &DecodedPoolSnapshot,
+        live_prices: &[Option<f64>],
+    ) -> Option<f64> {
+        let max_age = Duration::from_millis(self.cfg.risk.stale_valuation_ms);
+        let mon_usd = if self.signal_bindings.matches_store(&self.signals) {
+            self.signal_bindings
+                .resolve_taker_mon_usd(&self.signals, self.now, max_age)
+        } else {
+            self.cfg
+                .taker
+                .mon_valuation_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .and_then(|k| self.signals.get_valuation_scoped(None, k, self.now, max_age))
+        };
+        mon_usd
+            .or_else(|| {
+                snap.tokens
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, t)| (t.address == self.wmon).then(|| live_prices[i]).flatten())
+            })
+            .filter(|p| p.is_finite() && *p > 0.0)
     }
 
     /// Returns fresh cached Moose depth profile for `pair_key`, if within `depth_refresh_secs * 3`.

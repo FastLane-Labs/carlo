@@ -57,7 +57,7 @@ pub use strategy::{
     StandardStrategy, Strategy, TakerPlanner, TakerPolicyOverlay,
 };
 pub use telemetry::{NoopTelemetry, PrometheusTelemetry, TelemetrySink};
-pub use world::WorldState;
+pub use world::{PairRateBinding, SignalBindings, TokenSignalBinding, WorldState};
 
 /// Loads a `BotConfig` for running the bot, automatically permitting a placeholder zero
 /// `prop_amm_address` when running in `ShadowMode::Local`.

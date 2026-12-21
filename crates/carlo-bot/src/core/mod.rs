@@ -1,0 +1,374 @@
+//! Single-threaded deterministic [`EngineCore`]: the beating heart of Carlo.
+//!
+//! Owns [`WorldState`] and [`Strategy`] exclusively on one pinned OS thread with zero locks,
+//! zero `RwLock`/`Mutex` contention, and zero `.await` calls. Every external input arrives as an
+//! [`Event`], mutates [`WorldState`] atomically, invokes [`Strategy::on_event`], validates
+//! emitted [`Action`]s against fail-closed safety gates, and returns concrete [`Command`]s for
+//! parallel/async edge executors.
+
+mod dispatch;
+mod maintenance;
+mod maker;
+mod receipts;
+mod recovery;
+
+use crate::protocol::{ActionBuf, Command, Event};
+use crate::strategy::Strategy;
+use crate::world::{CachedPairDepth, WorldState};
+use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
+use carlo_core::proposal_tree::ProposalKey;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub(super) struct QueuedResnap {
+    pub(super) target_head: Option<ChainBlockHead>,
+    pub(super) from_fallback: bool,
+    pub(super) refresh_senders: bool,
+    pub(super) allow_lower_height: bool,
+    pub(super) reason: &'static str,
+}
+
+/// Deterministic, single-threaded Carlo engine core.
+pub struct EngineCore<S: Strategy> {
+    pub world: WorldState,
+    pub strategy: S,
+    actions_buf: ActionBuf,
+    next_dispatch_id: u64,
+    /// Pending `SenderAssignment`s indexed by `dispatch_id` so broadcast errors can feed back into
+    /// `SenderPool::on_rpc_send_error` / `cancel_assignment` accurately.
+    active_assignments: HashMap<u64, carlo_core::sender_pool::SenderAssignment>,
+    /// Pre-`BlockEnd` `TxnEnd` inclusions that arrived for an unseen or inactive `proposal_id`,
+    /// replayed cleanly once that proposal becomes active (or discarded on rejection/finality).
+    buffered_inclusions: BTreeMap<ProposalKey, Vec<ChainTxInclusion>>,
+    resnap_in_flight: bool,
+    active_resnap: Option<QueuedResnap>,
+    queued_resnap: Option<QueuedResnap>,
+    retry_resnap: Option<QueuedResnap>,
+    next_resnap_retry_at: Option<Instant>,
+    resnap_failures: u32,
+    capital_in_flight: bool,
+    refill_in_flight: bool,
+    xstock_check_in_flight: bool,
+    moose_depth_in_flight: bool,
+    shadow_probe_in_flight: bool,
+    last_xstock_check: Option<Instant>,
+    last_capital_cycle: Option<Instant>,
+    last_refill_cycle: Option<Instant>,
+    last_shadow_probe: Option<Instant>,
+    last_moose_depth_refresh: Option<Instant>,
+    last_sender_metrics_emit: Option<Instant>,
+    fatal_error: Option<String>,
+}
+
+impl<S: Strategy> EngineCore<S> {
+    pub fn new(mut world: WorldState, strategy: S) -> Self {
+        let mut next_dispatch_id = world.in_flight.max_dispatch_id().saturating_add(1).max(1);
+        // Sanitize any pre-populated in-flight entries (e.g. injected directly onto WorldState
+        // before construction): clear stale process-local receipt poll flags and reserve their
+        // sender nonces so Core never re-issues an in-flight nonce.
+        let pre_ids: Vec<u64> = world.in_flight.values().map(|t| t.dispatch_id).collect();
+        for id in pre_ids {
+            next_dispatch_id = next_dispatch_id.max(id.saturating_add(1));
+            if let Some(tx) = world.in_flight.get_mut_by_id(id) {
+                tx.receipt_poll_in_flight = false;
+                tx.cancel = None;
+                let (sender, nonce, tx_hash, target_block) =
+                    (tx.sender, tx.nonce, tx.tx_hash, tx.target_block);
+                if let Some(pool) = world.senders.as_mut() {
+                    pool.reserve_restored_in_flight(sender, nonce, tx_hash, target_block, 0, 0);
+                }
+            }
+        }
+        Self {
+            world,
+            strategy,
+            actions_buf: ActionBuf::with_capacity(8),
+            next_dispatch_id,
+            active_assignments: HashMap::new(),
+            buffered_inclusions: BTreeMap::new(),
+            resnap_in_flight: false,
+            active_resnap: None,
+            queued_resnap: None,
+            retry_resnap: None,
+            next_resnap_retry_at: None,
+            resnap_failures: 0,
+            capital_in_flight: false,
+            refill_in_flight: false,
+            xstock_check_in_flight: false,
+            moose_depth_in_flight: false,
+            shadow_probe_in_flight: false,
+            last_xstock_check: None,
+            last_capital_cycle: None,
+            last_refill_cycle: None,
+            last_shadow_probe: None,
+            last_moose_depth_refresh: None,
+            last_sender_metrics_emit: None,
+            fatal_error: None,
+        }
+    }
+
+
+    #[inline]
+    pub fn fatal_error(&self) -> Option<&str> {
+        self.fatal_error.as_deref()
+    }
+
+    /// Next monotonic wakeup deadline requested by either the active [`Strategy`] or Core timers.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let mut earliest = self.strategy.next_timer(&self.world);
+        if let Some(retry_at) = self.next_resnap_retry_at {
+            earliest = Some(earliest.map_or(retry_at, |e| e.min(retry_at)));
+        }
+        // If any tx is pending, wake before its RPC receipt fallback defer threshold.
+        if !self.world.in_flight.is_empty() {
+            let poll_wait = Duration::from_millis(250);
+            let candidate = self.world.now + poll_wait;
+            earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));
+        }
+        earliest
+    }
+
+    /// Returns whether the active strategy currently requests a quiet RPC window.
+    #[inline]
+    pub fn is_quiet_window(&self) -> bool {
+        self.strategy.is_quiet_window(&self.world)
+    }
+
+    /// Advances the deterministic state machine by ONE [`Event`] at explicit clock `(now, now_unix_ns)`
+    /// and returns all resulting side-effect [`Command`]s.
+    pub fn step(&mut self, event: Event, now: Instant, now_unix_ns: u64) -> Vec<Command> {
+        let mut cmds = Vec::new();
+        self.step_into(event, now, now_unix_ns, &mut cmds);
+        cmds
+    }
+
+    /// Allocation-free hot-path variant of [`Self::step`] appending emitted [`Command`]s into a
+    /// caller-owned reusable `cmds` buffer.
+    pub fn step_into(
+        &mut self,
+        event: Event,
+        now: Instant,
+        now_unix_ns: u64,
+        cmds: &mut Vec<Command>,
+    ) {
+        cmds.clear();
+        self.world.now = now;
+        self.world.now_unix_ns = now_unix_ns;
+        self.world.signals.set_clock_unix_ns(now_unix_ns);
+        if self.fatal_error.is_some() {
+            return;
+        }
+
+        // Phase 1: Apply event to single-owner WorldState (ProposalTree, signals, senders, receipts).
+        let invoke_strategy = self.apply_event(&event, cmds);
+        if self.fatal_error.is_some() {
+            return;
+        }
+
+        // Phase 2: Invoke pure synchronous Strategy::on_event(&WorldState, &Event, &mut ActionBuf)
+        // reusing `actions_buf`'s backing capacity across turns (zero per-step Vec allocation).
+        if invoke_strategy {
+            let mut actions = std::mem::take(&mut self.actions_buf);
+            actions.drain();
+            self.strategy.on_event(&self.world, &event, &mut actions);
+            for action in actions.drain() {
+                self.translate_action(action, cmds);
+            }
+            self.actions_buf = actions;
+        }
+
+        // Phase 3: Periodic background maintenance (respects Strategy::is_quiet_window).
+        if matches!(
+            event,
+            Event::Chain {
+                event: ChainEvent::Block { .. },
+                ..
+            } | Event::ResnapshotLoaded { .. }
+                | Event::TimerTick
+        ) {
+            self.schedule_maintenance(cmds);
+        }
+    }
+
+    // ── Phase 1: Event Application ────────────────────────────────────────────────────────────────
+
+    fn apply_event(&mut self, event: &Event, cmds: &mut Vec<Command>) -> bool {
+        match event {
+            Event::Chain {
+                event: chain_ev,
+                from_fallback,
+            } => self.apply_chain_event(chain_ev, *from_fallback, cmds),
+
+            Event::ResnapshotLoaded {
+                epoch,
+                head,
+                snap,
+                from_fallback,
+                refresh_senders,
+                allow_lower_height,
+            } => self.handle_resnapshot_loaded(
+                *epoch,
+                head,
+                snap,
+                *from_fallback,
+                *refresh_senders,
+                *allow_lower_height,
+                cmds,
+            ),
+
+            Event::ResnapshotFailed { epoch, reason } => {
+                self.handle_resnapshot_failed(*epoch, reason, cmds)
+            }
+
+            Event::SignalsUpdated { .. } => true,
+
+            Event::SignalDelta(delta) => self.world.signals.apply_delta(delta.clone(), self.world.now),
+
+            Event::LeaderScheduleUpdated {
+                entries,
+                fetched_at,
+            } => {
+                self.world.leader.update(entries, *fetched_at);
+                true
+            }
+
+            Event::TxBroadcast {
+                dispatch_id,
+                sender,
+                nonce,
+                tx_hash,
+                sent_at,
+                effective_fee_cap,
+                effective_tip_cap,
+                ..
+            } => self.handle_tx_broadcast(
+                *dispatch_id,
+                *sender,
+                *nonce,
+                *tx_hash,
+                *sent_at,
+                *effective_fee_cap,
+                *effective_tip_cap,
+            ),
+
+            Event::TxBroadcastFailed {
+                dispatch_id,
+                aborted_by_epoch,
+                error,
+                fee_cap,
+                tip_cap,
+                tx_hash,
+                sent_at,
+                ..
+            } => self.handle_tx_broadcast_failed(
+                *dispatch_id,
+                *aborted_by_epoch,
+                error,
+                *fee_cap,
+                *tip_cap,
+                *tx_hash,
+                *sent_at,
+                cmds,
+            ),
+
+            Event::RpcReceiptResolved {
+                tx_hash,
+                sender,
+                inclusion,
+                timed_out,
+                ..
+            } => self.handle_rpc_receipt_resolved(*tx_hash, *sender, inclusion, *timed_out, cmds),
+
+            Event::SendersPolled { snapshots } => self.handle_senders_polled(snapshots),
+
+            Event::RiskPayloadReady { .. } | Event::RiskBuildFailed { .. } => true,
+
+            Event::StaleXStocksFound { .. } => {
+                self.xstock_check_in_flight = false;
+                true
+            }
+
+            Event::CapitalCycleDone {
+                module,
+                actions_executed,
+                trigger_risk_republish,
+                ok,
+            } => {
+                self.capital_in_flight = false;
+                self.world
+                    .telemetry
+                    .on_capital_cycle(module, *actions_executed, *ok);
+                if *trigger_risk_republish {
+                    self.world.publications.pending_capital_risk_refresh = true;
+                }
+                true
+            }
+
+            Event::RefillCycleDone { .. } => {
+                self.refill_in_flight = false;
+                false
+            }
+
+            Event::MooseDepthUpdated {
+                pair,
+                lanes,
+                est_tx_gas,
+                est_execution_gas,
+            } => {
+                self.world.moose_depths.insert(
+                    *pair,
+                    CachedPairDepth {
+                        lanes: lanes.clone(),
+                        est_tx_gas: *est_tx_gas,
+                        est_execution_gas: *est_execution_gas,
+                        updated_at: self.world.now,
+                    },
+                );
+                true
+            }
+
+            Event::MooseDepthRefreshDone => {
+                self.moose_depth_in_flight = false;
+                false
+            }
+
+            Event::ShadowProbesDone => {
+                self.shadow_probe_in_flight = false;
+                false
+            }
+
+            Event::MooseQuoteReady(resp) => {
+                if resp.epoch == self.world.chain.chain_epoch()
+                    && let Ok(q) = &resp.result
+                    && let Some(refreshed) = &q.refreshed_lanes
+                {
+                    self.world.moose_depths.insert(
+                        resp.pair_key,
+                        CachedPairDepth {
+                            lanes: refreshed.clone(),
+                            est_tx_gas: q.est_tx_gas,
+                            est_execution_gas: q.est_execution_gas,
+                            updated_at: self.world.now,
+                        },
+                    );
+                }
+                true
+            }
+
+            Event::TimerTick | Event::Custom(_) => true,
+            Event::Wake => false,
+        }
+    }
+
+    #[inline]
+    fn alloc_dispatch_id(&mut self) -> u64 {
+        let mut id = self.next_dispatch_id.max(1);
+        while self.world.in_flight.get_by_id(id).is_some() {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_dispatch_id = id.wrapping_add(1).max(1);
+        id
+    }
+}
+

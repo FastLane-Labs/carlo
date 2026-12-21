@@ -5,8 +5,8 @@
 //! [`DefaultRiskPolicy`].
 
 use crate::planning::{
-    PricePlan, allowed_side_bits, build_price_plan_with_compromised, build_risk_input,
-    build_wrapper_input, compute_compromised_categories, wrappers_need_publish,
+    PricePlan, allowed_side_bits, build_price_plan_bound, build_risk_input, build_wrapper_input,
+    compute_compromised_categories_bound, wrappers_need_publish,
 };
 use crate::signals::{SIDE_ASK, SIDE_BID, SIDES_BOTH};
 use crate::world::WorldState;
@@ -101,7 +101,13 @@ pub trait RiskPolicy: 'static {
         let Some(snap) = world.pool() else {
             return Vec::new();
         };
-        compute_compromised_categories(&world.cfg, snap, &world.signals, world.now)
+        compute_compromised_categories_bound(
+            &world.cfg,
+            world.signal_bindings(),
+            snap,
+            &world.signals,
+            world.now,
+        )
     }
 
     /// Evaluates Maker Lane 1 prices, active flags, effective spreads, and side-enable bitmask.
@@ -112,7 +118,14 @@ pub trait RiskPolicy: 'static {
             .pool()
             .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
         let compromised = self.compute_compromised_categories(world);
-        build_price_plan_with_compromised(&world.cfg, snap, &world.signals, world.now, &compromised)
+        build_price_plan_bound(
+            &world.cfg,
+            world.signal_bindings(),
+            snap,
+            &world.signals,
+            world.now,
+            &compromised,
+        )
     }
 
     /// Evaluates Taker-side risk/edge/valuation/side controls from the same unified `&WorldState`.

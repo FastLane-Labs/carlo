@@ -4,6 +4,7 @@
 //! and deterministic offline replay execute the exact same math.
 
 use crate::signals::{SIDES_BOTH, SignalState};
+use crate::world::SignalBindings;
 use anyhow::{Result, anyhow, bail};
 use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::{BorrowsMode, BotConfig, CategoryConfig, ShadowMode, TokenConfig};
@@ -13,7 +14,7 @@ use carlo_core::wire::{
     WrapperParamsInput, bps_to_u16_units, encode_price_usd, format_address, parse_address,
 };
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -85,10 +86,57 @@ pub fn default_defense_config() -> DefenseConfig {
     }
 }
 
+#[inline]
+fn lookup_pair_spread_bps(map: &BTreeMap<String, f64>, sa: &str, sb: &str) -> f64 {
+    if map.is_empty() {
+        return 0.0;
+    }
+    let get_pair = |x: &str, y: &str| -> Option<f64> {
+        let needed = x.len() + 1 + y.len();
+        if needed <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..x.len()].copy_from_slice(x.as_bytes());
+            buf[x.len()] = b'/';
+            buf[x.len() + 1..needed].copy_from_slice(y.as_bytes());
+            // SAFETY: `x`, `"/"`, and `y` are valid UTF-8.
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..needed]) };
+            map.get(s).copied()
+        } else {
+            map.get(&format!("{x}/{y}")).copied()
+        }
+    };
+    get_pair(sa, sb)
+        .or_else(|| get_pair(sb, sa))
+        .unwrap_or(0.0)
+}
+
 /// Computes which categories have compromised valuation or offchain-hedge dependencies
 /// (propagated across nonzero Kelly covariance entries when `lambda > 0`).
 pub fn compute_compromised_categories(
     cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+) -> Vec<bool> {
+    compute_compromised_categories_inner(cfg, None, snap, signals, now)
+}
+
+/// Fast slot-bound version of [`compute_compromised_categories`] using pre-resolved
+/// [`SignalBindings`] (zero string allocations, zero hash lookups, binary address matching).
+pub fn compute_compromised_categories_bound(
+    cfg: &BotConfig,
+    bindings: &SignalBindings,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+) -> Vec<bool> {
+    let b = bindings.matches_store(signals).then_some(bindings);
+    compute_compromised_categories_inner(cfg, b, snap, signals, now)
+}
+
+fn compute_compromised_categories_inner(
+    cfg: &BotConfig,
+    bindings: Option<&SignalBindings>,
     snap: &DecodedPoolSnapshot,
     signals: &SignalState,
     now: Instant,
@@ -105,9 +153,19 @@ pub fn compute_compromised_categories(
         if c >= cats {
             continue;
         }
-        let cfg_tok = cfg.find_token_by_address(&tok.address);
-        let fresh_px =
-            cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, signals, now, max_age));
+        let (cfg_tok, fresh_px) = if let Some(b) = bindings {
+            match b.token_binding(&tok.address) {
+                Some(tb) => (
+                    cfg.monte.tokens.get(tb.config_index()),
+                    b.resolve_token_binding(tb, signals, now, max_age),
+                ),
+                None => (None, None),
+            }
+        } else {
+            let ct = cfg.find_token_by_address(&tok.address);
+            let px = ct.and_then(|t| resolve_explicit_valuation(t, signals, now, max_age));
+            (ct, px)
+        };
 
         if check_offchain_hedges
             && let Some(ct) = cfg_tok
@@ -167,6 +225,31 @@ pub fn build_price_plan_with_compromised(
     now: Instant,
     compromised_cats: &[bool],
 ) -> Result<PricePlan> {
+    build_price_plan_inner(cfg, None, snap, signals, now, compromised_cats)
+}
+
+/// Fast slot-bound version of [`build_price_plan_with_compromised`] using pre-resolved
+/// [`SignalBindings`] (zero string allocations, zero hash lookups, zero hex parsing).
+pub fn build_price_plan_bound(
+    cfg: &BotConfig,
+    bindings: &SignalBindings,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+    compromised_cats: &[bool],
+) -> Result<PricePlan> {
+    let b = bindings.matches_store(signals).then_some(bindings);
+    build_price_plan_inner(cfg, b, snap, signals, now, compromised_cats)
+}
+
+fn build_price_plan_inner(
+    cfg: &BotConfig,
+    bindings: Option<&SignalBindings>,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+    compromised_cats: &[bool],
+) -> Result<PricePlan> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
     let n = snap.token_count;
     let cats = snap.category_count;
@@ -180,12 +263,22 @@ pub fn build_price_plan_with_compromised(
     let mut bid_bps_vec = Vec::with_capacity(n);
     let mut ask_bps_vec = Vec::with_capacity(n);
     let mut cat_bps_vec = Vec::with_capacity(n);
-    let mut syms: Vec<Option<&str>> = Vec::with_capacity(n);
+    let mut cfg_toks: Vec<Option<&TokenConfig>> = Vec::with_capacity(n);
 
     for (i, tok) in snap.tokens.iter().enumerate() {
-        let cfg_tok = cfg.find_token_by_address(&tok.address);
-        let fresh_px =
-            cfg_tok.and_then(|ct| resolve_explicit_valuation(ct, signals, now, max_age));
+        let (cfg_tok, fresh_px) = if let Some(b) = bindings {
+            match b.token_binding(&tok.address) {
+                Some(tb) => (
+                    cfg.monte.tokens.get(tb.config_index()),
+                    b.resolve_token_binding(tb, signals, now, max_age),
+                ),
+                None => (None, None),
+            }
+        } else {
+            let ct = cfg.find_token_by_address(&tok.address);
+            let px = ct.and_then(|t| resolve_explicit_valuation(t, signals, now, max_age));
+            (ct, px)
+        };
 
         match fresh_px {
             Some(px) => {
@@ -241,30 +334,26 @@ pub fn build_price_plan_with_compromised(
         bid_bps_vec.push(bid_bps);
         ask_bps_vec.push(ask_bps);
         cat_bps_vec.push(cat_bps);
-        syms.push(cfg_tok.map(|c| c.symbol.as_str()));
+        cfg_toks.push(cfg_tok);
     }
 
-    let pair_spread_bps = |a: usize, b: usize| -> f64 {
-        if let (Some(sa), Some(sb)) = (syms[a], syms[b])
-            && let Some(&v) = cfg
-                .monte
-                .pair_spreads_bps
-                .get(&format!("{sa}/{sb}"))
-                .or_else(|| cfg.monte.pair_spreads_bps.get(&format!("{sb}/{sa}")))
-        {
-            return v;
-        }
-        0.0
-    };
+    let has_pair_spreads = !cfg.monte.pair_spreads_bps.is_empty();
     let mut eff_spreads = Vec::with_capacity(n);
     for i in 0..n {
         let mut min_enabled = f64::INFINITY;
         let mut min_any = f64::INFINITY;
+        let sym_i = cfg_toks[i].map(|c| c.symbol.as_str());
         for j in 0..n {
             if i == j {
                 continue;
             }
-            let ps = pair_spread_bps(i, j);
+            let ps = if has_pair_spreads
+                && let (Some(sa), Some(sb)) = (sym_i, cfg_toks[j].map(|c| c.symbol.as_str()))
+            {
+                lookup_pair_spread_bps(&cfg.monte.pair_spreads_bps, sa, sb)
+            } else {
+                0.0
+            };
             let cat_sum = cat_bps_vec[i] + cat_bps_vec[j];
             let s_in = bid_bps_vec[i] + ask_bps_vec[j] + cat_sum + ps;
             let s_out = bid_bps_vec[j] + ask_bps_vec[i] + cat_sum + ps;
@@ -288,13 +377,17 @@ pub fn build_price_plan_with_compromised(
 
     let mut sides_mask = 0u64;
     let mut token_active = Vec::with_capacity(n);
+    let check_side_controls = !signals.side_controls_is_empty();
     for (i, tok) in snap.tokens.iter().enumerate() {
         let c = usize::from(tok.category);
         let cat_ok = c < cats && !compromised_cats.get(c).copied().unwrap_or(false);
         let live = is_fresh[i] && cat_ok;
         if live {
-            let allowed =
-                allowed_side_bits(cfg.find_token_by_address(&tok.address), signals, now, max_age);
+            let allowed = if check_side_controls {
+                allowed_side_bits(cfg_toks[i], signals, now, max_age)
+            } else {
+                SIDES_BOTH
+            };
             sides_mask |= (SIDES_BOTH & allowed) << (i * 2);
         }
         token_active.push(live && tok.enabled);

@@ -199,7 +199,7 @@ impl TakerPlanner for MooseTakerPlanner {
 
         let mut best_req: Option<(f64, MooseQuoteRequest)> = None;
 
-        for pair_cfg in &world.cfg.taker.pairs {
+        for (pair_idx, pair_cfg) in world.cfg.taker.pairs.iter().enumerate() {
             let Some(tok_in_cfg) = world.cfg.find_token_config(&pair_cfg.token_in) else {
                 continue;
             };
@@ -257,7 +257,7 @@ impl TakerPlanner for MooseTakerPlanner {
                 .taker_volume_buffer
                 .unwrap_or(world.cfg.taker.taker_volume_buffer);
 
-            let Some(market_rate) = world.resolve_pair_market_rate(pair_cfg) else {
+            let Some(market_rate) = world.resolve_pair_market_rate_idx(pair_idx) else {
                 continue;
             };
             let Some(depth) = world.fresh_moose_depth(pair_key) else {
@@ -472,21 +472,8 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
 
-        // Resolve MON USD price via configured `taker.mon_valuation_key` first, else WMON token.
-        let val_max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
-        let mon_usd = world
-            .cfg
-            .taker
-            .mon_valuation_key
-            .as_deref()
-            .filter(|k| !k.trim().is_empty())
-            .and_then(|k| world.signals.get_valuation_scoped(None, k, world.now, val_max_age))
-            .or_else(|| {
-                snap.tokens.iter().enumerate().find_map(|(i, t)| {
-                    (t.address == world.wmon).then(|| live_prices[i]).flatten()
-                })
-            });
-        let Some(mon_usd) = mon_usd.filter(|p| p.is_finite() && *p > 0.0) else {
+        // Resolve MON USD price via pre-resolved `taker.mon_valuation_key` slot, else WMON token.
+        let Some(mon_usd) = world.resolve_taker_mon_usd(snap, &live_prices) else {
             return;
         };
 
