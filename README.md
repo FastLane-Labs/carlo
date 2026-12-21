@@ -39,6 +39,39 @@ Follow these steps in order if you are new to Monte and Carlo:
 
 ---
 
+## Reference Index
+
+Every guide in [`docs/`](docs/README.md) answers one focused question:
+
+| If you want to… | Read |
+| --- | --- |
+| Understand how Monte and Carlo (Maker `PropAMM` + Moose Taker) work on one worked trade | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) |
+| Walk through and modify a simulated quoting decision | [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) |
+| Pick which Rust hook or adapter to replace | [`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md#which-hook-should-i-customize) |
+| Understand spreads, inventory skew, caps, and wrappers | [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md) |
+| See the 4-layer engine architecture and Prometheus metrics | [`docs/MODULES.md`](docs/MODULES.md) |
+| Connect an execution-events feed or HTTP RPC | [`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md) |
+| Review CLI diagnostics, shadow modes, and operator runbooks *(advanced)* | [`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md) |
+| Review every TOML setting, default, and bound | [`config/prop_amm.example.toml`](config/prop_amm.example.toml) |
+| Review Solidity custody boundaries, contracts, and storage layout | [`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md) · [`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md) · [`docs/STORAGE_LAYOUT.md`](docs/STORAGE_LAYOUT.md) |
+
+---
+
+## Repository Layout
+
+```text
+├── contracts/       Solidity contracts (PropAMM, PropAMMFactory, PropAMMMooseTaker) & Foundry tests
+├── crates/
+│   ├── carlo-core/       Wire v9 codec, ProposalTree DAG, gas scaler, signer, EOA pool, taker/risk math
+│   ├── carlo-bot/        Single-threaded EngineCore, Strategy/StandardStrategy, TxBroadcaster, ReplayRunner, CLI
+│   └── carlo-inprocess/  Inline Monte runner (InProcessApp, MontePlan, InProcessReplayRunner) & starter examples
+├── config/          quickstart.toml, monte_signals.example.json, and prop_amm.example.toml reference
+├── examples/        Python Monte + Rust custom policy starter tutorial
+└── docs/            Guides, operations reference, risk math, and low-level specs
+```
+
+---
+
 ## Local Development Prerequisites
 
 Building the Rust workspace (including `carlo-inprocess` and the starter example) requires a **sibling `monte` checkout** next to `carlo`, because `carlo-inprocess` links directly against the local Monte crates (`../monte/crates/*`):
@@ -72,39 +105,6 @@ cargo run -p carlo-inprocess --example custom_policy
 ```
 
 See [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) for the expected output, what `[15, 3, 15]` means, and the threshold prediction exercise.
-
----
-
-## Reference Index
-
-Every guide in [`docs/`](docs/README.md) answers one focused question:
-
-| If you want to… | Read |
-| --- | --- |
-| Understand how Monte and Carlo (Maker `PropAMM` + Moose Taker) work on one worked trade | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) |
-| Walk through and modify a simulated quoting decision | [`examples/monte_custom_policy/README.md`](examples/monte_custom_policy/README.md) |
-| Pick which Rust hook or adapter to replace | [`docs/CUSTOM_MODULES_GUIDE.md`](docs/CUSTOM_MODULES_GUIDE.md#which-hook-should-i-customize) |
-| Understand spreads, inventory skew, caps, and wrappers | [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md) |
-| See the 4-layer engine architecture and Prometheus metrics | [`docs/MODULES.md`](docs/MODULES.md) |
-| Connect an execution-events feed or HTTP RPC | [`docs/CHAIN_FEED.md`](docs/CHAIN_FEED.md) |
-| Review CLI diagnostics, shadow modes, and operator runbooks *(advanced)* | [`docs/CLI_AND_OPERATIONS.md`](docs/CLI_AND_OPERATIONS.md) |
-| Review every TOML setting, default, and bound | [`config/prop_amm.example.toml`](config/prop_amm.example.toml) |
-| Review Solidity custody boundaries, contracts, and storage layout | [`docs/TAKER_SECURITY.md`](docs/TAKER_SECURITY.md) · [`docs/CONTRACT_ARCHITECTURE.md`](docs/CONTRACT_ARCHITECTURE.md) · [`docs/STORAGE_LAYOUT.md`](docs/STORAGE_LAYOUT.md) |
-
----
-
-## Repository Layout
-
-```text
-├── contracts/       Solidity contracts (PropAMM, PropAMMFactory, PropAMMMooseTaker) & Foundry tests
-├── crates/
-│   ├── carlo-core/       Wire v9 codec, ProposalTree DAG, gas scaler, signer, EOA pool, taker/risk math
-│   ├── carlo-bot/        Single-threaded EngineCore, Strategy/StandardStrategy, TxBroadcaster, ReplayRunner, CLI
-│   └── carlo-inprocess/  Inline Monte runner (InProcessApp, MontePlan, InProcessReplayRunner) & starter examples
-├── config/          quickstart.toml, monte_signals.example.json, and prop_amm.example.toml reference
-├── examples/        Python Monte + Rust custom policy starter tutorial
-└── docs/            Guides, operations reference, risk math, and low-level specs
-```
 
 ## Build & Lint Checks
 
