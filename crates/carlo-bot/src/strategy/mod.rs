@@ -1,6 +1,6 @@
 //! Unified [`Strategy`] trait and composable [`StandardStrategy`] (4 pure synchronous sub-traits).
 //!
-//! - **Drop-in users:** start from [`StandardStrategy::defaults(&cfg)`] and swap only the
+//! - **Drop-in users:** start from [`StandardStrategy::defaults`] and swap only the
 //!   sub-component(s) you want (`.with_risk_policy(...)`, `.with_pricer(...)`,
 //!   `.with_scheduler(...)`, `.with_taker_planner(...)`).
 //! - **Power users / bespoke HFT engines:** implement [`Strategy`] directly with `&mut self`

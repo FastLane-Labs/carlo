@@ -1,9 +1,8 @@
 //! Automatic gas limit scaling for PropAMM update transactions.
 //!
-//! Unlike ThogAMM (where operators manually edit gas limits whenever tokens are added),
-//! `GasScaler` computes conservative gas limits automatically from the active
-//! `(token_count, category_count)` and optionally tightens/raises them against
-//! live `eth_estimateGas` observations whenever `registry_generation` changes.
+//! Computes conservative gas limits automatically from the active `(token_count, category_count)`
+//! and optionally tightens or raises them against live `eth_estimateGas` observations whenever
+//! `registry_generation` changes (no manual gas-limit editing when tokens are added or retired).
 
 use crate::wire::{COVARIANCE_PER_WORD, MAX_TOKENS, PAIR_SPREAD_PER_WORD};
 

@@ -3,8 +3,8 @@
 //! Owns [`WorldState`] and [`Strategy`] exclusively on one pinned OS thread with zero locks,
 //! zero `RwLock`/`Mutex` contention, and zero `.await` calls. Every external input arrives as an
 //! [`Event`], mutates [`WorldState`] atomically, invokes [`Strategy::on_event`], validates
-//! emitted [`Action`]s against fail-closed safety gates, and returns concrete [`Command`]s for
-//! parallel/async edge executors.
+//! emitted [`crate::protocol::Action`]s against fail-closed safety gates, and returns concrete
+//! [`Command`]s for parallel/async edge executors.
 
 mod dispatch;
 mod maintenance;

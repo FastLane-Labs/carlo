@@ -191,7 +191,7 @@ impl NonceGroup {
 }
 
 /// Single-owner in-flight transaction table indexed deterministically by `dispatch_id`
-/// (`BTreeMap`), `(sender, nonce)` (O(1) [`NonceGroup`]), and `tx_hash`.
+/// (`BTreeMap`), `(sender, nonce)` (O(1) nonce group), and `tx_hash`.
 #[derive(Default, Debug)]
 pub struct InFlightTracker {
     by_id: BTreeMap<u64, InFlightTx>,
