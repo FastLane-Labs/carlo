@@ -87,28 +87,38 @@ impl LocalSigner {
     }
 
     pub fn sign_eip1559(&self, tx: &Eip1559Tx) -> Result<SignedTx> {
+        let mut scratch = Vec::with_capacity(256 + tx.data.len());
+        self.sign_eip1559_into(tx, &mut scratch)
+    }
+
+    /// Signs an EIP-1559 transaction while reusing a caller-owned `scratch` RLP buffer (eliminating
+    /// intermediate unsigned RLP heap allocations on dedicated signer threads).
+    pub fn sign_eip1559_into(&self, tx: &Eip1559Tx, scratch: &mut Vec<u8>) -> Result<SignedTx> {
         if tx.max_priority_fee_per_gas > tx.max_fee_per_gas {
             bail!("max_priority_fee_per_gas exceeds max_fee_per_gas");
         }
-        let mut fields = Vec::with_capacity(256 + tx.data.len());
-        rlp_u128(&mut fields, u128::from(tx.chain_id));
-        rlp_u128(&mut fields, u128::from(tx.nonce));
-        rlp_u128(&mut fields, tx.max_priority_fee_per_gas);
-        rlp_u128(&mut fields, tx.max_fee_per_gas);
-        rlp_u128(&mut fields, u128::from(tx.gas_limit));
-        rlp_bytes(&mut fields, &tx.to);
-        rlp_u128(&mut fields, tx.value);
-        rlp_bytes(&mut fields, &tx.data);
-        rlp_access_list(&mut fields, &tx.access_list);
+        scratch.clear();
+        let needed = 256 + tx.data.len();
+        if scratch.capacity() < needed {
+            scratch.reserve(needed - scratch.len());
+        }
+        rlp_u128(scratch, u128::from(tx.chain_id));
+        rlp_u128(scratch, u128::from(tx.nonce));
+        rlp_u128(scratch, tx.max_priority_fee_per_gas);
+        rlp_u128(scratch, tx.max_fee_per_gas);
+        rlp_u128(scratch, u128::from(tx.gas_limit));
+        rlp_bytes(scratch, &tx.to);
+        rlp_u128(scratch, tx.value);
+        rlp_bytes(scratch, &tx.data);
+        rlp_access_list(scratch, &tx.access_list);
 
         // Unsigned sighash: keccak256(0x02 || rlp_list_prefix(fields.len()) || fields)
-        // Stream directly into Keccak256 without allocating a duplicate unsigned buffer!
         let mut prefix = [0u8; 10];
-        let prefix_len = write_rlp_list_prefix_buf(&mut prefix, fields.len());
+        let prefix_len = write_rlp_list_prefix_buf(&mut prefix, scratch.len());
         let mut hasher = Keccak256::new();
         hasher.update([0x02]);
         hasher.update(&prefix[..prefix_len]);
-        hasher.update(&fields);
+        hasher.update(&*scratch);
         let sighash: [u8; 32] = hasher.finalize().into();
 
         let (rec_id, sig) = SECP256K1
@@ -117,14 +127,14 @@ impl LocalSigner {
         let y_parity = (i32::from(rec_id) as u8) & 1;
 
         // Signed fields append (y_parity, r, s)
-        rlp_u128(&mut fields, u128::from(y_parity));
-        rlp_bytes_trimmed(&mut fields, &sig[..32]);
-        rlp_bytes_trimmed(&mut fields, &sig[32..64]);
+        rlp_u128(scratch, u128::from(y_parity));
+        rlp_bytes_trimmed(scratch, &sig[..32]);
+        rlp_bytes_trimmed(scratch, &sig[32..64]);
 
-        let mut raw_tx = Vec::with_capacity(1 + 9 + fields.len());
+        let mut raw_tx = Vec::with_capacity(1 + 9 + scratch.len());
         raw_tx.push(0x02);
-        rlp_list_prefix(&mut raw_tx, fields.len());
-        raw_tx.extend_from_slice(&fields);
+        rlp_list_prefix(&mut raw_tx, scratch.len());
+        raw_tx.extend_from_slice(scratch);
 
         let tx_hash: [u8; 32] = Keccak256::digest(&raw_tx).into();
         Ok(SignedTx { raw_tx, tx_hash })
@@ -257,5 +267,58 @@ mod tests {
         assert_eq!(signed1.raw_tx, signed2.raw_tx);
         assert_eq!(signed1.tx_hash, signed2.tx_hash);
         assert_eq!(signed1.raw_tx[0], 0x02);
+    }
+
+    #[test]
+    fn sign_eip1559_into_matches_sign_eip1559_across_reused_scratch() {
+        let signer =
+            LocalSigner::from_hex("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
+                .unwrap();
+        let txs = [
+            Eip1559Tx {
+                chain_id: 143,
+                nonce: 0,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 55_000_000_000,
+                gas_limit: 90_000,
+                to: [0x11; 20],
+                value: 0,
+                data: vec![0x01, 0x02, 0x03],
+                access_list: vec![],
+            },
+            Eip1559Tx {
+                chain_id: 143,
+                nonce: 42,
+                max_priority_fee_per_gas: 5_000_000_000,
+                max_fee_per_gas: 80_000_000_000,
+                gas_limit: 350_000,
+                to: [0x22; 20],
+                value: 1_000_000_000_000_000_000,
+                data: vec![0xde; 200],
+                access_list: vec![AccessListEntry {
+                    address: [0x22; 20],
+                    storage_keys: vec![[0x00; 32], [0x01; 32]],
+                }],
+            },
+            Eip1559Tx {
+                chain_id: 143,
+                nonce: 43,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 50_000_000_000,
+                gas_limit: 21_000,
+                to: [0x33; 20],
+                value: 7,
+                data: vec![],
+                access_list: vec![],
+            },
+        ];
+
+        let mut scratch = Vec::with_capacity(512);
+        for tx in &txs {
+            let expected = signer.sign_eip1559(tx).unwrap();
+            let got = signer.sign_eip1559_into(tx, &mut scratch).unwrap();
+            assert_eq!(got.raw_tx, expected.raw_tx);
+            assert_eq!(got.tx_hash, expected.tx_hash);
+        }
     }
 }

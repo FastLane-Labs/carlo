@@ -20,6 +20,7 @@
 //!    instead of mutating the active parent) while leaving parent and sibling overlays untouched.
 
 use crate::chain_feed::{ChainBlockHead, ChainLog, PoolDeltaOutcome, apply_prop_amm_log};
+use crate::sender_pool::SenderAccountSnapshot;
 use crate::snapshot::DecodedPoolSnapshot;
 use crate::wire::sequence_advances;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -126,6 +127,9 @@ pub enum BlockApplyOutcome {
         head_changed: bool,
         reorg_detected: bool,
         applied_logs: usize,
+        /// Full `SenderAccountSnapshot`s that were buffered for this proposal prior to its
+        /// `Block` event and drained onto the node on activation (empty on ordinary blocks).
+        drained_accounts: Vec<SenderAccountSnapshot>,
     },
     /// Proposal arrived for an already-rejected key or stale lower height; ignored.
     IgnoredStale,
@@ -175,6 +179,8 @@ pub struct ProposalTree {
     /// Receipts tagged with an explicit `proposal_id` that arrived before the proposal's own
     /// `Block` event (never applied to the active parent!).
     pending_receipts: BTreeMap<ProposalKey, Vec<BufferedProposalReceipt>>,
+    /// Proposal-scoped `AccountUpdated` snapshots that arrived before their proposal's `Block`.
+    pending_account_updates: BTreeMap<ProposalKey, Vec<SenderAccountSnapshot>>,
     /// Monotonic chain epoch bumped on every fork, rollback, or resync invalidation.
     chain_epoch: u64,
     /// False whenever an unrecovered gap, structural mutation, or ancestor-less rejection occurs.
@@ -194,6 +200,7 @@ impl ProposalTree {
             rejected_keys: HashSet::new(),
             rejected_hashes: HashSet::new(),
             pending_receipts: BTreeMap::new(),
+            pending_account_updates: BTreeMap::new(),
             chain_epoch: 1,
             synced: false,
             next_seq: 1,
@@ -308,7 +315,7 @@ impl ProposalTree {
             block_ended: true,
             seq,
         };
-        self.drain_buffered_receipts_into(&mut node);
+        let _ = self.drain_buffered_receipts_into(&mut node);
         self.insert_node(node);
         self.active_key = Some(key);
         self.synced = true;
@@ -359,7 +366,7 @@ impl ProposalTree {
                 block_ended: true,
                 seq,
             };
-            self.drain_buffered_receipts_into(&mut node);
+            let drained_accounts = self.drain_buffered_receipts_into(&mut node);
             let head_changed = self.active_key != Some(key);
             self.insert_node(node);
             self.active_key = Some(key);
@@ -370,6 +377,7 @@ impl ProposalTree {
                 head_changed,
                 reorg_detected,
                 applied_logs: logs.len(),
+                drained_accounts,
             };
         }
 
@@ -430,7 +438,7 @@ impl ProposalTree {
             updated.pool = pool_arc;
             updated.block_ended = true;
             updated.seq = seq;
-            self.drain_buffered_receipts_into(&mut updated);
+            let drained_accounts = self.drain_buffered_receipts_into(&mut updated);
             let was_active = self.active_key == Some(key);
             let activate = was_active || self.active().is_none();
             self.insert_node(updated);
@@ -444,6 +452,7 @@ impl ProposalTree {
                     head_changed: !was_active,
                     reorg_detected: false,
                     applied_logs,
+                    drained_accounts,
                 }
             } else {
                 BlockApplyOutcome::IgnoredStale
@@ -522,7 +531,7 @@ impl ProposalTree {
             block_ended: true,
             seq,
         };
-        self.drain_buffered_receipts_into(&mut node);
+        let drained_accounts = self.drain_buffered_receipts_into(&mut node);
         self.insert_node(node);
         // Advance active tip if this proposal is >= active height OR replaces the active branch.
         let should_activate = self
@@ -538,6 +547,11 @@ impl ProposalTree {
             head_changed,
             reorg_detected,
             applied_logs,
+            drained_accounts: if should_activate {
+                drained_accounts
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -605,6 +619,55 @@ impl ProposalTree {
         false
     }
 
+    /// Records a proposal-scoped account balance/nonce snapshot.
+    ///
+    /// - When `proposal_id` is `Some(pid)` (`pid != 0`), mutates ONLY that proposal node's overlay
+    ///   (or buffers under `ProposalKey(pid)` if the proposal's `Block` has not arrived yet — never
+    ///   corrupting the active parent or finalized baseline!).
+    /// - Returns `true` if applied to the active branch (or canonical unscoped), `false` if isolated
+    ///   onto an inactive/unseen/rejected proposal.
+    pub fn record_account_snapshot_for_proposal(
+        &mut self,
+        proposal_id: Option<[u8; 32]>,
+        snapshot: SenderAccountSnapshot,
+    ) -> bool {
+        let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) else {
+            self.record_account_snapshot(
+                snapshot.address,
+                snapshot.latest_nonce,
+                snapshot.balance_wei,
+                snapshot.block_number,
+            );
+            return true;
+        };
+        let pk = ProposalKey(pid);
+        if self.is_rejected(pk, [0u8; 32]) {
+            return false;
+        }
+        let overlay = SenderProposalOverlay {
+            next_nonce: snapshot.latest_nonce,
+            balance_wei: Some(snapshot.balance_wei),
+        };
+        if let Some(node) = self.nodes.get_mut(&pk) {
+            if node.senders.get(&snapshot.address) != Some(&overlay) {
+                Arc::make_mut(&mut node.senders).insert(snapshot.address, overlay);
+                node.dirty_senders.insert(snapshot.address);
+            }
+            return self.active_key == Some(pk);
+        }
+        if self.pending_account_updates.len() >= 64
+            && !self.pending_account_updates.contains_key(&pk)
+            && let Some(first_key) = self.pending_account_updates.keys().next().copied()
+        {
+            self.pending_account_updates.remove(&first_key);
+        }
+        self.pending_account_updates
+            .entry(pk)
+            .or_default()
+            .push(snapshot);
+        false
+    }
+
     /// Records an account balance/nonce snapshot onto the active proposal overlay (and finalized
     /// base if `block_number <= finalized_block`).
     pub fn record_account_snapshot(
@@ -642,10 +705,12 @@ impl ProposalTree {
         if let Some(k) = ProposalKey::from_id_or_hash(proposal_id, block_hash) {
             self.record_rejected_marker(k, block_hash);
             self.pending_receipts.remove(&k);
+            self.pending_account_updates.remove(&k);
         } else if block_hash != [0u8; 32] {
             let k = ProposalKey(block_hash);
             self.record_rejected_marker(k, block_hash);
             self.pending_receipts.remove(&k);
+            self.pending_account_updates.remove(&k);
         }
 
         // 1. Identify root node(s) directly matching the rejection.
@@ -747,6 +812,7 @@ impl ProposalTree {
         let mut touched_senders: BTreeSet<[u8; 20]> = BTreeSet::new();
         for &rk in &to_remove {
             self.pending_receipts.remove(&rk);
+            self.pending_account_updates.remove(&rk);
             if let Some(node) = self.nodes.remove(&rk) {
                 if node.head.block_hash != [0u8; 32] {
                     self.by_block_hash.remove(&node.head.block_hash);
@@ -953,7 +1019,10 @@ impl ProposalTree {
         false
     }
 
-    fn drain_buffered_receipts_into(&mut self, node: &mut ProposalNode) {
+    fn drain_buffered_receipts_into(
+        &mut self,
+        node: &mut ProposalNode,
+    ) -> Vec<SenderAccountSnapshot> {
         if let Some(buffered) = self.pending_receipts.remove(&node.key) {
             for r in buffered {
                 apply_receipt_to_node(
@@ -965,6 +1034,21 @@ impl ProposalTree {
                 );
             }
         }
+        if let Some(buffered_accts) = self.pending_account_updates.remove(&node.key) {
+            let map = Arc::make_mut(&mut node.senders);
+            for snap in &buffered_accts {
+                let overlay = SenderProposalOverlay {
+                    next_nonce: snap.latest_nonce,
+                    balance_wei: Some(snap.balance_wei),
+                };
+                if map.get(&snap.address) != Some(&overlay) {
+                    map.insert(snap.address, overlay);
+                    node.dirty_senders.insert(snap.address);
+                }
+            }
+            return buffered_accts;
+        }
+        Vec::new()
     }
 
     /// Returns the finalized baseline sender overlay map.
@@ -1269,5 +1353,58 @@ mod tests {
         // Sibling 101B forks from 100 -> inherits 100's clean nonce 7, NOT 101A's nonce 8!
         tree.apply_block([0xAA; 20], head_with(101, 12, Some(100), Some(12)), &[], None);
         assert_eq!(tree.active().unwrap().senders[&sender].next_nonce, 7);
+    }
+
+    #[test]
+    fn proposal_scoped_account_updates_isolate_unseen_and_drain_on_arrival() {
+        let mut tree = ProposalTree::new(16);
+        let sender = [0x33; 20];
+        let mut base = BTreeMap::new();
+        base.insert(
+            sender,
+            SenderProposalOverlay {
+                next_nonce: 2,
+                balance_wei: Some(10_000),
+            },
+        );
+        tree.seed_canonical(
+            head_with(100, 100, None, Some(100)),
+            snap_at(100, [100; 32], 1),
+            Some(base),
+            false,
+        )
+        .unwrap();
+
+        // Pre-proposal account updates for unseen 101A and 101B must NOT mutate active root 100!
+        assert!(!tree.record_account_snapshot_for_proposal(
+            Some([11; 32]),
+            SenderAccountSnapshot {
+                address: sender,
+                latest_nonce: 3,
+                pending_nonce: 3,
+                balance_wei: 9_500,
+                block_number: 101,
+            },
+        ));
+        assert!(!tree.record_account_snapshot_for_proposal(
+            Some([12; 32]),
+            SenderAccountSnapshot {
+                address: sender,
+                latest_nonce: 4,
+                pending_nonce: 4,
+                balance_wei: 8_000,
+                block_number: 101,
+            },
+        ));
+        assert_eq!(tree.active().unwrap().senders[&sender].next_nonce, 2);
+        assert_eq!(tree.active().unwrap().senders[&sender].balance_wei, Some(10_000));
+
+        // Reject unseen 101B -> drops its buffered account update cleanly.
+        let _ = tree.reject(101, [12; 32], Some([12; 32]));
+
+        // Accept 101A -> drains buffered account update onto 101A automatically!
+        tree.apply_block([0xAA; 20], head_with(101, 11, Some(100), Some(11)), &[], None);
+        assert_eq!(tree.active().unwrap().senders[&sender].next_nonce, 3);
+        assert_eq!(tree.active().unwrap().senders[&sender].balance_wei, Some(9_500));
     }
 }

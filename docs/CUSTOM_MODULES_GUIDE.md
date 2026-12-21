@@ -29,7 +29,7 @@ This cookbook explains how to build bespoke Maker and Taker strategies, custom e
 
 ## 1. End-to-End Execution Model & Guarantees
 
-Every external input (block headers, incremental Page 0 logs, `ProposalRejected`, `BlockFinalized`, `TxIncluded`, market-data packets, `TxBroadcast`, background quotes/resnapshots, timers, custom events) arrives over **one bounded queue** into Core's single OS thread:
+Every external input (block starts/ends, QCs, storage deltas, incremental Page 0 logs, `ProposalRejected`, `BlockFinalized`, `TxIncluded`, market-data packets, `TxBroadcast`, background quotes/resnapshots, timers, custom events) arrives over a **lock-free two-lane priority queue** (high-priority chain/reorg/tx-lifecycle events always drain ahead of normal bursts) into Core's single OS thread:
 
 ```rust
 // Inside EngineCore::step(event, now, now_unix_ns) -> Vec<Command>:
@@ -148,14 +148,16 @@ Inside `on_event`, you have direct zero-lock read access to:
 - `world.chain` (`ProposalTree`: active head, `chain_epoch()`, ancestor lookup, `is_synced()`)
 - `world.pool()` (`&Arc<DecodedPoolSnapshot>`)
 - `world.signals` (`SignalState`: O(1) `ValSlot`/`AuxSlot`/`RateSlot`, `generation()`, shorts, side controls)
-- `world.senders` (`Option<SenderPool>`: balances, nonces, tiers)
-- `world.in_flight` (`InFlightTracker`), `world.publications` (`PublicationTracker`), `world.leader` (`FastLaneSchedule`)
+- `world.senders` (`Option<SenderPool>`: balances, nonces, tiers, read-only `preview_acquire_tiered`, `SenderTier::Specific(addr)`, configurable `proportional_replacement_tip`)
+- `world.in_flight` (`InFlightTracker`), `world.publications` (`PublicationTracker`), `world.leader` (`FastLaneSchedule`: full `LeaderBlockInfo` including `round`, `epoch`, `leader_id`, `leader_secp_pubkey`, `leader_coinbase`, `fastlane_enabled`, and monotonic `generation()`)
 - `world.extensions` (`Extensions` TypeMap for custom state maintained by your `InlineEventProcessor` or setup hook)
 
-And you can emit any combination of [`Action`](../crates/carlo-bot/src/protocol.rs) variants in one pass:
+And you can emit any combination of [`Action`](../crates/carlo-bot/src/protocol.rs) variants in one pass (with caller `client_tag` echoed on broadcast/failure events and synchronous `Strategy::on_action_rejected(client_tag, ActionRejectReason)` feedback):
 - `Action::PushPrices(MakerPriceAction)` / `Action::PushRisk(RiskAction)` / `Action::PushWrappers(WrapperAction)` / `Action::SyncXStocks { .. }`
-- `Action::ExecuteTaker(Box<TakerAction>)` / `Action::ExecuteTakerBatch(Vec<TakerAction>)` (supports `taker_gas_limit`, EIP-2930 `access_list`, `send_at`, `bid_funded_by_contract`, `sender_tier`, and atomic `bundled_price_plan`)
-- `Action::RawTx(RawTxAction)` (route arbitrary contract calls through Carlo's `SenderPool`, parallel `TxBroadcaster`, `TxTransport`, and receipt reconciliation!)
+- `Action::ExecuteTaker(Box<TakerAction>)` / `Action::ExecuteTakerBatch(Vec<TakerAction>)` (supports `taker_gas_limit`, EIP-2930 `access_list`, `send_at`, `bid_funded_by_contract`, `sender_tier`, custom FastLane `execute_on_loss`/`pay_bid_on_fail` flags, and atomic `bundled_price_plan`)
+- `Action::RawTx(RawTxAction)` (route arbitrary contract calls through Carlo's `SenderPool`, work-stealing `TxBroadcaster`, `TxTransport`, and receipt reconciliation!)
+- `Action::SubmitExclusivePair { primary, fallback }` (pre-sign two same-nonce alternatives on ONE shared EOA gated by an atomic mutual-exclusion claim so at most one broadcasts)
+- `Action::CancelDispatch(CancelSelector::ByDispatchId(id) | CancelSelector::ByClientTag(tag))` (cancel a `send_at`-held dispatch unambiguously without bumping the global chain epoch)
 - `Action::CustomEffect(Box<dyn Any + Send>)` (offload custom async I/O to an `EffectHandler`)
 
 ---
@@ -236,31 +238,34 @@ contract MyCustomTaker is ReentrancyGuardTransient {
 
 All async edges plug cleanly into [`RuntimeBuilder`](../crates/carlo-bot/src/runtime/mod.rs) (or via `InProcessApp::with_runtime_customizer`):
 
-### `TxTransport` (Custom Relays & Multi-RPC Sprayers)
+### `TxTransport` & `TxJournalSink` (Custom Relays, Sync Sockets & Journals)
 
-Carlo's parallel `TxBroadcaster` handles `SenderPool` nonces, parallel EIP-1559 signing across OS worker threads, precision `send_at` spin-waiting with `active_epoch` abort, and true pre-send `sent_at` timestamps automatically. To change *where* signed raw bytes go, implement one method:
+Carlo's work-stealing `TxBroadcaster` handles `SenderPool` nonces, parallel EIP-1559 signing with thread-local RLP scratch buffers, optional per-worker CPU pinning (`broadcast_pin_cpus`), precision `send_at` spin-waiting with per-tx cancel & `active_epoch` abort, and true pre-send `sent_at` / post-return `returned_at` timestamps automatically. Implement `send_raw_tx` for non-blocking async relays (spawned off the OS signer thread onto Tokio so workers never stall on HTTP RTT), or override `supports_sync` + `send_raw_tx_sync` for synchronous raw TCP/IPC socket transports:
 
 ```rust
 pub trait TxTransport: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>>;
+    fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool { false }
+    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<()> { ... }
 }
 ```
 
-Register with `.with_transport(Arc::new(my_transport))`.
+Register with `.with_transport(Arc::new(my_transport))`, optionally attach a non-blocking `.with_journal_sink(Arc::new(my_journal))` (`on_tx_dispatched` fires right at transport entry before awaiting or executing the transport call, including on the very first synchronous dispatch), and restore any pending startup transactions via `.with_initial_in_flight(restored_txs)` (validated via `EngineCore::restore_in_flight`, preserving sender reservations across delayed initial account snapshots, historical replacement fee floors, and pending Maker lane sequences).
 
 ### `ChainFeed` (In-Process Execution Events)
 
-Wrap any Rust listener with `ChannelChainFeed` or implement `ChainFeed` directly and attach via `.with_chain_feed(Box::new(feed))`. See **[`CHAIN_FEED.md`](./CHAIN_FEED.md)** for capability flags, `ProposalTree` lineage, and NATS JSON schemas.
+Wrap any Rust listener with `ChannelChainFeed` or implement `ChainFeed` directly (optionally overriding `spawn_direct` for zero-hop delivery straight into Core's high-priority lane) and attach via `.with_chain_feed(Box::new(feed))`. See **[`CHAIN_FEED.md`](./CHAIN_FEED.md)** for capability flags, `ProposalTree` lineage, and NATS JSON schemas.
 
 ### `CapitalManager` (CEX Hedgers & Rebalancers)
 
 Implement [`CapitalManager`](../crates/carlo-bot/src/runtime/workers.rs) (`.with_capital_manager(Arc::new(my_mgr))`) to replace or compose with `DefaultLendingCapitalManager` (Neverland/Euler). Return `CapitalCycleOutcome { trigger_risk_republish: true, .. }` to notify `RiskPolicy` after capital moves.
 
-### `TelemetrySink` & `EffectHandler`
+### `TelemetrySink`, `EffectHandler` & `RuntimeContext`
 
 - `.with_telemetry(Arc::new(my_sink))`: Replace or tee `PrometheusTelemetry` (`&self`, must stay non-blocking).
-- `.with_effect_handler(Arc::new(my_handler))`: Handle `Action::CustomEffect` payloads off the hot thread and push responses back via `EventSender::try_send(Event::Custom(...))`.
+- `.with_effect_handler(Arc::new(my_handler))`: Receives Carlo's shared [`RuntimeContext`] (`event_tx`, concurrency/quiet-window-gated `rpc` with `call_batch`, dedicated gate-free `submit_rpc`, `prop_amm`, `updater_addrs`, `active_epoch`, `quiet_window`, `shutdown`, `rt_handle`) in `init(...)`, handles `Action::CustomEffect` off the hot thread, and pushes results back via `EventSender`.
+- `.with_on_started_ctx(|ctx| { ... })`: Additive startup hook receiving the same [`RuntimeContext`] (also exposed as `handles.runtime` in `carlo-inprocess`). Multiple hooks execute in registration order before Core enters its live loop; the first error cleanly aborts startup.
 
 ---
 
@@ -270,8 +275,8 @@ Implement [`CapitalManager`](../crates/carlo-bot/src/runtime/workers.rs) (`.with
 
 1. **Custom Rust Monte `Signal` types** registered on `SignalRegistry`.
 2. **Auxiliary signals** (`.with_extra_watched_signals(["my_aux"])`) supporting `0.0` and negative finite values, read directly in O(1) via `world.signals.get_aux(...)` or pre-resolved `AuxSlot`.
-3. **Direct in-process packet injection (zero NATS hop):** Register `.with_feed_starter(|cfg, handles| { ... })` and optionally `.with_disable_nats_market_data(true)`. Your CEX WebSocket threads push `DirectMarketPacket` into `handles.direct_packets` (and arbitrary custom events into `handles.events`). The hook runs in **both** `--doctor` and live modes.
-4. **Inline observers:** `.with_signal_observer(...)` and `.with_batch_observer(...)` fire inline on Core's OS thread right as signals commit.
+3. **Zero-allocation direct packet ring & micro-batch coalescing (zero NATS hop):** Register `.with_feed_starter(|cfg, handles| { ... })` and optionally `.with_disable_nats_market_data(true)`. Your CEX WebSocket threads push `DirectMarketPacket` into `handles.direct_packets` (zero `Box<dyn Any>`, coalesced up to `runtime.max_signal_coalesce` per flush) and access `handles.runtime` in live mode. The hook runs in **both** `--doctor` and live modes.
+4. **Inline `&mut WorldState` observers:** `.with_signal_observer(|world, id, idx, snap, ts_ns| ...)` and `.with_batch_observer(|world, gen, ts_ns| ...)` fire inline on Core's OS thread so custom state can be updated directly inside `world.extensions` with zero locks.
 
 ---
 

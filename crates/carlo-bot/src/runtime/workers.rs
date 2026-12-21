@@ -14,7 +14,7 @@ use crate::protocol::{
 };
 use crate::refill_worker::run_refill_cycle;
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
-use crate::runtime::EventSender;
+use crate::runtime::{EventSender, RuntimeContext};
 use crate::telemetry::TelemetrySink;
 use anyhow::{Context, Result, anyhow};
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog, ChainTxInclusion};
@@ -140,8 +140,14 @@ impl CapitalManager for DefaultLendingCapitalManager {
 }
 
 /// Pluggable async handler for `Command::Custom(Box<dyn Any + Send>)` effects emitted by custom
-/// strategies (e.g., bespoke venue quote fetchers, CEX order placement, offchain alerts).
+/// strategies (e.g., bespoke venue quote fetchers, background searchers, offchain alerts).
 pub trait EffectHandler: Send + Sync + 'static {
+    /// Optional startup hook receiving Carlo's shared [`RuntimeContext`] (gated read `rpc`,
+    /// dedicated `submit_rpc`, `prop_amm`, `updater_addrs`, `active_epoch`, `quiet_window`,
+    /// `shutdown`, and `event_tx`) so handlers reuse Carlo's exact infrastructure without
+    /// duplicating setup.
+    fn init(&self, _ctx: RuntimeContext) {}
+
     fn handle(&self, payload: Box<dyn Any + Send>, event_tx: EventSender);
 }
 
@@ -196,7 +202,7 @@ impl AsyncWorkers {
                     .await;
                     match res {
                         Ok((head, snap)) => {
-                            let _ = w.event_tx.send(Event::ResnapshotLoaded {
+                            let _ = w.event_tx.send_high(Event::ResnapshotLoaded {
                                 epoch,
                                 head,
                                 snap: Arc::new(snap),
@@ -206,7 +212,7 @@ impl AsyncWorkers {
                             });
                         }
                         Err(err) => {
-                            let _ = w.event_tx.send(Event::ResnapshotFailed {
+                            let _ = w.event_tx.send_high(Event::ResnapshotFailed {
                                 epoch,
                                 reason: format!("{reason}: {err}"),
                             });
@@ -252,7 +258,7 @@ impl AsyncWorkers {
                         Ok(Some(rcpt)) => Some(rpc_receipt_to_inclusion(tx_hash, sender, nonce, rcpt)),
                         _ => None,
                     };
-                    let _ = w.event_tx.send(Event::RpcReceiptResolved {
+                    let _ = w.event_tx.send_high(Event::RpcReceiptResolved {
                         tx_hash,
                         sender,
                         nonce,
@@ -919,6 +925,7 @@ pub fn rpc_receipt_to_inclusion(
         status: rcpt.status,
         block_number: rcpt.block_number,
         proposal_id: None,
+        tx_index: rcpt.tx_index,
         gas_used: rcpt.gas_used,
         effective_gas_price: rcpt.effective_gas_price,
         logs: rcpt

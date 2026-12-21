@@ -89,6 +89,8 @@ pub struct ChainBlockHead {
     pub round: Option<u64>,
     /// Optional consensus proposer / validator public-key identifier (32-byte key/hash).
     pub proposer: Option<[u8; 32]>,
+    /// Optional Ethereum block timestamp (UNIX seconds).
+    pub timestamp: Option<u64>,
     /// Optional proposal timestamp in UNIX nanoseconds reported by the consensus/exec-events stream.
     pub proposal_epoch_ns: Option<u64>,
     /// Optional local monotonic arrival timestamp captured by the feed reader.
@@ -111,6 +113,7 @@ impl ChainBlockHead {
             base_fee_wei,
             round: None,
             proposer: None,
+            timestamp: None,
             proposal_epoch_ns: None,
             received_at: Some(Instant::now()),
         }
@@ -141,6 +144,8 @@ pub struct ChainTxInclusion {
     /// Optional consensus proposal identifier (e.g. Monad `BlockID` when emitted at `TxnEnd`
     /// before `BlockEnd` computes the Ethereum block hash) for exact per-proposal sender rollback.
     pub proposal_id: Option<[u8; 32]>,
+    /// Optional 0-based transaction index within the landed block (for ordering/placement analysis).
+    pub tx_index: Option<u32>,
     pub gas_used: u64,
     pub effective_gas_price: u128,
     pub logs: Vec<ChainLog>,
@@ -178,13 +183,24 @@ impl ChainTxInclusion {
 /// (default RPC poller, custom in-process Rust execution-events listener, or NATS relay).
 #[derive(Clone, Debug)]
 pub enum ChainEvent {
-    /// New block observed.
+    /// Early consensus proposal start emitted before block execution completes (e.g. Monad
+    /// `BlockStart`). Forwarded immediately to `Strategy::on_event` for low-latency clock/timing
+    /// anchoring without altering the completed pool snapshot in `ProposalTree`.
+    BlockStart(ChainBlockHead),
+    /// New completed block observed (`BlockEnd` or RPC poll).
     /// - Execution-events listeners typically set `snapshot = None` and pass `PropAMM` logs in `logs`.
     /// - RPC polling feeds pass `snapshot = Some(Box::new(snap))` directly from `getPoolData(0, 20)`.
     Block {
         head: ChainBlockHead,
         logs: Vec<ChainLog>,
         snapshot: Option<Box<DecodedPoolSnapshot>>,
+    },
+    /// Consensus quorum certificate (QC) observed for a proposal.
+    BlockQc {
+        block_number: u64,
+        block_id: [u8; 32],
+        round: u64,
+        epoch: u64,
     },
     /// Optimistic consensus proposal was rejected/abandoned (e.g. Monad `BlockReject`).
     /// Prunes ONLY the rejected proposal and its descendants in `ProposalTree`, atomically
@@ -207,8 +223,22 @@ pub enum ChainEvent {
     },
     /// A transaction from one of our tracked EOAs (or a submitted tx hash) executed onchain.
     TxIncluded(ChainTxInclusion),
-    /// Direct nonce/balance snapshot for a tracked EOA.
-    AccountUpdated(SenderAccountSnapshot),
+    /// Direct nonce/balance snapshot for a tracked EOA (optionally scoped to a speculative
+    /// `proposal_id` so pre-finality updates stay isolated per proposal branch).
+    AccountUpdated {
+        snapshot: SenderAccountSnapshot,
+        proposal_id: Option<[u8; 32]>,
+    },
+    /// Tracked contract storage slot write observed in an execution-events stream (forwarded to
+    /// `Strategy::on_event` for zero-RPC external protocol state tracking).
+    StorageUpdated {
+        block_number: u64,
+        proposal_id: Option<[u8; 32]>,
+        tx_index: Option<u32>,
+        address: [u8; 20],
+        slot: [u8; 32],
+        value: [u8; 32],
+    },
     /// Feed detected a ring overrun, sequence gap, or reorg and requests an async RPC resync.
     ResyncRequired { reason: String },
     /// Feed transport disconnected; Carlo Core automatically falls back to RPC polling

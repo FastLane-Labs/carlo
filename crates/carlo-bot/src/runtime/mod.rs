@@ -1,10 +1,11 @@
-//! Single-threaded pinned Core runner (`CarloRuntime` / `RuntimeBuilder`), lock-free-friendly
-//! `EventSender` ingress, and inline signal-processor hook (`InlineEventProcessor`).
+//! Single-threaded pinned Core runner (`CarloRuntime` / `RuntimeBuilder`), lock-free two-lane
+//! priority `EventSender` ingress, shared [`RuntimeContext`], and inline signal-processor hook
+//! (`InlineEventProcessor`).
 
 pub mod broadcaster;
 pub mod workers;
 
-pub use broadcaster::{RpcTxTransport, TxBroadcaster, TxTransport};
+pub use broadcaster::{NoopJournalSink, RpcTxTransport, TxBroadcaster, TxJournalSink, TxTransport};
 pub use workers::{
     AsyncWorkers, CapitalCycleInput, CapitalCycleOutcome, CapitalManager,
     DefaultLendingCapitalManager, EffectHandler, NoopCapitalManager, NoopEffectHandler,
@@ -19,40 +20,276 @@ use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::MooseClient;
 use crate::planning::{build_synthetic_local_snapshot, validate_shadow_mode_snapshot};
 use crate::protocol::{Command, Event};
-use crate::rpc::RpcClient;
-use crate::signals::unix_now_ns;
+use crate::rpc::{RpcClient, RpcClientConfig};
+use crate::signals::{SignalDelta, unix_now_ns};
 use crate::strategy::{StandardStrategy, Strategy};
 use crate::telemetry::{PrometheusTelemetry, TelemetrySink, spawn_metrics_http_server};
-use crate::world::WorldState;
+use crate::world::{InFlightTx, WorldState};
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::signer::LocalSigner;
 use carlo_core::wire::parse_address;
-use std::collections::HashSet;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-/// Non-blocking, cloneable sender pushing [`Event`]s into Core's single ingress channel.
+/// Returns `true` if a [`SignalDelta`] carries a risk halt, side-control change, or signal
+/// invalidation that MUST NOT be overtaken by a later chain head on the high-priority lane.
+#[inline]
+fn is_urgent_risk_delta(delta: &SignalDelta) -> bool {
+    match delta {
+        SignalDelta::SideControl { .. }
+        | SignalDelta::ClearSideControl { .. }
+        | SignalDelta::InvalidateSourcePrefix { .. }
+        | SignalDelta::InvalidateAllNats => true,
+        SignalDelta::Valuation { valid, .. }
+        | SignalDelta::Aux { valid, .. }
+        | SignalDelta::MarketRate { valid, .. }
+        | SignalDelta::Short { valid, .. } => !valid,
+        SignalDelta::ValuationBatch(items) => items.iter().any(|(_, _, valid, _)| !valid),
+        SignalDelta::Batch(items) => items.iter().any(is_urgent_risk_delta),
+    }
+}
+
+#[inline]
+fn is_urgent_risk_event(ev: &Event) -> bool {
+    matches!(ev, Event::SignalDelta(d) if is_urgent_risk_delta(d))
+}
+
+/// Internal channel envelope tagging `Event::SignalDelta` with a monotonic producer ingress
+/// sequence so urgent invalidations promoted onto the high-priority lane can NEVER be reversed
+/// when an older valid delta later drains out of the normal lane.
+struct QueuedEvent {
+    seq: u64,
+    ev: Event,
+}
+
+#[derive(Clone, Copy)]
+enum SignalKind {
+    Valuation = 0,
+    Aux = 1,
+    MarketRate = 2,
+    Short = 3,
+    SideControl = 4,
+}
+
+/// Zero-overhead per-key / global invalidation fence on [`EventReceiver`].
 ///
-/// Tracks an atomic `enqueued` counter paired with Core's single-consumer `dequeued` counter for
-/// race-free `has_pending()` checks during `--busy-poll` spinning.
+/// On the steady-state fast path (`seq == 0 || seq > max_seq`), checking the fence is a single
+/// integer comparison with zero hash lookups and zero allocations.
+#[derive(Default)]
+struct SignalFence {
+    max_seq: u64,
+    global_seq: u64,
+    prefix_seqs: Vec<(String, u64)>,
+    /// Keyed by signal store key -> `[Valuation, Aux, MarketRate, Short, SideControl]` max seqs.
+    /// Using `String` keys lets normal-lane lookups borrow `&str` with zero heap allocation.
+    by_key: HashMap<String, [u64; 5]>,
+}
+
+impl SignalFence {
+    fn record_key(&mut self, kind: SignalKind, key: &str, seq: u64) {
+        if let Some(arr) = self.by_key.get_mut(key) {
+            let slot = &mut arr[kind as usize];
+            if seq > *slot {
+                *slot = seq;
+            }
+            return;
+        }
+        if self.by_key.len() >= 4096 {
+            let floor = self.max_seq.saturating_sub(4096);
+            self.by_key.retain(|_, arr| arr.iter().any(|&s| s >= floor));
+        }
+        let mut arr = [0u64; 5];
+        arr[kind as usize] = seq;
+        self.by_key.insert(key.to_owned(), arr);
+    }
+
+    fn record_high(&mut self, seq: u64, delta: &SignalDelta) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.max_seq {
+            self.max_seq = seq;
+        }
+        match delta {
+            SignalDelta::InvalidateAllNats => {
+                self.global_seq = self.global_seq.max(seq);
+            }
+            SignalDelta::InvalidateSourcePrefix { prefix } => {
+                if let Some((_, existing)) = self.prefix_seqs.iter_mut().find(|(p, _)| p == prefix)
+                {
+                    *existing = (*existing).max(seq);
+                } else {
+                    if self.prefix_seqs.len() >= 64
+                        && let Some((min_idx, _)) =
+                            self.prefix_seqs.iter().enumerate().min_by_key(|(_, (_, s))| *s)
+                    {
+                        self.prefix_seqs.swap_remove(min_idx);
+                    }
+                    self.prefix_seqs.push((prefix.clone(), seq));
+                }
+            }
+            SignalDelta::Valuation { key, .. } => self.record_key(SignalKind::Valuation, key, seq),
+            SignalDelta::ValuationBatch(items) => {
+                for (key, _, _, _) in items {
+                    self.record_key(SignalKind::Valuation, key, seq);
+                }
+            }
+            SignalDelta::Aux { key, .. } => self.record_key(SignalKind::Aux, key, seq),
+            SignalDelta::MarketRate { key, .. } => {
+                self.record_key(SignalKind::MarketRate, key, seq)
+            }
+            SignalDelta::Short { key, .. } => self.record_key(SignalKind::Short, key, seq),
+            SignalDelta::SideControl { key, .. } | SignalDelta::ClearSideControl { key } => {
+                self.record_key(SignalKind::SideControl, key, seq);
+            }
+            SignalDelta::Batch(items) => {
+                for item in items {
+                    self.record_high(seq, item);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_superseded(&self, seq: u64, kind: SignalKind, key: &str) -> bool {
+        if !matches!(kind, SignalKind::SideControl) {
+            if seq < self.global_seq {
+                return true;
+            }
+            if self
+                .prefix_seqs
+                .iter()
+                .any(|(p, pseq)| seq < *pseq && key.starts_with(p.as_str()))
+            {
+                return true;
+            }
+        }
+        self.by_key
+            .get(key)
+            .is_some_and(|arr| seq < arr[kind as usize])
+    }
+
+    fn filter_normal(&self, seq: u64, delta: SignalDelta) -> Option<SignalDelta> {
+        match delta {
+            SignalDelta::Valuation { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::Valuation, key)).then_some(delta)
+            }
+            SignalDelta::ValuationBatch(mut items) => {
+                items.retain(|(k, _, _, _)| !self.is_superseded(seq, SignalKind::Valuation, k));
+                (!items.is_empty()).then_some(SignalDelta::ValuationBatch(items))
+            }
+            SignalDelta::Aux { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::Aux, key)).then_some(delta)
+            }
+            SignalDelta::MarketRate { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::MarketRate, key)).then_some(delta)
+            }
+            SignalDelta::Short { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::Short, key)).then_some(delta)
+            }
+            SignalDelta::SideControl { ref key, .. }
+            | SignalDelta::ClearSideControl { ref key } => {
+                (!self.is_superseded(seq, SignalKind::SideControl, key)).then_some(delta)
+            }
+            SignalDelta::InvalidateSourcePrefix { .. } | SignalDelta::InvalidateAllNats => {
+                Some(delta)
+            }
+            SignalDelta::Batch(items) => {
+                let mut filtered = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(kept) = self.filter_normal(seq, item) {
+                        filtered.push(kept);
+                    }
+                }
+                (!filtered.is_empty()).then_some(SignalDelta::Batch(filtered))
+            }
+        }
+    }
+}
+
+/// Lock-free, cloneable priority sender pushing [`Event`]s into Core's ingress.
+///
+/// - **Internal outcome lane** (`send_outcome`): wait-free unbounded lane reserved strictly for
+///   Core-originated `TxBroadcaster` completions/rejections so external queue saturation can never
+///   drop a reservation outcome or block `TxBroadcaster::shutdown`.
+/// - **High-priority lane** (`send_high` / `try_send_high`): chain heads, block starts, reorgs,
+///   resnapshots, RPC receipt resolutions, and **risk halts / side controls / invalidations**
+///   (automatically promoted by `send`/`try_send` so a later block can never overtake an earlier
+///   risk halt, with monotonic ingress sequencing ensuring older queued normal-lane deltas can
+///   never revive an invalidated signal!).
+/// - **Normal-priority lane** (`send` / `try_send`): routine valid market-data deltas, leader
+///   schedule refreshes, background worker completions, and custom events.
 #[derive(Clone)]
 pub struct EventSender {
-    tx: SyncSender<Event>,
+    outcome_tx: Sender<Event>,
+    high_tx: Sender<QueuedEvent>,
+    normal_tx: Sender<QueuedEvent>,
+    signal_seq: Arc<AtomicU64>,
     enqueued: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
 }
 
 impl EventSender {
     #[inline]
+    fn wrap(&self, ev: Event) -> QueuedEvent {
+        let seq = if matches!(ev, Event::SignalDelta(_)) {
+            self.signal_seq.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            0
+        };
+        QueuedEvent { seq, ev }
+    }
+
+    /// Wait-free delivery for internal `TxBroadcaster` outcomes (`TxBroadcast`/`TxBroadcastFailed`).
+    #[inline]
+    pub(crate) fn send_outcome(&self, ev: Event) {
+        if self.outcome_tx.send(ev).is_ok() {
+            self.enqueued.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn try_send_high(&self, ev: Event) -> bool {
+        let queued = self.wrap(ev);
+        match self.high_tx.try_send(queued) {
+            Ok(()) => {
+                self.enqueued.fetch_add(1, Ordering::Release);
+                true
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub fn send_high(&self, ev: Event) -> bool {
+        let queued = self.wrap(ev);
+        if self.high_tx.send(queued).is_ok() {
+            self.enqueued.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    #[inline]
     pub fn try_send(&self, ev: Event) -> bool {
-        match self.tx.try_send(ev) {
+        if is_urgent_risk_event(&ev) {
+            return self.try_send_high(ev);
+        }
+        let queued = self.wrap(ev);
+        match self.normal_tx.try_send(queued) {
             Ok(()) => {
                 self.enqueued.fetch_add(1, Ordering::Release);
                 true
@@ -66,7 +303,11 @@ impl EventSender {
 
     #[inline]
     pub fn send(&self, ev: Event) -> bool {
-        if self.tx.send(ev).is_ok() {
+        if is_urgent_risk_event(&ev) {
+            return self.send_high(ev);
+        }
+        let queued = self.wrap(ev);
+        if self.normal_tx.send(queued).is_ok() {
             self.enqueued.fetch_add(1, Ordering::Release);
             true
         } else {
@@ -82,9 +323,13 @@ impl EventSender {
 }
 
 pub struct EventReceiver {
-    rx: Receiver<Event>,
+    outcome_rx: Receiver<Event>,
+    high_rx: Receiver<QueuedEvent>,
+    normal_rx: Receiver<QueuedEvent>,
     enqueued: Arc<AtomicU64>,
     dequeued: u64,
+    consecutive_high: u8,
+    signal_fence: SignalFence,
 }
 
 impl EventReceiver {
@@ -94,44 +339,189 @@ impl EventReceiver {
     }
 
     #[inline]
-    pub fn try_recv(&mut self) -> Result<Event, TryRecvError> {
-        let res = self.rx.try_recv();
-        if res.is_ok() {
-            self.dequeued = self.dequeued.wrapping_add(1);
+    fn accept_high(&mut self, q: QueuedEvent) -> Event {
+        self.dequeued = self.dequeued.wrapping_add(1);
+        self.consecutive_high = self.consecutive_high.saturating_add(1);
+        if q.seq != 0
+            && let Event::SignalDelta(ref delta) = q.ev
+        {
+            self.signal_fence.record_high(q.seq, delta);
         }
-        res
+        q.ev
     }
 
     #[inline]
-    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Event, mpsc::RecvTimeoutError> {
-        let res = self.rx.recv_timeout(timeout);
-        if res.is_ok() {
-            self.dequeued = self.dequeued.wrapping_add(1);
+    fn accept_normal(&mut self, q: QueuedEvent) -> Option<Event> {
+        self.dequeued = self.dequeued.wrapping_add(1);
+        self.consecutive_high = 0;
+        if q.seq == 0 || q.seq > self.signal_fence.max_seq {
+            return Some(q.ev);
         }
-        res
+        match q.ev {
+            Event::SignalDelta(delta) => self
+                .signal_fence
+                .filter_normal(q.seq, delta)
+                .map(Event::SignalDelta),
+            other => Some(other),
+        }
+    }
+
+    /// Drains internal broadcaster outcomes first, then high-priority chain/risk events, then
+    /// normal events (yielding once to normal after 32 consecutive high-lane drains to prevent
+    /// starvation under sustained receipt/chain bursts, while discarding any older normal-lane
+    /// signal deltas superseded by an already-processed high-lane invalidation/update).
+    #[inline]
+    pub fn try_recv(&mut self) -> Result<Event, TryRecvError> {
+        loop {
+            match self.outcome_rx.try_recv() {
+                Ok(ev) => {
+                    self.dequeued = self.dequeued.wrapping_add(1);
+                    return Ok(ev);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+            }
+            if self.consecutive_high >= 32 {
+                self.consecutive_high = 0;
+                if let Ok(q) = self.normal_rx.try_recv() {
+                    if let Some(ev) = self.accept_normal(q) {
+                        return Ok(ev);
+                    }
+                    continue;
+                }
+            }
+            match self.high_rx.try_recv() {
+                Ok(q) => return Ok(self.accept_high(q)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+            }
+            self.consecutive_high = 0;
+            let q = self.normal_rx.try_recv()?;
+            if let Some(ev) = self.accept_normal(q) {
+                return Ok(ev);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Event, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(ev) = self.try_recv() {
+                return Ok(ev);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return match self.try_recv() {
+                    Ok(ev) => Ok(ev),
+                    Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
+                    Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                };
+            }
+            enum Selected {
+                Outcome(Result<Event, crossbeam_channel::RecvError>),
+                High(Result<QueuedEvent, crossbeam_channel::RecvError>),
+                Normal(Result<QueuedEvent, crossbeam_channel::RecvError>),
+                Timeout,
+            }
+            let picked = {
+                let mut sel = crossbeam_channel::Select::new();
+                let out_idx = sel.recv(&self.outcome_rx);
+                let hi_idx = sel.recv(&self.high_rx);
+                let norm_idx = sel.recv(&self.normal_rx);
+                match sel.select_timeout(rem) {
+                    Ok(oper) if oper.index() == out_idx => {
+                        Selected::Outcome(oper.recv(&self.outcome_rx))
+                    }
+                    Ok(oper) if oper.index() == hi_idx => Selected::High(oper.recv(&self.high_rx)),
+                    Ok(oper) => {
+                        debug_assert_eq!(oper.index(), norm_idx);
+                        Selected::Normal(oper.recv(&self.normal_rx))
+                    }
+                    Err(_) => Selected::Timeout,
+                }
+            };
+            match picked {
+                Selected::Outcome(Ok(ev)) => {
+                    self.dequeued = self.dequeued.wrapping_add(1);
+                    return Ok(ev);
+                }
+                Selected::High(Ok(q)) => return Ok(self.accept_high(q)),
+                Selected::Normal(Ok(q)) => {
+                    if let Some(ev) = self.accept_normal(q) {
+                        return Ok(ev);
+                    }
+                }
+                Selected::Outcome(Err(_)) | Selected::High(Err(_)) | Selected::Normal(Err(_)) => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                Selected::Timeout => return Err(RecvTimeoutError::Timeout),
+            }
+        }
     }
 }
 
 pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
-    let (tx, rx) = mpsc::sync_channel(capacity.max(64));
+    let cap = capacity.max(64);
+    let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
+    let (high_tx, high_rx) = crossbeam_channel::bounded(cap.clamp(256, 4096));
+    let (normal_tx, normal_rx) = crossbeam_channel::bounded(cap);
+    let signal_seq = Arc::new(AtomicU64::new(0));
     let enqueued = Arc::new(AtomicU64::new(0));
     let dropped = Arc::new(AtomicU64::new(0));
     (
         EventSender {
-            tx,
+            outcome_tx,
+            high_tx,
+            normal_tx,
+            signal_seq,
             enqueued: Arc::clone(&enqueued),
             dropped,
         },
         EventReceiver {
-            rx,
+            outcome_rx,
+            high_rx,
+            normal_rx,
             enqueued,
             dequeued: 0,
+            consecutive_high: 0,
+            signal_fence: SignalFence::default(),
         },
     )
 }
 
+/// Shared infrastructure bundle handed to downstream startup hooks (`with_on_started_ctx`) and
+/// custom [`EffectHandler::init`] implementations so external adapters reuse Carlo's exact RPC
+/// scheduler, dedicated submit client, epoch fence, quiet-window gate, tracked EOAs, and shutdown
+/// signal with zero duplicated plumbing.
+#[derive(Clone)]
+pub struct RuntimeContext {
+    pub event_tx: EventSender,
+    /// Concurrency- & quiet-window-gated read/state RPC client.
+    pub rpc: RpcClient,
+    /// Dedicated gate-free RPC client reserved exclusively for raw transaction broadcasts.
+    pub submit_rpc: RpcClient,
+    pub prop_amm: [u8; 20],
+    pub updater_addrs: Vec<[u8; 20]>,
+    pub active_epoch: Arc<AtomicU64>,
+    pub quiet_window: Arc<AtomicBool>,
+    pub shutdown: watch::Receiver<bool>,
+    pub rt_handle: tokio::runtime::Handle,
+}
+
+/// Result of draining a direct inline market-data ring via [`InlineEventProcessor::poll_direct`].
+///
+/// Separates `consumed` (packets drained from the ring — used to ensure Core never parks while
+/// unprocessed backlog remains behind unchanged packets!) from `dirty` (watched/observed signals
+/// whose values changed — used to wake `Strategy::on_event`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectPollResult {
+    pub consumed: usize,
+    pub dirty: usize,
+}
+
 /// Optional synchronous event preprocessor executed **inline on Core's pinned OS thread** before
-/// [`EngineCore::step`].
+/// [`EngineCore::step_into`].
 ///
 /// Used by `carlo-inprocess` to drive Monte's `!Send` `MarketDataEngine` + `SignalGraph` directly
 /// on Core's thread with zero seqlocks, zero locks, and zero cross-thread hops.
@@ -141,6 +531,17 @@ pub trait InlineEventProcessor: 'static {
     /// (or `None` to suppress stepping the strategy when nothing changed). To pass the event
     /// through untouched, return `Some(event)`.
     fn preprocess(&mut self, world: &mut WorldState, event: Event) -> Option<Event>;
+
+    /// Optional zero-allocation direct-ring poller draining up to `max_coalesce` pending packets
+    /// into `world.signals` in one coherent micro-batch before Core invokes `Strategy::on_event`
+    /// ONCE with `Event::SignalsUpdated`.
+    fn poll_direct(&mut self, _world: &mut WorldState, _max_coalesce: usize) -> DirectPollResult {
+        DirectPollResult::default()
+    }
+
+    /// Arms or disarms wakeup notifications for a direct inline ring right before/after Core
+    /// blocks in `recv_timeout` (zero overhead in `--busy-poll` or active bursts).
+    fn arm_wake(&self, _armed: bool) {}
 
     /// Periodic tick for internal clocks/heartbeats (returns `true` if `world.signals` changed).
     fn on_tick(&mut self, _world: &mut WorldState) -> bool {
@@ -162,6 +563,8 @@ pub type InlineProcessorFactory =
 /// seamlessly with zero `Send + Sync` or `Mutex` overhead!).
 pub type StrategyFactory<S> = Box<dyn FnOnce(&BotConfig, ShadowMode) -> Result<S> + Send>;
 
+type StartupHook = Box<dyn FnOnce(RuntimeContext) -> Result<()> + Send>;
+
 /// Builder assembling and launching a complete Carlo node (single-threaded deterministic Core +
 /// parallel `TxBroadcaster` + async I/O edges).
 pub struct RuntimeBuilder<S: Strategy> {
@@ -170,15 +573,17 @@ pub struct RuntimeBuilder<S: Strategy> {
     strategy_factory: StrategyFactory<S>,
     chain_feed: Option<Box<dyn ChainFeed>>,
     transport: Option<Arc<dyn TxTransport>>,
+    journal: Option<Arc<dyn TxJournalSink>>,
     capital: Option<Arc<dyn CapitalManager>>,
     telemetry: Option<Arc<dyn TelemetrySink>>,
     custom_effects: Option<Arc<dyn EffectHandler>>,
     inline_processor: Option<InlineProcessorFactory>,
+    initial_in_flight: Vec<InFlightTx>,
     accept_nats_valuations: bool,
     disable_nats_listener: bool,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
-    on_started: Option<Box<dyn FnOnce(EventSender) -> Result<()> + Send>>,
+    on_started: Vec<StartupHook>,
 }
 
 impl RuntimeBuilder<StandardStrategy> {
@@ -202,15 +607,17 @@ impl<S: Strategy> RuntimeBuilder<S> {
             strategy_factory: Box::new(factory),
             chain_feed: None,
             transport: None,
+            journal: None,
             capital: None,
             telemetry: None,
             custom_effects: None,
             inline_processor: None,
+            initial_in_flight: Vec::new(),
             accept_nats_valuations: true,
             disable_nats_listener: false,
             pin_cpu_override: None,
             busy_poll_override: None,
-            on_started: None,
+            on_started: Vec::new(),
         }
     }
 
@@ -221,6 +628,11 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
     pub fn with_transport(mut self, transport: Arc<dyn TxTransport>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    pub fn with_journal_sink(mut self, journal: Arc<dyn TxJournalSink>) -> Self {
+        self.journal = Some(journal);
         self
     }
 
@@ -247,6 +659,13 @@ impl<S: Strategy> RuntimeBuilder<S> {
         self
     }
 
+    /// Seeds previously submitted pending transactions into `WorldState.in_flight` at startup
+    /// (e.g., restored from a durable crash-recovery journal before entering the live loop).
+    pub fn with_initial_in_flight(mut self, txs: Vec<InFlightTx>) -> Self {
+        self.initial_in_flight = txs;
+        self
+    }
+
     pub fn with_accept_nats_valuations(mut self, accept: bool) -> Self {
         self.accept_nats_valuations = accept;
         self
@@ -267,14 +686,29 @@ impl<S: Strategy> RuntimeBuilder<S> {
         self
     }
 
-    /// Invoked right after Core's thread initializes, receiving a clone of [`EventSender`] so
-    /// downstream producers (direct CEX WebSockets, custom execution-events listeners, etc.) can
-    /// inject events straight into Core.
-    pub fn with_on_started<F>(mut self, hook: F) -> Self
+    /// Convenience startup hook receiving only [`EventSender`].
+    ///
+    /// Additive: hooks execute in registration order before Core enters its live loop.
+    pub fn with_on_started<F>(self, hook: F) -> Self
     where
         F: FnOnce(EventSender) -> Result<()> + Send + 'static,
     {
-        self.on_started = Some(Box::new(hook));
+        self.with_on_started_ctx(move |ctx| hook(ctx.event_tx))
+    }
+
+    /// Full startup hook receiving [`RuntimeContext`] (event sender, gated read RPC, dedicated
+    /// submit RPC, `prop_amm`, `updater_addrs`, `active_epoch`, `quiet_window`, and `shutdown`).
+    ///
+    /// Additive: multiple registrations (e.g., an inline feed starter plus a custom adapter hook)
+    /// execute in registration order before Core enters its live loop. The first error aborts
+    /// startup, skips subsequent hooks, and cleanly shuts down Core and all background tasks.
+    /// Avoid blocking on full event channels inside startup hooks since Core is held until all
+    /// hooks return.
+    pub fn with_on_started_ctx<F>(mut self, hook: F) -> Self
+    where
+        F: FnOnce(RuntimeContext) -> Result<()> + Send + 'static,
+    {
+        self.on_started.push(Box::new(hook));
         self
     }
 
@@ -285,7 +719,53 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let prop_amm = parse_address(&cfg.contract.prop_amm_address).unwrap_or([0u8; 20]);
         let wmon = parse_address(&cfg.contract.wmon_address).unwrap_or([0u8; 20]);
         let synthetic_local = shadow_mode == ShadowMode::Local && prop_amm == [0u8; 20];
-        let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
+        let quiet_window = Arc::new(AtomicBool::new(false));
+
+        // Internal shutdown watch bridged from caller's `shutdown` so an early startup-hook
+        // failure or fail-closed Core exit cleanly terminates every runtime-owned background task.
+        let (internal_sd_tx, internal_sd_rx) = watch::channel(*shutdown.borrow());
+        {
+            let mut ext_sd = shutdown.clone();
+            let int_tx = internal_sd_tx.clone();
+            tokio::spawn(async move {
+                while ext_sd.changed().await.is_ok() {
+                    if *ext_sd.borrow() {
+                        let _ = int_tx.send(true);
+                        break;
+                    }
+                }
+            });
+        }
+
+        let rpc = RpcClient::with_config(
+            cfg.chain.rpc_urls.clone(),
+            RpcClientConfig {
+                tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
+                timeout: Duration::from_secs(5),
+                max_concurrent_calls: cfg.chain.max_concurrent_rpc_calls,
+                max_concurrent_high_gas_calls: cfg.chain.max_concurrent_high_gas_calls,
+                high_gas_threshold: cfg.chain.high_gas_eth_call_threshold,
+                quiet_window: Some(Arc::clone(&quiet_window)),
+                max_quiet_defer: Duration::from_millis(120),
+            },
+        )?;
+        let submit_urls = if cfg.chain.submit_rpc_urls.is_empty() {
+            cfg.chain.rpc_urls.clone()
+        } else {
+            cfg.chain.submit_rpc_urls.clone()
+        };
+        let submit_rpc = RpcClient::with_config(
+            submit_urls,
+            RpcClientConfig {
+                tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
+                timeout: Duration::from_secs(5),
+                max_concurrent_calls: 0,
+                max_concurrent_high_gas_calls: 0,
+                high_gas_threshold: u64::MAX,
+                quiet_window: None,
+                max_quiet_defer: Duration::ZERO,
+            },
+        )?;
 
         // 1. Load hot keys (never needed in ShadowMode::Local!).
         let (sender_pool, updater_addrs, gas_refiller) = if shadow_mode == ShadowMode::Local {
@@ -298,7 +778,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 cfg.senders.reuse_after_blocks,
                 cfg.senders.idle_poll_interval_blocks,
             )?
-            .with_replacement_bump_pct(u128::from(cfg.senders.replacement_bump_pct));
+            .with_replacement_bump_pct(u128::from(cfg.senders.replacement_bump_pct))
+            .with_proportional_replacement_tip(cfg.senders.proportional_replacement_tip);
             if !cfg.senders.high_balance_senders.is_empty() {
                 let mut hb = Vec::with_capacity(cfg.senders.high_balance_senders.len());
                 for s in &cfg.senders.high_balance_senders {
@@ -358,7 +839,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             }
         }
 
-        // 3. Assemble telemetry, transport, capital manager, Moose client, and ChainFeed.
+        // 3. Assemble telemetry, transport, journal, capital manager, Moose client, and ChainFeed.
         let telemetry: Arc<dyn TelemetrySink> = self.telemetry.unwrap_or_else(|| {
             if cfg.metrics.enabled {
                 Arc::new(PrometheusTelemetry::new())
@@ -369,7 +850,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         if cfg.metrics.enabled {
             let bind = cfg.metrics.bind_addr.clone();
             let sink = Arc::clone(&telemetry);
-            let sd = shutdown.clone();
+            let sd = internal_sd_rx.clone();
             tokio::spawn(async move {
                 spawn_metrics_http_server(bind, sink, sd).await;
             });
@@ -377,7 +858,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
         let transport: Arc<dyn TxTransport> = self
             .transport
-            .unwrap_or_else(|| Arc::new(RpcTxTransport::new(rpc.clone())));
+            .unwrap_or_else(|| Arc::new(RpcTxTransport::new(submit_rpc.clone())));
+        let journal: Arc<dyn TxJournalSink> =
+            self.journal.unwrap_or_else(|| Arc::new(NoopJournalSink));
         let capital: Arc<dyn CapitalManager> = match self.capital {
             Some(c) => c,
             None => Arc::new(DefaultLendingCapitalManager::from_config(&cfg, shadow_mode)?),
@@ -425,16 +908,31 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let feed_name = chain_feed.name();
         let feed_caps = chain_feed.capabilities();
 
-        // 4. Create Core's single ingress channel, parallel TxBroadcaster, and AsyncWorkers.
+        // 4. Create Core's two-lane lock-free ingress, work-stealing TxBroadcaster, and AsyncWorkers.
         let (event_tx, mut event_rx) = event_channel(cfg.runtime.event_queue_capacity);
         let active_epoch = Arc::new(AtomicU64::new(1));
         let rt_handle = tokio::runtime::Handle::current();
 
-        let mut broadcaster = TxBroadcaster::spawn(
+        let runtime_ctx = RuntimeContext {
+            event_tx: event_tx.clone(),
+            rpc: rpc.clone(),
+            submit_rpc: submit_rpc.clone(),
+            prop_amm,
+            updater_addrs: updater_addrs.clone(),
+            active_epoch: Arc::clone(&active_epoch),
+            quiet_window: Arc::clone(&quiet_window),
+            shutdown: internal_sd_rx.clone(),
+            rt_handle: rt_handle.clone(),
+        };
+        custom_effects.init(runtime_ctx.clone());
+
+        let mut broadcaster = TxBroadcaster::spawn_with_options(
             cfg.runtime.broadcast_workers,
+            &cfg.runtime.broadcast_pin_cpus,
             Duration::from_micros(cfg.runtime.precision_spin_window_us),
             Arc::clone(&active_epoch),
             transport,
+            journal,
             event_tx.clone(),
             rt_handle.clone(),
         );
@@ -453,12 +951,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
             rt_handle: rt_handle.clone(),
         };
 
-        // 5. Spawn FastLane leader schedule poller (pushes Event::LeaderScheduleUpdated into Core).
+        // 5. Spawn FastLane leader schedule poller (pushes full LeaderBlockInfo into Core).
         if cfg.cadence.fastlane.enabled {
             let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
             let poll_ms = cfg.cadence.fastlane.leader_poll_ms.max(100);
             let tx_c = event_tx.clone();
-            let mut sd = shutdown.clone();
+            let mut sd = internal_sd_rx.clone();
             tokio::spawn(async move {
                 loop {
                     if let Ok(entries) = leader.fetch_entries().await {
@@ -475,13 +973,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
             });
         }
 
-        // 6. Spawn Monte NATS subscriber edge (for `carlo-bot` NATS mode, or side-control/shorts in
-        //    `carlo-inprocess` whenever relevant control/short/valuation subjects are configured).
+        // 6. Spawn optional Monte NATS listener (valuations, offchain shorts, taker rates, side controls).
         let has_nats_subjects = !cfg.monte.strategy_status_subjects.is_empty()
             || (self.accept_nats_valuations && !cfg.monte.valuation_subjects.is_empty())
             || !cfg.monte.offchain_short_subjects.is_empty()
-            || !cfg.monte.side_control_subjects.is_empty()
-            || (self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.rate_subjects.is_empty());
+            || (self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.rate_subjects.is_empty())
+            || !cfg.monte.side_control_subjects.is_empty();
         if !self.disable_nats_listener && has_nats_subjects {
             let known_keys: HashSet<String> = cfg
                 .monte
@@ -492,11 +989,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             let nats_cfg = MonteNatsConfig {
                 nats_addr: cfg.monte.nats_addr.clone(),
                 strategy_status_subjects: cfg.monte.strategy_status_subjects.clone(),
-                valuation_subjects: if self.accept_nats_valuations {
-                    cfg.monte.valuation_subjects.clone()
-                } else {
-                    Vec::new()
-                },
+                valuation_subjects: cfg.monte.valuation_subjects.clone(),
                 offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
                 taker_rate_subjects: if self.accept_nats_valuations && cfg.taker.enabled {
                     cfg.taker.rate_subjects.clone()
@@ -511,12 +1004,15 @@ impl<S: Strategy> RuntimeBuilder<S> {
             drop(spawn_monte_nats_listener(
                 nats_cfg,
                 event_tx.clone(),
-                shutdown.clone(),
+                internal_sd_rx.clone(),
             ));
         }
 
-        // 7. Spawn primary ChainFeed + automatic HTTP RPC fallback bridge into Core's ingress.
-        let mut primary_rx = Some(chain_feed.spawn(
+        // 7. Spawn primary ChainFeed (using zero-hop `spawn_direct`) + automatic HTTP RPC fallback watchdog.
+        let last_block_ms = Arc::new(AtomicU64::new(0));
+        let primary_disconnected = Arc::new(AtomicBool::new(false));
+        let is_rpc_primary = feed_name == "rpc-polling";
+        chain_feed.spawn_direct(
             ChainFeedContext {
                 chain_id: cfg.chain.chain_id,
                 prop_amm,
@@ -526,78 +1022,43 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 offline_clock,
                 block_time_ms: cfg.chain.block_time_ms,
             },
-            shutdown.clone(),
-        ));
-        {
+            event_tx.clone(),
+            Arc::clone(&last_block_ms),
+            Arc::clone(&primary_disconnected),
+            internal_sd_rx.clone(),
+        );
+        if !is_rpc_primary && !synthetic_local {
             let tx_c = event_tx.clone();
             let rpc_c = rpc.clone();
-            let fallback_timeout =
-                Duration::from_millis(cfg.chain.exec_events.fallback_timeout_ms.max(500));
+            let fallback_timeout_ms = cfg.chain.exec_events.fallback_timeout_ms.max(500);
             let poll_interval = Duration::from_millis(cfg.chain.head_poll_ms.max(50));
-            let is_rpc_primary = feed_name == "rpc-polling";
-            let mut sd = shutdown.clone();
+            let mut sd = internal_sd_rx.clone();
+            let origin = Instant::now();
             tokio::spawn(async move {
-                let mut last_primary_head = Instant::now();
-                let mut in_fallback = false;
                 let mut last_fallback_block = initial_head.block_number;
                 let mut ticker = tokio::time::interval(poll_interval);
                 loop {
                     tokio::select! {
                         _ = sd.changed() => if *sd.borrow() { break; },
-                        maybe_ev = async {
-                            match primary_rx.as_mut() {
-                                Some(rx) => rx.recv().await,
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            match maybe_ev {
-                                Some(ev) => {
-                                    if matches!(ev, ChainEvent::Block { .. }) {
-                                        last_primary_head = Instant::now();
-                                        in_fallback = false;
-                                    } else if matches!(ev, ChainEvent::Disconnected { .. }) {
-                                        in_fallback = true;
-                                    }
-                                    let _ = tx_c.send(Event::Chain { event: ev, from_fallback: false });
-                                }
-                                None => {
-                                    // Disable closed primary branch so fallback polling continues cleanly
-                                    // without spamming repeated Disconnected events!
-                                    primary_rx = None;
-                                    if !is_rpc_primary {
-                                        in_fallback = true;
-                                        let _ = tx_c.send(Event::Chain {
-                                            event: ChainEvent::Disconnected {
-                                                reason: "primary chain feed channel closed".to_owned(),
-                                            },
-                                            from_fallback: true,
-                                        });
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
                         _ = ticker.tick() => {
-                            if !is_rpc_primary
-                                && !synthetic_local
-                                && (in_fallback || last_primary_head.elapsed() > fallback_timeout)
+                            let now_ms = origin.elapsed().as_millis() as u64;
+                            let last_ms = last_block_ms.load(Ordering::Acquire);
+                            let silent = now_ms.saturating_sub(last_ms) > fallback_timeout_ms;
+                            if (primary_disconnected.load(Ordering::Acquire) || silent)
+                                && let Ok(h) = rpc_c.latest_block_head().await
+                                && h.block_number > last_fallback_block
+                                && let Ok(snap) =
+                                    rpc_c.read_prop_amm_state_at(prop_amm, &h.block_tag()).await
                             {
-                                in_fallback = true;
-                                if let Ok(h) = rpc_c.latest_block_head().await
-                                    && h.block_number > last_fallback_block
-                                    && let Ok(snap) = rpc_c.read_prop_amm_state_at(prop_amm, &h.block_tag()).await
-                                {
-                                    last_fallback_block = h.block_number;
-                                    let _ = tx_c.send(Event::Chain {
-                                        event: ChainEvent::Block {
-                                            head: ChainBlockHead::from(h),
-                                            logs: Vec::new(),
-                                            snapshot: Some(Box::new(snap)),
-                                        },
-                                        from_fallback: true,
-                                    });
-                                }
+                                last_fallback_block = h.block_number;
+                                let _ = tx_c.send_high(Event::Chain {
+                                    event: ChainEvent::Block {
+                                        head: ChainBlockHead::from(h),
+                                        logs: Vec::new(),
+                                        snapshot: Some(Box::new(snap)),
+                                    },
+                                    from_fallback: true,
+                                });
                             }
                         }
                     }
@@ -611,11 +1072,16 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let pin_cpu = self.pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = self.busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
         let max_drain = cfg.runtime.max_events_per_turn.max(1);
+        let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
+        let spin_before_timer = Duration::from_micros(cfg.runtime.spin_before_timer_us);
         let strategy_factory = self.strategy_factory;
         let inline_factory = self.inline_processor;
+        let initial_in_flight = self.initial_in_flight;
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
+        let quiet_core = Arc::clone(&quiet_window);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<bool>(1);
 
         info!(
             chain_feed = feed_name,
@@ -629,38 +1095,70 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let core_thread = std::thread::Builder::new()
             .name("carlo-core".to_owned())
             .spawn(move || -> Result<()> {
-                if let Some(cpu) = pin_cpu {
-                    pin_current_thread(cpu)?;
-                    info!(cpu, "pinned carlo-core OS thread");
-                }
-                let now = Instant::now();
-                let mut world = WorldState::new(
-                    Arc::clone(&cfg_core),
-                    shadow_mode,
-                    seeded_pool,
-                    feed_caps,
-                    Some(telemetry_core),
-                    now,
-                    unix_now_ns(),
-                )?;
-                let mut inline_proc = match inline_factory {
-                    Some(f) => Some(f(&mut world)?),
-                    None => None,
-                };
-                let strategy = strategy_factory(&cfg_core, shadow_mode)?;
-                let mut core = EngineCore::new(world, strategy);
-                core.seed_initial_state(initial_head, initial_snap)
-                    .map_err(|e| anyhow!(e))?;
-                let _ = ready_tx.send(Ok(()));
+                type CoreInit<St> = (EngineCore<St>, Option<Box<dyn InlineEventProcessor>>);
+                let init_res = (|| -> Result<CoreInit<S>> {
+                    if let Some(cpu) = pin_cpu {
+                        pin_current_thread(cpu)?;
+                        info!(cpu, "pinned carlo-core OS thread");
+                    }
+                    let now = Instant::now();
+                    let mut world = WorldState::new(
+                        Arc::clone(&cfg_core),
+                        shadow_mode,
+                        seeded_pool,
+                        feed_caps,
+                        Some(telemetry_core),
+                        now,
+                        unix_now_ns(),
+                    )?;
+                    let inline_proc = match inline_factory {
+                        Some(f) => Some(f(&mut world)?),
+                        None => None,
+                    };
+                    let strategy = strategy_factory(&cfg_core, shadow_mode)?;
+                    let mut core = EngineCore::new(world, strategy);
+                    if !initial_in_flight.is_empty() {
+                        core.restore_in_flight(initial_in_flight)?;
+                    }
+                    core.seed_initial_state(initial_head, initial_snap)
+                        .map_err(|e| anyhow!(e))?;
+                    quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                    Ok((core, inline_proc))
+                })();
 
+                let (mut core, mut inline_proc) = match init_res {
+                    Ok(pair) => {
+                        let _ = ready_tx.send(Ok(()));
+                        pair
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = ready_tx.send(Err(anyhow!(msg)));
+                        broadcaster.shutdown();
+                        return Err(err);
+                    }
+                };
+
+                // Hold event execution until required startup hooks (`on_started` /
+                // `with_on_started_ctx`) succeed; if startup fails, abort cleanly before trading!
+                match start_rx.recv() {
+                    Ok(true) => {}
+                    _ => {
+                        broadcaster.shutdown();
+                        return Ok(());
+                    }
+                }
+
+                let mut cmds_buf: Vec<Command> = Vec::with_capacity(16);
                 let mut last_timer = Instant::now();
                 let fallback_tick = Duration::from_millis(100);
 
                 while !stop_flag_c.load(Ordering::Acquire) {
-                    // Drain up to `max_drain` queued events per turn so timers/clocks never starve.
+                    // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal).
                     let mut drained = 0usize;
                     while drained < max_drain {
                         let ev = match event_rx.try_recv() {
+                            Ok(Event::Wake) => continue,
                             Ok(ev) => ev,
                             Err(TryRecvError::Empty) => break,
                             Err(TryRecvError::Disconnected) => {
@@ -669,9 +1167,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             }
                         };
                         drained += 1;
+                        let now_inst = Instant::now();
+                        let now_u = unix_now_ns();
                         let ev_to_step = if let Some(proc) = inline_proc.as_mut() {
-                            let now_inst = Instant::now();
-                            let now_u = unix_now_ns();
                             core.world.now = now_inst;
                             core.world.now_unix_ns = now_u;
                             core.world.signals.set_clock_unix_ns(now_u);
@@ -680,8 +1178,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             Some(ev)
                         };
                         if let Some(ev_step) = ev_to_step {
-                            let cmds = core.step(ev_step, Instant::now(), unix_now_ns());
-                            dispatch_commands(cmds, &mut broadcaster, &workers);
+                            core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
+                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if let Some(err) = core.fatal_error() {
                                 error!(error = %err, "carlo-core exiting on fail-closed violation");
                                 broadcaster.shutdown();
@@ -690,28 +1189,53 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         }
                     }
 
-                    // Run inline processor clock/heartbeat ticks (e.g. Monte TimeClock + 250ms refresh).
+                    // 2. Drain zero-alloc direct inline packet ring (coalescing up to `max_coalesce`
+                    //    consecutive packets into ONE coherent SignalsUpdated strategy wakeup!).
                     if let Some(proc) = inline_proc.as_mut() {
                         let now_inst = Instant::now();
                         let now_u = unix_now_ns();
                         core.world.now = now_inst;
                         core.world.now_unix_ns = now_u;
                         core.world.signals.set_clock_unix_ns(now_u);
+                        let res = proc.poll_direct(&mut core.world, max_coalesce);
+                        if res.consumed > 0 {
+                            drained += res.consumed;
+                        }
+                        if res.dirty > 0 {
+                            let generation = core.world.signals.generation();
+                            core.step_into(
+                                Event::SignalsUpdated {
+                                    generation,
+                                    dirty_count: res.dirty,
+                                },
+                                now_inst,
+                                now_u,
+                                &mut cmds_buf,
+                            );
+                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                            if let Some(err) = core.fatal_error() {
+                                broadcaster.shutdown();
+                                bail!("{err}");
+                            }
+                        }
                         if proc.on_tick(&mut core.world) {
                             let generation = core.world.signals.generation();
-                            let cmds = core.step(
+                            core.step_into(
                                 Event::SignalsUpdated {
                                     generation,
                                     dirty_count: 1,
                                 },
                                 core.world.now,
                                 core.world.now_unix_ns,
+                                &mut cmds_buf,
                             );
-                            dispatch_commands(cmds, &mut broadcaster, &workers);
+                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                         }
                     }
 
-                    // Run Strategy/Core deadline timer when due.
+                    // 3. Run Strategy/Core deadline timer when due.
                     let now_tick = Instant::now();
                     let next_dl = earliest_deadline(
                         core.next_deadline(),
@@ -720,8 +1244,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     );
                     if now_tick >= next_dl {
                         last_timer = now_tick;
-                        let cmds = core.step(Event::TimerTick, now_tick, unix_now_ns());
-                        dispatch_commands(cmds, &mut broadcaster, &workers);
+                        let now_u = unix_now_ns();
+                        core.step_into(Event::TimerTick, now_tick, now_u, &mut cmds_buf);
+                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                        dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                         if let Some(err) = core.fatal_error() {
                             broadcaster.shutdown();
                             bail!("{err}");
@@ -729,33 +1255,76 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         continue;
                     }
 
-                    // Wait for the next event or deadline.
+                    // 4. Wait for the next event or deadline (supporting optional sub-ms timer spin).
                     if drained == 0 {
-                        if busy_poll {
+                        let wait = next_dl.saturating_duration_since(now_tick);
+                        if busy_poll || (!spin_before_timer.is_zero() && wait <= spin_before_timer) {
                             std::hint::spin_loop();
                         } else {
-                            let wait = next_dl.saturating_duration_since(now_tick);
-                            match event_rx.recv_timeout(wait) {
+                            let sleep_for = wait.saturating_sub(spin_before_timer);
+                            if let Some(proc) = inline_proc.as_mut() {
+                                proc.arm_wake(true);
+                                // Recheck direct ring after arming wake so a packet arriving
+                                // between `poll_direct` and `arm_wake(true)` — or a backlog
+                                // behind unchanged packets — can NEVER let Core park!
+                                let now_inst = Instant::now();
+                                let now_u = unix_now_ns();
+                                core.world.now = now_inst;
+                                core.world.now_unix_ns = now_u;
+                                core.world.signals.set_clock_unix_ns(now_u);
+                                let res = proc.poll_direct(&mut core.world, max_coalesce);
+                                if res.consumed > 0 {
+                                    proc.arm_wake(false);
+                                    if res.dirty > 0 {
+                                        let generation = core.world.signals.generation();
+                                        core.step_into(
+                                            Event::SignalsUpdated {
+                                                generation,
+                                                dirty_count: res.dirty,
+                                            },
+                                            now_inst,
+                                            now_u,
+                                            &mut cmds_buf,
+                                        );
+                                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                        dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                                        if let Some(err) = core.fatal_error() {
+                                            broadcaster.shutdown();
+                                            bail!("{err}");
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            let recv_res = event_rx.recv_timeout(sleep_for);
+                            if let Some(proc) = inline_proc.as_ref() {
+                                proc.arm_wake(false);
+                            }
+                            match recv_res {
+                                Ok(Event::Wake) => {}
                                 Ok(ev) => {
+                                    let now_inst = Instant::now();
+                                    let now_u = unix_now_ns();
                                     let ev_to_step = if let Some(proc) = inline_proc.as_mut() {
-                                        core.world.now = Instant::now();
-                                        core.world.now_unix_ns = unix_now_ns();
+                                        core.world.now = now_inst;
+                                        core.world.now_unix_ns = now_u;
+                                        core.world.signals.set_clock_unix_ns(now_u);
                                         proc.preprocess(&mut core.world, ev)
                                     } else {
                                         Some(ev)
                                     };
                                     if let Some(ev_step) = ev_to_step {
-                                        let cmds =
-                                            core.step(ev_step, Instant::now(), unix_now_ns());
-                                        dispatch_commands(cmds, &mut broadcaster, &workers);
+                                        core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
+                                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                        dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                         if let Some(err) = core.fatal_error() {
                                             broadcaster.shutdown();
                                             bail!("{err}");
                                         }
                                     }
                                 }
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
                             }
                         }
                     }
@@ -766,22 +1335,40 @@ impl<S: Strategy> RuntimeBuilder<S> {
             })
             .context("failed spawning carlo-core OS thread")?;
 
-        // Wait for Core initialization before firing optional downstream feed starter hook.
-        ready_rx
+        // Wait for Core initialization before firing optional downstream startup hook.
+        if let Err(err) = ready_rx
             .await
-            .context("carlo-core terminated before ready")??;
-        if let Some(hook) = self.on_started {
-            hook(event_tx.clone())?;
+            .context("carlo-core terminated before ready")
+            .and_then(|inner| inner)
+        {
+            let _ = internal_sd_tx.send(true);
+            let _ = start_tx.send(false);
+            let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
+            return Err(err);
         }
+        if let Err(err) = self
+            .on_started
+            .into_iter()
+            .try_for_each(|hook| hook(runtime_ctx.clone()))
+        {
+            let _ = internal_sd_tx.send(true);
+            stop_flag.store(true, Ordering::Release);
+            let _ = start_tx.send(false);
+            let _ = event_tx.try_send_high(Event::Wake);
+            let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
+            return Err(err);
+        }
+        let _ = start_tx.send(true);
 
         // Wait for shutdown signal or Core thread exit.
         let join_fut = tokio::task::spawn_blocking(move || core_thread.join());
         tokio::pin!(join_fut);
-        tokio::select! {
+        let res = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    let _ = internal_sd_tx.send(true);
                     stop_flag.store(true, Ordering::Release);
-                    let _ = event_tx.try_send(Event::TimerTick);
+                    let _ = event_tx.try_send_high(Event::Wake);
                 }
                 match join_fut.await {
                     Ok(Ok(res)) => res,
@@ -790,22 +1377,25 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 }
             }
             res = &mut join_fut => {
+                let _ = internal_sd_tx.send(true);
                 match res {
                     Ok(Ok(inner)) => inner,
                     Ok(Err(_)) => bail!("carlo-core OS thread panicked"),
                     Err(e) => Err(e.into()),
                 }
             }
-        }
+        };
+        let _ = internal_sd_tx.send(true);
+        res
     }
 }
 
 fn dispatch_commands(
-    cmds: Vec<Command>,
+    cmds: &mut Vec<Command>,
     broadcaster: &mut TxBroadcaster,
     workers: &AsyncWorkers,
 ) {
-    for cmd in cmds {
+    for cmd in cmds.drain(..) {
         match cmd {
             Command::BumpEpoch(epoch) => broadcaster.bump_epoch(epoch),
             Command::SubmitTx(job) => broadcaster.submit(*job),

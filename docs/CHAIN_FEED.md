@@ -43,7 +43,15 @@ Every proposal node in `ProposalTree` stores `{ key, parent_key, head, Arc<Decod
 - **Fail-closed background resnapshot:** On rare structural/admin mutations (`MakerTokenAddedDetails`, `MakerTokenRetired`, Neverland/Euler admin changes, `Upgraded`), uncached block gaps, or `ChainEvent::ResyncRequired`, Core sets `is_chain_ready() == false` (suspending trading), bumps `chain_epoch`, and requests an off-loop epoch-fenced `getPoolData(0, 20)` resnapshot (discarding delayed responses from superseded epochs and coalescing the latest pending refresh).
 - **Zero steady-state idle sender RPC:** When `provides_account_updates == true` and the feed is healthy, periodic idle-sender RPC polling is suppressed completely.
 
-`ChainBlockHead` carries optional consensus timing metadata (`proposal_id`, `round`, `proposer`, `proposal_epoch_ns`, `received_at`), and `ChainTxInclusion` carries optional `proposal_id` for pre-`BlockEnd` transaction-end correlation.
+`ChainBlockHead` carries optional consensus timing metadata (`proposal_id`, `timestamp`, `round`, `proposer`, `proposal_epoch_ns`, `received_at`), and `ChainTxInclusion` carries optional `proposal_id` and `tx_index` for pre-`BlockEnd` transaction-end correlation.
+
+Additional low-latency `ChainEvent` variants supported for custom execution-events listeners:
+- `ChainEvent::BlockStart(ChainBlockHead)` — early consensus proposal start forwarded straight to `Strategy::on_event` before block execution finishes.
+- `ChainEvent::BlockQc { block_number, block_id, round, epoch }` — consensus quorum certificate notification.
+- `ChainEvent::StorageUpdated { block_number, proposal_id, address, slot, value, tx_index }` — tracked storage write delta for external contracts.
+- `ChainEvent::AccountUpdated { snapshot, proposal_id }` — proposal-scoped account updates stay isolated in `ProposalTree` until their proposal becomes active.
+
+Custom in-process feeds can also override `ChainFeed::spawn_direct(...)` to push `Event::Chain` straight into Core's lock-free high-priority `EventSender` lane with zero intermediate async bridge task.
 
 ---
 
@@ -162,9 +170,12 @@ Publish any of these tagged JSON envelopes (`"type"` discriminator; wei fields e
   "latest_nonce": 20,
   "pending_nonce": 20,
   "balance_wei": "44000000000000000000",
-  "block_number": 42000
+  "block_number": 42000,
+  "proposal_id": "0x..."
 }
 ```
+
+Optional early-consensus & storage envelopes (`"type": "block_start"`, `"type": "block_qc"`, and `"type": "storage"`) are also decoded automatically when emitted by your sidecar.
 
 ```json
 { "type": "resync", "reason": "event ring overrun" }

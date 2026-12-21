@@ -8,8 +8,8 @@
 
 use crate::planning::{snapshot_offchain_shorts, token_symbol_for_addr, validate_shadow_mode_snapshot};
 use crate::protocol::{
-    Action, ActionBuf, Command, Event, MakerPriceAction, RawTxAction, RiskAction, TakerAction,
-    TxDispatch, WrapperAction,
+    Action, ActionBuf, CancelSelector, Command, Event, MakerPriceAction, RawTxAction, RiskAction,
+    TakerAction, TxDispatch, WrapperAction,
 };
 use crate::strategy::Strategy;
 use crate::tracker::{
@@ -18,11 +18,13 @@ use crate::tracker::{
 use crate::world::{CachedPairDepth, InFlightTx, WorldState};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::config::ShadowMode;
-use carlo_core::execution::{SenderStatusMetric, TxKind, TxRouteIntent};
+use carlo_core::execution::{
+    ActionRejectReason, SenderStatusMetric, SenderTier, TxKind, TxRouteIntent,
+};
 use carlo_core::proposal_tree::{
     BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, RejectionOutcome,
 };
-use carlo_core::sender_pool::RpcErrorAction;
+use carlo_core::sender_pool::{ExclusivePairLegReq, RpcErrorAction, SenderAcquireError};
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerPayment;
 use carlo_core::wire::{
@@ -31,6 +33,7 @@ use carlo_core::wire::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -76,12 +79,29 @@ pub struct EngineCore<S: Strategy> {
 }
 
 impl<S: Strategy> EngineCore<S> {
-    pub fn new(world: WorldState, strategy: S) -> Self {
+    pub fn new(mut world: WorldState, strategy: S) -> Self {
+        let mut next_dispatch_id = world.in_flight.max_dispatch_id().saturating_add(1).max(1);
+        // Sanitize any pre-populated in-flight entries (e.g. injected directly onto WorldState
+        // before construction): clear stale process-local receipt poll flags and reserve their
+        // sender nonces so Core never re-issues an in-flight nonce.
+        let pre_ids: Vec<u64> = world.in_flight.values().map(|t| t.dispatch_id).collect();
+        for id in pre_ids {
+            next_dispatch_id = next_dispatch_id.max(id.saturating_add(1));
+            if let Some(tx) = world.in_flight.get_mut_by_id(id) {
+                tx.receipt_poll_in_flight = false;
+                tx.cancel = None;
+                let (sender, nonce, tx_hash, target_block) =
+                    (tx.sender, tx.nonce, tx.tx_hash, tx.target_block);
+                if let Some(pool) = world.senders.as_mut() {
+                    pool.reserve_restored_in_flight(sender, nonce, tx_hash, target_block, 0, 0);
+                }
+            }
+        }
         Self {
             world,
             strategy,
             actions_buf: ActionBuf::with_capacity(8),
-            next_dispatch_id: 1,
+            next_dispatch_id,
             active_assignments: HashMap::new(),
             buffered_inclusions: BTreeMap::new(),
             resnap_in_flight: false,
@@ -103,6 +123,138 @@ impl<S: Strategy> EngineCore<S> {
             last_sender_metrics_emit: None,
             fatal_error: None,
         }
+    }
+
+    /// Fallible crash-recovery restoration for previously dispatched pending transactions.
+    ///
+    /// Validates `dispatch_id` (non-zero, strictly `< u64::MAX`, unique) and `tx_hash` (required
+    /// and unique — only signed/broadcast transactions can be polled/reconciled after restart),
+    /// advances Core's dispatch-ID allocator strictly past every restored ID, resets process-local
+    /// `receipt_poll_in_flight` / `cancel` state, reserves each still-pending sender nonce and
+    /// historical replacement fee floor in [`SenderPool`], and reconstructs pending Maker lane
+    /// sequence tracking in [`PublicationTracker`].
+    pub fn restore_in_flight(&mut self, txs: Vec<InFlightTx>) -> anyhow::Result<()> {
+        let mut seen_ids = std::collections::HashSet::with_capacity(txs.len());
+        let mut seen_hashes = std::collections::HashSet::with_capacity(txs.len());
+        for tx in &txs {
+            if tx.dispatch_id == 0 {
+                anyhow::bail!("restored InFlightTx has invalid dispatch_id 0");
+            }
+            if tx.dispatch_id == u64::MAX {
+                anyhow::bail!(
+                    "restored InFlightTx has dispatch_id u64::MAX which exhausts the allocator"
+                );
+            }
+            if !seen_ids.insert(tx.dispatch_id)
+                || self.world.in_flight.get_by_id(tx.dispatch_id).is_some()
+            {
+                anyhow::bail!(
+                    "duplicate dispatch_id {} in restored in-flight transactions",
+                    tx.dispatch_id
+                );
+            }
+            let Some(h) = tx.tx_hash else {
+                anyhow::bail!(
+                    "restored InFlightTx {} has no tx_hash; only signed/broadcast transactions can be restored",
+                    tx.dispatch_id
+                );
+            };
+            if !seen_hashes.insert(h) || self.world.in_flight.contains_hash(&h) {
+                anyhow::bail!("duplicate tx_hash in restored in-flight transactions");
+            }
+        }
+        let default_reg_gen = self
+            .world
+            .pool()
+            .map(|p| p.registry_generation)
+            .unwrap_or(self.world.publications.last_seen_gen);
+        for mut tx in txs {
+            tx.receipt_poll_in_flight = false;
+            tx.cancel = None;
+            self.next_dispatch_id = self
+                .next_dispatch_id
+                .max(tx.dispatch_id.saturating_add(1));
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.reserve_restored_in_flight(
+                    tx.sender,
+                    tx.nonce,
+                    tx.tx_hash,
+                    tx.target_block,
+                    tx.effective_fee_cap,
+                    tx.effective_tip_cap,
+                );
+            }
+            let reg_gen = tx
+                .publication_registry_generation
+                .unwrap_or(default_reg_gen);
+            match tx.publication_lane {
+                Some(LANE_PRICES) => {
+                    if let Some(seq) = tx.publication_seq {
+                        self.world.publications.register_price_dispatch(PendingPriceTx {
+                            dispatch_id: tx.dispatch_id,
+                            tx_hash: tx.tx_hash,
+                            sender: tx.sender,
+                            nonce: tx.nonce,
+                            sequence: seq,
+                            registry_generation: reg_gen,
+                            valid_until_block: tx
+                                .publication_valid_until_block
+                                .unwrap_or_else(|| tx.target_block.max(1)),
+                            submitted_block: tx.target_block.saturating_sub(1),
+                            sides_mask: tx.publication_sides_mask.unwrap_or(0),
+                            prices_usd: Vec::new(),
+                        });
+                    }
+                }
+                Some(LANE_RISK) => {
+                    if let Some(seq) = tx.publication_lane_seq {
+                        let replace = self
+                            .world
+                            .publications
+                            .pending_risk
+                            .as_ref()
+                            .is_none_or(|cur| seq >= cur.sequence);
+                        if replace {
+                            self.world.publications.pending_risk = Some(PendingLaneTx {
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                submitted_at: tx.broadcast_at.unwrap_or(tx.created_at),
+                                risk_meta: tx.risk_meta,
+                            });
+                        }
+                    }
+                }
+                Some(LANE_WRAPPERS) => {
+                    if let Some(seq) = tx.publication_lane_seq {
+                        let replace = self
+                            .world
+                            .publications
+                            .pending_wrapper
+                            .as_ref()
+                            .is_none_or(|cur| seq >= cur.sequence);
+                        if replace {
+                            self.world.publications.pending_wrapper = Some(PendingLaneTx {
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                submitted_at: tx.broadcast_at.unwrap_or(tx.created_at),
+                                risk_meta: None,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.world.in_flight.insert(tx);
+        }
+        Ok(())
     }
 
     /// Unified canonical startup initializer: seeds `ProposalTree`, reconciles `PublicationTracker`
@@ -143,32 +295,53 @@ impl<S: Strategy> EngineCore<S> {
         earliest
     }
 
+    /// Returns whether the active strategy currently requests a quiet RPC window.
+    #[inline]
+    pub fn is_quiet_window(&self) -> bool {
+        self.strategy.is_quiet_window(&self.world)
+    }
+
     /// Advances the deterministic state machine by ONE [`Event`] at explicit clock `(now, now_unix_ns)`
     /// and returns all resulting side-effect [`Command`]s.
     pub fn step(&mut self, event: Event, now: Instant, now_unix_ns: u64) -> Vec<Command> {
+        let mut cmds = Vec::new();
+        self.step_into(event, now, now_unix_ns, &mut cmds);
+        cmds
+    }
+
+    /// Allocation-free hot-path variant of [`Self::step`] appending emitted [`Command`]s into a
+    /// caller-owned reusable `cmds` buffer.
+    pub fn step_into(
+        &mut self,
+        event: Event,
+        now: Instant,
+        now_unix_ns: u64,
+        cmds: &mut Vec<Command>,
+    ) {
+        cmds.clear();
         self.world.now = now;
         self.world.now_unix_ns = now_unix_ns;
         self.world.signals.set_clock_unix_ns(now_unix_ns);
-        let mut cmds = Vec::new();
         if self.fatal_error.is_some() {
-            return cmds;
+            return;
         }
 
         // Phase 1: Apply event to single-owner WorldState (ProposalTree, signals, senders, receipts).
-        let invoke_strategy = self.apply_event(&event, &mut cmds);
+        let invoke_strategy = self.apply_event(&event, cmds);
         if self.fatal_error.is_some() {
-            return cmds;
+            return;
         }
 
-        // Phase 2: Invoke pure synchronous Strategy::on_event(&WorldState, &Event, &mut ActionBuf).
+        // Phase 2: Invoke pure synchronous Strategy::on_event(&WorldState, &Event, &mut ActionBuf)
+        // reusing `actions_buf`'s backing capacity across turns (zero per-step Vec allocation).
         if invoke_strategy {
-            self.actions_buf.drain();
-            self.strategy
-                .on_event(&self.world, &event, &mut self.actions_buf);
-            let actions: Vec<Action> = self.actions_buf.drain().collect();
-            for action in actions {
-                self.translate_action(action, &mut cmds);
+            let mut actions = std::mem::take(&mut self.actions_buf);
+            actions.drain();
+            self.strategy.on_event(&self.world, &event, &mut actions);
+            for action in actions.drain() {
+                self.translate_action(action, cmds);
             }
+            self.actions_buf = actions;
         }
 
         // Phase 3: Periodic background maintenance (respects Strategy::is_quiet_window).
@@ -180,10 +353,8 @@ impl<S: Strategy> EngineCore<S> {
             } | Event::ResnapshotLoaded { .. }
                 | Event::TimerTick
         ) {
-            self.schedule_maintenance(&mut cmds);
+            self.schedule_maintenance(cmds);
         }
-
-        cmds
     }
 
     // ── Phase 1: Event Application ────────────────────────────────────────────────────────────────
@@ -287,15 +458,17 @@ impl<S: Strategy> EngineCore<S> {
                 fetched_at,
             } => {
                 self.world.leader.update(entries, *fetched_at);
-                false
+                true
             }
 
             Event::TxBroadcast {
                 dispatch_id,
+                client_tag: _,
                 sender,
                 nonce,
                 tx_hash,
                 sent_at,
+                returned_at: _,
                 effective_fee_cap,
                 effective_tip_cap,
             } => {
@@ -340,11 +513,12 @@ impl<S: Strategy> EngineCore<S> {
                     let _ = (sender, nonce);
                     self.active_assignments.remove(dispatch_id);
                 }
-                false
+                true
             }
 
             Event::TxBroadcastFailed {
                 dispatch_id,
+                client_tag: _,
                 sender: _,
                 nonce: _,
                 aborted_by_epoch,
@@ -353,20 +527,30 @@ impl<S: Strategy> EngineCore<S> {
                 tip_cap,
                 tx_hash,
                 sent_at,
+                returned_at: _,
             } => {
                 let assign = self.active_assignments.remove(dispatch_id);
                 if let Some(assign) = assign
                     && let Some(pool) = self.world.senders.as_mut()
                 {
+                    // For exclusive same-nonce pairs, never cancel or release the shared EOA
+                    // assignment while a sibling alternative is still live under the same
+                    // `assignment_id` (both for epoch/claim aborts AND pre-send local rejections
+                    // such as queue saturation or signing errors!).
+                    let sibling_active = self
+                        .active_assignments
+                        .values()
+                        .any(|a| a.assignment_id == assign.assignment_id);
                     if *aborted_by_epoch {
-                        pool.cancel_assignment(&assign);
+                        if !sibling_active {
+                            pool.cancel_assignment(&assign);
+                        }
+                    } else if sibling_active && sent_at.is_none() {
+                        // Local pre-send rejection on one leg while sibling still owns the EOA.
                     } else {
                         let action = pool.on_rpc_send_error(&assign, error, *fee_cap, *tip_cap);
                         match action {
                             RpcErrorAction::AlreadyKnown => {
-                                // Mempool already holds this exact signed transaction: KEEP the
-                                // pending publication & in-flight entry AND attach its locally
-                                // computed tx_hash + sent_at so receipt sweeping tracks it cleanly!
                                 let target_block = self
                                     .world
                                     .in_flight
@@ -389,7 +573,7 @@ impl<S: Strategy> EngineCore<S> {
                                         .attach_broadcast(*dispatch_id, h, ts);
                                 }
                                 self.active_assignments.insert(*dispatch_id, assign);
-                                return false;
+                                return true;
                             }
                             RpcErrorAction::NeedsNonceResync
                             | RpcErrorAction::InsufficientFunds => {
@@ -418,7 +602,7 @@ impl<S: Strategy> EngineCore<S> {
                         self.world.publications.record_failure(lane, self.world.now);
                     }
                 }
-                false
+                true
             }
 
             Event::RpcReceiptResolved {
@@ -545,6 +729,7 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             Event::TimerTick | Event::Custom(_) => true,
+            Event::Wake => false,
         }
     }
 
@@ -555,6 +740,14 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) -> bool {
         match chain_ev {
+            ChainEvent::BlockStart(_)
+            | ChainEvent::BlockQc { .. }
+            | ChainEvent::StorageUpdated { .. } => {
+                // Early consensus proposal start, QC, and tracked storage writes wake Strategy
+                // immediately without altering the completed pool snapshot in ProposalTree.
+                true
+            }
+
             ChainEvent::Block {
                 head,
                 logs,
@@ -605,6 +798,7 @@ impl<S: Strategy> EngineCore<S> {
                         key,
                         reorg_detected,
                         head_changed,
+                        drained_accounts,
                         ..
                     } => {
                         if reorg_detected {
@@ -617,14 +811,30 @@ impl<S: Strategy> EngineCore<S> {
                             } else {
                                 cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
                             }
+                            if !drained_accounts.is_empty()
+                                && let Some(pool) = self.world.senders.as_mut()
+                            {
+                                for acct in drained_accounts {
+                                    pool.reconcile_rpc_snapshot(acct);
+                                }
+                            }
                         } else if head_changed
                             && let Some(new_tip) = self.world.chain.active().cloned()
-                            && !new_tip.dirty_senders.is_empty()
                             && let Some(pool) = self.world.senders.as_mut()
                         {
-                            // Buffered pre-proposal `TxnEnd` receipts drained onto this newly
-                            // active proposal -> advance active SenderPool nonces to match!
+                            // Apply buffered pre-proposal full account snapshots directly (preserving
+                            // exact balance, latest_nonce, and pending_nonce identically to post-block
+                            // `AccountUpdated` events), and advance nonces for receipt-only overlays.
+                            let mut acct_updated_addrs =
+                                std::collections::HashSet::with_capacity(drained_accounts.len());
+                            for acct in drained_accounts {
+                                acct_updated_addrs.insert(acct.address);
+                                pool.reconcile_rpc_snapshot(acct);
+                            }
                             for &addr in &new_tip.dirty_senders {
+                                if acct_updated_addrs.contains(&addr) {
+                                    continue;
+                                }
                                 if let Some(ov) = new_tip.senders.get(&addr)
                                     && ov.next_nonce > 0
                                 {
@@ -788,16 +998,17 @@ impl<S: Strategy> EngineCore<S> {
                 false
             }
 
-            ChainEvent::AccountUpdated(snap) => {
-                if let Some(pool) = self.world.senders.as_mut() {
+            ChainEvent::AccountUpdated {
+                snapshot: snap,
+                proposal_id,
+            } => {
+                let applied_to_active = self
+                    .world
+                    .chain
+                    .record_account_snapshot_for_proposal(*proposal_id, snap.clone());
+                if applied_to_active && let Some(pool) = self.world.senders.as_mut() {
                     pool.reconcile_rpc_snapshot(snap.clone());
                 }
-                self.world.chain.record_account_snapshot(
-                    snap.address,
-                    snap.latest_nonce,
-                    snap.balance_wei,
-                    snap.block_number,
-                );
                 false
             }
 
@@ -974,8 +1185,25 @@ impl<S: Strategy> EngineCore<S> {
                 self.world.publications.attach_tx_hash(id, inc.tx_hash);
             }
             if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
+                if let Some(c) = e.cancel.as_ref() {
+                    c.store(true, Ordering::Release);
+                }
                 e.mined_nonce_recorded = true;
                 e.receipt_poll_in_flight = true;
+            }
+            // Cancel and retire any OTHER same-nonce siblings or held replacements immediately
+            // now that the nonce has been consumed onchain, while preserving `id` for full log check.
+            let other_siblings = self.world.in_flight.take_other_for_sender_nonce(
+                inc.sender,
+                inc.nonce,
+                id,
+            );
+            for sib in &other_siblings {
+                if let Some(c) = sib.cancel.as_ref() {
+                    c.store(true, Ordering::Release);
+                }
+                self.active_assignments.remove(&sib.dispatch_id);
+                self.world.publications.remove_dispatch(sib.dispatch_id);
             }
             let _ = self.world.chain.record_tx_inclusion(
                 inc.proposal_id,
@@ -994,6 +1222,25 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         let taken = matched_id.and_then(|id| self.world.in_flight.remove_by_id(id));
+        if let Some(ref t) = taken
+            && let Some(c) = t.cancel.as_ref()
+        {
+            c.store(true, Ordering::Release);
+        }
+        // Since EVM consensus executes at most ONE transaction for a given `(sender, nonce)`,
+        // revoke broadcaster authorization and retire any other same-nonce sibling/replacement
+        // entries so held work can NEVER fire after the nonce is already consumed!
+        let siblings_retired = self
+            .world
+            .in_flight
+            .take_all_for_sender_nonce(inc.sender, inc.nonce);
+        for sib in &siblings_retired {
+            if let Some(c) = sib.cancel.as_ref() {
+                c.store(true, Ordering::Release);
+            }
+            self.active_assignments.remove(&sib.dispatch_id);
+            self.world.publications.remove_dispatch(sib.dispatch_id);
+        }
         let applied_price_seq = taken.as_ref().and_then(|t| {
             (t.publication_lane == Some(LANE_PRICES)
                 && inc.status
@@ -1086,6 +1333,10 @@ impl<S: Strategy> EngineCore<S> {
             Action::ExecuteTaker(act) => self.handle_taker_batch(vec![*act], cmds),
             Action::ExecuteTakerBatch(batch) => self.handle_taker_batch(batch, cmds),
             Action::RawTx(act) => self.handle_raw_tx(act, cmds),
+            Action::SubmitExclusivePair { primary, fallback } => {
+                self.handle_exclusive_pair(*primary, *fallback, cmds)
+            }
+            Action::CancelDispatch(id_or_tag) => self.handle_cancel_dispatch(id_or_tag),
             Action::RequestMooseQuote(req) => cmds.push(Command::FetchMooseQuote(req)),
             Action::RequestLendingRiskBuild {
                 risk_sequence,
@@ -1136,12 +1387,23 @@ impl<S: Strategy> EngineCore<S> {
 
     fn handle_push_prices(&mut self, act: MakerPriceAction, cmds: &mut Vec<Command>) {
         if !self.world.is_chain_ready() {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         };
-        if snap.paused || act.valid_until_block < head.block_number {
+        if snap.paused {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::PoolPaused);
+            return;
+        }
+        if act.valid_until_block < head.block_number {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::ExpiredValidUntilBlock);
             return;
         }
 
@@ -1186,6 +1448,8 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         let Some(seq) = self.world.publications.next_price_sequence_for(&snap) else {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::SequenceExhausted);
             return;
         };
         let Ok(packed) = pack_prices_payload(
@@ -1196,6 +1460,8 @@ impl<S: Strategy> EngineCore<S> {
             act.valid_until_block.min(u64::from(u32::MAX)) as u32,
             &act.plan.packed_prices,
         ) else {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::EncodingFailed);
             return;
         };
         let calldata = encode_single_bytes_call("pushPrices(bytes)", &packed);
@@ -1208,19 +1474,27 @@ impl<S: Strategy> EngineCore<S> {
             _ => 0,
         };
         let Some(pool) = self.world.senders.as_mut() else {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::SenderUnavailable);
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx_tiered(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             act.gas_limit,
             act.max_fee_per_gas_wei,
             act.priority_fee_wei,
             value_wei,
             act.max_effective_tip_cap,
             act.sender_tier,
-        ) else {
-            return;
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy
+                    .on_action_rejected(act.client_tag, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
+        let cancel = Arc::new(AtomicBool::new(false));
         let is_fastlane = matches!(act.route, TxRouteIntent::FastLaneBid { .. });
         let bid_wei = match act.route {
             TxRouteIntent::FastLaneBid { bid_wei, .. } => bid_wei,
@@ -1241,6 +1515,7 @@ impl<S: Strategy> EngineCore<S> {
         });
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
+            client_tag: act.client_tag,
             kind: TxKind::MakerPrices,
             sender: assignment.address,
             nonce: assignment.nonce,
@@ -1248,13 +1523,20 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: act.target_block,
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane,
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(seq),
+            publication_lane_seq: None,
+            publication_registry_generation: Some(snap.registry_generation),
+            publication_valid_until_block: Some(act.valid_until_block),
+            publication_sides_mask: Some(act.plan.sides_mask),
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
             mined_nonce_recorded: false,
+            cancel: Some(Arc::clone(&cancel)),
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
@@ -1268,6 +1550,7 @@ impl<S: Strategy> EngineCore<S> {
         );
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
+            client_tag: act.client_tag,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::MakerPrices,
             label: format!("maker-prices-{}", act.lane_name),
@@ -1282,6 +1565,8 @@ impl<S: Strategy> EngineCore<S> {
             head_block: head.block_number,
             target_block: act.target_block,
             send_at: act.send_at,
+            cancel: Some(cancel),
+            exclusive_claim: None,
         })));
     }
 
@@ -1298,13 +1583,19 @@ impl<S: Strategy> EngineCore<S> {
         let Some(pool) = self.world.senders.as_mut() else {
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             act.gas_limit,
             act.fee.max_fee_per_gas_wei,
             act.fee.priority_fee_wei,
             0,
-        ) else {
-            return;
+            None,
+            SenderTier::Any,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy.on_action_rejected(0, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_single_bytes_call("pushRiskParams(bytes)", &act.payload);
@@ -1325,6 +1616,7 @@ impl<S: Strategy> EngineCore<S> {
         });
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
+            client_tag: 0,
             kind: TxKind::MakerRisk,
             sender: assignment.address,
             nonce: assignment.nonce,
@@ -1332,18 +1624,26 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: head.block_number.saturating_add(1),
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane: false,
             publication_lane: Some(LANE_RISK),
             publication_seq: None,
+            publication_lane_seq: Some(act.risk_sequence),
+            publication_registry_generation: Some(act.registry_generation),
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: Some(risk_meta),
             taker_pair: None,
             receipt_poll_in_flight: false,
             mined_nonce_recorded: false,
+            cancel: None,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
+            client_tag: 0,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::MakerRisk,
             label: "maker-risk".to_owned(),
@@ -1358,6 +1658,8 @@ impl<S: Strategy> EngineCore<S> {
             head_block: head.block_number,
             target_block: head.block_number.saturating_add(1),
             send_at: None,
+            cancel: None,
+            exclusive_claim: None,
         })));
     }
 
@@ -1374,13 +1676,19 @@ impl<S: Strategy> EngineCore<S> {
         let Some(pool) = self.world.senders.as_mut() else {
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             act.gas_limit,
             act.fee.max_fee_per_gas_wei,
             act.fee.priority_fee_wei,
             0,
-        ) else {
-            return;
+            None,
+            SenderTier::Any,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy.on_action_rejected(0, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_single_bytes_call("pushWrapperParams(bytes)", &act.payload);
@@ -1396,6 +1704,7 @@ impl<S: Strategy> EngineCore<S> {
         });
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
+            client_tag: 0,
             kind: TxKind::MakerWrappers,
             sender: assignment.address,
             nonce: assignment.nonce,
@@ -1403,18 +1712,26 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: head.block_number.saturating_add(1),
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane: false,
             publication_lane: Some(LANE_WRAPPERS),
             publication_seq: None,
+            publication_lane_seq: Some(act.wrapper_sequence),
+            publication_registry_generation: Some(act.registry_generation),
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
             mined_nonce_recorded: false,
+            cancel: None,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
+            client_tag: 0,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::MakerWrappers,
             label: "maker-wrappers".to_owned(),
@@ -1429,6 +1746,8 @@ impl<S: Strategy> EngineCore<S> {
             head_block: head.block_number,
             target_block: head.block_number.saturating_add(1),
             send_at: None,
+            cancel: None,
+            exclusive_claim: None,
         })));
     }
 
@@ -1451,18 +1770,25 @@ impl<S: Strategy> EngineCore<S> {
         let Some(pool) = self.world.senders.as_mut() else {
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             gas_limit,
             fee.max_fee_per_gas_wei,
             fee.priority_fee_wei,
             0,
-        ) else {
-            return;
+            None,
+            SenderTier::Any,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy.on_action_rejected(0, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_sync_multipliers_call(&tokens);
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
+            client_tag: 0,
             kind: TxKind::XStockMultiplierSync,
             sender: assignment.address,
             nonce: assignment.nonce,
@@ -1470,18 +1796,26 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: head.block_number.saturating_add(1),
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane: false,
             publication_lane: None,
             publication_seq: None,
+            publication_lane_seq: None,
+            publication_registry_generation: None,
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
             mined_nonce_recorded: false,
+            cancel: None,
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
+            client_tag: 0,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::XStockMultiplierSync,
             label: "sync-xstocks".to_owned(),
@@ -1496,17 +1830,34 @@ impl<S: Strategy> EngineCore<S> {
             head_block: head.block_number,
             target_block: head.block_number.saturating_add(1),
             send_at: None,
+            cancel: None,
+            exclusive_claim: None,
         })));
     }
 
     fn handle_taker_batch(&mut self, batch: Vec<TakerAction>, cmds: &mut Vec<Command>) {
-        if batch.is_empty() || !self.world.is_chain_ready() {
+        if batch.is_empty() {
+            return;
+        }
+        if !self.world.is_chain_ready() {
+            for act in batch {
+                self.strategy
+                    .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+            }
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {
+            for act in batch {
+                self.strategy
+                    .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+            }
             return;
         };
         if snap.paused {
+            for act in batch {
+                self.strategy
+                    .on_action_rejected(act.client_tag, ActionRejectReason::PoolPaused);
+            }
             return;
         }
 
@@ -1518,8 +1869,16 @@ impl<S: Strategy> EngineCore<S> {
                 || act.outer_gas_limit == 0
                 || act.tokens_touched.is_empty()
                 || act.taker_calldata.is_empty()
-                || act.valid_until_block < head.block_number
             {
+                self.strategy
+                    .on_action_rejected(act.client_tag, ActionRejectReason::InvalidAction);
+                continue;
+            }
+            if act.valid_until_block < head.block_number {
+                self.strategy.on_action_rejected(
+                    act.client_tag,
+                    ActionRejectReason::ExpiredValidUntilBlock,
+                );
                 continue;
             }
             let route_label = match act.decision.payment {
@@ -1563,6 +1922,8 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             if snap.taker_contract == [0u8; 20] {
+                self.strategy
+                    .on_action_rejected(act.client_tag, ActionRejectReason::NoTakerContract);
                 continue;
             }
 
@@ -1579,6 +1940,10 @@ impl<S: Strategy> EngineCore<S> {
                                 act.valid_until_block.min(u64::from(u32::MAX)) as u32,
                                 &plan.packed_prices,
                             ) else {
+                                self.strategy.on_action_rejected(
+                                    act.client_tag,
+                                    ActionRejectReason::EncodingFailed,
+                                );
                                 continue;
                             };
                             (
@@ -1594,6 +1959,10 @@ impl<S: Strategy> EngineCore<S> {
                         }
                         None => {
                             if act.requires_bundled_prices {
+                                self.strategy.on_action_rejected(
+                                    act.client_tag,
+                                    ActionRejectReason::SequenceExhausted,
+                                );
                                 continue;
                             }
                             (
@@ -1605,6 +1974,10 @@ impl<S: Strategy> EngineCore<S> {
                     }
                 } else {
                     if act.requires_bundled_prices {
+                        self.strategy.on_action_rejected(
+                            act.client_tag,
+                            ActionRejectReason::BundledPricesRequired,
+                        );
                         continue;
                     }
                     (
@@ -1616,12 +1989,12 @@ impl<S: Strategy> EngineCore<S> {
 
             let (tx_route, tip_wei, value_wei) = match act.decision.payment {
                 TakerPayment::FastLane { bid_wei } => (
-                    TxRouteIntent::FastLaneBid {
-                        fastlane_auction: snap.fastlane_auction,
+                    TxRouteIntent::fastlane_bid(
+                        snap.fastlane_auction,
                         bid_wei,
-                        target_block: act.target_block,
-                        bid_funded_by_contract: act.bid_funded_by_contract,
-                    },
+                        act.target_block,
+                        act.bid_funded_by_contract,
+                    ),
                     act.min_pga_tip_wei,
                     if act.bid_funded_by_contract {
                         0
@@ -1639,22 +2012,31 @@ impl<S: Strategy> EngineCore<S> {
                 tip_wei,
             );
             let Some(pool) = self.world.senders.as_mut() else {
+                self.strategy
+                    .on_action_rejected(act.client_tag, ActionRejectReason::SenderUnavailable);
                 continue;
             };
-            let Ok(assignment) = pool.acquire_for_tx_tiered(
+            let assignment = match pool.acquire_for_tx_tiered_typed(
                 act.outer_gas_limit,
                 fee_cap,
                 tip_wei,
                 value_wei,
                 Some(act.decision.max_allowed_tip_wei),
                 act.sender_tier,
-            ) else {
-                continue;
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    self.strategy
+                        .on_action_rejected(act.client_tag, map_sender_err(err));
+                    continue;
+                }
             };
 
             let dispatch_id = self.alloc_dispatch_id();
+            let cancel = Arc::new(AtomicBool::new(false));
             let is_fastlane = matches!(tx_route, TxRouteIntent::FastLaneBid { .. });
 
+            let bundled_sides_mask = bundled_plan.as_ref().map(|p| p.sides_mask);
             if let (Some(seq), Some(plan)) = (bundled_seq, bundled_plan) {
                 self.world.publications.register_price_dispatch(PendingPriceTx {
                     dispatch_id,
@@ -1672,6 +2054,7 @@ impl<S: Strategy> EngineCore<S> {
 
             self.world.in_flight.insert(InFlightTx {
                 dispatch_id,
+                client_tag: act.client_tag,
                 kind: TxKind::TakerSwap,
                 sender: assignment.address,
                 nonce: assignment.nonce,
@@ -1679,13 +2062,20 @@ impl<S: Strategy> EngineCore<S> {
                 created_at: self.world.now,
                 broadcast_at: None,
                 target_block: act.target_block,
+                effective_fee_cap: assignment.effective_fee_cap,
+                effective_tip_cap: assignment.effective_tip_cap,
                 is_fastlane,
                 publication_lane: bundled_seq.map(|_| LANE_PRICES),
                 publication_seq: bundled_seq,
+                publication_lane_seq: None,
+                publication_registry_generation: bundled_seq.map(|_| snap.registry_generation),
+                publication_valid_until_block: bundled_seq.map(|_| act.valid_until_block),
+                publication_sides_mask: bundled_sides_mask,
                 risk_meta: None,
                 taker_pair: Some((act.pair_key, act.pair_label.clone())),
                 receipt_poll_in_flight: false,
-            mined_nonce_recorded: false,
+                mined_nonce_recorded: false,
+                cancel: Some(Arc::clone(&cancel)),
             });
             self.active_assignments
                 .insert(dispatch_id, assignment.clone());
@@ -1701,6 +2091,7 @@ impl<S: Strategy> EngineCore<S> {
             );
             dispatches.push(TxDispatch {
                 dispatch_id,
+                client_tag: act.client_tag,
                 epoch: self.world.chain.chain_epoch(),
                 kind: TxKind::TakerSwap,
                 label: format!("taker-{}", act.pair_label),
@@ -1715,6 +2106,8 @@ impl<S: Strategy> EngineCore<S> {
                 head_block: head.block_number,
                 target_block: act.target_block,
                 send_at: act.send_at,
+                cancel: Some(cancel),
+                exclusive_claim: None,
             });
         }
 
@@ -1728,37 +2121,50 @@ impl<S: Strategy> EngineCore<S> {
     }
 
     fn handle_raw_tx(&mut self, act: RawTxAction, cmds: &mut Vec<Command>) {
-        if self.world.shadow_mode != ShadowMode::Off || !self.world.is_chain_ready() {
+        if self.world.shadow_mode != ShadowMode::Off {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::ShadowModeBlocked);
+            return;
+        }
+        if !self.world.is_chain_ready() {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         }
         let Some(head) = self.world.head().cloned() else {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         };
-        let value_needed = match act.route {
-            TxRouteIntent::FastLaneBid {
-                bid_wei,
-                bid_funded_by_contract: false,
-                ..
-            } => act.value_wei.saturating_add(bid_wei),
-            _ => act.value_wei,
-        };
+        let value_needed = raw_tx_value_needed(&act);
         let Some(pool) = self.world.senders.as_mut() else {
+            self.strategy
+                .on_action_rejected(act.client_tag, ActionRejectReason::SenderUnavailable);
             return;
         };
-        let Ok(assignment) = pool.acquire_for_tx_tiered(
+        let assignment = match pool.acquire_for_tx_tiered_typed(
             act.gas_limit,
             act.max_fee_per_gas_wei,
             act.priority_fee_wei,
             value_needed,
             act.max_effective_tip_cap,
             act.sender_tier,
-        ) else {
-            return;
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.strategy
+                    .on_action_rejected(act.client_tag, map_sender_err(err));
+                return;
+            }
         };
         let dispatch_id = self.alloc_dispatch_id();
+        let cancel = act
+            .cancel
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let is_fastlane = matches!(act.route, TxRouteIntent::FastLaneBid { .. });
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
+            client_tag: act.client_tag,
             kind: TxKind::Custom,
             sender: assignment.address,
             nonce: assignment.nonce,
@@ -1766,18 +2172,26 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: act.target_block,
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane,
             publication_lane: None,
             publication_seq: None,
+            publication_lane_seq: None,
+            publication_registry_generation: None,
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
             mined_nonce_recorded: false,
+            cancel: Some(Arc::clone(&cancel)),
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
+            client_tag: act.client_tag,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::Custom,
             label: act.label.to_owned(),
@@ -1792,7 +2206,159 @@ impl<S: Strategy> EngineCore<S> {
             head_block: head.block_number,
             target_block: act.target_block,
             send_at: act.send_at,
+            cancel: Some(cancel),
+            exclusive_claim: None,
         })));
+    }
+
+    fn handle_exclusive_pair(
+        &mut self,
+        primary: RawTxAction,
+        fallback: RawTxAction,
+        cmds: &mut Vec<Command>,
+    ) {
+        if self.world.shadow_mode != ShadowMode::Off {
+            self.strategy
+                .on_action_rejected(primary.client_tag, ActionRejectReason::ShadowModeBlocked);
+            self.strategy
+                .on_action_rejected(fallback.client_tag, ActionRejectReason::ShadowModeBlocked);
+            return;
+        }
+        if !self.world.is_chain_ready() {
+            self.strategy
+                .on_action_rejected(primary.client_tag, ActionRejectReason::ChainNotReady);
+            self.strategy
+                .on_action_rejected(fallback.client_tag, ActionRejectReason::ChainNotReady);
+            return;
+        }
+        let Some(head) = self.world.head().cloned() else {
+            self.strategy
+                .on_action_rejected(primary.client_tag, ActionRejectReason::ChainNotReady);
+            self.strategy
+                .on_action_rejected(fallback.client_tag, ActionRejectReason::ChainNotReady);
+            return;
+        };
+        let Some(pool) = self.world.senders.as_mut() else {
+            self.strategy
+                .on_action_rejected(primary.client_tag, ActionRejectReason::SenderUnavailable);
+            self.strategy
+                .on_action_rejected(fallback.client_tag, ActionRejectReason::SenderUnavailable);
+            return;
+        };
+        let req_primary = ExclusivePairLegReq {
+            gas_limit: primary.gas_limit,
+            desired_fee_cap: primary.max_fee_per_gas_wei,
+            desired_tip_cap: primary.priority_fee_wei,
+            value_wei: raw_tx_value_needed(&primary),
+            max_effective_tip_cap: primary.max_effective_tip_cap,
+            tier: primary.sender_tier,
+        };
+        let req_fallback = ExclusivePairLegReq {
+            gas_limit: fallback.gas_limit,
+            desired_fee_cap: fallback.max_fee_per_gas_wei,
+            desired_tip_cap: fallback.priority_fee_wei,
+            value_wei: raw_tx_value_needed(&fallback),
+            max_effective_tip_cap: fallback.max_effective_tip_cap,
+            tier: fallback.sender_tier,
+        };
+        let (assign_primary, assign_fallback) =
+            match pool.acquire_exclusive_pair_typed(req_primary, req_fallback) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let reason = map_sender_err(err);
+                    self.strategy.on_action_rejected(primary.client_tag, reason);
+                    self.strategy
+                        .on_action_rejected(fallback.client_tag, reason);
+                    return;
+                }
+            };
+
+        let shared_claim = Arc::new(AtomicBool::new(false));
+        let epoch = self.world.chain.chain_epoch();
+        let chain_id = self.world.cfg.chain.chain_id;
+        let mut batch = Vec::with_capacity(2);
+        for (leg, leg_assign) in [(primary, assign_primary), (fallback, assign_fallback)] {
+            let dispatch_id = self.alloc_dispatch_id();
+            let cancel = leg
+                .cancel
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let is_fastlane = matches!(leg.route, TxRouteIntent::FastLaneBid { .. });
+            self.world.in_flight.insert(InFlightTx {
+                dispatch_id,
+                client_tag: leg.client_tag,
+                kind: TxKind::Custom,
+                sender: leg_assign.address,
+                nonce: leg_assign.nonce,
+                tx_hash: None,
+                created_at: self.world.now,
+                broadcast_at: None,
+                target_block: leg.target_block,
+                effective_fee_cap: leg_assign.effective_fee_cap,
+                effective_tip_cap: leg_assign.effective_tip_cap,
+                is_fastlane,
+                publication_lane: None,
+                publication_seq: None,
+                publication_lane_seq: None,
+                publication_registry_generation: None,
+                publication_valid_until_block: None,
+                publication_sides_mask: None,
+                risk_meta: None,
+                taker_pair: None,
+                receipt_poll_in_flight: false,
+                mined_nonce_recorded: false,
+                cancel: Some(Arc::clone(&cancel)),
+            });
+            self.active_assignments
+                .insert(dispatch_id, leg_assign.clone());
+            batch.push(TxDispatch {
+                dispatch_id,
+                client_tag: leg.client_tag,
+                epoch,
+                kind: TxKind::Custom,
+                label: leg.label.to_owned(),
+                assignment: leg_assign,
+                chain_id,
+                to: leg.to,
+                calldata: leg.calldata,
+                value_wei: leg.value_wei,
+                gas_limit: leg.gas_limit,
+                route: leg.route,
+                access_list: leg.access_list,
+                head_block: head.block_number,
+                target_block: leg.target_block,
+                send_at: leg.send_at,
+                cancel: Some(cancel),
+                exclusive_claim: Some(Arc::clone(&shared_claim)),
+            });
+        }
+        cmds.push(Command::SubmitBatch(batch));
+    }
+
+    fn handle_cancel_dispatch(&mut self, selector: CancelSelector) {
+        match selector {
+            CancelSelector::ByDispatchId(id) => {
+                if id == 0 {
+                    return;
+                }
+                if let Some(tx) = self.world.in_flight.get_by_id(id)
+                    && let Some(flag) = tx.cancel.as_ref()
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            CancelSelector::ByClientTag(tag) => {
+                if tag == 0 {
+                    return;
+                }
+                for tx in self.world.in_flight.values() {
+                    if tx.client_tag == tag
+                        && let Some(flag) = tx.cancel.as_ref()
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
     }
 
     // ── Phase 3: Periodic Maintenance & Helpers ───────────────────────────────────────────────────
@@ -2079,8 +2645,11 @@ impl<S: Strategy> EngineCore<S> {
 
     #[inline]
     fn alloc_dispatch_id(&mut self) -> u64 {
-        let id = self.next_dispatch_id;
-        self.next_dispatch_id = self.next_dispatch_id.saturating_add(1);
+        let mut id = self.next_dispatch_id.max(1);
+        while self.world.in_flight.get_by_id(id).is_some() {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_dispatch_id = id.wrapping_add(1).max(1);
         id
     }
 }
@@ -2104,4 +2673,27 @@ fn diff_sender_overlays(
         }
     }
     changed
+}
+
+#[inline]
+fn raw_tx_value_needed(act: &RawTxAction) -> u128 {
+    match act.route {
+        TxRouteIntent::FastLaneBid {
+            bid_wei,
+            bid_funded_by_contract: false,
+            ..
+        } => act.value_wei.saturating_add(bid_wei),
+        _ => act.value_wei,
+    }
+}
+
+#[inline]
+fn map_sender_err(err: SenderAcquireError) -> ActionRejectReason {
+    match err {
+        SenderAcquireError::NoSyncedSenders
+        | SenderAcquireError::AllSendersBusy
+        | SenderAcquireError::SpecificSenderUnavailable => ActionRejectReason::SenderUnavailable,
+        SenderAcquireError::TipCapExceeded => ActionRejectReason::TipCapExceeded,
+        SenderAcquireError::InsufficientFunds { .. } => ActionRejectReason::InsufficientFunds,
+    }
 }

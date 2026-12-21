@@ -1,6 +1,7 @@
 //! Strongly-typed Event / Action / Command protocol connecting async I/O edges, the
 //! single-threaded deterministic [`crate::core::EngineCore`], and pluggable [`crate::strategy::Strategy`]s.
 
+use crate::leader::LeaderBlockInfo;
 use crate::planning::PricePlan;
 use crate::signals::SignalDelta;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
@@ -13,6 +14,7 @@ use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 /// Heap-boxed `Send` future alias used only by async edge adapters (zero proc-macro deps; NEVER
@@ -45,33 +47,39 @@ pub enum Event {
     SignalDelta(SignalDelta),
     /// FastLane validator schedule refreshed by background poller.
     LeaderScheduleUpdated {
-        entries: Vec<(u64, bool)>,
+        entries: Vec<LeaderBlockInfo>,
         fetched_at: Instant,
     },
     /// Parallel `TxBroadcaster` finished signing and broadcasting a transaction, carrying the true
-    /// pre-send `sent_at` timestamp captured immediately before the RPC/relay call.
+    /// pre-send `sent_at` timestamp captured immediately before the RPC/relay call and
+    /// `returned_at` captured immediately after the transport call completes.
     TxBroadcast {
         dispatch_id: u64,
+        client_tag: u64,
         sender: [u8; 20],
         nonce: u64,
         tx_hash: [u8; 32],
         sent_at: Instant,
+        returned_at: Instant,
         effective_fee_cap: u128,
         effective_tip_cap: u128,
     },
-    /// Parallel `TxBroadcaster` aborted a tx before send (epoch bumped) or RPC/relay send failed.
+    /// Parallel `TxBroadcaster` aborted a tx before send (epoch bumped / cancelled / claim lost) or
+    /// RPC/relay send failed.
     TxBroadcastFailed {
         dispatch_id: u64,
+        client_tag: u64,
         sender: [u8; 20],
         nonce: u64,
         aborted_by_epoch: bool,
         error: String,
         fee_cap: u128,
         tip_cap: u128,
-        /// Locally computed tx hash & send timestamp if signing succeeded before transport failure
+        /// Locally computed tx hash & send/return timestamps if signing succeeded before failure
         /// (needed so `RpcErrorAction::AlreadyKnown` preserves hash & pending publication!).
         tx_hash: Option<[u8; 32]>,
         sent_at: Option<Instant>,
+        returned_at: Option<Instant>,
     },
     /// RPC receipt fallback resolved (or timed out) for an overdue pending transaction.
     RpcReceiptResolved {
@@ -122,6 +130,9 @@ pub enum Event {
     MooseQuoteReady(MooseQuoteResponse),
     /// Periodic / strategy-requested timer wakeup.
     TimerTick,
+    /// Internal zero-payload wakeup used by direct lock-free inline rings to wake a sleeping Core
+    /// thread without invoking `Strategy::on_event`.
+    Wake,
     /// Arbitrary downstream custom event (custom DEX books, CEX fills, operator messages, etc.).
     Custom(Box<dyn Any + Send>),
 }
@@ -151,6 +162,18 @@ pub enum Action {
     /// Submit an arbitrary custom contract transaction using Carlo's `SenderPool`, parallel
     /// `TxBroadcaster`, and receipt reconciliation (for bespoke searchers/hedgers/relays).
     RawTx(RawTxAction),
+    /// Sign two same-nonce alternatives (`primary` and `fallback`) on ONE shared `(sender, nonce)`
+    /// gated by an atomic mutual-exclusion claim token so at most ONE broadcasts at `send_at`.
+    /// Ideal for pre-signing a preferred combined payload alongside a guaranteed standalone
+    /// fallback without holding two EOAs.
+    SubmitExclusivePair {
+        primary: Box<RawTxAction>,
+        fallback: Box<RawTxAction>,
+    },
+    /// Cancel a previously dispatched `send_at`-held transaction without bumping the global chain
+    /// epoch, selecting explicitly by [`CancelSelector::ByDispatchId`] or
+    /// [`CancelSelector::ByClientTag`].
+    CancelDispatch(CancelSelector),
     /// Ask the async Moose worker to fetch exact calldata / onchain sizing for a candidate trade.
     RequestMooseQuote(MooseQuoteRequest),
     /// Ask the async maintenance worker to read Neverland/Euler lending exposures and build Lane 2.
@@ -161,6 +184,16 @@ pub enum Action {
     },
     /// Arbitrary downstream custom async effect routed to an optional custom `EffectHandler`.
     CustomEffect(Box<dyn Any + Send>),
+}
+
+/// Explicit target selector for [`Action::CancelDispatch`] (eliminates `dispatch_id` vs
+/// `client_tag` collisions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelSelector {
+    /// Cancel the single in-flight dispatch with this exact `dispatch_id`.
+    ByDispatchId(u64),
+    /// Cancel all in-flight dispatches matching this non-zero caller `client_tag`.
+    ByClientTag(u64),
 }
 
 /// Reusable buffer collecting synchronous [`Action`]s emitted during one `Strategy::on_event` call.
@@ -204,6 +237,7 @@ impl ActionBuf {
 
 #[derive(Clone, Debug)]
 pub struct MakerPriceAction {
+    pub client_tag: u64,
     pub plan: PricePlan,
     pub lane_name: &'static str,
     pub reason_label: String,
@@ -241,6 +275,7 @@ pub struct WrapperAction {
 
 #[derive(Clone, Debug)]
 pub struct TakerAction {
+    pub client_tag: u64,
     pub pair_label: String,
     pub pair_key: ([u8; 20], [u8; 20]),
     pub tokens_touched: Vec<[u8; 20]>,
@@ -269,6 +304,7 @@ pub struct TakerAction {
 
 #[derive(Clone, Debug)]
 pub struct RawTxAction {
+    pub client_tag: u64,
     pub label: &'static str,
     pub to: [u8; 20],
     pub calldata: Vec<u8>,
@@ -282,6 +318,8 @@ pub struct RawTxAction {
     pub target_block: u64,
     pub send_at: Option<Instant>,
     pub sender_tier: SenderTier,
+    /// Optional caller-owned cancellation flag checked by `TxBroadcaster` before broadcast.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Request from Core/MooseTakerPlanner to fetch an exact Moose `/v1/quote` (plus optional onchain
@@ -339,6 +377,7 @@ pub struct MooseQuoteData {
 #[derive(Clone, Debug)]
 pub struct TxDispatch {
     pub dispatch_id: u64,
+    pub client_tag: u64,
     pub epoch: u64,
     pub kind: TxKind,
     pub label: String,
@@ -353,12 +392,18 @@ pub struct TxDispatch {
     pub head_block: u64,
     pub target_block: u64,
     pub send_at: Option<Instant>,
+    /// Optional per-dispatch cancellation flag (aborts before broadcast without bumping epoch).
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional shared mutual-exclusion claim (`compare_exchange(false, true)` right before send)
+    /// ensuring at most one pre-signed alternative in a pair broadcasts on the shared nonce.
+    pub exclusive_claim: Option<Arc<AtomicBool>>,
 }
 
 /// Signed transaction envelope handed to a pluggable `TxTransport` (default RPC or custom relay).
 #[derive(Clone, Debug)]
 pub struct SignedTxEnvelope {
     pub dispatch_id: u64,
+    pub client_tag: u64,
     pub kind: TxKind,
     pub label: String,
     pub sender: [u8; 20],

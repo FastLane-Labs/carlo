@@ -18,7 +18,10 @@ pub use monte_processor::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use carlo_bot::runtime::{EventSender, InlineEventProcessor, RuntimeBuilder, event_channel};
+use carlo_bot::protocol::Event;
+use carlo_bot::runtime::{
+    EventSender, InlineEventProcessor, RuntimeBuilder, RuntimeContext, event_channel,
+};
 use carlo_bot::signals::{scoped_key, unix_now_ns};
 use carlo_bot::strategy::{StandardStrategy, Strategy};
 use carlo_bot::world::WorldState;
@@ -47,10 +50,15 @@ use tracing::info;
 /// Handles exposed to [`InProcessApp::with_feed_starter`] in BOTH `--doctor` and live modes.
 #[derive(Clone)]
 pub struct FeedHandles {
-    /// Zero-hop sender injecting [`DirectMarketPacket`]s directly into Core's inline Monte engine.
+    /// Zero-allocation, lock-free sender injecting [`DirectMarketPacket`]s directly into Core's
+    /// inline Monte ring buffer.
     pub direct_packets: DirectPacketSender,
     /// General Core ingress sender (for injecting `Event::Custom`, `Event::SignalDelta`, etc.).
     pub events: EventSender,
+    /// Full shared [`RuntimeContext`] (`rpc`, `submit_rpc`, `prop_amm`, `updater_addrs`,
+    /// `active_epoch`, `quiet_window`, `shutdown`, `rt_handle`) in live/shadow mode (`None` in
+    /// standalone `--doctor` diagnostics mode).
+    pub runtime: Option<RuntimeContext>,
 }
 
 pub type StrategyFactory<S> = Box<dyn FnOnce(&BotConfig, ShadowMode) -> Result<S> + Send>;
@@ -64,7 +72,7 @@ pub struct InProcessApp<S: Strategy> {
     registry: SignalRegistry,
     strategy_factory: StrategyFactory<S>,
     customize_runtime: Option<RuntimeCustomizer<S>>,
-    feed_starter: Option<FeedStarterHook>,
+    feed_starters: Vec<FeedStarterHook>,
     extra_watched_signals: Vec<SignalId>,
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
@@ -89,7 +97,7 @@ impl<S: Strategy> InProcessApp<S> {
             registry,
             strategy_factory: Box::new(factory),
             customize_runtime: None,
-            feed_starter: None,
+            feed_starters: Vec::new(),
             extra_watched_signals: Vec::new(),
             signal_observer: None,
             batch_observer: None,
@@ -109,13 +117,14 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
-    /// Hook invoked right after Monte's engine is ready in BOTH `--doctor` and live modes so
-    /// direct-only bots (with NATS disabled) can start their in-process CEX WebSockets cleanly.
+    /// Additive hook invoked right after Monte's engine is ready in BOTH `--doctor` and live
+    /// modes so direct-only bots (with NATS disabled) can start one or more in-process market-data
+    /// feeds cleanly in registration order.
     pub fn with_feed_starter<F>(mut self, f: F) -> Self
     where
         F: FnOnce(&BotConfig, &FeedHandles) -> Result<()> + Send + 'static,
     {
-        self.feed_starter = Some(Box::new(f));
+        self.feed_starters.push(Box::new(f));
         self
     }
 
@@ -236,6 +245,10 @@ impl<S: Strategy> InProcessApp<S> {
             "configured inline Monte SignalGraph"
         );
 
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
+            cfg.runtime.event_queue_capacity.max(256),
+        );
+        let wake_armed = Arc::new(AtomicBool::new(false));
         let proc_cfg = MonteProcessorConfig {
             strategy: loaded.strategy,
             registry: self.registry,
@@ -250,17 +263,21 @@ impl<S: Strategy> InProcessApp<S> {
             heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
             signal_observer: self.signal_observer,
             batch_observer: self.batch_observer,
+            direct_rx: Some(direct_rx),
+            wake_armed: Arc::clone(&wake_armed),
         };
 
         if cli.doctor {
             return run_inprocess_doctor(
                 cfg,
                 proc_cfg,
+                direct_tx,
+                wake_armed,
                 nats_subjects,
                 self.disable_nats_market_data,
                 busy_poll,
                 Duration::from_secs(cli.listen_secs.max(1)),
-                self.feed_starter,
+                self.feed_starters,
             );
         }
 
@@ -268,7 +285,7 @@ impl<S: Strategy> InProcessApp<S> {
         let stop_nats_c = Arc::clone(&stop_nats);
         let disable_nats_md = self.disable_nats_market_data;
         let nats_addr = cfg.monte.nats_addr.clone();
-        let feed_starter = self.feed_starter;
+        let feed_starters = self.feed_starters;
         let cfg_for_hook = cfg.clone();
 
         let mut builder = RuntimeBuilder::with_strategy_factory(
@@ -284,22 +301,29 @@ impl<S: Strategy> InProcessApp<S> {
             let proc = MonteSignalProcessor::build(proc_cfg, world)?;
             Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
         })
-        .with_on_started(move |event_tx| {
+        .with_on_started_ctx(move |ctx| {
             if !disable_nats_md && !nats_subjects.is_empty() {
                 let _ = spawn_monte_nats_reader(
                     nats_addr,
                     nats_subjects,
                     busy_poll,
-                    event_tx.clone(),
+                    ctx.event_tx.clone(),
                     stop_nats_c,
                 );
             }
-            if let Some(starter) = feed_starter {
+            if !feed_starters.is_empty() {
                 let handles = FeedHandles {
-                    direct_packets: DirectPacketSender::new(event_tx.clone()),
-                    events: event_tx,
+                    direct_packets: DirectPacketSender::from_parts(
+                        direct_tx,
+                        ctx.event_tx.clone(),
+                        wake_armed,
+                    ),
+                    events: ctx.event_tx.clone(),
+                    runtime: Some(ctx),
                 };
-                starter(&cfg_for_hook, &handles)?;
+                for starter in feed_starters {
+                    starter(&cfg_for_hook, &handles)?;
+                }
             }
             Ok(())
         });
@@ -355,14 +379,17 @@ struct Cli {
     busy_poll: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inprocess_doctor(
     cfg: BotConfig,
     proc_cfg: MonteProcessorConfig,
+    direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
+    wake_armed: Arc<AtomicBool>,
     nats_subjects: Vec<String>,
     disable_nats: bool,
     busy_poll: bool,
     listen_dur: Duration,
-    feed_starter: Option<FeedStarterHook>,
+    feed_starters: Vec<FeedStarterHook>,
 ) -> Result<()> {
     let (ev_tx, mut ev_rx) = event_channel(cfg.runtime.event_queue_capacity);
     let stop = Arc::new(AtomicBool::new(false));
@@ -376,6 +403,7 @@ fn run_inprocess_doctor(
         unix_now_ns(),
     )?;
     let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world)?;
+    let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
 
     let nats_handle = if !disable_nats && !nats_subjects.is_empty() {
         Some(spawn_monte_nats_reader(
@@ -388,18 +416,34 @@ fn run_inprocess_doctor(
     } else {
         None
     };
-    if let Some(starter) = feed_starter {
+    if !feed_starters.is_empty() {
         let handles = FeedHandles {
-            direct_packets: DirectPacketSender::new(ev_tx.clone()),
+            direct_packets: DirectPacketSender::from_parts(direct_tx, ev_tx.clone(), wake_armed),
             events: ev_tx.clone(),
+            runtime: None,
         };
-        starter(&cfg, &handles)?;
+        for starter in feed_starters {
+            starter(&cfg, &handles)?;
+        }
     }
 
     let deadline = Instant::now() + listen_dur;
     while Instant::now() < deadline {
+        world.now = Instant::now();
+        world.now_unix_ns = unix_now_ns();
+        if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
+            continue;
+        }
+        proc.arm_wake(true);
+        if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
+            proc.arm_wake(false);
+            continue;
+        }
         let rem = deadline.saturating_duration_since(Instant::now());
-        match ev_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+        let recv_res = ev_rx.recv_timeout(rem.min(Duration::from_millis(50)));
+        proc.arm_wake(false);
+        match recv_res {
+            Ok(Event::Wake) => {}
             Ok(ev) => {
                 world.now = Instant::now();
                 world.now_unix_ns = unix_now_ns();
@@ -833,7 +877,6 @@ fn collect_json_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carlo_bot::protocol::Event;
     use carlo_core::config::BotConfig;
     use monte_core::BookLevel;
     use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate};
@@ -906,6 +949,12 @@ mod tests {
         )
         .unwrap();
 
+        let (ev_tx, _ev_rx) = event_channel(64);
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(64);
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let direct_sender =
+            DirectPacketSender::from_parts(direct_tx, ev_tx, Arc::clone(&wake_armed));
+
         let batch_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let bh_c = Arc::clone(&batch_hits);
         let inst = InstrumentId::from("COINBASE.MONUSD");
@@ -937,16 +986,18 @@ mod tests {
             fresh_feed_age_ns: 2_000_000_000,
             heartbeat_interval: Duration::from_millis(50),
             signal_observer: None,
-            batch_observer: Some(Arc::new(move |_gen, _ts| {
+            batch_observer: Some(Arc::new(move |_world, _gen, _ts| {
                 bh_c.fetch_add(1, Ordering::Relaxed);
             })),
+            direct_rx: Some(direct_rx),
+            wake_armed,
         };
         let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
         let now_ns = unix_now_ns();
         let _ = proc.sync_all(&mut world, now_ns);
 
-        // Drive continuous busy packets past the 50ms heartbeat; quiet constant valuation & negative
-        // aux signal must stay fresh with ZERO expiry!
+        // Drive continuous busy packets through the zero-alloc direct ring past the 50ms heartbeat;
+        // quiet constant valuation & negative aux signal must stay fresh with ZERO expiry!
         let mut t = t0;
         for step in 1..=6u64 {
             t += Duration::from_millis(20);
@@ -960,15 +1011,13 @@ mod tests {
                 vec![BookLevel::new(px + 0.0005, 1000.0)],
             );
             let pkt = MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]);
-            let ev = Event::Custom(Box::new(monte_processor::MonteInbound::Direct(
-                DirectMarketPacket {
-                    packet: pkt,
-                    received_ns: Some(world.now_unix_ns),
-                    stale_override: Some(false),
-                },
-            )));
-            let out = proc.preprocess(&mut world, ev);
-            assert!(matches!(out, Some(Event::SignalsUpdated { .. })));
+            assert!(direct_sender.try_send(DirectMarketPacket {
+                packet: pkt,
+                received_ns: Some(world.now_unix_ns),
+                stale_override: Some(false),
+            }));
+            let res = proc.poll_direct(&mut world, 16);
+            assert!(res.dirty > 0);
         }
 
         let short_age = Duration::from_millis(60);
@@ -979,5 +1028,219 @@ mod tests {
         assert_eq!(cval, Some(1.0));
         assert_eq!(aux, Some(-2.5));
         assert!(batch_hits.load(Ordering::Relaxed) >= 6);
+    }
+
+    #[test]
+    fn direct_ring_micro_batch_coalesces_and_observers_mutate_world_extensions() {
+        #[derive(Default)]
+        struct ObservedStats {
+            signal_updates: usize,
+            batch_flushes: usize,
+            last_mid: f64,
+        }
+
+        let strat_json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [
+                {"id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+            ]
+        }"#;
+        let loaded = load_monte_config(strat_json).unwrap();
+        let cfg = BotConfig::load_with_options(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/quickstart.toml")),
+            true,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let now_ns = unix_now_ns();
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        world.extensions.insert(ObservedStats::default());
+
+        let (ev_tx, mut ev_rx) = event_channel(64);
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(64);
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let direct_sender =
+            DirectPacketSender::from_parts(direct_tx, ev_tx, Arc::clone(&wake_armed));
+
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        let proc_cfg = MonteProcessorConfig {
+            strategy: loaded.strategy,
+            registry: SignalRegistry::with_builtins(),
+            feed_instruments: vec![inst.clone()],
+            watched_valuations: vec![WatchedValuationSpec {
+                signal_id: SignalId::from("mon_mid"),
+                store_key: "mon_mid".to_owned(),
+                feed_deps: vec![inst.clone()],
+            }],
+            watched_rates: vec![],
+            watched_aux: vec![],
+            per_instrument_silence_secs: BTreeMap::new(),
+            default_silence_secs: 10.0,
+            gap_hold_ns: 10_000_000_000,
+            fresh_feed_age_ns: 2_000_000_000,
+            heartbeat_interval: Duration::from_secs(10),
+            signal_observer: Some(Arc::new(|world, id, _idx, snap, _ts| {
+                if id.as_str() == "mon_mid"
+                    && let Some(px) = snap.value.as_f64()
+                    && let Some(stats) = world.extensions.get_mut::<ObservedStats>()
+                {
+                    stats.signal_updates += 1;
+                    stats.last_mid = px;
+                }
+            })),
+            batch_observer: Some(Arc::new(|world, _gen, _ts| {
+                if let Some(stats) = world.extensions.get_mut::<ObservedStats>() {
+                    stats.batch_flushes += 1;
+                }
+            })),
+            direct_rx: Some(direct_rx),
+            wake_armed,
+        };
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+        // Reset startup sync_all counter before testing micro-batch coalescing.
+        world.extensions.get_mut::<ObservedStats>().unwrap().batch_flushes = 0;
+
+        // Arm wake before pushing burst -> exactly ONE Event::Wake must be sent!
+        proc.arm_wake(true);
+        for step in 1..=10u64 {
+            let ts = now_ns + step * 1_000_000;
+            let px = 1.00 + (step as f64) * 0.01;
+            let snap = BookSnapshot::new(
+                ts,
+                inst.clone(),
+                vec![BookLevel::new(px - 0.001, 100.0)],
+                vec![BookLevel::new(px + 0.001, 100.0)],
+            );
+            assert!(direct_sender.try_send(DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                received_ns: Some(ts),
+                stale_override: Some(false),
+            }));
+        }
+        assert!(matches!(ev_rx.try_recv(), Ok(Event::Wake)));
+        assert!(ev_rx.try_recv().is_err(), "burst must coalesce to at most one Event::Wake");
+
+        // ONE poll_direct drains all 10 packets and flushes ONCE into WorldState & extensions!
+        world.now = t0 + Duration::from_millis(15);
+        world.now_unix_ns = now_ns + 15_000_000;
+        let res = proc.poll_direct(&mut world, 16);
+        assert_eq!(res.consumed, 10);
+        assert!(res.dirty > 0);
+        let mid = world
+            .signals
+            .get_valuation_scoped(None, "mon_mid", world.now, Duration::from_secs(5))
+            .unwrap();
+        assert!((mid - 1.10).abs() < 1e-6);
+        let stats = world.extensions.get::<ObservedStats>().unwrap();
+        assert_eq!(stats.batch_flushes, 1, "10 packets must coalesce into 1 batch flush");
+        assert_eq!(stats.signal_updates, 1);
+        assert!((stats.last_mid - 1.10).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direct_ring_unchanged_batches_report_consumed_so_core_never_parks() {
+        let strat_json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [
+                {"id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+            ]
+        }"#;
+        let loaded = load_monte_config(strat_json).unwrap();
+        let cfg = BotConfig::load_with_options(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/quickstart.toml")),
+            true,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let now_ns = unix_now_ns();
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+
+        let (ev_tx, _ev_rx) = event_channel(64);
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(256);
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let sender = DirectPacketSender::from_parts(direct_tx, ev_tx, Arc::clone(&wake_armed));
+
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        let proc_cfg = MonteProcessorConfig {
+            strategy: loaded.strategy,
+            registry: SignalRegistry::with_builtins(),
+            feed_instruments: vec![inst.clone()],
+            watched_valuations: vec![WatchedValuationSpec {
+                signal_id: SignalId::from("mon_mid"),
+                store_key: "mon_mid".to_owned(),
+                feed_deps: vec![inst.clone()],
+            }],
+            watched_rates: vec![],
+            watched_aux: vec![],
+            per_instrument_silence_secs: BTreeMap::new(),
+            default_silence_secs: 10.0,
+            gap_hold_ns: 10_000_000_000,
+            fresh_feed_age_ns: 2_000_000_000,
+            heartbeat_interval: Duration::from_secs(10),
+            signal_observer: None,
+            batch_observer: None,
+            direct_rx: Some(direct_rx),
+            wake_armed,
+        };
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+
+        let push_px = |px: f64, ts: u64| {
+            let snap = BookSnapshot::new(
+                ts,
+                inst.clone(),
+                vec![BookLevel::new(px - 0.001, 100.0)],
+                vec![BookLevel::new(px + 0.001, 100.0)],
+            );
+            assert!(sender.try_send(DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(snap)]),
+                received_ns: Some(ts),
+                stale_override: Some(false),
+            }));
+        };
+
+        // Seed initial price 1.00.
+        push_px(1.00, now_ns + 1);
+        let seed_res = proc.poll_direct(&mut world, 64);
+        assert_eq!(seed_res.consumed, 1);
+        assert!(seed_res.dirty > 0);
+
+        // Queue 128 unchanged packets followed by 1 genuine price move to 1.25.
+        for i in 1..=128u64 {
+            push_px(1.00, now_ns + 100 + i);
+        }
+        push_px(1.25, now_ns + 500);
+
+        // With max_coalesce = 64, polls 1 and 2 MUST report consumed == 64 (even with dirty == 0)
+        // so Core's loop does not park while packet #129 is still queued!
+        let r1 = proc.poll_direct(&mut world, 64);
+        assert_eq!(r1.consumed, 64);
+        let r2 = proc.poll_direct(&mut world, 64);
+        assert_eq!(r2.consumed, 64);
+        let r3 = proc.poll_direct(&mut world, 64);
+        assert_eq!(r3.consumed, 1);
+        assert!(r3.dirty > 0);
+        let mid = world
+            .signals
+            .get_valuation_scoped(None, "mon_mid", world.now, Duration::from_secs(5))
+            .unwrap();
+        assert!((mid - 1.25).abs() < 1e-6);
     }
 }

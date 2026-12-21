@@ -27,7 +27,7 @@ use crate::world::WorldState;
 use carlo_core::cadence::UpdateRoute;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::config::{BotConfig, ShadowMode};
-use carlo_core::execution::{MaintenanceTxKind, SenderTier, TxRouteIntent};
+use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxRouteIntent};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::wire::{
     pack_risk_params_payload, pack_wrapper_params_payload, price_push_access_list_keys,
@@ -84,6 +84,9 @@ pub trait Strategy: 'static {
     fn on_taker_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), _succeeded: bool, _now: Instant) {}
     fn on_risk_confirmed(&mut self, _risk_seq: u32, _block_number: u64) {}
     fn on_wrappers_confirmed(&mut self, _wrapper_seq: u32, _block_number: u64) {}
+    /// Invoked synchronously by Core whenever an emitted `Action` is rejected before broadcast
+    /// (EOA exhaustion, tip cap exceeded, insufficient funds, expired block, unsynced chain, etc.).
+    fn on_action_rejected(&mut self, _client_tag: u64, _reason: ActionRejectReason) {}
 }
 
 /// Composable default Maker + Taker strategy combining four clean pure sub-traits:
@@ -276,12 +279,12 @@ impl StandardStrategy {
             "regular"
         };
         let tx_route = if use_fl {
-            TxRouteIntent::FastLaneBid {
-                fastlane_auction: snap.fastlane_auction,
-                bid_wei: priced.fastlane_bid_wei,
-                target_block: sched.target_block,
-                bid_funded_by_contract: false,
-            }
+            TxRouteIntent::fastlane_bid(
+                snap.fastlane_auction,
+                priced.fastlane_bid_wei,
+                sched.target_block,
+                false,
+            )
         } else {
             TxRouteIntent::DirectPga
         };
@@ -294,6 +297,7 @@ impl StandardStrategy {
             Vec::new()
         };
         out.push(Action::PushPrices(MakerPriceAction {
+            client_tag: 0,
             plan,
             lane_name,
             reason_label: format!("{route:?}"),
