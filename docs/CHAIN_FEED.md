@@ -1,6 +1,6 @@
 # Pluggable Chain Ingestion (`ChainFeed`): Execution Events or RPC
 
-Carlo's `prop-amm-bot` and `monte-prop-amm-inprocess` binaries decouple chain state ingestion from trading logic behind a minimal [`ChainFeed`](../crates/prop-amm-bot/src/chain_feed.rs) interface. You can run on **hosted HTTP JSON-RPC alone** (default) or plug in **any custom Monad execution-events listener** — with automatic, zero-downtime fallback to HTTP JSON-RPC if your execution-events feed disconnects or goes silent.
+Carlo's `carlo-bot` and `carlo-inprocess` binaries decouple chain state ingestion from trading logic behind a minimal [`ChainFeed`](../crates/carlo-bot/src/chain_feed.rs) interface. You can run on **hosted HTTP JSON-RPC alone** (default) or plug in **any custom Monad execution-events listener** — with automatic, zero-downtime fallback to HTTP JSON-RPC if your execution-events feed disconnects or goes silent.
 
 ---
 
@@ -29,7 +29,7 @@ pub struct ChainFeedCapabilities {
 
 ### Incremental Page 0 Updates & Safety Guarantees
 
-When `provides_pool_events == true`, `prop_amm_core::chain_feed::apply_prop_amm_log` updates `DecodedPoolSnapshot` in **O(1)** (with zero HTTP RPC calls) across **all** routine publication lanes and checkpoints:
+When `provides_pool_events == true`, `carlo_core::chain_feed::apply_prop_amm_log` updates `DecodedPoolSnapshot` in **O(1)** (with zero HTTP RPC calls) across **all** routine publication lanes and checkpoints:
 - `MakerPageUpdated` **Lane 1** (`pushPrices`), **Lane 2** (`pushRiskParams`), **Lane 4** (`pushWrapperParams`), and **Lane 8** (`setInventoryCaps`)
 - `MakerLendingExposureUpdated`, `MakerInventoryUpdated`, `MakerMultiplierUpdated`, `NativeBalanceCheckpoint`, `MakerWmonBalanceCheckpoint`
 - `TokenEnabledSet`, `PairEnabledSet`, `ShadowModeSet`, `Paused`, `TakerContractSet`, `DefenseConfigUpdated`
@@ -51,11 +51,11 @@ When `provides_account_updates == true` and the feed is healthy, periodic idle-s
 ## Option A: Plug In an In-Process Rust Listener (`ChannelChainFeed`)
 
 ```rust
-use prop_amm_bot::chain_feed::ChannelChainFeed;
-use prop_amm_bot::publisher::PublisherService;
-use prop_amm_bot::state::{OffchainShortStore, ValuationStore};
-use prop_amm_core::chain_feed::{ChainEvent, ChainFeedCapabilities};
-use prop_amm_core::config::BotConfig;
+use carlo_bot::chain_feed::ChannelChainFeed;
+use carlo_bot::publisher::PublisherService;
+use carlo_bot::state::{OffchainShortStore, ValuationStore};
+use carlo_core::chain_feed::{ChainEvent, ChainFeedCapabilities};
+use carlo_core::config::BotConfig;
 
 let cfg = BotConfig::load("config/my_pool.toml".as_ref())?;
 let (tx, feed) = ChannelChainFeed::new(
@@ -157,4 +157,4 @@ Publish any of these tagged JSON envelopes (`"type"` discriminator; wei fields e
 { "type": "resync", "reason": "event ring overrun" }
 ```
 
-If your sidecar stops publishing for `fallback_timeout_ms` (default 3 seconds) or NATS disconnects, `prop-amm-bot` automatically fails over to `chain.rpc_urls` and returns to execution events automatically once messages resume.
+If your sidecar stops publishing for `fallback_timeout_ms` (default 3 seconds) or NATS disconnects, `carlo-bot` automatically fails over to `chain.rpc_urls` and returns to execution events automatically once messages resume.

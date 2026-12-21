@@ -288,6 +288,57 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "carlo-bot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "carlo-core",
+ "chrono",
+ "clap",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "carlo-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.3.4",
+ "hex",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha3",
+ "toml",
+]
+
+[[package]]
+name = "carlo-inprocess"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "carlo-bot",
+ "carlo-core",
+ "clap",
+ "libc",
+ "monte-config",
+ "monte-core",
+ "monte-engine",
+ "monte-market-data",
+ "monte-signals",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1389,26 +1440,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "monte-prop-amm-inprocess"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "libc",
- "monte-config",
- "monte-core",
- "monte-engine",
- "monte-market-data",
- "monte-signals",
- "prop-amm-bot",
- "prop-amm-core",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "monte-signals"
 version = "0.1.0"
 dependencies = [
@@ -1635,37 +1666,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "prop-amm-bot"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "hex",
- "prop-amm-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "prop-amm-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "getrandom 0.3.4",
- "hex",
- "secp256k1",
- "serde",
- "serde_json",
- "sha3",
- "toml",
 ]
 
 [[package]]

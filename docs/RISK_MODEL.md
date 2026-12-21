@@ -118,7 +118,7 @@ For each category $c$, the contract computes net USD exposure:
 $$E_c = \text{externalOffset}_c \cdot P_{\text{anchor}(c)} + \sum_{i \in c} \text{bal}_i \cdot P_i$$
 
 - For WMON's category, native `address(this).balance` (MON) is automatically added to WMON's token balance.
-- `externalOffset_c` is computed by `prop-amm-bot` (in anchor token units, wire-encoded as signed micro-units `int64`, i.e., `1e6` per token unit) and published on Lane 2 (`pushRiskParams`):
+- `externalOffset_c` is computed by `carlo-bot` (in anchor token units, wire-encoded as signed micro-units `int64`, i.e., `1e6` per token unit) and published on Lane 2 (`pushRiskParams`):
   $$\text{externalOffset}_c = -\text{target\_anchor\_units}_c - \text{onchain\_debt}_c + \text{onchain\_collateral}_c + \text{offchain\_position}_c$$
   - **`target_anchor_units`** (positive = desired long holding): subtracted so holding your target inventory produces $E_c = 0$ (zero inventory skew penalty).
   - **`onchain_debt`** (Neverland variable debt + Euler vault debt, always $\ge 0$, converted to anchor units via relative USD valuation when `borrows_mode` is `onchain` or `both`): subtracted because borrowing tokens makes your net economic position shorter.
@@ -180,7 +180,7 @@ Configured onchain by `admin` via `PropAMM.setInventoryCaps(tokens, tokenLimits,
 ### xStock Rebasing Multipliers
 - xStocks (`is_rebasing = true`) are accounted on Page 0 in **immutable shares** (`sharesOf`) and converted to token amounts via stored `S.MULTIPLIER` (`slots 93..102`).
 - Every swap verifies the exact share delta against the stored multiplier and **reverts with `"xstock: multiplier stale"`** if the issuer rebased before `syncMultipliers` ran — preventing arbitrageurs from exploiting a stale share-to-token ratio.
-- `prop-amm-bot` polls issuer multipliers every `risk.xstock_sync_interval_secs` and submits `syncMultipliers` automatically when any changes.
+- `carlo-bot` polls issuer multipliers every `risk.xstock_sync_interval_secs` and submits `syncMultipliers` automatically when any changes.
 
 ---
 

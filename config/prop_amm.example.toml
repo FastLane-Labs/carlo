@@ -28,8 +28,8 @@
 #       + gas.use_access_list + senders.refill.*
 #
 # Validation check (strict mode rejects the placeholder zero prop_amm_address):
-#   cargo run -p prop-amm-bot -- check-config --config config/my_pool.toml
-#   cargo run -p prop-amm-bot -- check-config --config config/prop_amm.example.toml --allow-template
+#   cargo run -p carlo-bot -- check-config --config config/my_pool.toml
+#   cargo run -p carlo-bot -- check-config --config config/prop_amm.example.toml --allow-template
 
 # =============================================================================
 # [chain] — Monad Chain Identity & RPC Polling
@@ -147,11 +147,11 @@ fastlane_auction_address = "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58"
 # =============================================================================
 [monte]
 
-# nats_addr — Core NATS server endpoint used by `prop-amm-bot` to receive Monte streams.
+# nats_addr — Core NATS server endpoint used by `carlo-bot` to receive Monte streams.
 #   Supports "host:port", "token@host:port", or "user:pass@host:port".
 #   Depends on: running Monte strategy / NATS broker publishing configured subjects.
 #   Depended on by: live valuations (monte_valuation_key) and offchain positions
-#   (monte_position_instrument). Unused in `monte-prop-amm-inprocess` mode.
+#   (monte_position_instrument). Unused in `carlo-inprocess` mode.
 #   Default: "127.0.0.1:4222" (standard local Core NATS broker).
 #   Range: valid host:port (with optional auth prefix).
 #   WARNING: Unauthenticated NATS exposed on a public network lets an attacker inject bogus
@@ -216,7 +216,7 @@ offchain_short_subjects = ["prop_amm.shorts.*"]
 #   Keys are token `monte_valuation_key` values. `bid:false` stops the pool buying the token,
 #   `ask:false` stops it selling; the Moose taker obeys the same sides. A control only closes
 #   sides (a missing valuation or compromised category still closes both). `null` removes a
-#   control. Accepted in `monte-prop-amm-inprocess` mode too.
+#   control. Accepted in `carlo-inprocess` mode too.
 #   Depends on: per-token `monte_valuation_key`; risk.stale_valuation_ms (freshness window).
 #   Depended on by: sides bits in pushPrices; Moose taker candidate selection.
 #   Default: [] (off; no behaviour change).
@@ -226,10 +226,10 @@ offchain_short_subjects = ["prop_amm.shorts.*"]
 # side_control_subjects = ["prop_amm.sides.*"]
 
 # monte_strategy_json — Optional filesystem path to a Monte strategy/signal JSON file, used
-#   ONLY by the standalone `monte-prop-amm-inprocess` binary (which runs Monte's SignalRunner
-#   directly in-process without NATS). Ignored by `prop-amm-bot`.
+#   ONLY by the standalone `carlo-inprocess` binary (which runs Monte's SignalRunner
+#   directly in-process without NATS). Ignored by `carlo-bot`.
 #   Depends on: a valid Monte strategy JSON matching the token `monte_valuation_key` names.
-#   Depended on by: `monte-prop-amm-inprocess`.
+#   Depended on by: `carlo-inprocess`.
 #   Default: None (omitted — NATS mode is the default).
 #   Range: optional valid file path.
 # monte_strategy_json = "/path/to/your/monte/strategy.json"
@@ -306,7 +306,7 @@ category = 0
 # is_rebasing — Set true ONLY for rebasing xStock tokens exposing `sharesOf`/`multiplier`
 #   (listed onchain via `PropAMM.addNewTokenWithRebasing`). False for ordinary ERC-20s.
 #   Depends on: actual token contract interface and how it was registered onchain.
-#   Depended on by: periodic `syncMultipliers` polling in `prop-amm-bot` (onchain, `PropAMM`
+#   Depended on by: periodic `syncMultipliers` polling in `carlo-bot` (onchain, `PropAMM`
 #   uses its own stored rebasing flag for share-ledger accounting and `transferDust`).
 #   Default: false (most crypto tokens are standard non-rebasing ERC-20s).
 #   Range: false | true.
@@ -437,7 +437,7 @@ category = 1
 is_rebasing = false
 
 # monte_valuation_key — Key matching the Monte actor `valuation` / `actor_id` / `instrument`
-#   (from `strategy_status_subjects` or `monte-inprocess` signals) or `symbol` (from
+#   (from `strategy_status_subjects` or `carlo-inprocess` signals) or `symbol` (from
 #   `valuation_subjects`) that supplies this token's live USD fair price.
 #   Depends on: live Monte NATS feed (or `monte_strategy_json`) and `stale_valuation_ms`.
 #   Depended on by: Lane 1 `pushPrices`, `cadence.*.price_move_bps` / `spread_move_pct`, and
@@ -482,7 +482,7 @@ monte_position_unit_scale = 1.0
 # monte_strategy_id — Optional per-token Monte `strategy_id` pinning which strategy owns this
 #   token's `monte_valuation_key` and `monte_position_instrument`. Overrides `allowed_strategy_ids`
 #   lookup scoping when multiple strategies share a NATS cluster.
-#   NOTE: In `monte-prop-amm-inprocess` mode, leave unset (or match the in-process strategy ID).
+#   NOTE: In `carlo-inprocess` mode, leave unset (or match the in-process strategy ID).
 #   Depends on: `strategy_id` emitted in Monte `StrategyStatusSnapshot` messages.
 #   Depended on by: scoped lookup in `ValuationStore` and `OffchainShortStore`.
 #   Default: None (uses unscoped key, safe when only 1 strategy publishes that key).
@@ -1128,7 +1128,7 @@ use_access_list = true
 #   approved `updater` EOAs (approved onchain by `admin` via `PropAMM.setUpdater(addr, true)`).
 #   Multiple EOAs (e.g. 3-5) let the bot rotate across senders so an unmined tx on EOA #1 never
 #   blocks sending a fresher price update on EOA #2!
-#   Depends on: env var exported in shell or present in `.env` (`prop-amm-bot` auto-loads `.env`
+#   Depends on: env var exported in shell or present in `.env` (`carlo-bot` auto-loads `.env`
 #   from the current working directory without overwriting already-exported shell variables).
 #   Depended on by: `SenderPool` signing for `pushPrices`, `pushRiskParams`, `pushWrapperParams`,
 #   `syncInventory`, `syncMultipliers`, and FastLane bids.
@@ -1725,7 +1725,7 @@ stale_market_rate_ms = 5000
 
 # rate_subjects — Optional direct JSON NATS subjects supplying Monte-tracked onchain market rates
 #   (`{"pair": "...", "rate": 123.45, "valid": true}` or `{"rates": {...}}`). Signals published
-#   via `strategy.*.status` or `monte-inprocess` SignalGraph are also resolved automatically!
+#   via `strategy.*.status` or `carlo-inprocess` SignalGraph are also resolved automatically!
 rate_subjects = ["prop_amm.taker_rate.*"]
 
 # --- Example directed taker pairs (uncomment when enabling `[taker]`) ---

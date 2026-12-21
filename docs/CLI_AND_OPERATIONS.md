@@ -1,12 +1,12 @@
 # CLI Reference & Production Operations Runbook
 
-This guide covers every CLI command in Carlo across `prop-amm-bot` and `monte-prop-amm-inprocess`, day-2 pool management workflows (adding/retiring tokens, inventory funding, EOA refills, lending, beacon upgrades), and emergency incident procedures.
+This guide covers every CLI command in Carlo across `carlo-bot` and `carlo-inprocess`, day-2 pool management workflows (adding/retiring tokens, inventory funding, EOA refills, lending, beacon upgrades), and emergency incident procedures.
 
 ---
 
 ## 1. CLI Quick Reference
 
-### `prop-amm-bot` Subcommands
+### `carlo-bot` Subcommands
 
 | Command | Purpose | Needs Signing Keys? | Needs Live RPC? |
 | --- | --- | --- | --- |
@@ -23,53 +23,53 @@ This guide covers every CLI command in Carlo across `prop-amm-bot` and `monte-pr
 
 ```sh
 # 1. Generate 3 rotating updaters + gasRefiller (add `--with-lending` for Neverland/Euler maintenance)
-cargo run --release -p prop-amm-bot -- init-keys --updaters 3
+cargo run --release -p carlo-bot -- init-keys --updaters 3
 
 # 2. Validate config & inspect auto-scaled gas limits
-cargo run --release -p prop-amm-bot -- check-config --config config/my_pool.toml
+cargo run --release -p carlo-bot -- check-config --config config/my_pool.toml
 
 # 3. Generate offline admin setup commands with reference prices for dynamic-cap sizing
-cargo run --release -p prop-amm-bot -- plan-setup \
+cargo run --release -p carlo-bot -- plan-setup \
   --config config/my_pool.toml \
   --price WMON=0.05 --price WETH=2500 \
   --token-cap-usd 100000 --category-cap-usd 100000
 
 # 4. Run full pre-flight diagnostics (listens 5s to live Monte NATS feeds)
-cargo run --release -p prop-amm-bot -- doctor --config config/my_pool.toml --listen-secs 5
+cargo run --release -p carlo-bot -- doctor --config config/my_pool.toml --listen-secs 5
 
 # 5. Inspect live onchain Page 0 state, roles, caps, pair matrix, and beacon status
-cargo run --release -p prop-amm-bot -- inspect --config config/my_pool.toml
+cargo run --release -p carlo-bot -- inspect --config config/my_pool.toml
 
 # 6. Simulate a live Maker swap onchain (zero gas spent, works while shadowMode == true)
-cargo run --release -p prop-amm-bot -- shadow-swap \
+cargo run --release -p carlo-bot -- shadow-swap \
   --config config/my_pool.toml --token-in USDC --token-out WMON --amount 1000
 
 # 7. Check for voluntary official beacon upgrades
-cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
+cargo run --release -p carlo-bot -- plan-upgrade --config config/my_pool.toml
 ```
 
-### `monte-prop-amm-inprocess` Flags
+### `carlo-inprocess` Flags
 
-`monte-prop-amm-inprocess` embeds Monte's real `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` in-process on a dedicated thread alongside `PublisherService`:
+`carlo-inprocess` embeds Monte's real `MarketDataEngine`, `SignalGraph`, and `VenueEventLoop` in-process on a dedicated thread alongside `PublisherService`:
 
 ```sh
 # Verify all Monte feeds seed and every configured Maker + Taker signal emits valid prices
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --doctor --listen-secs 5
 
 # Run fully local shadow sandbox (zero keys, zero onchain txs)
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --shadow-mode local
 
 # Run onchain shadow mode (real valuation/risk/wrapper txs; trades blocked onchain)
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --shadow-mode onchain
 
 # Run live (override Monte config JSON, NATS channel, silence timeout, or pin/busy-poll engine thread)
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --monte-strategy path/to/runtime.json \
   --channel default \
@@ -80,7 +80,7 @@ cargo run --release -p monte-prop-amm-inprocess -- \
 
 - `--pin-cpu <CORE>`: pins the dedicated `monte-signal-graph` OS thread to a specific Linux CPU core via `sched_setaffinity`.
 - `--busy-poll`: switches the `monte-signal-graph` market-data loop from blocking socket waits to spin-polling (`NatsClient::next_message_busy_poll_until` / direct packet spin) for sub-microsecond wakeup latency.
-- Downstream custom binaries can call `monte_prop_amm_inprocess::run_cli_with_inprocess_extension` to receive `InProcessHandles` (lock-free `ValuationSlot` / `AuxSignalStore` / `MarketRateStore` / `OffchainShortStore` + zero-hop `DirectPacketSender`), register auxiliary (including `0.0`/negative) Monte signals, attach an inline `SignalObserver`, or run purely on direct in-process packets (`disable_nats_market_data: true`).
+- Downstream custom binaries can call `carlo_inprocess::run_cli_with_inprocess_extension` to receive `InProcessHandles` (lock-free `ValuationSlot` / `AuxSignalStore` / `MarketRateStore` / `OffchainShortStore` + zero-hop `DirectPacketSender`), register auxiliary (including `0.0`/negative) Monte signals, attach an inline `SignalObserver`, or run purely on direct in-process packets (`disable_nats_market_data: true`).
 
 Supported Monte JSON formats (auto-detected by `--monte-strategy` / `monte.monte_strategy_json`):
 1. `runtime.json` (`RuntimeConfig` — auto-detects `onchain_blocks` channel and per-instrument silence limits).
@@ -130,7 +130,7 @@ Supported Monte JSON formats (auto-detected by `--monte-strategy` / `monte.monte
 
 ### Dynamic Side Controls (Reduce-Only Risk Guard Over NATS)
 
-Configure `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk monitor (e.g., drawdown guard or inventory limiter) close one or both sides of any token dynamically — without touching your cold `admin` key and accepted in **both** `prop-amm-bot` and `monte-prop-amm-inprocess` modes:
+Configure `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk monitor (e.g., drawdown guard or inventory limiter) close one or both sides of any token dynamically — without touching your cold `admin` key and accepted in **both** `carlo-bot` and `carlo-inprocess` modes:
 
 ```json
 {

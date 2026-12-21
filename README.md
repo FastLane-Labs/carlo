@@ -16,8 +16,8 @@ This repo ships two binaries sharing the exact same publisher, cadence, EOA rota
 
 | Mode | Binary | Best For | Monte Inputs Consumed | Latency / Setup |
 | --- | --- | --- | --- | --- |
-| **In-Process SignalGraph (Recommended)** | `monte-prop-amm-inprocess` | **Maker + Moose Taker** (runs Monte's `MarketDataEngine` + `SignalGraph` directly in-process) | Accepts **any** Monte JSON: `runtime.json` (`RuntimeConfig`, auto-detects `onchain_blocks`), `strategy.json` (`StrategyConfig`), or `valuation.json` (`save_signal()` output). Consumes raw `md.*` NATS market data + `strategy.*.status` offchain positions. | Sub-ms signal updates; supports arbitrary custom signals (fair values + DEX bid/ask market rates) without writing a separate NATS bridge. |
-| **NATS Subscriber** | `prop-amm-bot` | **Maker-only** (or operators already running a standalone Monte strategy daemon publishing valuations/rates to NATS) | Subscribes to `strategy.*.status` (`actors[*].fair_value_number` + offchain positions) and optional direct JSON subjects (`prop_amm.valuation.*`, `prop_amm.shorts.*`, `prop_amm.taker_rate.*`). | Zero in-process market-data compute; `strategy.*.status` publishes every 250ms. |
+| **In-Process SignalGraph (Recommended)** | `carlo-inprocess` | **Maker + Moose Taker** (runs Monte's `MarketDataEngine` + `SignalGraph` directly in-process) | Accepts **any** Monte JSON: `runtime.json` (`RuntimeConfig`, auto-detects `onchain_blocks`), `strategy.json` (`StrategyConfig`), or `valuation.json` (`save_signal()` output). Consumes raw `md.*` NATS market data + `strategy.*.status` offchain positions. | Sub-ms signal updates; supports arbitrary custom signals (fair values + DEX bid/ask market rates) without writing a separate NATS bridge. |
+| **NATS Subscriber** | `carlo-bot` | **Maker-only** (or operators already running a standalone Monte strategy daemon publishing valuations/rates to NATS) | Subscribes to `strategy.*.status` (`actors[*].fair_value_number` + offchain positions) and optional direct JSON subjects (`prop_amm.valuation.*`, `prop_amm.shorts.*`, `prop_amm.taker_rate.*`). | Zero in-process market-data compute; `strategy.*.status` publishes every 250ms. |
 
 Both binaries support **Local Shadow Mode**, **Onchain Shadow Mode**, and live trading via `--shadow-mode <off|local|onchain>`.
 
@@ -34,12 +34,12 @@ docker compose -f docker/docker-compose.yml up -d
 
 # 2. Verify live in-process Monte signals (COINBASE.MONUSD, HYPERLIQUID.MONUSDCP, KURU2.MONUSDC)
 cd ../carlo
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/quickstart.toml \
   --doctor --listen-secs 5
 
 # 3. Run FULLY LOCAL Shadow Mode (ZERO onchain transactions, NO .env keys required!)
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/quickstart.toml \
   --shadow-mode local
 ```
@@ -75,7 +75,7 @@ Assuming `PropAMMFactory` is already deployed on Monad (you do **NOT** need `fou
 ### 1. Generate Least-Privilege Hot Keys (Keep Cold `admin` Offline!)
 
 ```sh
-cargo run --release -p prop-amm-bot -- init-keys --updaters 3
+cargo run --release -p carlo-bot -- init-keys --updaters 3
 ```
 
 This creates `.env` with `chmod 0600` containing `PROP_AMM_UPDATER_KEYS` (3 rotating EOAs) and `PROP_AMM_GAS_REFILLER_KEY` (least-privilege refiller), printing **only their public addresses** to stdout. **Never** put your root `PropAMM` `admin` / beacon-owner key in `.env`.
@@ -113,7 +113,7 @@ Paste the emitted `propAMM` address into `contract.prop_amm_address` in `config/
 `plan-setup` diffs `config/my_pool.toml` and `.env` public addresses against live chain state and prints exact, copy-pasteable `cast send` commands (including pre-encoded bit-packed `uint64` prices, PSD covariance rows, pair spreads, `setShadowMode(true)`, non-zero `setInventoryCaps`, `setUpdaters`, `setGasRefiller`, `setTakerContract`, `setTokensEnabled`, and `setPairsEnabled`):
 
 ```sh
-cargo run --release -p prop-amm-bot -- plan-setup --config config/my_pool.toml
+cargo run --release -p carlo-bot -- plan-setup --config config/my_pool.toml
 ```
 
 Run the printed commands from your offline/hardware admin shell, fund your updater EOAs with MON (e.g. 50 MON each), and deposit initial token inventory via `PropAMM.depositToken(token, amount)` (which atomically updates Page 0 accounted inventory and emits `MakerInventoryUpdated`; if you ever send plain ERC-20 transfers directly, call `syncInventory([token, ...])` afterward).
@@ -123,11 +123,11 @@ Run the printed commands from your offline/hardware admin shell, fund your updat
 ```sh
 # Verify RPC, Factory validity, onchain token/cap/pair parity, updater approvals/balances,
 # FastLane leader API, Moose /v1/config + live depth probe, and live Monte feeds:
-cargo run --release -p prop-amm-bot -- doctor --config config/my_pool.toml
+cargo run --release -p carlo-bot -- doctor --config config/my_pool.toml
 
 # Run Onchain Shadow Mode (REAL valuation/risk/wrapper txs + periodic onchain shadowSimulateSwap,
 # while ALL external swaps & real taker trades remain blocked onchain!):
-cargo run --release -p monte-prop-amm-inprocess -- \
+cargo run --release -p carlo-inprocess -- \
   --config config/my_pool.toml \
   --shadow-mode onchain
 ```
@@ -135,7 +135,7 @@ cargo run --release -p monte-prop-amm-inprocess -- \
 While running in Onchain Shadow Mode, test arbitrary Maker swap sizes live against your onchain updated valuations at any time:
 
 ```sh
-cargo run --release -p prop-amm-bot -- shadow-swap \
+cargo run --release -p carlo-bot -- shadow-swap \
   --config config/my_pool.toml \
   --token-in USDC --token-out WMON --amount 1000
 ```
@@ -143,7 +143,7 @@ cargo run --release -p prop-amm-bot -- shadow-swap \
 Inspect full Page 0 state, decoded caps, roles, factory beacon status, pair matrix, and `.env` updater balances:
 
 ```sh
-cargo run --release -p prop-amm-bot -- inspect --config config/my_pool.toml
+cargo run --release -p carlo-bot -- inspect --config config/my_pool.toml
 ```
 
 ### 5. Go Live!
@@ -155,8 +155,8 @@ Once onchain valuation cadence, gas costs, `shadow-swap` quotes, and simulated M
 cast send "$PROP_AMM" "setShadowMode(bool)" false --rpc-url "$MONAD_RPC_URL" --private-key "$ADMIN_KEY"
 
 # 2. Start live (`--shadow-mode off` is the default)
-cargo run --release -p monte-prop-amm-inprocess -- --config config/my_pool.toml
-# (or NATS-only mode: `cargo run --release -p prop-amm-bot -- run --config config/my_pool.toml`)
+cargo run --release -p carlo-inprocess -- --config config/my_pool.toml
+# (or NATS-only mode: `cargo run --release -p carlo-bot -- run --config config/my_pool.toml`)
 ```
 
 ### 6. Checking Voluntary Beacon Upgrades (`plan-upgrade`)
@@ -164,7 +164,7 @@ cargo run --release -p monte-prop-amm-inprocess -- --config config/my_pool.toml
 `PropAMMFactory` tracks official aggregator-supported implementations without ever touching your pool's beacon. Whenever a new official version is published, check and upgrade at your leisure:
 
 ```sh
-cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
+cargo run --release -p carlo-bot -- plan-upgrade --config config/my_pool.toml
 ```
 
 ---
@@ -180,7 +180,7 @@ cargo run --release -p prop-amm-bot -- plan-upgrade --config config/my_pool.toml
 - **Standard Crypto Tokens + Rebasing xStocks:** Supports ordinary ERC-20s and rebasing xStocks (`addNewTokenWithRebasing`), including share accounting, `transferDust`, stale-multiplier checks, and automated permissionless `syncMultipliers`.
 - **Onchain Borrows (Neverland & Euler) OR Offchain Shorts (Monte):** Supports atomic onchain collateral/borrows via Neverland and dynamic Euler EVK vaults (plus optional automated maintenance via `lendingManager`), offchain shorts from Monte, or both.
 - **Configurable Taker Contract & Default Moose Taker Module (`TakerModule`):** Hold shared inventory that your own deployed taker contract can trade with, atomically reconciling onchain inventory and updating maker quotes. **`MooseTakerModule` is the default taker module** (idles cleanly when `[[taker.pairs]]` is empty; disables via `enabled = false`, or swaps cleanly for your own venue/router via `BotModules::with_taker_module(...)`). Includes `PropAMMMooseTaker.sol` computing inventory leans, Kelly risk, volume-rate, wrapper curves, and `minAmountOut` onchain using the exact Maker formulae, sizing from Monte's onchain market rate + Moose liquidity depth + `taker_volume_buffer`, and firing via `required_surplus_gas_multiplier`. **Read [docs/TAKER_SECURITY.md](docs/TAKER_SECURITY.md) before ever setting `takerContract`.**
-- **8 Pluggable Modules (Zero-Fork, Zero-IPC-Latency Customization):** Every trading subsystem is wired behind a clean Rust trait in `BotModules` with the repo's existing logic active as the default: **`ChainFeed`** (HTTP RPC or custom execution events), **`TakerModule`** (default: Moose, with multi-trade parallel batch support), **`ExecutionPricingModule`** (MEV bids & priority gas fees), **`SendTimingModule`** (event-driven wakeups, quiet windows, precision release deadlines, and block/bps/spread cadence), **`CapitalManagementModule`** (Neverland/Euler lending or custom CEX hedgers), **`TxExecutionModule`** (FastLane `flashExecutionBid` vs. direct all-pay PGA, independent per-leg batch execution, placeholder for future Monad private relays), **`MetricsPublisherModule`** (lock-free Prometheus `/metrics` & `/healthz` exporter for Grafana on `127.0.0.1:9108` by default), and **`PolicyModule`** (unified Maker + Taker risk, pricing, wrapper, and halt controls). Downstream teams can swap any module from a tiny private crate depending on `prop-amm-bot` without forking. See [docs/MODULES.md](docs/MODULES.md), the step-by-step cookbook in [docs/CUSTOM_MODULES_GUIDE.md](docs/CUSTOM_MODULES_GUIDE.md), and [`crates/prop-amm-bot/examples/custom_modules.rs`](crates/prop-amm-bot/examples/custom_modules.rs).
+- **8 Pluggable Modules (Zero-Fork, Zero-IPC-Latency Customization):** Every trading subsystem is wired behind a clean Rust trait in `BotModules` with the repo's existing logic active as the default: **`ChainFeed`** (HTTP RPC or custom execution events), **`TakerModule`** (default: Moose, with multi-trade parallel batch support), **`ExecutionPricingModule`** (MEV bids & priority gas fees), **`SendTimingModule`** (event-driven wakeups, quiet windows, precision release deadlines, and block/bps/spread cadence), **`CapitalManagementModule`** (Neverland/Euler lending or custom CEX hedgers), **`TxExecutionModule`** (FastLane `flashExecutionBid` vs. direct all-pay PGA, independent per-leg batch execution, placeholder for future Monad private relays), **`MetricsPublisherModule`** (lock-free Prometheus `/metrics` & `/healthz` exporter for Grafana on `127.0.0.1:9108` by default), and **`PolicyModule`** (unified Maker + Taker risk, pricing, wrapper, and halt controls). Downstream teams can swap any module from a tiny private crate depending on `carlo-bot` without forking. See [docs/MODULES.md](docs/MODULES.md), the step-by-step cookbook in [docs/CUSTOM_MODULES_GUIDE.md](docs/CUSTOM_MODULES_GUIDE.md), and [`crates/carlo-bot/examples/custom_modules.rs`](crates/carlo-bot/examples/custom_modules.rs).
 - **Simple, Configurable Cadence + FastLane / PGA Fallback:** Default **3 blocks** (300ms each), **6 bps**, or **30% of spread** — with **zero validator-specific timing or latency tracking**. Uses separate FastLane trigger thresholds, polls the FastLane leader schedule API, and falls back to PGA automatically on non-FastLane leaders.
 - **Pluggable Chain Ingestion (Execution Events OR RPC Polling):** Works out of the box on hosted HTTP JSON-RPC (`RpcPollingChainFeed`), OR plugs directly into any user-operated Monad execution-events feed — either in-process in Rust (`ChainFeed` / `ChannelChainFeed` via `PublisherService::with_chain_feed`) or out-of-process over NATS JSON (`[chain.exec_events]`) — with O(1) incremental Page 0 log updates, instant `TxnEnd` nonce release, and automatic HTTP RPC failover on disconnects/reorgs. See [docs/CHAIN_FEED.md](docs/CHAIN_FEED.md).
 - **Auto-Scaling Gas Limits, EOA Rotation & Least-Privilege Refills:** Automatically scales gas limits as tokens are added/retired, recovers from EOA nonce desyncs under hosted RPC polling, and executes atomic single-tx refills (`PropAMM.refillUpdaters`) via `gasRefiller`.
@@ -232,9 +232,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 │   ├── script/                  # DeployFactory.s.sol, DeployPropAMM.s.sol, DeployMooseTaker.s.sol, check_monad_size.sh
 │   └── test/                    # Foundry tests: MIP-8 page access, Factory, Shadow Mode, MooseTaker, Security regressions
 ├── crates/
-│   ├── prop-amm-core/           # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill, lending & taker sizing/fire gate
-│   ├── prop-amm-bot/            # Async Tokio daemon + library (`BotModules`) + CLI + `examples/custom_modules.rs`
-│   └── monte-inprocess/         # In-process Monte SignalGraph runner: binary + library (`run_cli_with_extension`) + `examples/custom_signal.rs` (`../monte`, Rust 1.95+)
+│   ├── carlo-core/              # Wire v9 codec, auto gas scaler, cadence engine, EIP-1559 signer, EOA pool, refill, lending & taker sizing/fire gate
+│   ├── carlo-bot/               # Async Tokio daemon + library (`BotModules`) + CLI + `examples/custom_modules.rs`
+│   └── carlo-inprocess/         # In-process Monte SignalGraph runner: binary + library (`run_cli_with_extension`) + `examples/custom_signal.rs` (`../monte`, Rust 1.95+)
 ├── config/
 │   ├── quickstart.toml          # Minimal 2-token USDC/WMON Maker + Moose Taker starter config
 │   ├── monte_signals.example.json # Ready-to-run Monte SignalGraph (Coinbase, Hyperliquid, Kuru2 MON)
