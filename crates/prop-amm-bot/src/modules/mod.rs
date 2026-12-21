@@ -33,7 +33,9 @@ pub use capital::{
     CapitalCycleContext, CapitalCycleOutcome, CapitalManagementModule,
     DefaultCapitalManagementModule, NoopCapitalManagementModule,
 };
-pub use execution::{DefaultTxExecutionModule, TxExecutionContext, TxExecutionModule};
+pub use execution::{
+    DefaultTxExecutionModule, TxExecutionContext, TxExecutionModule, wait_until_send_at,
+};
 pub use metrics::{
     MetricsPublisherModule, NoopMetricsModule, PrometheusMetricsModule, spawn_metrics_http_server,
 };
@@ -46,9 +48,9 @@ pub use policy::{
 pub use prop_amm_core::modules::{
     DefaultExecutionPricingModule, DefaultSendTimingModule, ExecutionPricingModule,
     MaintenancePricingContext, MaintenanceTxKind, MakerExecutionPrice, MakerPricingContext,
-    MakerSendDecision, MakerTimingContext, SendTimingModule, SenderStatusMetric,
+    MakerSendDecision, MakerTimingContext, SendTimingModule, SenderStatusMetric, SenderTier,
     TakerPricingContext, TakerSendDecision, TakerTimingContext, TxExecutionRequest, TxFeeQuote,
-    TxKind, TxRouteIntent, TxSubmissionReceipt,
+    TxKind, TxRouteIntent, TxSubmissionReceipt, spin_until_send_at,
 };
 pub use taker_module::{
     MooseTakerModule, NoopTakerModule, TakerContext, TakerExecutionPlan, TakerModule,

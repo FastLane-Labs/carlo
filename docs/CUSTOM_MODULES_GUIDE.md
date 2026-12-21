@@ -337,7 +337,7 @@ impl TakerModule for CustomDirectDexTaker {
             {
                 return None;
             }
-            let max_age = Duration::from_secs(ctx.cfg.monte.valuation_max_age_secs);
+            let max_age = Duration::from_millis(ctx.cfg.risk.stale_valuation_ms);
             let live_prices: Vec<Option<f64>> = ctx
                 .snap
                 .tokens
@@ -495,6 +495,11 @@ impl TakerModule for CustomDirectDexTaker {
                 expected_surplus_usd,
                 decision,
                 outer_gas_limit,
+                taker_gas_limit: 0,
+                access_list: Vec::new(),
+                send_at: None,
+                bid_funded_by_contract: false,
+                sender_tier: prop_amm_bot::modules::SenderTier::Any,
                 taker_calldata: venue_calldata,
                 used_onchain_sizing: false,
                 fresh_head,

@@ -53,7 +53,7 @@ use prop_amm_core::sender_pool::SenderPool;
 use prop_amm_core::signer::LocalSigner;
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::wire::{format_address, parse_address};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -61,10 +61,37 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+const EARLY_INCLUSION_RING_CAPACITY: usize = 32;
+const EARLY_INCLUSION_TTL: Duration = Duration::from_secs(5);
+
+/// Panic-safe RAII single-flight concurrency guard releasing an `AtomicBool` on drop.
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire_busy(flag: &Arc<AtomicBool>) -> Option<BusyGuard> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| BusyGuard(flag.clone()))
+}
+
 #[derive(Clone, Debug)]
 struct TakerPairMeta {
     key: ([u8; 20], [u8; 20]),
     label: String,
+}
+
+struct BatchTxSubmissionItem {
+    req: TxExecutionRequest,
+    publication_lane: Option<u8>,
+    publication_seq: Option<u16>,
+    price_reservation_id: Option<u64>,
+    risk_meta: Option<tracker::ConfirmedRiskMeta>,
+    taker_pair: Option<TakerPairMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,9 +130,16 @@ struct SharedRuntime {
     gas_scaler: Arc<Mutex<GasScaler>>,
     tracker: Arc<Mutex<PublicationTracker>>,
     in_flight_txs: Arc<Mutex<HashMap<[u8; 32], InFlightTxMeta>>>,
+    /// Bounded buffer of recent execution-event inclusions from our own tracked EOAs that arrived
+    /// before `register_submitted_tx` inserted the hash (e.g. colocated shared-memory event ring
+    /// beating the HTTP `sendRawTransaction` response).
+    early_inclusions: Arc<Mutex<VecDeque<(Instant, ChainTxInclusion)>>>,
     /// True while a healthy external execution-events feed is supplying `ChainEvent::TxIncluded`
     /// confirmations; lets the RPC receipt watcher defer polling so zero redundant receipt RPCs run.
     exec_events_receipts_active: Arc<AtomicBool>,
+    /// Monotonic reorg/invalidation fence shared with `TxExecutionContext` so in-flight scheduled
+    /// broadcasts abort before hitting the wire if consensus rejects/reorgs the target proposal.
+    reorg_fence: Arc<AtomicU64>,
     virtual_shadow: Arc<Mutex<VirtualShadowState>>,
     prop_amm: [u8; 20],
     wmon: [u8; 20],
@@ -120,6 +154,7 @@ struct SharedRuntime {
     wrapper_busy: Arc<AtomicBool>,
     calibrate_busy: Arc<AtomicBool>,
     taker_busy: Arc<AtomicBool>,
+    trading_busy: Arc<AtomicBool>,
     taker_depth_busy: Arc<AtomicBool>,
     shadow_probe_busy: Arc<AtomicBool>,
     sender_poll_busy: Arc<AtomicBool>,
@@ -206,11 +241,17 @@ impl PublisherService {
                     signers.push(LocalSigner::from_hex(trimmed)?);
                 }
             }
+            let mut high_balance_addrs = Vec::with_capacity(cfg.senders.high_balance_senders.len());
+            for raw in &cfg.senders.high_balance_senders {
+                high_balance_addrs.push(parse_address(raw)?);
+            }
             let pool = SenderPool::new_with_idle_poll(
                 signers,
                 cfg.senders.reuse_after_blocks,
                 cfg.senders.idle_poll_interval_blocks,
-            )?;
+            )?
+            .with_replacement_bump_pct(u128::from(cfg.senders.replacement_bump_pct))
+            .with_high_balance_senders(&high_balance_addrs);
 
             // Only require/parse least-privilege `gasRefiller` key when auto-refill is enabled.
             // The root `admin` / beacon-owner key should NEVER be placed on a hot bot server!
@@ -267,7 +308,11 @@ impl PublisherService {
                 gas_scaler: Arc::new(Mutex::new(gas_scaler)),
                 tracker: Arc::new(Mutex::new(PublicationTracker::default())),
                 in_flight_txs: Arc::new(Mutex::new(HashMap::new())),
+                early_inclusions: Arc::new(Mutex::new(VecDeque::with_capacity(
+                    EARLY_INCLUSION_RING_CAPACITY,
+                ))),
                 exec_events_receipts_active: Arc::new(AtomicBool::new(false)),
+                reorg_fence: Arc::new(AtomicU64::new(1)),
                 virtual_shadow: Arc::new(Mutex::new(VirtualShadowState::default())),
                 prop_amm,
                 wmon,
@@ -282,6 +327,7 @@ impl PublisherService {
                 wrapper_busy: Arc::new(AtomicBool::new(false)),
                 calibrate_busy: Arc::new(AtomicBool::new(false)),
                 taker_busy: Arc::new(AtomicBool::new(false)),
+                trading_busy: Arc::new(AtomicBool::new(false)),
                 taker_depth_busy: Arc::new(AtomicBool::new(false)),
                 shadow_probe_busy: Arc::new(AtomicBool::new(false)),
                 sender_poll_busy: Arc::new(AtomicBool::new(false)),
@@ -304,13 +350,6 @@ impl PublisherService {
         self.rt.executor = modules.executor;
         self.rt.metrics = modules.metrics;
         self.rt.policy = modules.policy;
-        self
-    }
-
-    /// Injects a shared [`MarketRateStore`] so external producers (e.g. `monte-inprocess` or custom
-    /// modules) write to the exact same store that `PublisherService` and `TakerModule` read.
-    pub fn with_market_rates(mut self, market_rates: MarketRateStore) -> Self {
-        self.rt.market_rates = market_rates;
         self
     }
 
@@ -679,11 +718,12 @@ impl PublisherService {
             true
         };
 
-        // 5. Main event loop (fast non-blocking ChainEvent / cadence loop; slow maintenance runs in background tasks!).
+        // 5. Main event loop (event-driven wakeups on ChainEvent, lock-free signal updates, and
+        // exact timing deadlines; slow maintenance runs in background tasks and defers in quiet windows).
         let mut fallback_poll_tick =
             tokio::time::interval(Duration::from_millis(rt.cfg.chain.head_poll_ms.max(25)));
         let mut eval_tick =
-            tokio::time::interval(Duration::from_millis(rt.cfg.cadence.eval_interval_ms.max(20)));
+            tokio::time::interval(Duration::from_millis(rt.cfg.cadence.eval_interval_ms.max(1)));
         let mut sender_tick =
             tokio::time::interval(Duration::from_millis(rt.cfg.senders.rpc_poll_interval_ms.max(100)));
         let mut risk_tick =
@@ -702,6 +742,20 @@ impl PublisherService {
         let mut last_hedge_risk_attempt = Instant::now() - Duration::from_secs(60);
 
         loop {
+            let next_timing_wake = rt.timing.next_wake_at();
+            let timing_wake_fut = async {
+                match next_timing_wake {
+                    Some(at) => {
+                        let now = Instant::now();
+                        if at > now {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_micros(250)).await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = shutdown.changed() => {
                     info!("shutdown signal received; stopping PropAMM publisher");
@@ -755,8 +809,15 @@ impl PublisherService {
                                 snap.block_number = head.block_number;
                                 snap.base_fee_per_gas = head.base_fee_wei;
                                 *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+                                rt.timing.on_block_observed(&ev_head);
                                 rt.policy.on_block_state(&head, &snap);
                                 rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, head_fallback_active);
+                                rt.dispatch_eval_cycle(
+                                    &head,
+                                    &snap,
+                                    &mut last_calibration_attempt,
+                                    &mut last_hedge_risk_attempt,
+                                );
                                 continue;
                             }
 
@@ -815,10 +876,17 @@ impl PublisherService {
                                 }
                             };
 
-                            if let Some(next_snap) = next_snap_opt
-                                && !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active)
-                            {
-                                break;
+                            if let Some(next_snap) = next_snap_opt {
+                                if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active) {
+                                    break;
+                                }
+                                rt.timing.on_block_observed(&ev_head);
+                                rt.dispatch_eval_cycle(
+                                    &head,
+                                    &snap,
+                                    &mut last_calibration_attempt,
+                                    &mut last_hedge_risk_attempt,
+                                );
                             }
                         }
                         ChainEvent::TxIncluded(inc) => {
@@ -833,6 +901,7 @@ impl PublisherService {
                         }
                         ChainEvent::ResyncRequired { reason } => {
                             warn!(chain_feed = feed_name, reason = %reason, "ChainFeed requested resync; fetching pinned RPC snapshot");
+                            rt.reorg_fence.fetch_add(1, Ordering::AcqRel);
                             if let Ok(next_head) = rt.rpc.latest_block_head().await
                                 && next_head.block_number >= head.block_number
                                 && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
@@ -858,6 +927,38 @@ impl PublisherService {
                         }
                     }
                 }
+                _ = rt.valuations.notified() => {
+                    rt.dispatch_eval_cycle(
+                        &head,
+                        &snap,
+                        &mut last_calibration_attempt,
+                        &mut last_hedge_risk_attempt,
+                    );
+                }
+                _ = rt.market_rates.notified() => {
+                    rt.dispatch_eval_cycle(
+                        &head,
+                        &snap,
+                        &mut last_calibration_attempt,
+                        &mut last_hedge_risk_attempt,
+                    );
+                }
+                _ = rt.shorts.notified() => {
+                    rt.dispatch_eval_cycle(
+                        &head,
+                        &snap,
+                        &mut last_calibration_attempt,
+                        &mut last_hedge_risk_attempt,
+                    );
+                }
+                _ = timing_wake_fut => {
+                    rt.dispatch_eval_cycle(
+                        &head,
+                        &snap,
+                        &mut last_calibration_attempt,
+                        &mut last_hedge_risk_attempt,
+                    );
+                }
                 _ = fallback_poll_tick.tick(), if is_external_feed => {
                     if !head_fallback_active && last_head_event.elapsed() < fallback_timeout {
                         continue;
@@ -874,13 +975,27 @@ impl PublisherService {
                     if let Ok(next_head) = rt.rpc.latest_block_head().await
                         && next_head.block_number > head.block_number
                         && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
-                        && !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, true)
                     {
-                        break;
+                        let ev_head = ChainBlockHead {
+                            block_number: next_head.block_number,
+                            block_hash: next_head.block_hash,
+                            parent_hash: None,
+                            base_fee_wei: next_head.base_fee_wei,
+                        };
+                        if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, true) {
+                            break;
+                        }
+                        rt.timing.on_block_observed(&ev_head);
+                        rt.dispatch_eval_cycle(
+                            &head,
+                            &snap,
+                            &mut last_calibration_attempt,
+                            &mut last_hedge_risk_attempt,
+                        );
                     }
                 }
                 _ = sender_tick.tick() => {
-                    if rt.shadow_mode != ShadowMode::Local {
+                    if rt.shadow_mode != ShadowMode::Local && !rt.timing.is_quiet_window() {
                         // Never block the main event loop awaiting sequential RPC sender polls!
                         rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, |rt_bg, head_bg, _snap_bg| async move {
                             let _ = rt_bg.poll_senders_rpc(head_bg.block_number, false).await;
@@ -888,114 +1003,12 @@ impl PublisherService {
                     }
                 }
                 _ = eval_tick.tick() => {
-                    if snap.paused || snap.token_count == 0 {
-                        continue;
-                    }
-
-                    if rt.shadow_mode == ShadowMode::Local {
-                        rt.maybe_simulate_local_price_push(&head, &snap);
-                        if rt.taker.is_enabled()
-                            && snap.all_tokens_policy_ready()
-                            && !rt.taker.is_backed_off()
-                        {
-                            rt.spawn_single_flight(&rt.taker_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
-                                rt_bg.maybe_run_taker(&head_bg, &snap_bg).await;
-                            });
-                        }
-                        continue;
-                    }
-
-                    let confirmed = {
-                        let mut trk = rt.tracker.lock().expect("tracker lock");
-                        trk.reconcile_canonical(&snap, head.block_number)
-                    };
-                    if let Some((risk_seq, maybe_meta)) = confirmed.risk {
-                        if let Some(rm) = maybe_meta {
-                            rt.acknowledge_confirmed_risk(rm);
-                        }
-                        rt.policy.on_risk_confirmed(risk_seq, head.block_number);
-                    }
-                    if let Some(wrapper_seq) = confirmed.wrapper_seq {
-                        rt.policy.on_wrappers_confirmed(wrapper_seq, head.block_number);
-                    }
-
-                    // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
-                    if rt.last_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation
-                        && last_calibration_attempt.elapsed() >= Duration::from_secs(2)
-                        && rt.spawn_single_flight(&rt.calibrate_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
-                            if rt_bg.calibrate_gas_limits(&head_bg, &snap_bg).await {
-                                rt_bg.last_calibrated_gen.store(snap_bg.registry_generation, Ordering::Release);
-                            }
-                        })
-                    {
-                        last_calibration_attempt = Instant::now();
-                    }
-
-                    // Publish wrappers when PolicyModule requests an update (DefaultPolicyModule uses
-                    // a lock-free atomic cache for zero hot-path allocations when unchanged).
-                    let needs_wrappers = match rt.policy.should_push_wrappers(&PolicyContext {
-                        cfg: &rt.cfg,
-                        head: &head,
-                        snap: &snap,
-                        valuations: &rt.valuations,
-                        shorts: &rt.shorts,
-                    }) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            warn!(error = %err, "wrapper policy check failed");
-                            false
-                        }
-                    };
-                    if needs_wrappers {
-                        let can_send = {
-                            let trk = rt.tracker.lock().expect("tracker lock");
-                            trk.pending_wrapper.is_none() && !trk.is_backed_off(LANE_WRAPPERS)
-                        };
-                        if can_send {
-                            rt.spawn_single_flight(&rt.wrapper_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
-                                if let Err(err) = rt_bg.publish_wrappers(&head_bg, &snap_bg).await {
-                                    warn!(error = %err, "wrapper parameter publication failed");
-                                    let mut trk = rt_bg.tracker.lock().expect("tracker lock");
-                                    trk.record_failure(LANE_WRAPPERS);
-                                }
-                            });
-                        }
-                    }
-
-                    if let RiskPushDecision::Push { reason } = rt.policy.should_push_risk(&RiskPolicyContext {
-                        cfg: &rt.cfg,
-                        head: &head,
-                        snap: &snap,
-                        valuations: &rt.valuations,
-                        shorts: &rt.shorts,
-                        pending_capital_risk_refresh: rt
-                            .pending_capital_risk_refresh
-                            .load(Ordering::Acquire),
-                        last_risk_shorts_rev: rt.last_risk_shorts_rev.load(Ordering::Acquire),
-                        last_hedge_risk_attempt,
-                        periodic_due: false,
-                    }) && rt.spawn_risk_publish(&head, &snap, reason)
-                        && reason == "offchain_hedge_change"
-                    {
-                        last_hedge_risk_attempt = Instant::now();
-                    }
-
-                    // Non-blocking single-flight Maker price update so slow RPC broadcasts never stall block ingestion!
-                    rt.spawn_single_flight(&rt.price_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
-                        rt_bg.maybe_publish_prices(&head_bg, &snap_bg).await;
-                    });
-
-                    // Pluggable TakerModule evaluation (default: MooseTakerModule, non-blocking single-flight task).
-                    // In Onchain shadow mode this simulates fills without ever broadcasting `executeTaker*`.
-                    let taker_allowed = rt.taker.is_enabled()
-                        && (rt.shadow_mode != ShadowMode::Off || snap.taker_contract != [0u8; 20])
-                        && snap.all_tokens_policy_ready()
-                        && !rt.taker.is_backed_off();
-                    if taker_allowed {
-                        rt.spawn_single_flight(&rt.taker_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
-                            rt_bg.maybe_run_taker(&head_bg, &snap_bg).await;
-                        });
-                    }
+                    rt.dispatch_eval_cycle(
+                        &head,
+                        &snap,
+                        &mut last_calibration_attempt,
+                        &mut last_hedge_risk_attempt,
+                    );
                 }
                 _ = risk_tick.tick() => {
                     if rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused
@@ -1026,7 +1039,10 @@ impl PublisherService {
                     }
                 }
                 _ = refill_tick.tick() => {
-                    if rt.shadow_mode != ShadowMode::Local && rt.cfg.senders.refill.enabled {
+                    if rt.shadow_mode != ShadowMode::Local
+                        && rt.cfg.senders.refill.enabled
+                        && !rt.timing.is_quiet_window()
+                    {
                         rt.spawn_single_flight(&rt.refill_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
                             if let Err(err) = rt_bg.maybe_run_refill(&head_bg, &snap_bg).await {
                                 warn!(error = %err, "EOA refill / native reserve check failed");
@@ -1100,7 +1116,11 @@ impl PublisherService {
                     }
                 }
                 _ = taker_depth_tick.tick() => {
-                    if rt.taker.is_enabled() && snap.token_count > 0 && !snap.paused {
+                    if rt.taker.is_enabled()
+                        && snap.token_count > 0
+                        && !snap.paused
+                        && !rt.timing.is_quiet_window()
+                    {
                         rt.spawn_single_flight(&rt.taker_depth_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
                             rt_bg
                                 .taker
@@ -1118,7 +1138,11 @@ impl PublisherService {
                     }
                 }
                 _ = shadow_probe_tick.tick() => {
-                    if rt.shadow_mode != ShadowMode::Off && snap.token_count >= 2 && !snap.paused {
+                    if rt.shadow_mode != ShadowMode::Off
+                        && snap.token_count >= 2
+                        && !snap.paused
+                        && !rt.timing.is_quiet_window()
+                    {
                         rt.spawn_single_flight(&rt.shadow_probe_busy, &head, &snap, |rt_bg, head_bg, snap_bg| async move {
                             rt_bg.run_shadow_probes(&head_bg, &snap_bg).await;
                         });
@@ -1132,8 +1156,214 @@ impl PublisherService {
 }
 
 impl SharedRuntime {
+    /// Unified event-driven evaluation pass invoked immediately on accepted blocks, lock-free
+    /// valuation/rate/short wakeups, exact timing deadlines, and the fallback eval timer.
+    fn dispatch_eval_cycle(
+        &self,
+        head: &BlockHead,
+        snap: &DecodedPoolSnapshot,
+        last_calibration_attempt: &mut Instant,
+        last_hedge_risk_attempt: &mut Instant,
+    ) {
+        if snap.paused || snap.token_count == 0 {
+            return;
+        }
+
+        if self.shadow_mode == ShadowMode::Local {
+            self.maybe_simulate_local_price_push(head, snap);
+            if self.taker.is_enabled()
+                && snap.all_tokens_policy_ready()
+                && !self.taker.is_backed_off()
+            {
+                self.spawn_single_flight(&self.taker_busy, head, snap, |rt_bg, head_bg, snap_bg| async move {
+                    let _ = rt_bg.maybe_run_taker(&head_bg, &snap_bg).await;
+                });
+            }
+            return;
+        }
+
+        let confirmed = {
+            let mut trk = self.tracker.lock().expect("tracker lock");
+            trk.reconcile_canonical(snap, head.block_number)
+        };
+        if let Some((risk_seq, maybe_meta)) = confirmed.risk {
+            if let Some(rm) = maybe_meta {
+                self.acknowledge_confirmed_risk(rm);
+            }
+            self.policy.on_risk_confirmed(risk_seq, head.block_number);
+        }
+        if let Some(wrapper_seq) = confirmed.wrapper_seq {
+            self.policy
+                .on_wrappers_confirmed(wrapper_seq, head.block_number);
+        }
+
+        // Run gas calibration in a non-blocking single-flight background task until it succeeds for this generation.
+        if self.last_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation
+            && last_calibration_attempt.elapsed() >= Duration::from_secs(2)
+            && !self.timing.is_quiet_window()
+            && self.spawn_single_flight(&self.calibrate_busy, head, snap, |rt_bg, head_bg, snap_bg| async move {
+                if rt_bg.calibrate_gas_limits(&head_bg, &snap_bg).await {
+                    rt_bg
+                        .last_calibrated_gen
+                        .store(snap_bg.registry_generation, Ordering::Release);
+                }
+            })
+        {
+            *last_calibration_attempt = Instant::now();
+        }
+
+        // Publish wrappers when PolicyModule requests an update (DefaultPolicyModule uses
+        // a lock-free atomic cache for zero hot-path allocations when unchanged).
+        let needs_wrappers = match self.policy.should_push_wrappers(&PolicyContext {
+            cfg: &self.cfg,
+            head,
+            snap,
+            valuations: &self.valuations,
+            shorts: &self.shorts,
+        }) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(error = %err, "wrapper policy check failed");
+                false
+            }
+        };
+        if needs_wrappers {
+            let can_send = {
+                let trk = self.tracker.lock().expect("tracker lock");
+                trk.pending_wrapper.is_none() && !trk.is_backed_off(LANE_WRAPPERS)
+            };
+            if can_send {
+                self.spawn_single_flight(&self.wrapper_busy, head, snap, |rt_bg, head_bg, snap_bg| async move {
+                    if let Err(err) = rt_bg.publish_wrappers(&head_bg, &snap_bg).await {
+                        warn!(error = %err, "wrapper parameter publication failed");
+                        let mut trk = rt_bg.tracker.lock().expect("tracker lock");
+                        trk.record_failure(LANE_WRAPPERS);
+                    }
+                });
+            }
+        }
+
+        if let RiskPushDecision::Push { reason } = self.policy.should_push_risk(&RiskPolicyContext {
+            cfg: &self.cfg,
+            head,
+            snap,
+            valuations: &self.valuations,
+            shorts: &self.shorts,
+            pending_capital_risk_refresh: self
+                .pending_capital_risk_refresh
+                .load(Ordering::Acquire),
+            last_risk_shorts_rev: self.last_risk_shorts_rev.load(Ordering::Acquire),
+            last_hedge_risk_attempt: *last_hedge_risk_attempt,
+            periodic_due: false,
+        }) && self.spawn_risk_publish(head, snap, reason)
+            && reason == "offchain_hedge_change"
+        {
+            *last_hedge_risk_attempt = Instant::now();
+        }
+
+        let claim_gen = self.reorg_fence.load(Ordering::Acquire);
+        let taker_allowed = self.taker.is_enabled()
+            && (self.shadow_mode != ShadowMode::Off || snap.taker_contract != [0u8; 20])
+            && snap.all_tokens_policy_ready()
+            && !self.taker.is_backed_off();
+
+        // Coordinate Maker + Taker when price bundling is active in live mode so a composite
+        // `executeTakerWithPrices` trade suppresses duplicate standalone Maker `pushPrices` on
+        // the same cycle, while urgent stop-quoting side pulls bypass waiting on Taker immediately
+        // AND `taker_busy` remains the single authoritative Taker concurrency gate across all paths!
+        if taker_allowed && self.shadow_mode == ShadowMode::Off && self.cfg.taker.bundle_fresh_prices {
+            let urgent_side_pull = self
+                .policy
+                .evaluate_maker_prices(&PolicyContext {
+                    cfg: &self.cfg,
+                    head,
+                    snap,
+                    valuations: &self.valuations,
+                    shorts: &self.shorts,
+                })
+                .is_ok_and(|p| (snap.sides_mask & !p.sides_mask) != 0);
+            if urgent_side_pull {
+                self.spawn_single_flight(&self.price_busy, head, snap, move |rt_bg, head_bg, snap_bg| async move {
+                    rt_bg
+                        .maybe_publish_prices_with_fence(&head_bg, &snap_bg, claim_gen)
+                        .await;
+                });
+                self.spawn_single_flight(&self.taker_busy, head, snap, move |rt_bg, head_bg, snap_bg| async move {
+                    let _ = rt_bg
+                        .maybe_run_taker_with_fence(&head_bg, &snap_bg, claim_gen)
+                        .await;
+                });
+            } else if let Some(trading_guard) = try_acquire_busy(&self.trading_busy) {
+                let taker_guard = try_acquire_busy(&self.taker_busy);
+                let rt_bg = self.clone();
+                let head_bg = head.clone();
+                let snap_bg = snap.clone();
+                tokio::spawn(async move {
+                    let _trading_guard = trading_guard;
+                    rt_bg
+                        .run_coordinated_trading_pass_inner(&head_bg, &snap_bg, claim_gen, taker_guard)
+                        .await;
+                });
+            }
+        } else {
+            self.spawn_single_flight(&self.price_busy, head, snap, move |rt_bg, head_bg, snap_bg| async move {
+                rt_bg
+                    .maybe_publish_prices_with_fence(&head_bg, &snap_bg, claim_gen)
+                    .await;
+            });
+            if taker_allowed {
+                self.spawn_single_flight(&self.taker_busy, head, snap, move |rt_bg, head_bg, snap_bg| async move {
+                    let _ = rt_bg
+                        .maybe_run_taker_with_fence(&head_bg, &snap_bg, claim_gen)
+                        .await;
+                });
+            }
+        }
+    }
+
+    /// Runs Taker planning/execution first; if at least one taker tx broadcast bundled fresh
+    /// prices (`executeTakerWithPrices`), skips redundant standalone Maker `pushPrices` for this
+    /// cycle. Otherwise immediately falls through to `maybe_publish_prices_with_fence` if the
+    /// bound `claim_gen` is still current.
+    #[cfg(test)]
+    pub(super) async fn run_coordinated_trading_pass(
+        &self,
+        head: &BlockHead,
+        snap: &DecodedPoolSnapshot,
+    ) {
+        let claim_gen = self.reorg_fence.load(Ordering::Acquire);
+        let taker_guard = try_acquire_busy(&self.taker_busy);
+        self.run_coordinated_trading_pass_inner(head, snap, claim_gen, taker_guard)
+            .await;
+    }
+
+    async fn run_coordinated_trading_pass_inner(
+        &self,
+        head: &BlockHead,
+        snap: &DecodedPoolSnapshot,
+        claim_gen: u64,
+        taker_guard: Option<BusyGuard>,
+    ) {
+        let bundled_sent = if let Some(tg) = taker_guard {
+            let sent = self
+                .maybe_run_taker_with_fence(head, snap, claim_gen)
+                .await;
+            drop(tg);
+            sent
+        } else {
+            false
+        };
+        if !bundled_sent
+            && (claim_gen == 0 || self.reorg_fence.load(Ordering::Acquire) == claim_gen)
+            && let Some(_price_guard) = try_acquire_busy(&self.price_busy)
+        {
+            self.maybe_publish_prices_with_fence(head, snap, claim_gen)
+                .await;
+        }
+    }
+
     /// Atomically acquires a single-flight `busy` flag and spawns an async background worker
-    /// that unconditionally releases the flag upon completion.
+    /// that unconditionally releases the flag upon completion or panic.
     fn spawn_single_flight<F, Fut>(
         &self,
         busy: &Arc<AtomicBool>,
@@ -1145,19 +1375,15 @@ impl SharedRuntime {
         F: FnOnce(SharedRuntime, BlockHead, DecodedPoolSnapshot) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        if busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(guard) = try_acquire_busy(busy) else {
             return false;
-        }
+        };
         let rt_bg = self.clone();
         let head_bg = head.clone();
         let snap_bg = snap.clone();
-        let busy_bg = busy.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             task_fn(rt_bg, head_bg, snap_bg).await;
-            busy_bg.store(false, Ordering::Release);
         });
         true
     }
@@ -1230,57 +1456,78 @@ impl SharedRuntime {
     }
 
 
-    async fn submit_updater_tx(
+    #[allow(clippy::too_many_arguments)]
+    fn register_submitted_tx_at(
         &self,
-        req: TxExecutionRequest,
+        tx_hash: [u8; 32],
+        sender: [u8; 20],
+        nonce: u64,
+        used_fastlane: bool,
+        kind: prop_amm_core::modules::TxKind,
+        target_block: u64,
+        sent_at: Instant,
         publication_lane: Option<u8>,
         publication_seq: Option<u16>,
+        price_reservation_id: Option<u64>,
         risk_meta: Option<tracker::ConfirmedRiskMeta>,
         taker_pair: Option<TakerPairMeta>,
-    ) -> Result<TxSubmissionReceipt> {
-        if self.shadow_mode == ShadowMode::Local {
-            bail!("refusing to submit onchain transaction in local shadow mode");
+    ) {
+        if let Some(res_id) = price_reservation_id {
+            let mut trk = self.tracker.lock().expect("tracker lock");
+            trk.commit_price_reservation(res_id, tx_hash);
         }
-        if self.shadow_mode == ShadowMode::Onchain && taker_pair.is_some() {
-            bail!("refusing to submit live taker transaction in onchain shadow mode");
-        }
-        let pool_arc = self
-            .sender_pool
-            .as_ref()
-            .ok_or_else(|| anyhow!("no updater sender pool available"))?;
+        self.timing
+            .on_tx_submitted(kind, target_block, tx_hash, sent_at);
 
-        let exec_ctx = TxExecutionContext {
-            chain_id: self.cfg.chain.chain_id,
-            rpc: self.rpc.clone(),
-            sender_pool: pool_arc.clone(),
+        // Reconcile immediately if a sub-ms colocated execution-event inclusion already arrived
+        // before registration completed (avoiding waiting on the RPC receipt fallback!).
+        let early_inc = {
+            let mut ring = self
+                .early_inclusions
+                .lock()
+                .expect("early_inclusions lock");
+            let now = Instant::now();
+            while let Some((ts, _)) = ring.front() {
+                if now.duration_since(*ts) > EARLY_INCLUSION_TTL {
+                    ring.pop_front();
+                } else {
+                    break;
+                }
+            }
+            ring.iter()
+                .position(|(_, inc)| inc.tx_hash == tx_hash)
+                .and_then(|pos| ring.remove(pos))
+                .map(|(_, inc)| inc)
         };
-        let receipt = self.executor.execute(&exec_ctx, req).await?;
 
         {
             let mut inflight = self.in_flight_txs.lock().expect("in_flight_txs lock");
             inflight.insert(
-                receipt.tx_hash,
+                tx_hash,
                 InFlightTxMeta {
-                    sender: receipt.sender,
-                    nonce: receipt.nonce,
-                    nonce_released: false,
+                    sender,
+                    nonce,
+                    nonce_released: early_inc.is_some(),
                     publication_lane,
                     publication_seq,
                     risk_meta,
-                    is_fastlane: receipt.used_fastlane,
+                    is_fastlane: used_fastlane,
                     taker_pair,
                 },
             );
         }
 
+        if let Some(inc) = early_inc {
+            self.handle_tx_inclusion(&inc, true);
+            return;
+        }
+
         // Receipt watcher settles via RPC (or defers 1.5s while a healthy execution-events feed
         // is delivering `ChainEvent::TxIncluded` confirmations in sub-ms, acting purely as a safety net).
         let rt_watch = self.clone();
-        let tx_hash = receipt.tx_hash;
-        let addr = receipt.sender;
-        let nonce = receipt.nonce;
+        let addr = sender;
         tokio::spawn(async move {
-            let started = Instant::now();
+            let started = sent_at;
             let deadline = started + Duration::from_secs(6);
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1325,12 +1572,297 @@ impl SharedRuntime {
                 }
             }
         });
+    }
+
+    async fn submit_updater_tx(
+        &self,
+        req: TxExecutionRequest,
+        publication_lane: Option<u8>,
+        publication_seq: Option<u16>,
+        risk_meta: Option<tracker::ConfirmedRiskMeta>,
+        taker_pair: Option<TakerPairMeta>,
+    ) -> Result<TxSubmissionReceipt> {
+        if self.shadow_mode == ShadowMode::Local {
+            bail!("refusing to submit onchain transaction in local shadow mode");
+        }
+        if self.shadow_mode == ShadowMode::Onchain && taker_pair.is_some() {
+            bail!("refusing to submit live taker transaction in onchain shadow mode");
+        }
+        let pool_arc = self
+            .sender_pool
+            .as_ref()
+            .ok_or_else(|| anyhow!("no updater sender pool available"))?;
+
+        let kind = req.kind;
+        let target_block = req.target_block;
+        let registered = Arc::new(AtomicBool::new(false));
+        let pre_meta = Arc::new((
+            kind,
+            target_block,
+            publication_lane,
+            publication_seq,
+            risk_meta,
+            taker_pair,
+        ));
+        let rt_pre = self.clone();
+        let reg_pre = registered.clone();
+        let meta_pre = pre_meta.clone();
+        let rt_sub = self.clone();
+        let reg_sub = registered.clone();
+        let meta_sub = pre_meta.clone();
+        let rt_fail = self.clone();
+
+        let exec_ctx = TxExecutionContext {
+            chain_id: self.cfg.chain.chain_id,
+            rpc: self.rpc.clone(),
+            sender_pool: pool_arc.clone(),
+            reorg_fence: self.reorg_fence.clone(),
+            on_leg_pre_broadcast: Some(Arc::new(
+                move |_idx, tx_hash, sender, nonce, used_fastlane, sent_at| {
+                    if reg_pre
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        rt_pre.register_submitted_tx_at(
+                            tx_hash,
+                            sender,
+                            nonce,
+                            used_fastlane,
+                            meta_pre.0,
+                            meta_pre.1,
+                            sent_at,
+                            meta_pre.2,
+                            meta_pre.3,
+                            None,
+                            meta_pre.4,
+                            meta_pre.5.clone(),
+                        );
+                    }
+                },
+            )),
+            on_leg_submitted: Some(Arc::new(move |_idx, rcpt, sent_at| {
+                if reg_sub
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    rt_sub.register_submitted_tx_at(
+                        rcpt.tx_hash,
+                        rcpt.sender,
+                        rcpt.nonce,
+                        rcpt.used_fastlane,
+                        meta_sub.0,
+                        meta_sub.1,
+                        sent_at,
+                        meta_sub.2,
+                        meta_sub.3,
+                        None,
+                        meta_sub.4,
+                        meta_sub.5.clone(),
+                    );
+                }
+            })),
+            on_leg_broadcast_failed: Some(Arc::new(move |_idx, tx_hash| {
+                rt_fail
+                    .in_flight_txs
+                    .lock()
+                    .expect("in_flight_txs lock")
+                    .remove(&tx_hash);
+            })),
+        };
+        let receipt = self.executor.execute(&exec_ctx, req).await?;
+        if registered
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.register_submitted_tx_at(
+                receipt.tx_hash,
+                receipt.sender,
+                receipt.nonce,
+                receipt.used_fastlane,
+                pre_meta.0,
+                pre_meta.1,
+                Instant::now(),
+                pre_meta.2,
+                pre_meta.3,
+                None,
+                pre_meta.4,
+                pre_meta.5.clone(),
+            );
+        }
         Ok(receipt)
+    }
+
+    /// Dispatches 1..=N transactions concurrently via `TxExecutionModule::execute_batch`, enforcing
+    /// shadow-mode safety gates and registering every leg independently the moment it hits the wire
+    /// or finishes broadcast (never waiting for slower sibling legs before tracking fast receipts).
+    pub(super) async fn submit_updater_tx_batch(
+        &self,
+        mut items: Vec<BatchTxSubmissionItem>,
+    ) -> Vec<Result<TxSubmissionReceipt>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        if items.len() == 1 {
+            let item = items.pop().unwrap();
+            let res_id = item.price_reservation_id;
+            let res = self
+                .submit_updater_tx(
+                    item.req,
+                    item.publication_lane,
+                    item.publication_seq,
+                    item.risk_meta,
+                    item.taker_pair,
+                )
+                .await;
+            if let (Ok(rcpt), Some(id)) = (&res, res_id) {
+                self.tracker
+                    .lock()
+                    .expect("tracker lock")
+                    .commit_price_reservation(id, rcpt.tx_hash);
+            }
+            return vec![res];
+        }
+        if self.shadow_mode == ShadowMode::Local {
+            return items
+                .into_iter()
+                .map(|_| Err(anyhow!("refusing to submit onchain transaction in local shadow mode")))
+                .collect();
+        }
+        if self.shadow_mode == ShadowMode::Onchain
+            && items.iter().any(|i| i.taker_pair.is_some())
+        {
+            return items
+                .into_iter()
+                .map(|_| Err(anyhow!("refusing to submit live taker transaction in onchain shadow mode")))
+                .collect();
+        }
+        let Some(pool_arc) = self.sender_pool.as_ref() else {
+            return items
+                .into_iter()
+                .map(|_| Err(anyhow!("no updater sender pool available")))
+                .collect();
+        };
+
+        let mut reqs = Vec::with_capacity(items.len());
+        let mut metas = Vec::with_capacity(items.len());
+        for item in items {
+            metas.push((
+                item.req.kind,
+                item.req.target_block,
+                item.publication_lane,
+                item.publication_seq,
+                item.price_reservation_id,
+                item.risk_meta,
+                item.taker_pair,
+            ));
+            reqs.push(item.req);
+        }
+        let metas = Arc::new(metas);
+        let registered: Arc<Vec<AtomicBool>> = Arc::new(
+            (0..metas.len())
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+        );
+
+        let rt_pre = self.clone();
+        let metas_pre = metas.clone();
+        let reg_pre = registered.clone();
+        let rt_sub = self.clone();
+        let metas_sub = metas.clone();
+        let reg_sub = registered.clone();
+        let rt_fail = self.clone();
+
+        let exec_ctx = TxExecutionContext {
+            chain_id: self.cfg.chain.chain_id,
+            rpc: self.rpc.clone(),
+            sender_pool: pool_arc.clone(),
+            reorg_fence: self.reorg_fence.clone(),
+            on_leg_pre_broadcast: Some(Arc::new(
+                move |idx, tx_hash, sender, nonce, used_fastlane, sent_at| {
+                    if let (Some(flag), Some(m)) = (reg_pre.get(idx), metas_pre.get(idx))
+                        && flag
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        rt_pre.register_submitted_tx_at(
+                            tx_hash,
+                            sender,
+                            nonce,
+                            used_fastlane,
+                            m.0,
+                            m.1,
+                            sent_at,
+                            m.2,
+                            m.3,
+                            m.4,
+                            m.5,
+                            m.6.clone(),
+                        );
+                    }
+                },
+            )),
+            on_leg_submitted: Some(Arc::new(move |idx, rcpt, sent_at| {
+                if let (Some(flag), Some(m)) = (reg_sub.get(idx), metas_sub.get(idx))
+                    && flag
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    rt_sub.register_submitted_tx_at(
+                        rcpt.tx_hash,
+                        rcpt.sender,
+                        rcpt.nonce,
+                        rcpt.used_fastlane,
+                        m.0,
+                        m.1,
+                        sent_at,
+                        m.2,
+                        m.3,
+                        m.4,
+                        m.5,
+                        m.6.clone(),
+                    );
+                }
+            })),
+            on_leg_broadcast_failed: Some(Arc::new(move |_idx, tx_hash| {
+                rt_fail
+                    .in_flight_txs
+                    .lock()
+                    .expect("in_flight_txs lock")
+                    .remove(&tx_hash);
+            })),
+        };
+
+        let results = self.executor.execute_batch(&exec_ctx, reqs).await;
+        for (idx, res) in results.iter().enumerate() {
+            if let Ok(rcpt) = res
+                && let (Some(flag), Some(m)) = (registered.get(idx), metas.get(idx))
+                && flag
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.register_submitted_tx_at(
+                    rcpt.tx_hash,
+                    rcpt.sender,
+                    rcpt.nonce,
+                    rcpt.used_fastlane,
+                    m.0,
+                    m.1,
+                    Instant::now(),
+                    m.2,
+                    m.3,
+                    m.4,
+                    m.5,
+                    m.6.clone(),
+                );
+            }
+        }
+        results
     }
 
     /// Unified once-only transaction settlement handler shared by BOTH execution events
     /// (`ChainEvent::TxIncluded`) and the RPC receipt watcher (`eth_getTransactionReceipt`).
     fn handle_tx_inclusion(&self, inc: &ChainTxInclusion, from_exec_events: bool) -> bool {
+        self.timing.on_tx_included(inc);
         let meta = self
             .in_flight_txs
             .lock()
@@ -1339,13 +1871,31 @@ impl SharedRuntime {
 
         let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
         let Some(mut meta) = meta else {
-            // Even if this tx was submitted externally from one of our tracked updater EOAs,
-            // keep SenderPool's nonce & balance strictly in sync!
+            // Even if this tx was submitted externally from one of our tracked updater EOAs
+            // (or its exec-event inclusion outran `register_submitted_tx_at`!), keep SenderPool
+            // strictly in sync and stash the inclusion for immediate reconciliation if it belongs
+            // to one of our tracked EOAs.
             if from_exec_events
                 && let Some(pool_arc) = self.sender_pool.as_ref()
             {
-                let mut pool = pool_arc.lock().expect("sender pool lock");
-                pool.mark_mined(inc.sender, inc.nonce, gas_spent, inc.block_number);
+                let is_tracked_sender = {
+                    let mut pool = pool_arc.lock().expect("sender pool lock");
+                    let tracked = pool.contains_address(&inc.sender);
+                    if tracked {
+                        pool.mark_mined(inc.sender, inc.nonce, gas_spent, inc.block_number);
+                    }
+                    tracked
+                };
+                if is_tracked_sender {
+                    let mut ring = self
+                        .early_inclusions
+                        .lock()
+                        .expect("early_inclusions lock");
+                    if ring.len() >= EARLY_INCLUSION_RING_CAPACITY {
+                        ring.pop_front();
+                    }
+                    ring.push_back((Instant::now(), inc.clone()));
+                }
             }
             return false;
         };
