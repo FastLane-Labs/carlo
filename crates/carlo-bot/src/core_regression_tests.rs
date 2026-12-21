@@ -4895,3 +4895,132 @@ fn signal_bindings_match_scoped_lookups_and_guard_store_identity() {
         .set_valuation("mon_fair_usd", 0.081, true, t0, Some(now_ns));
     assert_eq!(world.live_token_prices_usd(&snap), vec![Some(1.0), Some(0.081)]);
 }
+
+#[test]
+fn signal_aliases_enforce_immutable_ownership_and_stale_copied_bindings_expire() {
+    let mut cfg = base_config();
+    cfg.taker.pairs = vec![TakerPairConfig {
+        token_in: "USDC".into(),
+        token_out: "WMON".into(),
+        monte_market_rate_key: Some("usdc_wmon_rate".into()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        monte_strategy_id: None,
+        invert_rate: false,
+        taker_volume_buffer: None,
+        min_trade_usd: Some(10.0),
+        max_trade_usd: Some(500.0),
+        depth_probe_usd: None,
+    }];
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let ttl = Duration::from_secs(1);
+    let mut w = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mon_addr = parse_address(&w.cfg.monte.tokens[1].address).unwrap();
+
+    // 1. Conflicting valuation alias cannot overwrite an existing canonical key, so invalidating
+    //    the canonical key always reaches the pre-resolved pricing slot.
+    w.signals
+        .set_valuation("mon_fair_usd", 1.25, true, t0, Some(now_ns));
+    let other_val = w.signals.register_valuation_slot("other_val");
+    assert!(
+        w.signals
+            .register_valuation_alias("mon_fair_usd", other_val)
+            .is_err(),
+        "re-binding an already-owned valuation key to a different slot must fail"
+    );
+    // Out-of-bounds slot is also rejected.
+    assert!(
+        w.signals
+            .register_valuation_alias("oob_val", crate::signals::ValSlot(999))
+            .is_err()
+    );
+    // Non-conflicting new alias + idempotent repeat succeed and share the exact same slot.
+    let mon_slot = w.signals.valuation_slot("mon_fair_usd").unwrap();
+    w.signals
+        .register_valuation_alias("mon_alias", mon_slot)
+        .unwrap();
+    w.signals
+        .register_valuation_alias("mon_alias", mon_slot)
+        .unwrap();
+    w.signals
+        .set_valuation("mon_alias", 2.0, true, t0, Some(now_ns));
+    assert_eq!(
+        w.signals.get_valuation_scoped(None, "mon_fair_usd", t0, ttl),
+        Some(2.0)
+    );
+    w.signals
+        .set_valuation("mon_fair_usd", 0.0, false, t0, Some(now_ns));
+    let b = w.signal_bindings();
+    assert_eq!(
+        b.resolve_token_binding(b.token_binding(&mon_addr).unwrap(), &w.signals, t0, ttl),
+        None,
+        "invalidation through configured key must reach the pricing slot"
+    );
+
+    // 2. Same immutable-ownership guarantee for market-rate and auxiliary aliases.
+    w.signals
+        .set_market_rate("usdc_wmon_rate", 2.0, true, t0, Some(now_ns));
+    assert_eq!(w.resolve_pair_market_rate_idx(0), Some(2.0));
+    let other_rate = w.signals.register_rate_slot("other_rate");
+    assert!(
+        w.signals
+            .register_rate_alias("usdc_wmon_rate", other_rate)
+            .is_err()
+    );
+    assert!(
+        w.signals
+            .register_rate_alias("oob_rate", crate::signals::RateSlot(999))
+            .is_err()
+    );
+    w.signals
+        .set_market_rate("usdc_wmon_rate", 0.0, false, t0, Some(now_ns));
+    assert_eq!(w.resolve_pair_market_rate_idx(0), None);
+
+    let aux_a = w.signals.register_aux_slot("aux_a");
+    let aux_b = w.signals.register_aux_slot("aux_b");
+    assert!(w.signals.register_aux_alias("aux_a", aux_b).is_err());
+    assert!(
+        w.signals
+            .register_aux_alias("oob_aux", crate::signals::AuxSlot(999))
+            .is_err()
+    );
+    w.signals.register_aux_alias("aux_a_alias", aux_a).unwrap();
+    w.signals.register_aux_alias("aux_a_alias", aux_a).unwrap();
+
+    // 3. Copied TokenSignalBinding & PairRateBinding handles expire when world.signals is replaced
+    //    and rebind_signals() is called (never aliasing an unrelated slot of the new store).
+    let cached_tok = *w.signal_bindings().token_binding(&mon_addr).unwrap();
+    let cached_pair = *w.signal_bindings().pair_binding(0).unwrap();
+    w.signals = crate::signals::SignalState::new();
+    w.signals.set_clock_unix_ns(now_ns);
+    w.signals
+        .set_valuation("unrelated_val", 99.0, true, t0, Some(now_ns));
+    w.signals
+        .set_market_rate("unrelated_rate", 77.0, true, t0, Some(now_ns));
+    w.rebind_signals();
+    let nb = w.signal_bindings();
+    assert_eq!(
+        nb.resolve_token_binding(nb.token_binding(&mon_addr).unwrap(), &w.signals, t0, ttl),
+        None
+    );
+    assert_eq!(
+        nb.resolve_token_binding(&cached_tok, &w.signals, t0, ttl),
+        None,
+        "copied token binding from old store must not read unrelated slot"
+    );
+    assert_eq!(
+        nb.resolve_pair_binding(&cached_pair, &w.signals, t0, ttl),
+        None,
+        "copied pair binding from old store must not read unrelated slot"
+    );
+}

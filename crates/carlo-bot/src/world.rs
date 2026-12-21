@@ -422,28 +422,80 @@ impl Extensions {
     }
 }
 
-/// Pre-resolved O(1) valuation slot binding for one configured token (`BotConfig.monte.tokens`).
+/// Pre-resolved O(1) valuation slot handle for one configured token (`BotConfig.monte.tokens`).
+///
+/// Tagged with the owning [`SignalState::store_id`] so a cached handle copied before
+/// `world.rebind_signals()` can never alias an unrelated slot in a replacement store.
 #[derive(Clone, Copy, Debug)]
 pub struct TokenSignalBinding {
-    pub address: [u8; 20],
-    pub config_index: usize,
-    pub fixed_price_usd: Option<f64>,
-    pub val_slot: Option<ValSlot>,
+    store_id: u64,
+    address: [u8; 20],
+    config_index: usize,
+    fixed_price_usd: Option<f64>,
+    val_slot: Option<ValSlot>,
 }
 
-/// Pre-resolved O(1) market-rate slot binding for one configured taker pair (`BotConfig.taker.pairs`).
+impl TokenSignalBinding {
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    #[inline]
+    pub fn address(&self) -> [u8; 20] {
+        self.address
+    }
+
+    #[inline]
+    pub fn config_index(&self) -> usize {
+        self.config_index
+    }
+
+    #[inline]
+    pub fn fixed_price_usd(&self) -> Option<f64> {
+        self.fixed_price_usd
+    }
+
+    #[inline]
+    pub fn val_slot(&self) -> Option<ValSlot> {
+        self.val_slot
+    }
+}
+
+/// Pre-resolved O(1) market-rate slot handle for one configured taker pair (`BotConfig.taker.pairs`).
+///
+/// Tagged with the owning [`SignalState::store_id`] so a cached handle copied before
+/// `world.rebind_signals()` can never alias an unrelated slot in a replacement store.
 #[derive(Clone, Copy, Debug)]
 pub struct PairRateBinding {
-    pub pair_key: Option<PairKey>,
-    pub direct_scoped: Option<RateSlot>,
-    pub direct_bare: Option<RateSlot>,
-    pub in_scoped: Option<RateSlot>,
-    pub in_bare: Option<RateSlot>,
-    pub fixed_in: Option<f64>,
-    pub out_scoped: Option<RateSlot>,
-    pub out_bare: Option<RateSlot>,
-    pub fixed_out: Option<f64>,
-    pub invert_rate: bool,
+    store_id: u64,
+    pair_key: Option<PairKey>,
+    direct_scoped: Option<RateSlot>,
+    direct_bare: Option<RateSlot>,
+    in_scoped: Option<RateSlot>,
+    in_bare: Option<RateSlot>,
+    fixed_in: Option<f64>,
+    out_scoped: Option<RateSlot>,
+    out_bare: Option<RateSlot>,
+    fixed_out: Option<f64>,
+    invert_rate: bool,
+}
+
+impl PairRateBinding {
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    #[inline]
+    pub fn pair_key(&self) -> Option<PairKey> {
+        self.pair_key
+    }
+
+    #[inline]
+    pub fn invert_rate(&self) -> bool {
+        self.invert_rate
+    }
 }
 
 /// Pre-resolved signal slot table owned by [`WorldState`] and bound to a specific
@@ -461,6 +513,7 @@ impl SignalBindings {
     /// Pre-registers and resolves every configured token valuation, taker pair market rate, and
     /// taker MON valuation key against `signals` ONCE at startup.
     pub fn build(cfg: &BotConfig, signals: &mut SignalState) -> Self {
+        let store_id = signals.store_id();
         let mut tokens = Vec::with_capacity(cfg.monte.tokens.len());
         for (config_index, ct) in cfg.monte.tokens.iter().enumerate() {
             let Ok(address) = parse_address(&ct.address) else {
@@ -475,6 +528,7 @@ impl SignalBindings {
                     .map(|k| signals.register_valuation_slot_scoped(ct.monte_strategy_id.as_deref(), k))
             };
             tokens.push(TokenSignalBinding {
+                store_id,
                 address,
                 config_index,
                 fixed_price_usd: ct.fixed_price_usd.filter(|p| p.is_finite() && *p > 0.0),
@@ -525,6 +579,7 @@ impl SignalBindings {
                 .and_then(|t| t.fixed_price_usd)
                 .filter(|p| p.is_finite() && *p > 0.0);
             pairs.push(PairRateBinding {
+                store_id,
                 pair_key,
                 direct_scoped,
                 direct_bare,
@@ -546,7 +601,7 @@ impl SignalBindings {
             .map(|k| signals.register_valuation_slot(k));
 
         Self {
-            store_id: signals.store_id(),
+            store_id,
             tokens,
             pairs,
             taker_mon_val_slot,
@@ -570,6 +625,7 @@ impl SignalBindings {
     }
 
     /// Reads the live USD price for `binding` directly from its pre-resolved [`ValSlot`] (~6 ns).
+    /// Returns `None` if `binding` or `self` does not belong to `signals`.
     #[inline]
     pub fn resolve_token_binding(
         &self,
@@ -578,18 +634,19 @@ impl SignalBindings {
         now: Instant,
         max_age: Duration,
     ) -> Option<f64> {
+        if binding.store_id != self.store_id || !self.matches_store(signals) {
+            return None;
+        }
         if let Some(fixed) = binding.fixed_price_usd {
             return Some(fixed);
         }
         let slot = binding.val_slot?;
-        debug_assert!(self.matches_store(signals));
-        if !self.matches_store(signals) {
-            return None;
-        }
         let px = signals.get_valuation_slot(slot, now, max_age)?;
         (px.is_finite() && px > 0.0).then_some(px)
     }
 
+    /// Reads the live market rate for `binding` directly from its pre-resolved [`RateSlot`]s.
+    /// Returns `None` if `binding` or `self` does not belong to `signals`.
     #[inline]
     pub fn resolve_pair_binding(
         &self,
@@ -598,7 +655,7 @@ impl SignalBindings {
         now: Instant,
         max_age: Duration,
     ) -> Option<f64> {
-        if !self.matches_store(signals) {
+        if binding.store_id != self.store_id || !self.matches_store(signals) {
             return None;
         }
         if let Some(scoped) = binding.direct_scoped {

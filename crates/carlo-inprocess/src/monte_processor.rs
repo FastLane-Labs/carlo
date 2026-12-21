@@ -28,7 +28,7 @@ use monte_engine::{
 };
 use monte_market_data::live_consume::{NatsClient, ParsedEnvelope, parse_market_data_envelope};
 use monte_signals::{SignalNotification, SignalRegistry, SignalSnapshot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -127,7 +127,7 @@ pub(crate) enum MonteInbound {
 }
 
 /// Role determining validation & slot storage semantics for a watched Monte signal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WatchedRole {
     /// Positive finite USD valuation (`> 0.0`) written to a `ValSlot`.
     Valuation,
@@ -317,9 +317,11 @@ impl MonteSignalProcessor {
             }
         }
 
-        let mut outputs = Vec::with_capacity(cfg.watched_outputs.len());
-        let mut outputs_by_sig_idx: Vec<Vec<usize>> =
-            vec![Vec::new(); index_to_id.len().max(cfg.strategy.signals.len())];
+        // Pass 1: resolve every signal_id and register all canonical store_key slots first,
+        // rejecting any two outputs that map different Monte signals to the same (role, store_key).
+        let mut canonical_owners: HashMap<(WatchedRole, String), SignalId> = HashMap::new();
+        let mut staged: Vec<(usize, ResolvedSlot, Vec<InstrumentId>, Vec<String>)> =
+            Vec::with_capacity(cfg.watched_outputs.len());
         for spec in cfg.watched_outputs {
             let role_label = match spec.role {
                 WatchedRole::Valuation => "valuation",
@@ -332,34 +334,55 @@ impl MonteSignalProcessor {
                     spec.signal_id
                 )
             })?;
+            if let Some(prev) = canonical_owners.get(&(spec.role, spec.store_key.clone()))
+                && prev != &spec.signal_id
+            {
+                anyhow::bail!(
+                    "conflicting {role_label} destination key '{}': mapped to both '{}' and '{}'",
+                    spec.store_key,
+                    prev,
+                    spec.signal_id
+                );
+            }
+            canonical_owners.insert((spec.role, spec.store_key.clone()), spec.signal_id.clone());
             let slot = match spec.role {
                 WatchedRole::Valuation => {
-                    let s = world.signals.register_valuation_slot(spec.store_key.clone());
-                    for alias in &spec.alias_keys {
-                        world.signals.register_valuation_alias(alias.clone(), s);
-                    }
-                    ResolvedSlot::Valuation(s)
+                    ResolvedSlot::Valuation(world.signals.register_valuation_slot(spec.store_key))
                 }
                 WatchedRole::MarketRate => {
-                    let s = world.signals.register_rate_slot(spec.store_key.clone());
-                    for alias in &spec.alias_keys {
-                        world.signals.register_rate_alias(alias.clone(), s);
-                    }
-                    ResolvedSlot::MarketRate(s)
+                    ResolvedSlot::MarketRate(world.signals.register_rate_slot(spec.store_key))
                 }
                 WatchedRole::Aux => {
-                    let s = world.signals.register_aux_slot(spec.store_key.clone());
-                    for alias in &spec.alias_keys {
-                        world.signals.register_aux_alias(alias.clone(), s);
-                    }
-                    ResolvedSlot::Aux(s)
+                    ResolvedSlot::Aux(world.signals.register_aux_slot(spec.store_key))
                 }
             };
+            staged.push((sig_idx, slot, spec.feed_deps, spec.alias_keys));
+        }
+
+        // Pass 2: register all aliases AFTER canonical slots so declaration order cannot let an
+        // alias shadow or overwrite another output's canonical key.
+        let mut outputs = Vec::with_capacity(staged.len());
+        let mut outputs_by_sig_idx: Vec<Vec<usize>> =
+            vec![Vec::new(); index_to_id.len().max(cfg.strategy.signals.len())];
+        for (sig_idx, slot, feed_deps, alias_keys) in staged {
+            for alias in alias_keys {
+                match slot {
+                    ResolvedSlot::Valuation(s) => {
+                        world.signals.register_valuation_alias(alias, s)?;
+                    }
+                    ResolvedSlot::MarketRate(s) => {
+                        world.signals.register_rate_alias(alias, s)?;
+                    }
+                    ResolvedSlot::Aux(s) => {
+                        world.signals.register_aux_alias(alias, s)?;
+                    }
+                }
+            }
             let pos = outputs.len();
             outputs.push(ResolvedOutput {
                 signal_index: sig_idx,
                 slot,
-                feed_deps: spec.feed_deps,
+                feed_deps,
             });
             if outputs_by_sig_idx.len() <= sig_idx {
                 outputs_by_sig_idx.resize_with(sig_idx + 1, Vec::new);

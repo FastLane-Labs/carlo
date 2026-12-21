@@ -310,10 +310,36 @@ impl SignalState {
 
     /// Binds an additional alias name to an existing [`ValSlot`] so callers can look up the same
     /// zero-copy slot by stable alias or generated signal ID.
-    pub fn register_valuation_alias(&mut self, alias: impl Into<String>, slot: ValSlot) {
-        if slot.0 < self.valuations.len() {
-            self.val_index.insert(alias.into(), slot);
+    ///
+    /// Fails if `slot` is out of bounds or if `alias` is already bound to a different slot,
+    /// preserving immutable name-to-slot ownership for pre-resolved [`crate::SignalBindings`].
+    /// Re-registering the same `(alias, slot)` pair is idempotent.
+    pub fn register_valuation_alias(
+        &mut self,
+        alias: impl Into<String>,
+        slot: ValSlot,
+    ) -> anyhow::Result<()> {
+        if slot.0 >= self.valuations.len() {
+            anyhow::bail!(
+                "valuation alias slot {} out of bounds (len={})",
+                slot.0,
+                self.valuations.len()
+            );
         }
+        let alias = alias.into();
+        if let Some(&existing) = self.val_index.get(&alias) {
+            if existing == slot {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "valuation alias '{}' is already bound to slot {} (cannot rebind to slot {})",
+                alias,
+                existing.0,
+                slot.0
+            );
+        }
+        self.val_index.insert(alias, slot);
+        Ok(())
     }
 
     pub fn register_aux_slot(&mut self, key: impl Into<String>) -> AuxSlot {
@@ -329,10 +355,35 @@ impl SignalState {
 
     /// Binds an additional alias name to an existing [`AuxSlot`] so strategies can read by stable
     /// alias (e.g. `"imbalance"`) without hardcoding generated signal IDs.
-    pub fn register_aux_alias(&mut self, alias: impl Into<String>, slot: AuxSlot) {
-        if slot.0 < self.aux.len() {
-            self.aux_index.insert(alias.into(), slot);
+    ///
+    /// Fails if `slot` is out of bounds or if `alias` is already bound to a different slot.
+    /// Re-registering the same `(alias, slot)` pair is idempotent.
+    pub fn register_aux_alias(
+        &mut self,
+        alias: impl Into<String>,
+        slot: AuxSlot,
+    ) -> anyhow::Result<()> {
+        if slot.0 >= self.aux.len() {
+            anyhow::bail!(
+                "auxiliary alias slot {} out of bounds (len={})",
+                slot.0,
+                self.aux.len()
+            );
         }
+        let alias = alias.into();
+        if let Some(&existing) = self.aux_index.get(&alias) {
+            if existing == slot {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "auxiliary alias '{}' is already bound to slot {} (cannot rebind to slot {})",
+                alias,
+                existing.0,
+                slot.0
+            );
+        }
+        self.aux_index.insert(alias, slot);
+        Ok(())
     }
 
     pub fn register_rate_slot(&mut self, key: impl Into<String>) -> RateSlot {
@@ -358,10 +409,37 @@ impl SignalState {
         self.register_rate_slot(scoped_key(strategy_id, key))
     }
 
-    pub fn register_rate_alias(&mut self, alias: impl Into<String>, slot: RateSlot) {
-        if slot.0 < self.rates.len() {
-            self.rate_index.insert(alias.into(), slot);
+    /// Binds an additional alias name to an existing [`RateSlot`].
+    ///
+    /// Fails if `slot` is out of bounds or if `alias` is already bound to a different slot,
+    /// preserving immutable name-to-slot ownership for pre-resolved [`crate::SignalBindings`].
+    /// Re-registering the same `(alias, slot)` pair is idempotent.
+    pub fn register_rate_alias(
+        &mut self,
+        alias: impl Into<String>,
+        slot: RateSlot,
+    ) -> anyhow::Result<()> {
+        if slot.0 >= self.rates.len() {
+            anyhow::bail!(
+                "market-rate alias slot {} out of bounds (len={})",
+                slot.0,
+                self.rates.len()
+            );
         }
+        let alias = alias.into();
+        if let Some(&existing) = self.rate_index.get(&alias) {
+            if existing == slot {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "market-rate alias '{}' is already bound to slot {} (cannot rebind to slot {})",
+                alias,
+                existing.0,
+                slot.0
+            );
+        }
+        self.rate_index.insert(alias, slot);
+        Ok(())
     }
 
     #[inline]

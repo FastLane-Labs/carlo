@@ -156,7 +156,7 @@ fn compute_compromised_categories_inner(
         let (cfg_tok, fresh_px) = if let Some(b) = bindings {
             match b.token_binding(&tok.address) {
                 Some(tb) => (
-                    cfg.monte.tokens.get(tb.config_index),
+                    cfg.monte.tokens.get(tb.config_index()),
                     b.resolve_token_binding(tb, signals, now, max_age),
                 ),
                 None => (None, None),
@@ -269,7 +269,7 @@ fn build_price_plan_inner(
         let (cfg_tok, fresh_px) = if let Some(b) = bindings {
             match b.token_binding(&tok.address) {
                 Some(tb) => (
-                    cfg.monte.tokens.get(tb.config_index),
+                    cfg.monte.tokens.get(tb.config_index()),
                     b.resolve_token_binding(tb, signals, now, max_age),
                 ),
                 None => (None, None),
