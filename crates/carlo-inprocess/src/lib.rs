@@ -72,7 +72,7 @@ pub struct InProcessApp<S: Strategy> {
     registry: SignalRegistry,
     strategy_factory: StrategyFactory<S>,
     customize_runtime: Option<RuntimeCustomizer<S>>,
-    feed_starter: Option<FeedStarterHook>,
+    feed_starters: Vec<FeedStarterHook>,
     extra_watched_signals: Vec<SignalId>,
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
@@ -97,7 +97,7 @@ impl<S: Strategy> InProcessApp<S> {
             registry,
             strategy_factory: Box::new(factory),
             customize_runtime: None,
-            feed_starter: None,
+            feed_starters: Vec::new(),
             extra_watched_signals: Vec::new(),
             signal_observer: None,
             batch_observer: None,
@@ -117,13 +117,14 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
-    /// Hook invoked right after Monte's engine is ready in BOTH `--doctor` and live modes so
-    /// direct-only bots (with NATS disabled) can start their in-process CEX WebSockets cleanly.
+    /// Additive hook invoked right after Monte's engine is ready in BOTH `--doctor` and live
+    /// modes so direct-only bots (with NATS disabled) can start one or more in-process market-data
+    /// feeds cleanly in registration order.
     pub fn with_feed_starter<F>(mut self, f: F) -> Self
     where
         F: FnOnce(&BotConfig, &FeedHandles) -> Result<()> + Send + 'static,
     {
-        self.feed_starter = Some(Box::new(f));
+        self.feed_starters.push(Box::new(f));
         self
     }
 
@@ -276,7 +277,7 @@ impl<S: Strategy> InProcessApp<S> {
                 self.disable_nats_market_data,
                 busy_poll,
                 Duration::from_secs(cli.listen_secs.max(1)),
-                self.feed_starter,
+                self.feed_starters,
             );
         }
 
@@ -284,7 +285,7 @@ impl<S: Strategy> InProcessApp<S> {
         let stop_nats_c = Arc::clone(&stop_nats);
         let disable_nats_md = self.disable_nats_market_data;
         let nats_addr = cfg.monte.nats_addr.clone();
-        let feed_starter = self.feed_starter;
+        let feed_starters = self.feed_starters;
         let cfg_for_hook = cfg.clone();
 
         let mut builder = RuntimeBuilder::with_strategy_factory(
@@ -310,7 +311,7 @@ impl<S: Strategy> InProcessApp<S> {
                     stop_nats_c,
                 );
             }
-            if let Some(starter) = feed_starter {
+            if !feed_starters.is_empty() {
                 let handles = FeedHandles {
                     direct_packets: DirectPacketSender::from_parts(
                         direct_tx,
@@ -320,7 +321,9 @@ impl<S: Strategy> InProcessApp<S> {
                     events: ctx.event_tx.clone(),
                     runtime: Some(ctx),
                 };
-                starter(&cfg_for_hook, &handles)?;
+                for starter in feed_starters {
+                    starter(&cfg_for_hook, &handles)?;
+                }
             }
             Ok(())
         });
@@ -386,7 +389,7 @@ fn run_inprocess_doctor(
     disable_nats: bool,
     busy_poll: bool,
     listen_dur: Duration,
-    feed_starter: Option<FeedStarterHook>,
+    feed_starters: Vec<FeedStarterHook>,
 ) -> Result<()> {
     let (ev_tx, mut ev_rx) = event_channel(cfg.runtime.event_queue_capacity);
     let stop = Arc::new(AtomicBool::new(false));
@@ -413,13 +416,15 @@ fn run_inprocess_doctor(
     } else {
         None
     };
-    if let Some(starter) = feed_starter {
+    if !feed_starters.is_empty() {
         let handles = FeedHandles {
             direct_packets: DirectPacketSender::from_parts(direct_tx, ev_tx.clone(), wake_armed),
             events: ev_tx.clone(),
             runtime: None,
         };
-        starter(&cfg, &handles)?;
+        for starter in feed_starters {
+            starter(&cfg, &handles)?;
+        }
     }
 
     let deadline = Instant::now() + listen_dur;

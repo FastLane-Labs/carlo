@@ -403,10 +403,42 @@ impl SenderPool {
         if !slot.initialized {
             slot.initialized = true;
             slot.needs_resync = false;
+            slot.confirmed_nonce = snap.latest_nonce;
+            if slot.in_use {
+                // Preserve a startup-restored pending reservation unless chain state proves it
+                // already mined (`latest_nonce > restored_nonce`) or the restored nonce is ahead
+                // of chain latest (nonce gap). Once the target block + reuse window has elapsed,
+                // allow replacement while retaining `was_last_mined = false` and fee floors.
+                if snap.latest_nonce > slot.nonce {
+                    slot.nonce = snap.latest_nonce;
+                    slot.in_use = false;
+                    slot.broadcast_pending = false;
+                    slot.was_last_mined = true;
+                    slot.last_tx_hash = None;
+                    slot.last_fee_cap = 0;
+                    slot.last_tip_cap = 0;
+                } else if snap.latest_nonce == slot.nonce {
+                    slot.pending_nonce = slot.pending_nonce.max(slot.nonce.saturating_add(1));
+                    slot.was_last_mined = false;
+                    if snap.block_number
+                        >= slot.last_target_block.saturating_add(self.reuse_after_blocks)
+                    {
+                        slot.in_use = false;
+                    }
+                } else {
+                    slot.nonce = snap.latest_nonce;
+                    slot.in_use = false;
+                    slot.broadcast_pending = false;
+                    slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
+                    slot.last_tx_hash = None;
+                    slot.last_fee_cap = 0;
+                    slot.last_tip_cap = 0;
+                }
+                return;
+            }
             // On startup, use canonical latest nonce; if pending > latest there is an unknown
             // in-flight tx, so mark `was_last_mined = false` so replacement rules apply if reused.
             slot.nonce = snap.latest_nonce;
-            slot.confirmed_nonce = snap.latest_nonce;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.in_use = false;
             slot.broadcast_pending = false;

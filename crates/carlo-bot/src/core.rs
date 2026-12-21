@@ -127,16 +127,23 @@ impl<S: Strategy> EngineCore<S> {
 
     /// Fallible crash-recovery restoration for previously dispatched pending transactions.
     ///
-    /// Validates `dispatch_id` and `tx_hash` uniqueness, advances Core's dispatch-ID allocator
-    /// strictly past every restored ID, resets process-local `receipt_poll_in_flight` / `cancel`
-    /// state, and reserves each still-pending sender nonce in [`SenderPool`] so Core cannot hand
-    /// out a duplicate nonce even if the startup RPC snapshot has not yet observed the mempool tx.
+    /// Validates `dispatch_id` (non-zero, strictly `< u64::MAX`, unique) and `tx_hash` (required
+    /// and unique — only signed/broadcast transactions can be polled/reconciled after restart),
+    /// advances Core's dispatch-ID allocator strictly past every restored ID, resets process-local
+    /// `receipt_poll_in_flight` / `cancel` state, reserves each still-pending sender nonce and
+    /// historical replacement fee floor in [`SenderPool`], and reconstructs pending Maker lane
+    /// sequence tracking in [`PublicationTracker`].
     pub fn restore_in_flight(&mut self, txs: Vec<InFlightTx>) -> anyhow::Result<()> {
         let mut seen_ids = std::collections::HashSet::with_capacity(txs.len());
         let mut seen_hashes = std::collections::HashSet::with_capacity(txs.len());
         for tx in &txs {
             if tx.dispatch_id == 0 {
                 anyhow::bail!("restored InFlightTx has invalid dispatch_id 0");
+            }
+            if tx.dispatch_id == u64::MAX {
+                anyhow::bail!(
+                    "restored InFlightTx has dispatch_id u64::MAX which exhausts the allocator"
+                );
             }
             if !seen_ids.insert(tx.dispatch_id)
                 || self.world.in_flight.get_by_id(tx.dispatch_id).is_some()
@@ -146,12 +153,21 @@ impl<S: Strategy> EngineCore<S> {
                     tx.dispatch_id
                 );
             }
-            if let Some(h) = tx.tx_hash
-                && (!seen_hashes.insert(h) || self.world.in_flight.contains_hash(&h))
-            {
+            let Some(h) = tx.tx_hash else {
+                anyhow::bail!(
+                    "restored InFlightTx {} has no tx_hash; only signed/broadcast transactions can be restored",
+                    tx.dispatch_id
+                );
+            };
+            if !seen_hashes.insert(h) || self.world.in_flight.contains_hash(&h) {
                 anyhow::bail!("duplicate tx_hash in restored in-flight transactions");
             }
         }
+        let default_reg_gen = self
+            .world
+            .pool()
+            .map(|p| p.registry_generation)
+            .unwrap_or(self.world.publications.last_seen_gen);
         for mut tx in txs {
             tx.receipt_poll_in_flight = false;
             tx.cancel = None;
@@ -164,9 +180,77 @@ impl<S: Strategy> EngineCore<S> {
                     tx.nonce,
                     tx.tx_hash,
                     tx.target_block,
-                    0,
-                    0,
+                    tx.effective_fee_cap,
+                    tx.effective_tip_cap,
                 );
+            }
+            let reg_gen = tx
+                .publication_registry_generation
+                .unwrap_or(default_reg_gen);
+            match tx.publication_lane {
+                Some(LANE_PRICES) => {
+                    if let Some(seq) = tx.publication_seq {
+                        self.world.publications.register_price_dispatch(PendingPriceTx {
+                            dispatch_id: tx.dispatch_id,
+                            tx_hash: tx.tx_hash,
+                            sender: tx.sender,
+                            nonce: tx.nonce,
+                            sequence: seq,
+                            registry_generation: reg_gen,
+                            valid_until_block: tx
+                                .publication_valid_until_block
+                                .unwrap_or_else(|| tx.target_block.max(1)),
+                            submitted_block: tx.target_block.saturating_sub(1),
+                            sides_mask: tx.publication_sides_mask.unwrap_or(0),
+                            prices_usd: Vec::new(),
+                        });
+                    }
+                }
+                Some(LANE_RISK) => {
+                    if let Some(seq) = tx.publication_lane_seq {
+                        let replace = self
+                            .world
+                            .publications
+                            .pending_risk
+                            .as_ref()
+                            .is_none_or(|cur| seq >= cur.sequence);
+                        if replace {
+                            self.world.publications.pending_risk = Some(PendingLaneTx {
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                submitted_at: tx.broadcast_at.unwrap_or(tx.created_at),
+                                risk_meta: tx.risk_meta,
+                            });
+                        }
+                    }
+                }
+                Some(LANE_WRAPPERS) => {
+                    if let Some(seq) = tx.publication_lane_seq {
+                        let replace = self
+                            .world
+                            .publications
+                            .pending_wrapper
+                            .as_ref()
+                            .is_none_or(|cur| seq >= cur.sequence);
+                        if replace {
+                            self.world.publications.pending_wrapper = Some(PendingLaneTx {
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                submitted_at: tx.broadcast_at.unwrap_or(tx.created_at),
+                                risk_meta: None,
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
             self.world.in_flight.insert(tx);
         }
@@ -1101,8 +1185,25 @@ impl<S: Strategy> EngineCore<S> {
                 self.world.publications.attach_tx_hash(id, inc.tx_hash);
             }
             if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
+                if let Some(c) = e.cancel.as_ref() {
+                    c.store(true, Ordering::Release);
+                }
                 e.mined_nonce_recorded = true;
                 e.receipt_poll_in_flight = true;
+            }
+            // Cancel and retire any OTHER same-nonce siblings or held replacements immediately
+            // now that the nonce has been consumed onchain, while preserving `id` for full log check.
+            let other_siblings = self.world.in_flight.take_other_for_sender_nonce(
+                inc.sender,
+                inc.nonce,
+                id,
+            );
+            for sib in &other_siblings {
+                if let Some(c) = sib.cancel.as_ref() {
+                    c.store(true, Ordering::Release);
+                }
+                self.active_assignments.remove(&sib.dispatch_id);
+                self.world.publications.remove_dispatch(sib.dispatch_id);
             }
             let _ = self.world.chain.record_tx_inclusion(
                 inc.proposal_id,
@@ -1121,15 +1222,22 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         let taken = matched_id.and_then(|id| self.world.in_flight.remove_by_id(id));
+        if let Some(ref t) = taken
+            && let Some(c) = t.cancel.as_ref()
+        {
+            c.store(true, Ordering::Release);
+        }
         // Since EVM consensus executes at most ONE transaction for a given `(sender, nonce)`,
-        // retire any other same-nonce sibling entries (e.g. an unacknowledged exclusive pair leg
-        // when an early `TxnEnd` receipt arrived ahead of `Event::TxBroadcast`) so neither leg
-        // remains stranded in `in_flight` or `active_assignments`!
+        // revoke broadcaster authorization and retire any other same-nonce sibling/replacement
+        // entries so held work can NEVER fire after the nonce is already consumed!
         let siblings_retired = self
             .world
             .in_flight
             .take_all_for_sender_nonce(inc.sender, inc.nonce);
         for sib in &siblings_retired {
+            if let Some(c) = sib.cancel.as_ref() {
+                c.store(true, Ordering::Release);
+            }
             self.active_assignments.remove(&sib.dispatch_id);
             self.world.publications.remove_dispatch(sib.dispatch_id);
         }
@@ -1415,9 +1523,15 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: act.target_block,
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane,
             publication_lane: Some(LANE_PRICES),
             publication_seq: Some(seq),
+            publication_lane_seq: None,
+            publication_registry_generation: Some(snap.registry_generation),
+            publication_valid_until_block: Some(act.valid_until_block),
+            publication_sides_mask: Some(act.plan.sides_mask),
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
@@ -1510,9 +1624,15 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: head.block_number.saturating_add(1),
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane: false,
             publication_lane: Some(LANE_RISK),
             publication_seq: None,
+            publication_lane_seq: Some(act.risk_sequence),
+            publication_registry_generation: Some(act.registry_generation),
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: Some(risk_meta),
             taker_pair: None,
             receipt_poll_in_flight: false,
@@ -1592,9 +1712,15 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: head.block_number.saturating_add(1),
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane: false,
             publication_lane: Some(LANE_WRAPPERS),
             publication_seq: None,
+            publication_lane_seq: Some(act.wrapper_sequence),
+            publication_registry_generation: Some(act.registry_generation),
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
@@ -1670,9 +1796,15 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: head.block_number.saturating_add(1),
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane: false,
             publication_lane: None,
             publication_seq: None,
+            publication_lane_seq: None,
+            publication_registry_generation: None,
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
@@ -1904,6 +2036,7 @@ impl<S: Strategy> EngineCore<S> {
             let cancel = Arc::new(AtomicBool::new(false));
             let is_fastlane = matches!(tx_route, TxRouteIntent::FastLaneBid { .. });
 
+            let bundled_sides_mask = bundled_plan.as_ref().map(|p| p.sides_mask);
             if let (Some(seq), Some(plan)) = (bundled_seq, bundled_plan) {
                 self.world.publications.register_price_dispatch(PendingPriceTx {
                     dispatch_id,
@@ -1929,9 +2062,15 @@ impl<S: Strategy> EngineCore<S> {
                 created_at: self.world.now,
                 broadcast_at: None,
                 target_block: act.target_block,
+                effective_fee_cap: assignment.effective_fee_cap,
+                effective_tip_cap: assignment.effective_tip_cap,
                 is_fastlane,
                 publication_lane: bundled_seq.map(|_| LANE_PRICES),
                 publication_seq: bundled_seq,
+                publication_lane_seq: None,
+                publication_registry_generation: bundled_seq.map(|_| snap.registry_generation),
+                publication_valid_until_block: bundled_seq.map(|_| act.valid_until_block),
+                publication_sides_mask: bundled_sides_mask,
                 risk_meta: None,
                 taker_pair: Some((act.pair_key, act.pair_label.clone())),
                 receipt_poll_in_flight: false,
@@ -2033,9 +2172,15 @@ impl<S: Strategy> EngineCore<S> {
             created_at: self.world.now,
             broadcast_at: None,
             target_block: act.target_block,
+            effective_fee_cap: assignment.effective_fee_cap,
+            effective_tip_cap: assignment.effective_tip_cap,
             is_fastlane,
             publication_lane: None,
             publication_seq: None,
+            publication_lane_seq: None,
+            publication_registry_generation: None,
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
@@ -2148,9 +2293,15 @@ impl<S: Strategy> EngineCore<S> {
                 created_at: self.world.now,
                 broadcast_at: None,
                 target_block: leg.target_block,
+                effective_fee_cap: leg_assign.effective_fee_cap,
+                effective_tip_cap: leg_assign.effective_tip_cap,
                 is_fastlane,
                 publication_lane: None,
                 publication_seq: None,
+                publication_lane_seq: None,
+                publication_registry_generation: None,
+                publication_valid_until_block: None,
+                publication_sides_mask: None,
                 risk_meta: None,
                 taker_pair: None,
                 receipt_poll_in_flight: false,
@@ -2494,8 +2645,11 @@ impl<S: Strategy> EngineCore<S> {
 
     #[inline]
     fn alloc_dispatch_id(&mut self) -> u64 {
-        let id = self.next_dispatch_id;
-        self.next_dispatch_id = self.next_dispatch_id.saturating_add(1);
+        let mut id = self.next_dispatch_id.max(1);
+        while self.world.in_flight.get_by_id(id).is_some() {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_dispatch_id = id.wrapping_add(1).max(1);
         id
     }
 }

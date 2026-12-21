@@ -11,7 +11,7 @@ use carlo_core::signer::Eip1559Tx;
 use carlo_core::wire::encode_fastlane_flash_bid_with_flags;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -21,17 +21,24 @@ use tracing::{debug, warn};
 ///
 /// Implement [`Self::send_raw_tx`] for async HTTP/WebSocket relays (dispatched off the OS signer
 /// thread onto Tokio so workers never stall on network responses), or additionally override
-/// [`Self::send_raw_tx_sync`] for raw TCP/IPC socket transports that execute synchronously without
-/// a Tokio hop.
+/// [`Self::supports_sync`] + [`Self::send_raw_tx_sync`] for raw TCP/IPC socket transports that
+/// execute synchronously on the OS signer thread without a Tokio hop.
 pub trait TxTransport: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>>;
 
-    /// Optional synchronous fast path executed directly on the broadcaster OS thread. Return
-    /// `None` (default) to dispatch [`Self::send_raw_tx`] asynchronously onto Tokio.
-    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Option<Result<()>> {
-        None
+    /// Pure mode selector checked BEFORE any dispatch side effects (`exclusive_claim`, `sent_at`,
+    /// and [`TxJournalSink::on_tx_dispatched`]). Override to return `true` when implementing
+    /// [`Self::send_raw_tx_sync`]. Default `false` dispatches [`Self::send_raw_tx`] onto Tokio.
+    fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool {
+        false
+    }
+
+    /// Synchronous fast path executed directly on the broadcaster OS thread (or inline on a
+    /// scheduled-send task) when [`Self::supports_sync`] returns `true`.
+    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<()> {
+        anyhow::bail!("TxTransport::supports_sync returned true without overriding send_raw_tx_sync")
     }
 }
 
@@ -98,10 +105,6 @@ pub struct TxBroadcaster {
     event_tx: EventSender,
 }
 
-const SYNC_HINT_UNKNOWN: u8 = 0;
-const SYNC_HINT_SYNC: u8 = 1;
-const SYNC_HINT_ASYNC: u8 = 2;
-
 impl TxBroadcaster {
     pub fn spawn(
         worker_count: usize,
@@ -142,7 +145,6 @@ impl TxBroadcaster {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
         let in_flight_async = Arc::new(AtomicUsize::new(0));
-        let sync_hint = Arc::new(AtomicU8::new(SYNC_HINT_UNKNOWN));
 
         for idx in 0..count {
             let rx = queue_rx.clone();
@@ -150,7 +152,6 @@ impl TxBroadcaster {
             let shutdown_c = Arc::clone(&shutdown);
             let shutdown_notify_c = Arc::clone(&shutdown_notify);
             let in_flight_c = Arc::clone(&in_flight_async);
-            let sync_hint_c = Arc::clone(&sync_hint);
             let transport_c = Arc::clone(&transport);
             let journal_c = Arc::clone(&journal);
             let events_c = event_tx.clone();
@@ -174,7 +175,6 @@ impl TxBroadcaster {
                             &shutdown_c,
                             &shutdown_notify_c,
                             &in_flight_c,
-                            &sync_hint_c,
                             spin_window,
                             &transport_c,
                             &journal_c,
@@ -312,7 +312,6 @@ fn run_single_dispatch(
     shutdown: &Arc<AtomicBool>,
     shutdown_notify: &Arc<Notify>,
     in_flight_async: &Arc<AtomicUsize>,
-    sync_hint: &Arc<AtomicU8>,
     spin_window: Duration,
     transport: &Arc<dyn TxTransport>,
     journal: &Arc<dyn TxJournalSink>,
@@ -429,7 +428,6 @@ fn run_single_dispatch(
         let shutdown_c = Arc::clone(shutdown);
         let notify_c = Arc::clone(shutdown_notify);
         let in_flight_c = Arc::clone(in_flight_async);
-        let sync_hint_c = Arc::clone(sync_hint);
         let transport_c = Arc::clone(transport);
         let journal_c = Arc::clone(journal);
         let event_tx_c = event_tx.clone();
@@ -494,7 +492,6 @@ fn run_single_dispatch(
                 cancel.as_deref(),
                 exclusive_claim.as_deref(),
                 &shutdown_c,
-                &sync_hint_c,
                 &transport_c,
                 &journal_c,
                 &event_tx_c,
@@ -543,17 +540,10 @@ fn run_single_dispatch(
         return;
     }
 
-    // 6. Fast path for synchronous transports (zero Tokio hop):
-    //    - Non-exclusive: probe sync directly unless already known async.
-    //    - Exclusive pair: run inline only once transport is known sync (otherwise check & claim
-    //      atomically right at Tokio transport entry so an aborted claim is never burned!).
-    let hint = sync_hint.load(Ordering::Relaxed);
-    let try_inline_sync = if exclusive_claim.is_some() {
-        hint == SYNC_HINT_SYNC
-    } else {
-        hint != SYNC_HINT_ASYNC
-    };
-    if try_inline_sync {
+    // 6. Fast path for synchronous transports (zero Tokio hop): mode is declared upfront via
+    //    `supports_sync` so authorization, exclusive claim, `sent_at`, and `on_tx_dispatched`
+    //    execute in one exact pre-send sequence starting from the very first transaction!
+    if transport.supports_sync(&envelope) {
         if let Some(claim) = exclusive_claim.as_deref()
             && claim
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -573,31 +563,18 @@ fn run_single_dispatch(
             return;
         }
         let sent_at = Instant::now();
-        if hint == SYNC_HINT_SYNC {
-            journal.on_tx_dispatched(&envelope, sent_at);
-        }
-        if let Some(sync_res) = transport.send_raw_tx_sync(&envelope) {
-            let returned_at = Instant::now();
-            if hint != SYNC_HINT_SYNC {
-                sync_hint.store(SYNC_HINT_SYNC, Ordering::Relaxed);
-                journal.on_tx_dispatched(&envelope, sent_at);
-            }
-            emit_broadcast_outcome(
-                sync_res,
-                &envelope,
-                sent_at,
-                returned_at,
-                journal.as_ref(),
-                event_tx,
-            );
-            return;
-        }
-        // Transport is async; remember hint and release any tentative exclusive claim so the
-        // spawned task re-checks and claims atomically right at transport entry!
-        sync_hint.store(SYNC_HINT_ASYNC, Ordering::Relaxed);
-        if let Some(claim) = exclusive_claim.as_deref() {
-            claim.store(false, Ordering::Release);
-        }
+        journal.on_tx_dispatched(&envelope, sent_at);
+        let sync_res = transport.send_raw_tx_sync(&envelope);
+        let returned_at = Instant::now();
+        emit_broadcast_outcome(
+            sync_res,
+            &envelope,
+            sent_at,
+            returned_at,
+            journal.as_ref(),
+            event_tx,
+        );
+        return;
     }
 
     // 7. Non-blocking async transport path: spawn onto Tokio so this OS signer worker is
@@ -607,7 +584,6 @@ fn run_single_dispatch(
     let epoch_c = Arc::clone(active_epoch);
     let shutdown_c = Arc::clone(shutdown);
     let in_flight_c = Arc::clone(in_flight_async);
-    let sync_hint_c = Arc::clone(sync_hint);
     let transport_c = Arc::clone(transport);
     let journal_c = Arc::clone(journal);
     let event_tx_c = event_tx.clone();
@@ -620,7 +596,6 @@ fn run_single_dispatch(
             cancel.as_deref(),
             exclusive_claim.as_deref(),
             &shutdown_c,
-            &sync_hint_c,
             &transport_c,
             &journal_c,
             &event_tx_c,
@@ -640,7 +615,6 @@ async fn execute_guarded_transport_async(
     cancel: Option<&AtomicBool>,
     exclusive_claim: Option<&AtomicBool>,
     shutdown: &AtomicBool,
-    sync_hint: &AtomicU8,
     transport: &Arc<dyn TxTransport>,
     journal: &Arc<dyn TxJournalSink>,
     event_tx: &EventSender,
@@ -679,11 +653,9 @@ async fn execute_guarded_transport_async(
     }
     let sent_at = Instant::now();
     journal.on_tx_dispatched(&envelope, sent_at);
-    let res = if let Some(sync_res) = transport.send_raw_tx_sync(&envelope) {
-        sync_hint.store(SYNC_HINT_SYNC, Ordering::Relaxed);
-        sync_res
+    let res = if transport.supports_sync(&envelope) {
+        transport.send_raw_tx_sync(&envelope)
     } else {
-        sync_hint.store(SYNC_HINT_ASYNC, Ordering::Relaxed);
         transport.send_raw_tx(&envelope).await
     };
     let returned_at = Instant::now();

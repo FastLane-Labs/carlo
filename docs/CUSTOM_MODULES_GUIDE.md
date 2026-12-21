@@ -240,17 +240,18 @@ All async edges plug cleanly into [`RuntimeBuilder`](../crates/carlo-bot/src/run
 
 ### `TxTransport` & `TxJournalSink` (Custom Relays, Sync Sockets & Journals)
 
-Carlo's work-stealing `TxBroadcaster` handles `SenderPool` nonces, parallel EIP-1559 signing with thread-local RLP scratch buffers, optional per-worker CPU pinning (`broadcast_pin_cpus`), precision `send_at` spin-waiting with per-tx cancel & `active_epoch` abort, and true pre-send `sent_at` / post-return `returned_at` timestamps automatically. Implement `send_raw_tx` for non-blocking async relays (spawned off the OS signer thread onto Tokio so workers never stall on HTTP RTT), or override `send_raw_tx_sync` for synchronous raw TCP/IPC socket transports:
+Carlo's work-stealing `TxBroadcaster` handles `SenderPool` nonces, parallel EIP-1559 signing with thread-local RLP scratch buffers, optional per-worker CPU pinning (`broadcast_pin_cpus`), precision `send_at` spin-waiting with per-tx cancel & `active_epoch` abort, and true pre-send `sent_at` / post-return `returned_at` timestamps automatically. Implement `send_raw_tx` for non-blocking async relays (spawned off the OS signer thread onto Tokio so workers never stall on HTTP RTT), or override `supports_sync` + `send_raw_tx_sync` for synchronous raw TCP/IPC socket transports:
 
 ```rust
 pub trait TxTransport: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>>;
-    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Option<Result<()>> { None }
+    fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool { false }
+    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<()> { ... }
 }
 ```
 
-Register with `.with_transport(Arc::new(my_transport))`, optionally attach a non-blocking `.with_journal_sink(Arc::new(my_journal))` (`on_tx_dispatched` fires right at transport entry before awaiting the response), and restore any pending startup transactions via `.with_initial_in_flight(restored_txs)` (validated via `EngineCore::restore_in_flight`, advancing dispatch IDs, resetting process-local poll flags, and reserving pending sender nonces).
+Register with `.with_transport(Arc::new(my_transport))`, optionally attach a non-blocking `.with_journal_sink(Arc::new(my_journal))` (`on_tx_dispatched` fires right at transport entry before awaiting or executing the transport call, including on the very first synchronous dispatch), and restore any pending startup transactions via `.with_initial_in_flight(restored_txs)` (validated via `EngineCore::restore_in_flight`, preserving sender reservations across delayed initial account snapshots, historical replacement fee floors, and pending Maker lane sequences).
 
 ### `ChainFeed` (In-Process Execution Events)
 
@@ -264,7 +265,7 @@ Implement [`CapitalManager`](../crates/carlo-bot/src/runtime/workers.rs) (`.with
 
 - `.with_telemetry(Arc::new(my_sink))`: Replace or tee `PrometheusTelemetry` (`&self`, must stay non-blocking).
 - `.with_effect_handler(Arc::new(my_handler))`: Receives Carlo's shared [`RuntimeContext`] (`event_tx`, concurrency/quiet-window-gated `rpc` with `call_batch`, dedicated gate-free `submit_rpc`, `prop_amm`, `updater_addrs`, `active_epoch`, `quiet_window`, `shutdown`, `rt_handle`) in `init(...)`, handles `Action::CustomEffect` off the hot thread, and pushes results back via `EventSender`.
-- `.with_on_started_ctx(|ctx| { ... })`: Startup hook receiving the same [`RuntimeContext`] (also exposed as `handles.runtime` in `carlo-inprocess`).
+- `.with_on_started_ctx(|ctx| { ... })`: Additive startup hook receiving the same [`RuntimeContext`] (also exposed as `handles.runtime` in `carlo-inprocess`). Multiple hooks execute in registration order before Core enters its live loop; the first error cleanly aborts startup.
 
 ---
 

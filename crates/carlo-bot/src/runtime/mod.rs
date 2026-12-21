@@ -32,7 +32,7 @@ use carlo_core::sender_pool::SenderPool;
 use carlo_core::signer::LocalSigner;
 use carlo_core::wire::parse_address;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -62,6 +62,159 @@ fn is_urgent_risk_event(ev: &Event) -> bool {
     matches!(ev, Event::SignalDelta(d) if is_urgent_risk_delta(d))
 }
 
+/// Internal channel envelope tagging `Event::SignalDelta` with a monotonic producer ingress
+/// sequence so urgent invalidations promoted onto the high-priority lane can NEVER be reversed
+/// when an older valid delta later drains out of the normal lane.
+struct QueuedEvent {
+    seq: u64,
+    ev: Event,
+}
+
+#[derive(Clone, Copy)]
+enum SignalKind {
+    Valuation = 0,
+    Aux = 1,
+    MarketRate = 2,
+    Short = 3,
+    SideControl = 4,
+}
+
+/// Zero-overhead per-key / global invalidation fence on [`EventReceiver`].
+///
+/// On the steady-state fast path (`seq == 0 || seq > max_seq`), checking the fence is a single
+/// integer comparison with zero hash lookups and zero allocations.
+#[derive(Default)]
+struct SignalFence {
+    max_seq: u64,
+    global_seq: u64,
+    prefix_seqs: Vec<(String, u64)>,
+    /// Keyed by signal store key -> `[Valuation, Aux, MarketRate, Short, SideControl]` max seqs.
+    /// Using `String` keys lets normal-lane lookups borrow `&str` with zero heap allocation.
+    by_key: HashMap<String, [u64; 5]>,
+}
+
+impl SignalFence {
+    fn record_key(&mut self, kind: SignalKind, key: &str, seq: u64) {
+        if let Some(arr) = self.by_key.get_mut(key) {
+            let slot = &mut arr[kind as usize];
+            if seq > *slot {
+                *slot = seq;
+            }
+            return;
+        }
+        if self.by_key.len() >= 4096 {
+            let floor = self.max_seq.saturating_sub(4096);
+            self.by_key.retain(|_, arr| arr.iter().any(|&s| s >= floor));
+        }
+        let mut arr = [0u64; 5];
+        arr[kind as usize] = seq;
+        self.by_key.insert(key.to_owned(), arr);
+    }
+
+    fn record_high(&mut self, seq: u64, delta: &SignalDelta) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.max_seq {
+            self.max_seq = seq;
+        }
+        match delta {
+            SignalDelta::InvalidateAllNats => {
+                self.global_seq = self.global_seq.max(seq);
+            }
+            SignalDelta::InvalidateSourcePrefix { prefix } => {
+                if let Some((_, existing)) = self.prefix_seqs.iter_mut().find(|(p, _)| p == prefix)
+                {
+                    *existing = (*existing).max(seq);
+                } else {
+                    if self.prefix_seqs.len() >= 64
+                        && let Some((min_idx, _)) =
+                            self.prefix_seqs.iter().enumerate().min_by_key(|(_, (_, s))| *s)
+                    {
+                        self.prefix_seqs.swap_remove(min_idx);
+                    }
+                    self.prefix_seqs.push((prefix.clone(), seq));
+                }
+            }
+            SignalDelta::Valuation { key, .. } => self.record_key(SignalKind::Valuation, key, seq),
+            SignalDelta::ValuationBatch(items) => {
+                for (key, _, _, _) in items {
+                    self.record_key(SignalKind::Valuation, key, seq);
+                }
+            }
+            SignalDelta::Aux { key, .. } => self.record_key(SignalKind::Aux, key, seq),
+            SignalDelta::MarketRate { key, .. } => {
+                self.record_key(SignalKind::MarketRate, key, seq)
+            }
+            SignalDelta::Short { key, .. } => self.record_key(SignalKind::Short, key, seq),
+            SignalDelta::SideControl { key, .. } | SignalDelta::ClearSideControl { key } => {
+                self.record_key(SignalKind::SideControl, key, seq);
+            }
+            SignalDelta::Batch(items) => {
+                for item in items {
+                    self.record_high(seq, item);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_superseded(&self, seq: u64, kind: SignalKind, key: &str) -> bool {
+        if !matches!(kind, SignalKind::SideControl) {
+            if seq < self.global_seq {
+                return true;
+            }
+            if self
+                .prefix_seqs
+                .iter()
+                .any(|(p, pseq)| seq < *pseq && key.starts_with(p.as_str()))
+            {
+                return true;
+            }
+        }
+        self.by_key
+            .get(key)
+            .is_some_and(|arr| seq < arr[kind as usize])
+    }
+
+    fn filter_normal(&self, seq: u64, delta: SignalDelta) -> Option<SignalDelta> {
+        match delta {
+            SignalDelta::Valuation { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::Valuation, key)).then_some(delta)
+            }
+            SignalDelta::ValuationBatch(mut items) => {
+                items.retain(|(k, _, _, _)| !self.is_superseded(seq, SignalKind::Valuation, k));
+                (!items.is_empty()).then_some(SignalDelta::ValuationBatch(items))
+            }
+            SignalDelta::Aux { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::Aux, key)).then_some(delta)
+            }
+            SignalDelta::MarketRate { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::MarketRate, key)).then_some(delta)
+            }
+            SignalDelta::Short { ref key, .. } => {
+                (!self.is_superseded(seq, SignalKind::Short, key)).then_some(delta)
+            }
+            SignalDelta::SideControl { ref key, .. }
+            | SignalDelta::ClearSideControl { ref key } => {
+                (!self.is_superseded(seq, SignalKind::SideControl, key)).then_some(delta)
+            }
+            SignalDelta::InvalidateSourcePrefix { .. } | SignalDelta::InvalidateAllNats => {
+                Some(delta)
+            }
+            SignalDelta::Batch(items) => {
+                let mut filtered = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(kept) = self.filter_normal(seq, item) {
+                        filtered.push(kept);
+                    }
+                }
+                (!filtered.is_empty()).then_some(SignalDelta::Batch(filtered))
+            }
+        }
+    }
+}
+
 /// Lock-free, cloneable priority sender pushing [`Event`]s into Core's ingress.
 ///
 /// - **Internal outcome lane** (`send_outcome`): wait-free unbounded lane reserved strictly for
@@ -70,19 +223,31 @@ fn is_urgent_risk_event(ev: &Event) -> bool {
 /// - **High-priority lane** (`send_high` / `try_send_high`): chain heads, block starts, reorgs,
 ///   resnapshots, RPC receipt resolutions, and **risk halts / side controls / invalidations**
 ///   (automatically promoted by `send`/`try_send` so a later block can never overtake an earlier
-///   risk halt!).
+///   risk halt, with monotonic ingress sequencing ensuring older queued normal-lane deltas can
+///   never revive an invalidated signal!).
 /// - **Normal-priority lane** (`send` / `try_send`): routine valid market-data deltas, leader
 ///   schedule refreshes, background worker completions, and custom events.
 #[derive(Clone)]
 pub struct EventSender {
     outcome_tx: Sender<Event>,
-    high_tx: Sender<Event>,
-    normal_tx: Sender<Event>,
+    high_tx: Sender<QueuedEvent>,
+    normal_tx: Sender<QueuedEvent>,
+    signal_seq: Arc<AtomicU64>,
     enqueued: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
 }
 
 impl EventSender {
+    #[inline]
+    fn wrap(&self, ev: Event) -> QueuedEvent {
+        let seq = if matches!(ev, Event::SignalDelta(_)) {
+            self.signal_seq.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            0
+        };
+        QueuedEvent { seq, ev }
+    }
+
     /// Wait-free delivery for internal `TxBroadcaster` outcomes (`TxBroadcast`/`TxBroadcastFailed`).
     #[inline]
     pub(crate) fn send_outcome(&self, ev: Event) {
@@ -93,7 +258,8 @@ impl EventSender {
 
     #[inline]
     pub fn try_send_high(&self, ev: Event) -> bool {
-        match self.high_tx.try_send(ev) {
+        let queued = self.wrap(ev);
+        match self.high_tx.try_send(queued) {
             Ok(()) => {
                 self.enqueued.fetch_add(1, Ordering::Release);
                 true
@@ -107,7 +273,8 @@ impl EventSender {
 
     #[inline]
     pub fn send_high(&self, ev: Event) -> bool {
-        if self.high_tx.send(ev).is_ok() {
+        let queued = self.wrap(ev);
+        if self.high_tx.send(queued).is_ok() {
             self.enqueued.fetch_add(1, Ordering::Release);
             true
         } else {
@@ -121,7 +288,8 @@ impl EventSender {
         if is_urgent_risk_event(&ev) {
             return self.try_send_high(ev);
         }
-        match self.normal_tx.try_send(ev) {
+        let queued = self.wrap(ev);
+        match self.normal_tx.try_send(queued) {
             Ok(()) => {
                 self.enqueued.fetch_add(1, Ordering::Release);
                 true
@@ -138,7 +306,8 @@ impl EventSender {
         if is_urgent_risk_event(&ev) {
             return self.send_high(ev);
         }
-        if self.normal_tx.send(ev).is_ok() {
+        let queued = self.wrap(ev);
+        if self.normal_tx.send(queued).is_ok() {
             self.enqueued.fetch_add(1, Ordering::Release);
             true
         } else {
@@ -155,11 +324,12 @@ impl EventSender {
 
 pub struct EventReceiver {
     outcome_rx: Receiver<Event>,
-    high_rx: Receiver<Event>,
-    normal_rx: Receiver<Event>,
+    high_rx: Receiver<QueuedEvent>,
+    normal_rx: Receiver<QueuedEvent>,
     enqueued: Arc<AtomicU64>,
     dequeued: u64,
     consecutive_high: u8,
+    signal_fence: SignalFence,
 }
 
 impl EventReceiver {
@@ -168,73 +338,125 @@ impl EventReceiver {
         self.enqueued.load(Ordering::Acquire) != self.dequeued
     }
 
+    #[inline]
+    fn accept_high(&mut self, q: QueuedEvent) -> Event {
+        self.dequeued = self.dequeued.wrapping_add(1);
+        self.consecutive_high = self.consecutive_high.saturating_add(1);
+        if q.seq != 0
+            && let Event::SignalDelta(ref delta) = q.ev
+        {
+            self.signal_fence.record_high(q.seq, delta);
+        }
+        q.ev
+    }
+
+    #[inline]
+    fn accept_normal(&mut self, q: QueuedEvent) -> Option<Event> {
+        self.dequeued = self.dequeued.wrapping_add(1);
+        self.consecutive_high = 0;
+        if q.seq == 0 || q.seq > self.signal_fence.max_seq {
+            return Some(q.ev);
+        }
+        match q.ev {
+            Event::SignalDelta(delta) => self
+                .signal_fence
+                .filter_normal(q.seq, delta)
+                .map(Event::SignalDelta),
+            other => Some(other),
+        }
+    }
+
     /// Drains internal broadcaster outcomes first, then high-priority chain/risk events, then
     /// normal events (yielding once to normal after 32 consecutive high-lane drains to prevent
-    /// starvation under sustained receipt/chain bursts).
+    /// starvation under sustained receipt/chain bursts, while discarding any older normal-lane
+    /// signal deltas superseded by an already-processed high-lane invalidation/update).
     #[inline]
     pub fn try_recv(&mut self) -> Result<Event, TryRecvError> {
-        match self.outcome_rx.try_recv() {
-            Ok(ev) => {
-                self.dequeued = self.dequeued.wrapping_add(1);
-                return Ok(ev);
+        loop {
+            match self.outcome_rx.try_recv() {
+                Ok(ev) => {
+                    self.dequeued = self.dequeued.wrapping_add(1);
+                    return Ok(ev);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
-        }
-        if self.consecutive_high >= 32 {
+            if self.consecutive_high >= 32 {
+                self.consecutive_high = 0;
+                if let Ok(q) = self.normal_rx.try_recv() {
+                    if let Some(ev) = self.accept_normal(q) {
+                        return Ok(ev);
+                    }
+                    continue;
+                }
+            }
+            match self.high_rx.try_recv() {
+                Ok(q) => return Ok(self.accept_high(q)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+            }
             self.consecutive_high = 0;
-            if let Ok(ev) = self.normal_rx.try_recv() {
-                self.dequeued = self.dequeued.wrapping_add(1);
+            let q = self.normal_rx.try_recv()?;
+            if let Some(ev) = self.accept_normal(q) {
                 return Ok(ev);
             }
         }
-        match self.high_rx.try_recv() {
-            Ok(ev) => {
-                self.dequeued = self.dequeued.wrapping_add(1);
-                self.consecutive_high = self.consecutive_high.saturating_add(1);
-                return Ok(ev);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
-        }
-        self.consecutive_high = 0;
-        let res = self.normal_rx.try_recv();
-        if res.is_ok() {
-            self.dequeued = self.dequeued.wrapping_add(1);
-        }
-        res
     }
 
     #[inline]
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Event, RecvTimeoutError> {
-        if let Ok(ev) = self.try_recv() {
-            return Ok(ev);
-        }
-        let mut sel = crossbeam_channel::Select::new();
-        let out_idx = sel.recv(&self.outcome_rx);
-        let hi_idx = sel.recv(&self.high_rx);
-        let norm_idx = sel.recv(&self.normal_rx);
-        match sel.select_timeout(timeout) {
-            Ok(oper) => {
-                let res = if oper.index() == out_idx {
-                    oper.recv(&self.outcome_rx)
-                } else if oper.index() == hi_idx {
-                    self.consecutive_high = self.consecutive_high.saturating_add(1);
-                    oper.recv(&self.high_rx)
-                } else {
-                    debug_assert_eq!(oper.index(), norm_idx);
-                    self.consecutive_high = 0;
-                    oper.recv(&self.normal_rx)
-                };
-                match res {
-                    Ok(ev) => {
-                        self.dequeued = self.dequeued.wrapping_add(1);
-                        Ok(ev)
-                    }
-                    Err(_) => Err(RecvTimeoutError::Disconnected),
-                }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(ev) = self.try_recv() {
+                return Ok(ev);
             }
-            Err(_) => Err(RecvTimeoutError::Timeout),
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return match self.try_recv() {
+                    Ok(ev) => Ok(ev),
+                    Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
+                    Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                };
+            }
+            enum Selected {
+                Outcome(Result<Event, crossbeam_channel::RecvError>),
+                High(Result<QueuedEvent, crossbeam_channel::RecvError>),
+                Normal(Result<QueuedEvent, crossbeam_channel::RecvError>),
+                Timeout,
+            }
+            let picked = {
+                let mut sel = crossbeam_channel::Select::new();
+                let out_idx = sel.recv(&self.outcome_rx);
+                let hi_idx = sel.recv(&self.high_rx);
+                let norm_idx = sel.recv(&self.normal_rx);
+                match sel.select_timeout(rem) {
+                    Ok(oper) if oper.index() == out_idx => {
+                        Selected::Outcome(oper.recv(&self.outcome_rx))
+                    }
+                    Ok(oper) if oper.index() == hi_idx => Selected::High(oper.recv(&self.high_rx)),
+                    Ok(oper) => {
+                        debug_assert_eq!(oper.index(), norm_idx);
+                        Selected::Normal(oper.recv(&self.normal_rx))
+                    }
+                    Err(_) => Selected::Timeout,
+                }
+            };
+            match picked {
+                Selected::Outcome(Ok(ev)) => {
+                    self.dequeued = self.dequeued.wrapping_add(1);
+                    return Ok(ev);
+                }
+                Selected::High(Ok(q)) => return Ok(self.accept_high(q)),
+                Selected::Normal(Ok(q)) => {
+                    if let Some(ev) = self.accept_normal(q) {
+                        return Ok(ev);
+                    }
+                }
+                Selected::Outcome(Err(_)) | Selected::High(Err(_)) | Selected::Normal(Err(_)) => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                Selected::Timeout => return Err(RecvTimeoutError::Timeout),
+            }
         }
     }
 }
@@ -244,6 +466,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
     let (high_tx, high_rx) = crossbeam_channel::bounded(cap.clamp(256, 4096));
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(cap);
+    let signal_seq = Arc::new(AtomicU64::new(0));
     let enqueued = Arc::new(AtomicU64::new(0));
     let dropped = Arc::new(AtomicU64::new(0));
     (
@@ -251,6 +474,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
             outcome_tx,
             high_tx,
             normal_tx,
+            signal_seq,
             enqueued: Arc::clone(&enqueued),
             dropped,
         },
@@ -261,6 +485,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
             enqueued,
             dequeued: 0,
             consecutive_high: 0,
+            signal_fence: SignalFence::default(),
         },
     )
 }
@@ -338,6 +563,8 @@ pub type InlineProcessorFactory =
 /// seamlessly with zero `Send + Sync` or `Mutex` overhead!).
 pub type StrategyFactory<S> = Box<dyn FnOnce(&BotConfig, ShadowMode) -> Result<S> + Send>;
 
+type StartupHook = Box<dyn FnOnce(RuntimeContext) -> Result<()> + Send>;
+
 /// Builder assembling and launching a complete Carlo node (single-threaded deterministic Core +
 /// parallel `TxBroadcaster` + async I/O edges).
 pub struct RuntimeBuilder<S: Strategy> {
@@ -356,7 +583,7 @@ pub struct RuntimeBuilder<S: Strategy> {
     disable_nats_listener: bool,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
-    on_started: Option<Box<dyn FnOnce(RuntimeContext) -> Result<()> + Send>>,
+    on_started: Vec<StartupHook>,
 }
 
 impl RuntimeBuilder<StandardStrategy> {
@@ -390,7 +617,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             disable_nats_listener: false,
             pin_cpu_override: None,
             busy_poll_override: None,
-            on_started: None,
+            on_started: Vec::new(),
         }
     }
 
@@ -460,21 +687,28 @@ impl<S: Strategy> RuntimeBuilder<S> {
     }
 
     /// Convenience startup hook receiving only [`EventSender`].
-    pub fn with_on_started<F>(mut self, hook: F) -> Self
+    ///
+    /// Additive: hooks execute in registration order before Core enters its live loop.
+    pub fn with_on_started<F>(self, hook: F) -> Self
     where
         F: FnOnce(EventSender) -> Result<()> + Send + 'static,
     {
-        self.on_started = Some(Box::new(move |ctx| hook(ctx.event_tx)));
-        self
+        self.with_on_started_ctx(move |ctx| hook(ctx.event_tx))
     }
 
     /// Full startup hook receiving [`RuntimeContext`] (event sender, gated read RPC, dedicated
     /// submit RPC, `prop_amm`, `updater_addrs`, `active_epoch`, `quiet_window`, and `shutdown`).
+    ///
+    /// Additive: multiple registrations (e.g., an inline feed starter plus a custom adapter hook)
+    /// execute in registration order before Core enters its live loop. The first error aborts
+    /// startup, skips subsequent hooks, and cleanly shuts down Core and all background tasks.
+    /// Avoid blocking on full event channels inside startup hooks since Core is held until all
+    /// hooks return.
     pub fn with_on_started_ctx<F>(mut self, hook: F) -> Self
     where
         F: FnOnce(RuntimeContext) -> Result<()> + Send + 'static,
     {
-        self.on_started = Some(Box::new(hook));
+        self.on_started.push(Box::new(hook));
         self
     }
 
@@ -1112,8 +1346,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
             let _ = tokio::task::spawn_blocking(move || core_thread.join()).await;
             return Err(err);
         }
-        if let Some(hook) = self.on_started
-            && let Err(err) = hook(runtime_ctx)
+        if let Err(err) = self
+            .on_started
+            .into_iter()
+            .try_for_each(|hook| hook(runtime_ctx.clone()))
         {
             let _ = internal_sd_tx.send(true);
             stop_flag.store(true, Ordering::Release);

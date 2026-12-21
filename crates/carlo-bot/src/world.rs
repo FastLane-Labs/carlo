@@ -132,9 +132,22 @@ pub struct InFlightTx {
     pub created_at: Instant,
     pub broadcast_at: Option<Instant>,
     pub target_block: u64,
+    /// Signed EIP-1559 fee cap (`maxFeePerGas`, wei) persisted so restart recovery enforces the
+    /// exact replacement bump floor.
+    pub effective_fee_cap: u128,
+    /// Signed EIP-1559 priority fee (`maxPriorityFeePerGas`, wei) persisted for restart recovery.
+    pub effective_tip_cap: u128,
     pub is_fastlane: bool,
     pub publication_lane: Option<u8>,
     pub publication_seq: Option<u16>,
+    /// Lane sequence for `LANE_RISK` / `LANE_WRAPPERS` (`u32`) persisted for restart recovery.
+    pub publication_lane_seq: Option<u32>,
+    /// Pool `registry_generation` at dispatch time for Maker lane publications.
+    pub publication_registry_generation: Option<u32>,
+    /// Price update `valid_until_block` persisted for restart recovery.
+    pub publication_valid_until_block: Option<u64>,
+    /// Price update `sides_mask` persisted for restart recovery.
+    pub publication_sides_mask: Option<u64>,
     pub risk_meta: Option<ConfirmedRiskMeta>,
     pub taker_pair: Option<(PairKey, String)>,
     pub receipt_poll_in_flight: bool,
@@ -145,12 +158,44 @@ pub struct InFlightTx {
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
+/// Direct per-`(sender, nonce)` dispatch index.
+///
+/// The common single-tx case keeps `others` empty (zero heap allocation). A newly inserted or
+/// broadcast dispatch is preferred for lookup; removing it promotes the lowest remaining ID.
+#[derive(Debug)]
+struct NonceGroup {
+    preferred: u64,
+    others: Vec<u64>,
+}
+
+impl NonceGroup {
+    fn prefer(&mut self, id: u64) {
+        if id != self.preferred {
+            self.others.retain(|&other| other != id);
+            self.others.push(self.preferred);
+            self.preferred = id;
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        if id == self.preferred {
+            let Some((idx, _)) = self.others.iter().enumerate().min_by_key(|(_, n)| **n) else {
+                return true;
+            };
+            self.preferred = self.others.swap_remove(idx);
+        } else {
+            self.others.retain(|&other| other != id);
+        }
+        false
+    }
+}
+
 /// Single-owner in-flight transaction table indexed deterministically by `dispatch_id`
-/// (`BTreeMap`), `(sender, nonce)`, and `tx_hash`.
+/// (`BTreeMap`), `(sender, nonce)` (O(1) [`NonceGroup`]), and `tx_hash`.
 #[derive(Default, Debug)]
 pub struct InFlightTracker {
     by_id: BTreeMap<u64, InFlightTx>,
-    by_sender_nonce: HashMap<([u8; 20], u64), u64>,
+    by_sender_nonce: HashMap<([u8; 20], u64), NonceGroup>,
     by_hash: HashMap<[u8; 32], u64>,
 }
 
@@ -158,17 +203,14 @@ impl InFlightTracker {
     pub fn insert(&mut self, tx: InFlightTx) {
         let id = tx.dispatch_id;
         // Clean up any stale index pointers if replacing an existing dispatch_id.
-        if let Some(old) = self.by_id.remove(&id) {
-            if let Some(old_h) = old.tx_hash
-                && self.by_hash.get(&old_h) == Some(&id)
-            {
-                self.by_hash.remove(&old_h);
-            }
-            if self.by_sender_nonce.get(&(old.sender, old.nonce)) == Some(&id) {
-                self.by_sender_nonce.remove(&(old.sender, old.nonce));
-            }
-        }
-        self.by_sender_nonce.insert((tx.sender, tx.nonce), id);
+        self.remove_by_id(id);
+        self.by_sender_nonce
+            .entry((tx.sender, tx.nonce))
+            .and_modify(|group| group.prefer(id))
+            .or_insert_with(|| NonceGroup {
+                preferred: id,
+                others: Vec::new(),
+            });
         if let Some(h) = tx.tx_hash {
             self.by_hash.insert(h, id);
         }
@@ -187,14 +229,49 @@ impl InFlightTracker {
         self.by_hash.contains_key(tx_hash)
     }
 
-    /// Removes and returns all tracked entries sharing `(sender, nonce)` (used when an early
-    /// `TxIncluded` confirms a nonce onchain so an exclusive sibling pair retires together).
+    /// Removes and returns all tracked entries sharing `(sender, nonce)` in deterministic
+    /// ascending `dispatch_id` order (O(k) in same-nonce group size).
     pub fn take_all_for_sender_nonce(&mut self, sender: [u8; 20], nonce: u64) -> Vec<InFlightTx> {
-        let ids: Vec<u64> = self
-            .by_id
-            .iter()
-            .filter_map(|(&id, tx)| (tx.sender == sender && tx.nonce == nonce).then_some(id))
-            .collect();
+        let Some(group) = self.by_sender_nonce.remove(&(sender, nonce)) else {
+            return Vec::new();
+        };
+        let mut ids = group.others;
+        ids.push(group.preferred);
+        ids.sort_unstable();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(tx) = self.remove_by_id(id) {
+                out.push(tx);
+            }
+        }
+        out
+    }
+
+    /// Removes and returns all tracked entries sharing `(sender, nonce)` EXCEPT `keep_dispatch_id`
+    /// (used when a header-only receipt retains the matched dispatch for full log polling while
+    /// immediately cancelling and retiring any same-nonce siblings or replacements).
+    pub fn take_other_for_sender_nonce(
+        &mut self,
+        sender: [u8; 20],
+        nonce: u64,
+        keep_dispatch_id: u64,
+    ) -> Vec<InFlightTx> {
+        let Some(group) = self.by_sender_nonce.get(&(sender, nonce)) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        if group.preferred != keep_dispatch_id {
+            ids.push(group.preferred);
+        }
+        for &other in &group.others {
+            if other != keep_dispatch_id {
+                ids.push(other);
+            }
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(tx) = self.remove_by_id(id) {
@@ -214,22 +291,19 @@ impl InFlightTracker {
         tx.tx_hash = Some(tx_hash);
         tx.broadcast_at = Some(sent_at);
         self.by_hash.insert(tx_hash, dispatch_id);
-        self.by_sender_nonce
-            .insert((tx.sender, tx.nonce), dispatch_id);
+        if let Some(group) = self.by_sender_nonce.get_mut(&(tx.sender, tx.nonce)) {
+            group.prefer(dispatch_id);
+        }
         Some(tx)
     }
 
     pub fn remove_by_id(&mut self, dispatch_id: u64) -> Option<InFlightTx> {
         let tx = self.by_id.remove(&dispatch_id)?;
-        if self.by_sender_nonce.get(&(tx.sender, tx.nonce)) == Some(&dispatch_id) {
-            self.by_sender_nonce.remove(&(tx.sender, tx.nonce));
-            if let Some((&sib_id, _)) = self
-                .by_id
-                .iter()
-                .find(|(_, other)| other.sender == tx.sender && other.nonce == tx.nonce)
-            {
-                self.by_sender_nonce.insert((tx.sender, tx.nonce), sib_id);
-            }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.by_sender_nonce.entry((tx.sender, tx.nonce))
+            && entry.get_mut().remove(dispatch_id)
+        {
+            entry.remove();
         }
         if let Some(h) = tx.tx_hash
             && self.by_hash.get(&h) == Some(&dispatch_id)
@@ -247,8 +321,8 @@ impl InFlightTracker {
     }
 
     /// Resolves a pending tx by exact `tx_hash` first, falling back to `(sender, nonce)` ONLY
-    /// when the tracked entry has no known `tx_hash` yet (genuinely early `TxnEnd` arriving before
-    /// `Event::TxBroadcast`) or matches `tx_hash`.
+    /// when a tracked entry in the nonce group has no known `tx_hash` yet (genuinely early
+    /// `TxnEnd` arriving before `Event::TxBroadcast`) or matches `tx_hash`.
     pub fn find_id_by_hash_or_unhashed_sender_nonce(
         &self,
         tx_hash: [u8; 32],
@@ -258,13 +332,16 @@ impl InFlightTracker {
         if let Some(&id) = self.by_hash.get(&tx_hash) {
             return Some(id);
         }
-        if let Some(&id) = self.by_sender_nonce.get(&(sender, nonce))
-            && let Some(entry) = self.by_id.get(&id)
-            && (entry.tx_hash.is_none() || entry.tx_hash == Some(tx_hash))
-        {
-            return Some(id);
+        let group = self.by_sender_nonce.get(&(sender, nonce))?;
+        let matches = |id: u64| -> bool {
+            self.by_id
+                .get(&id)
+                .is_some_and(|e| e.tx_hash.is_none() || e.tx_hash == Some(tx_hash))
+        };
+        if matches(group.preferred) {
+            return Some(group.preferred);
         }
-        None
+        group.others.iter().copied().find(|&id| matches(id))
     }
 
     /// Resolves and removes a pending tx by `tx_hash` or unhashed `(sender, nonce)` tuple.

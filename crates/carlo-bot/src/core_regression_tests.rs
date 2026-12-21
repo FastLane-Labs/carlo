@@ -2239,9 +2239,12 @@ fn broadcaster_work_stealing_sync_fast_path_and_journal_sink() {
         ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
             panic!("sync fast path must bypass async send_raw_tx");
         }
-        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Option<Result<(), anyhow::Error>> {
+        fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool {
+            true
+        }
+        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<(), anyhow::Error> {
             self.sent.fetch_add(1, Ordering::Relaxed);
-            Some(Ok(()))
+            Ok(())
         }
     }
 
@@ -3217,9 +3220,15 @@ fn restore_in_flight_validates_advances_ids_resets_poll_flags_and_reserves_sende
         created_at: t0,
         broadcast_at: Some(t0),
         target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 2_000_000_000,
         is_fastlane: false,
         publication_lane: None,
         publication_seq: None,
+        publication_lane_seq: None,
+        publication_registry_generation: None,
+        publication_valid_until_block: None,
+        publication_sides_mask: None,
         risk_meta: None,
         taker_pair: None,
         receipt_poll_in_flight: true, // stale flag from crashed process!
@@ -3274,9 +3283,15 @@ fn restore_in_flight_validates_advances_ids_resets_poll_flags_and_reserves_sende
         created_at: t0,
         broadcast_at: Some(t0),
         target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 2_000_000_000,
         is_fastlane: false,
         publication_lane: None,
         publication_seq: None,
+        publication_lane_seq: None,
+        publication_registry_generation: None,
+        publication_valid_until_block: None,
+        publication_sides_mask: None,
         risk_meta: None,
         taker_pair: None,
         receipt_poll_in_flight: true,
@@ -3899,4 +3914,847 @@ async fn failed_startup_hook_stops_core_watchdog_requires_block_and_leader_expir
         0,
         "Core thread must be fully stopped before failed startup hook returns Err"
     );
+}
+
+// =============================================================================
+// 36. SignalFence prevents older queued normal-lane deltas from reviving invalidations
+// =============================================================================
+
+#[test]
+fn signal_fence_blocks_stale_normal_delta_after_invalidation_or_overflow() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+
+    let run_case = |invalidation: SignalDelta| -> (Vec<u64>, Option<f64>) {
+        let mut cfg = base_config();
+        cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+        let (pool, _) = sender_pool(6, 9, 100);
+        let mut world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        world
+            .signals
+            .set_valuation("usdc_fair_usd", 1.0, true, t0, Some(now_ns));
+        world
+            .signals
+            .set_valuation("mon_fair_usd", 0.071, true, t0, Some(now_ns));
+        let strat = StandardStrategy::defaults(&cfg);
+        let mut core = EngineCore::new(world, strat);
+        core.seed_initial_state(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+
+        let (tx, mut rx) = event_channel(256);
+        // Enqueue an older valid price onto the normal lane, THEN a newer invalidation (promoted to high).
+        assert!(tx.try_send(Event::SignalDelta(SignalDelta::Valuation {
+            key: "mon_fair_usd".into(),
+            price_usd: 0.071,
+            valid: true,
+            source_timestamp_ns: Some(now_ns),
+        })));
+        assert!(tx.try_send(Event::SignalDelta(invalidation)));
+
+        let mut masks = Vec::new();
+        let mut step_ev = |c: &mut EngineCore<StandardStrategy>, ev: Event| {
+            for cmd in c.step(ev, t0, now_ns + 2) {
+                if let Command::SubmitTx(d) = cmd
+                    && d.kind == carlo_core::execution::TxKind::MakerPrices
+                {
+                    let mask = c
+                        .world
+                        .publications
+                        .pending_prices
+                        .iter()
+                        .find(|p| p.dispatch_id == d.dispatch_id)
+                        .unwrap()
+                        .sides_mask;
+                    masks.push(mask);
+                }
+            }
+        };
+        while let Ok(ev) = rx.try_recv() {
+            step_ev(&mut core, ev);
+        }
+        step_ev(
+            &mut core,
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(101, 0xaa, 0x10, t0),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+        );
+        let px = core
+            .world
+            .signals
+            .get_valuation_scoped(None, "mon_fair_usd", t0, Duration::from_secs(1));
+        (masks, px)
+    };
+
+    // Case A: explicit invalidation.
+    let (m1, p1) = run_case(SignalDelta::Valuation {
+        key: "mon_fair_usd".into(),
+        price_usd: 0.071,
+        valid: false,
+        source_timestamp_ns: Some(now_ns + 1),
+    });
+    assert!(
+        p1.is_none() && m1.iter().all(|b| b & 12 == 0),
+        "older valid price revived explicit invalidation: px={p1:?}, masks={m1:?}"
+    );
+
+    // Case B: global NATS overflow invalidation.
+    let (m2, p2) = run_case(SignalDelta::InvalidateAllNats);
+    assert!(
+        p2.is_none() && m2.iter().all(|b| b & 12 == 0),
+        "older valid price revived InvalidateAllNats: px={p2:?}, masks={m2:?}"
+    );
+
+    // Case C: prefix invalidation + mixed batch preservation + genuine post-invalidation recovery.
+    let (tx, mut rx) = event_channel(256);
+    assert!(tx.try_send(Event::SignalDelta(SignalDelta::Batch(vec![
+        SignalDelta::Valuation {
+            key: "nats:mon".into(),
+            price_usd: 0.071,
+            valid: true,
+            source_timestamp_ns: Some(now_ns),
+        },
+        SignalDelta::Valuation {
+            key: "direct:eth".into(),
+            price_usd: 3000.0,
+            valid: true,
+            source_timestamp_ns: Some(now_ns),
+        },
+    ]))));
+    assert!(tx.try_send(Event::SignalDelta(SignalDelta::InvalidateSourcePrefix {
+        prefix: "nats:".into(),
+    })));
+    assert!(tx.try_send(Event::SignalDelta(SignalDelta::Valuation {
+        key: "nats:mon".into(),
+        price_usd: 0.088,
+        valid: true,
+        source_timestamp_ns: Some(now_ns + 2),
+    })));
+    let mut store = crate::signals::SignalState::new();
+    store.set_clock_unix_ns(now_ns + 2);
+    while let Ok(Event::SignalDelta(d)) = rx.try_recv() {
+        store.apply_delta(d, t0);
+    }
+    assert_eq!(
+        store.get_valuation_scoped(None, "nats:mon", t0, Duration::from_secs(1)),
+        Some(0.088),
+        "genuine post-invalidation recovery price must apply"
+    );
+    assert_eq!(
+        store.get_valuation_scoped(None, "direct:eth", t0, Duration::from_secs(1)),
+        Some(3000.0),
+        "unrelated key in mixed batch must NOT be dropped by prefix invalidation"
+    );
+}
+
+// =============================================================================
+// 37. Restart recovery preserves delayed RPC sync, replacement fee floors,
+//     pending Maker publication sequences, and rejects unpollable/exhausting rows
+// =============================================================================
+
+#[test]
+fn restore_in_flight_preserves_delayed_sync_fee_floor_pub_seq_and_validates_inputs() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+
+    // 1. Delayed first RPC account sync (!slot.initialized) must preserve restored nonce reservation.
+    let mut cfg = base_config();
+    cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+    let signer0 =
+        LocalSigner::from_hex("0x0000000000000000000000000000000000000000000000000000000000000001")
+            .unwrap();
+    let pool = SenderPool::new(vec![signer0], 3).unwrap();
+    let addr0 = pool.addresses()[0];
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    struct SpecificRaw(bool, [u8; 20], u128, u128);
+    impl Strategy for SpecificRaw {
+        fn name(&self) -> &'static str {
+            "specific-raw"
+        }
+        fn on_event(&mut self, _world: &WorldState, _event: &Event, out: &mut ActionBuf) {
+            if self.0 {
+                return;
+            }
+            self.0 = true;
+            out.push(Action::RawTx(crate::protocol::RawTxAction {
+                client_tag: 13,
+                label: "raw",
+                to: [0x22; 20],
+                calldata: vec![0xaa],
+                value_wei: 0,
+                gas_limit: 50_000,
+                priority_fee_wei: self.3,
+                max_fee_per_gas_wei: self.2,
+                max_effective_tip_cap: None,
+                route: carlo_core::execution::TxRouteIntent::DirectPga,
+                access_list: vec![],
+                target_block: 101,
+                send_at: None,
+                sender_tier: carlo_core::execution::SenderTier::Specific(self.1),
+                cancel: None,
+            }));
+        }
+    }
+    let restored = crate::world::InFlightTx {
+        dispatch_id: 77,
+        client_tag: 1,
+        kind: carlo_core::execution::TxKind::Custom,
+        sender: addr0,
+        nonce: 9,
+        tx_hash: Some([0x77; 32]),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        effective_fee_cap: 80_000_000_000,
+        effective_tip_cap: 5_000_000_000,
+        is_fastlane: false,
+        publication_lane: None,
+        publication_seq: None,
+        publication_lane_seq: None,
+        publication_registry_generation: None,
+        publication_valid_until_block: None,
+        publication_sides_mask: None,
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: false,
+        mined_nonce_recorded: false,
+        cancel: None,
+    };
+    let mut core = EngineCore::new(world, SpecificRaw(false, addr0, 60_000_000_000, 1_000_000_000));
+    // Hashless and u64::MAX rows must be rejected cleanly.
+    let mut hashless = restored.clone();
+    hashless.tx_hash = None;
+    assert!(core.restore_in_flight(vec![hashless]).is_err());
+    let mut max_id = restored.clone();
+    max_id.dispatch_id = u64::MAX;
+    assert!(core.restore_in_flight(vec![max_id]).is_err());
+
+    core.restore_in_flight(vec![restored]).unwrap();
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+    // First delayed RPC snapshot at block 100 reports latest=9, pending=10 -> MUST NOT free nonce 9!
+    let p = core.world.senders.as_mut().unwrap();
+    let observed = p.poll_targets(100, false)[0].1;
+    p.reconcile_rpc_snapshot_for_assignment(
+        SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 9,
+            pending_nonce: 10,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 100,
+        },
+        Some(observed),
+    );
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        cmds.iter().all(|c| !matches!(c, Command::SubmitTx(_))),
+        "delayed first RPC sync must not prematurely free restored nonce 9 before target_block 101"
+    );
+
+    // 2. Once reuse window elapses (block 105), replacement MUST preserve the 80/5 gwei fee floor (+15% = 92/5.75 gwei)!
+    core.world
+        .senders
+        .as_mut()
+        .unwrap()
+        .reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 9,
+            pending_nonce: 10,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 105,
+        });
+    core.strategy.0 = false;
+    let repl_cmds = core.step(Event::TimerTick, t0, now_ns + 1);
+    let repl = repl_cmds
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .expect("replacement must emit after reuse window");
+    assert_eq!(repl.assignment.nonce, 9);
+    assert_eq!(repl.assignment.effective_fee_cap, 92_000_000_000);
+    assert_eq!(repl.assignment.effective_tip_cap, 5_750_000_000);
+
+    // 3. Pending Maker price sequence must remain reserved across restart + seed_initial_state.
+    let (pool1, _) = sender_pool(5, 9, 100);
+    let mut w1 = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool1),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    w1.signals
+        .set_valuation("usdc_fair_usd", 1.0, true, t0, Some(now_ns));
+    w1.signals
+        .set_valuation("mon_fair_usd", 0.06, true, t0, Some(now_ns));
+    let mut before = EngineCore::new(w1, StandardStrategy::defaults(&cfg));
+    before
+        .seed_initial_state(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+    let d1 = before
+        .step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(101, 0xaa, 0x10, t0),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+            t0,
+            now_ns,
+        )
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    before.step(
+        Event::TxBroadcast {
+            dispatch_id: d1.dispatch_id,
+            client_tag: d1.client_tag,
+            sender: d1.assignment.address,
+            nonce: d1.assignment.nonce,
+            tx_hash: [0x88; 32],
+            sent_at: t0,
+            returned_at: t0,
+            effective_fee_cap: d1.assignment.effective_fee_cap,
+            effective_tip_cap: d1.assignment.effective_tip_cap,
+        },
+        t0,
+        now_ns,
+    );
+    let persisted = before
+        .world
+        .in_flight
+        .get_by_id(d1.dispatch_id)
+        .unwrap()
+        .clone();
+    let pending_seq = persisted.publication_seq.unwrap();
+
+    let (pool2, _) = sender_pool(5, 9, 100);
+    let mut w2 = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool2),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    w2.signals
+        .set_valuation("usdc_fair_usd", 1.0, true, t0, Some(now_ns));
+    w2.signals
+        .set_valuation("mon_fair_usd", 0.05, true, t0, Some(now_ns));
+    let mut after = EngineCore::new(w2, StandardStrategy::defaults(&cfg));
+    after.restore_in_flight(vec![persisted]).unwrap();
+    after
+        .seed_initial_state(
+            head_id(101, 0xaa, 0x10, t0),
+            Arc::new(two_token_snap(101, 1)),
+        )
+        .unwrap();
+    let _ = after.step(
+        Event::SignalDelta(SignalDelta::Valuation {
+            key: "mon_fair_usd".into(),
+            price_usd: 0.071,
+            valid: true,
+            source_timestamp_ns: Some(now_ns + 1),
+        }),
+        t0,
+        now_ns + 1,
+    );
+    let has_dup = after
+        .world
+        .publications
+        .pending_prices
+        .iter()
+        .any(|p| p.dispatch_id != d1.dispatch_id && p.sequence == pending_seq);
+    assert!(
+        !has_dup,
+        "restarted Core must not reissue already-pending price sequence {pending_seq}"
+    );
+    assert_ne!(
+        after
+            .world
+            .publications
+            .next_price_sequence_for(after.world.pool().unwrap()),
+        Some(pending_seq),
+        "next_price_sequence_for must advance strictly past restored pending_seq"
+    );
+}
+
+// =============================================================================
+// 38. Nonce consumption cancels held replacements & unhashed pending work
+// =============================================================================
+
+#[test]
+fn tx_included_cancels_held_replacements_and_unhashed_pending_work() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
+    let (pool, addrs) = sender_pool(1, 9, 100);
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let addr0 = addrs[0];
+
+    struct QueueRaw(Option<crate::protocol::RawTxAction>);
+    impl Strategy for QueueRaw {
+        fn name(&self) -> &'static str {
+            "queue-raw"
+        }
+        fn on_event(&mut self, _world: &WorldState, _event: &Event, out: &mut ActionBuf) {
+            if let Some(a) = self.0.take() {
+                out.push(Action::RawTx(a));
+            }
+        }
+    }
+    let mk_raw = |tag: u64, target_block: u64, send_at: Option<Instant>| crate::protocol::RawTxAction {
+        client_tag: tag,
+        label: "raw",
+        to: [0x22; 20],
+        calldata: vec![0xaa],
+        value_wei: 0,
+        gas_limit: 50_000,
+        priority_fee_wei: 2_000_000_000,
+        max_fee_per_gas_wei: 60_000_000_000,
+        max_effective_tip_cap: None,
+        route: carlo_core::execution::TxRouteIntent::DirectPga,
+        access_list: vec![],
+        target_block,
+        send_at,
+        sender_tier: carlo_core::execution::SenderTier::Any,
+        cancel: None,
+    };
+
+    let mut core = EngineCore::new(world, QueueRaw(Some(mk_raw(11, 101, None))));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+    let d1 = core
+        .step(Event::TimerTick, t0, now_ns)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    core.step(
+        Event::TxBroadcast {
+            dispatch_id: d1.dispatch_id,
+            client_tag: d1.client_tag,
+            sender: addr0,
+            nonce: 9,
+            tx_hash: [0x88; 32],
+            sent_at: t0,
+            returned_at: t0,
+            effective_fee_cap: d1.assignment.effective_fee_cap,
+            effective_tip_cap: d1.assignment.effective_tip_cap,
+        },
+        t0,
+        now_ns,
+    );
+
+    // Expire assignment so nonce 9 becomes eligible for replacement, and schedule a held replacement.
+    core.world
+        .senders
+        .as_mut()
+        .unwrap()
+        .reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr0,
+            latest_nonce: 9,
+            pending_nonce: 10,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 105,
+        });
+    core.strategy.0 = Some(mk_raw(
+        12,
+        107,
+        Some(Instant::now() + Duration::from_millis(80)),
+    ));
+    let repl = core
+        .step(Event::TimerTick, t0, now_ns + 1)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(repl.assignment.nonce, 9);
+    let repl_cancel = repl.cancel.clone().unwrap();
+
+    // Feed replacement to a real TxBroadcaster, THEN mine original tx 0x88 onchain!
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ev_tx, mut ev_rx) = event_channel(64);
+    struct CountTransport(AtomicUsize);
+    impl TxTransport for CountTransport {
+        fn name(&self) -> &'static str {
+            "count"
+        }
+        fn send_raw_tx<'a>(
+            &'a self,
+            _env: &'a SignedTxEnvelope,
+        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let transport = Arc::new(CountTransport(AtomicUsize::new(0)));
+    let mut b = TxBroadcaster::spawn(
+        1,
+        Duration::ZERO,
+        Arc::new(AtomicU64::new(repl.epoch)),
+        transport.clone(),
+        ev_tx,
+        rt.handle().clone(),
+    );
+    b.submit(repl);
+
+    // Original tx 0x88 mines -> Core MUST cancel the held replacement before retiring it!
+    core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 2,
+    );
+    core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x88; 32],
+                sender: addr0,
+                nonce: 9,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0xaa; 32]),
+                tx_index: Some(0),
+                gas_used: 21_000,
+                effective_gas_price: 1,
+                logs: vec![],
+            }),
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 3,
+    );
+    assert!(
+        repl_cancel.load(Ordering::Acquire),
+        "mining original tx must immediately set cancel flag on held replacement"
+    );
+    let outcome = ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.shutdown();
+    assert!(matches!(outcome, Event::TxBroadcastFailed { .. }));
+    assert_eq!(
+        transport.0.load(Ordering::Acquire),
+        0,
+        "cancelled replacement must never enter transport after original mined"
+    );
+
+    // External inclusion on an unhashed held dispatch must also set its cancel flag!
+    core.strategy.0 = Some(mk_raw(13, 102, Some(Instant::now() + Duration::from_secs(10))));
+    let held = core
+        .step(Event::TimerTick, t0, now_ns + 4)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    let held_cancel = held.cancel.clone().unwrap();
+    core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x55; 32],
+                sender: addr0,
+                nonce: held.assignment.nonce,
+                status: true,
+                block_number: 101,
+                proposal_id: Some([0xaa; 32]),
+                tx_index: Some(1),
+                gas_used: 21_000,
+                effective_gas_price: 1,
+                logs: vec![],
+            }),
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 5,
+    );
+    assert!(
+        held_cancel.load(Ordering::Acquire),
+        "external inclusion consuming held nonce must cancel the held dispatch"
+    );
+}
+
+// =============================================================================
+// 39. Sync transport journals BEFORE return on the very first dispatch (1:1 invariant)
+// =============================================================================
+
+#[test]
+fn sync_transport_journals_first_send_before_completion_and_once_per_send() {
+    use crate::runtime::TxJournalSink;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct SyncOrderProbe {
+        returned: AtomicBool,
+        late_dispatches: AtomicUsize,
+        dispatch_calls: AtomicUsize,
+        result_calls: AtomicUsize,
+    }
+    impl TxTransport for SyncOrderProbe {
+        fn name(&self) -> &'static str {
+            "sync-order-probe"
+        }
+        fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool {
+            true
+        }
+        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<(), anyhow::Error> {
+            self.returned.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn send_raw_tx<'a>(
+            &'a self,
+            _env: &'a SignedTxEnvelope,
+        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+            unreachable!("sync transport must not call async send_raw_tx")
+        }
+    }
+    impl TxJournalSink for SyncOrderProbe {
+        fn on_tx_dispatched(&self, _env: &SignedTxEnvelope, _sent_at: Instant) {
+            self.dispatch_calls.fetch_add(1, Ordering::AcqRel);
+            if self.returned.load(Ordering::Acquire) {
+                self.late_dispatches.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        fn on_tx_result(
+            &self,
+            _env: &SignedTxEnvelope,
+            _sent_at: Instant,
+            _returned_at: Instant,
+            _error: Option<&str>,
+        ) {
+            self.result_calls.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, mut rx) = event_channel(64);
+    let probe = Arc::new(SyncOrderProbe::default());
+    let mut b = TxBroadcaster::spawn_with_options(
+        1,
+        &[],
+        Duration::ZERO,
+        Arc::new(AtomicU64::new(1)),
+        probe.clone(),
+        probe.clone(),
+        tx,
+        rt.handle().clone(),
+    );
+    let signer =
+        LocalSigner::from_hex("0x0000000000000000000000000000000000000000000000000000000000000001")
+            .unwrap();
+    for id in 1..=3 {
+        probe.returned.store(false, Ordering::Release);
+        b.submit(TxDispatch {
+            dispatch_id: id,
+            client_tag: id,
+            epoch: 1,
+            kind: carlo_core::execution::TxKind::Custom,
+            label: "sync-probe".to_owned(),
+            assignment: carlo_core::sender_pool::SenderAssignment {
+                assignment_id: id,
+                address: signer.address(),
+                signer: signer.clone(),
+                nonce: id,
+                balance_wei: 100_000_000_000_000_000_000,
+                effective_fee_cap: 50_000_000_000,
+                effective_tip_cap: 1_000_000_000,
+                min_replacement_fee_cap: 50_000_000_000,
+                min_replacement_tip_cap: 1_000_000_000,
+            },
+            chain_id: 143,
+            to: [0x22; 20],
+            calldata: vec![0xaa],
+            value_wei: 0,
+            gas_limit: 50_000,
+            route: carlo_core::execution::TxRouteIntent::DirectPga,
+            access_list: vec![],
+            head_block: 100,
+            target_block: 101,
+            send_at: None,
+            cancel: None,
+            exclusive_claim: None,
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::TxBroadcast { .. })
+        ));
+    }
+    b.shutdown();
+    assert_eq!(probe.dispatch_calls.load(Ordering::Acquire), 3);
+    assert_eq!(probe.result_calls.load(Ordering::Acquire), 3);
+    assert_eq!(
+        probe.late_dispatches.load(Ordering::Acquire),
+        0,
+        "first and subsequent sync dispatches must journal BEFORE transport returns"
+    );
+}
+
+// =============================================================================
+// 40. Composable startup hooks + NonceGroup multi-candidate O(1) tracker invariants
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_hooks_compose_in_order_and_nonce_group_handles_multi_candidates() {
+    // 1. Multiple `with_on_started` / `with_on_started_ctx` hooks run in registration order and
+    //    short-circuit on first error.
+    let mut cfg = base_config();
+    cfg.metrics.enabled = false;
+    cfg.cadence.fastlane.enabled = false;
+    cfg.contract.prop_amm_address = "0x0000000000000000000000000000000000000000".to_owned();
+    let order = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let o1 = Arc::clone(&order);
+    let o2 = Arc::clone(&order);
+    let o3 = Arc::clone(&order);
+
+    let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let err = crate::runtime::RuntimeBuilder::standard(cfg, Some(ShadowMode::Local))
+        .with_disable_nats_listener(true)
+        .with_on_started(move |_| {
+            o1.lock().unwrap().push(1);
+            Ok(())
+        })
+        .with_on_started_ctx(move |_| {
+            o2.lock().unwrap().push(2);
+            anyhow::bail!("second hook failed")
+        })
+        .with_on_started(move |_| {
+            o3.lock().unwrap().push(3);
+            Ok(())
+        })
+        .run(sd_rx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("second hook failed"));
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![1, 2],
+        "startup hooks must execute in registration order and stop on first error"
+    );
+
+    // 2. NonceGroup index with 3 same-nonce candidates handles prefer, unhashed sibling lookup,
+    //    take_other_for_sender_nonce, and deterministic take_all_for_sender_nonce.
+    let t0 = Instant::now();
+    let sender = [0xaa; 20];
+    let mk_tx = |id: u64, hash: Option<[u8; 32]>| crate::world::InFlightTx {
+        dispatch_id: id,
+        client_tag: id,
+        kind: carlo_core::execution::TxKind::Custom,
+        sender,
+        nonce: 9,
+        tx_hash: hash,
+        created_at: t0,
+        broadcast_at: hash.map(|_| t0),
+        target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 1_000_000_000,
+        is_fastlane: false,
+        publication_lane: None,
+        publication_seq: None,
+        publication_lane_seq: None,
+        publication_registry_generation: None,
+        publication_valid_until_block: None,
+        publication_sides_mask: None,
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: false,
+        mined_nonce_recorded: false,
+        cancel: None,
+    };
+    let mut tracker = crate::world::InFlightTracker::default();
+    tracker.insert(mk_tx(10, Some([0x10; 32])));
+    tracker.insert(mk_tx(20, None));
+    tracker.insert(mk_tx(30, Some([0x30; 32])));
+    // Even though id=30 is preferred (with hash 0x30), an early inclusion for unknown hash 0x20
+    // must still match unhashed sibling id=20 in `others`!
+    assert_eq!(
+        tracker.find_id_by_hash_or_unhashed_sender_nonce([0x20; 32], sender, 9),
+        Some(20)
+    );
+    // Retiring all except id=20 removes 10 and 30 in deterministic order while preserving 20.
+    let others = tracker.take_other_for_sender_nonce(sender, 9, 20);
+    let other_ids: Vec<u64> = others.iter().map(|t| t.dispatch_id).collect();
+    assert_eq!(other_ids, vec![10, 30]);
+    assert_eq!(tracker.len(), 1);
+    assert!(tracker.get_by_id(20).is_some());
+    // Reinsert 15 and 25, then take_all returns ascending IDs [15, 20, 25].
+    tracker.insert(mk_tx(25, None));
+    tracker.insert(mk_tx(15, None));
+    let all = tracker.take_all_for_sender_nonce(sender, 9);
+    let all_ids: Vec<u64> = all.iter().map(|t| t.dispatch_id).collect();
+    assert_eq!(all_ids, vec![15, 20, 25]);
+    assert!(tracker.is_empty());
 }
