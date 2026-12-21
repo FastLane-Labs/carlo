@@ -7,7 +7,9 @@
 //! [`Event`]s into Core's ingress channel.
 
 use crate::lending::run_lending_cycle;
-use crate::moose::{MooseClient, estimate_signed_baseline_human, extract_depth_lanes};
+use crate::moose::{
+    MooseClient, MooseDepthSnapshot, estimate_signed_baseline_human, extract_depth_lanes,
+};
 use crate::planning::{build_risk_input_from_slices, token_symbol_for_addr};
 use crate::protocol::{
     BoxFuture, Command, Event, MooseQuoteData, MooseQuoteRequest, MooseQuoteResponse,
@@ -411,7 +413,11 @@ impl AsyncWorkers {
                 });
             }
 
-            Command::RefreshMooseDepths { head: _, snap } => {
+            Command::RefreshMooseDepths {
+                epoch,
+                head: _,
+                snap,
+            } => {
                 self.rt_handle.spawn(async move {
                     let Some(moose) = w.moose.as_ref() else {
                         let _ = w.event_tx.send(Event::MooseDepthRefreshDone);
@@ -471,13 +477,17 @@ impl AsyncWorkers {
                         } else {
                             w.cfg.runtime.moose_fallback_exec_gas
                         };
-                        let _ = w.event_tx.send(Event::MooseDepthUpdated {
-                            pair: (addr_in, addr_out),
+                        let depth = Arc::new(MooseDepthSnapshot {
                             lanes,
                             routes: resp.routes,
                             simulation_block: resp.simulation_block,
                             est_tx_gas,
                             est_execution_gas: est_exec_gas,
+                        });
+                        let _ = w.event_tx.send(Event::MooseDepthUpdated {
+                            pair: (addr_in, addr_out),
+                            epoch,
+                            depth,
                         });
                     }
                     let _ = w.event_tx.send(Event::MooseDepthRefreshDone);
@@ -621,17 +631,23 @@ async fn execute_moose_quote_request(
                     }
                 };
                 let lanes2 = extract_depth_lanes(&q2.routes, tin.decimals, w.prop_amm);
+                if lanes2.is_empty() {
+                    return make_err(
+                        "Moose requote at onchain-sized amount has no external liquidity".to_owned(),
+                    );
+                }
                 amount_in_raw = quantized;
                 final_quote = q2;
-                if !lanes2.is_empty() {
-                    final_lanes = lanes2;
-                }
+                final_lanes = lanes2;
             }
         }
     }
 
     if final_quote.tx_data.is_empty() {
         return make_err("Moose /v1/quote omitted swapDirect calldata".to_owned());
+    }
+    if final_lanes.is_empty() {
+        return make_err("Moose /v1/quote has no external liquidity".to_owned());
     }
     let in_scale = 10f64.powi(i32::from(tin.decimals));
     let out_scale = 10f64.powi(i32::from(tout.decimals));
@@ -668,6 +684,24 @@ async fn execute_moose_quote_request(
         planned_min_out_raw,
     );
 
+    let est_tx_gas = if final_quote.tx_gas > 0 {
+        final_quote.tx_gas
+    } else {
+        w.cfg.runtime.moose_fallback_tx_gas
+    };
+    let est_execution_gas = if final_quote.execution_gas > 0 {
+        final_quote.execution_gas
+    } else {
+        w.cfg.runtime.moose_fallback_exec_gas
+    };
+    let depth = Some(Arc::new(MooseDepthSnapshot {
+        lanes: final_lanes,
+        routes: final_quote.routes,
+        simulation_block: final_quote.simulation_block,
+        est_tx_gas,
+        est_execution_gas,
+    }));
+
     MooseQuoteResponse {
         request_id: req.request_id,
         epoch: req.epoch,
@@ -682,20 +716,10 @@ async fn execute_moose_quote_request(
             expected_net_out_human,
             protocol_fee_usd,
             taker_calldata,
-            est_tx_gas: if final_quote.tx_gas > 0 {
-                final_quote.tx_gas
-            } else {
-                w.cfg.runtime.moose_fallback_tx_gas
-            },
-            est_execution_gas: if final_quote.execution_gas > 0 {
-                final_quote.execution_gas
-            } else {
-                w.cfg.runtime.moose_fallback_exec_gas
-            },
+            est_tx_gas,
+            est_execution_gas,
             used_onchain_sizing,
-            refreshed_lanes: (!final_lanes.is_empty()).then_some(final_lanes),
-            routes: final_quote.routes,
-            simulation_block: final_quote.simulation_block,
+            depth,
         }),
     }
 }
@@ -1289,8 +1313,9 @@ mod tests {
             };
             let snap = Arc::new(sample_snap());
 
-            // 1. RefreshMooseDepths emits Event::MooseDepthUpdated with routes + simulation_block.
+            // 1. RefreshMooseDepths emits Event::MooseDepthUpdated with coherent Arc<MooseDepthSnapshot>.
             workers.dispatch(Command::RefreshMooseDepths {
+                epoch: 7,
                 head: ChainBlockHead::new(100, [0x10; 32], None, 50_000_000_000),
                 snap: Arc::clone(&snap),
             });
@@ -1305,15 +1330,15 @@ mod tests {
                 ev_rx = ev.0;
                 match ev.1.unwrap() {
                     Event::MooseDepthUpdated {
-                        routes,
-                        simulation_block,
-                        lanes,
+                        epoch,
+                        depth,
                         ..
                     } => {
-                        assert!(!lanes.is_empty());
-                        assert_eq!(simulation_block, 42_123);
-                        assert_eq!(routes.len(), 1);
-                        assert_eq!(routes[0].hops[0].pools[0].pool, [0x99; 20]);
+                        assert_eq!(epoch, 7);
+                        assert!(!depth.lanes.is_empty());
+                        assert_eq!(depth.simulation_block, 42_123);
+                        assert_eq!(depth.routes.len(), 1);
+                        assert_eq!(depth.routes[0].hops[0].pools[0].pool, [0x99; 20]);
                         got_depth = true;
                     }
                     Event::MooseDepthRefreshDone => {}
@@ -1322,7 +1347,7 @@ mod tests {
             }
             assert!(got_depth, "RefreshMooseDepth must emit MooseDepthUpdated");
 
-            // 2. execute_moose_quote_request also preserves routes + simulation_block.
+            // 2. execute_moose_quote_request also preserves coherent Arc<MooseDepthSnapshot>.
             let req = MooseQuoteRequest {
                 request_id: 2,
                 epoch: 1,
@@ -1346,10 +1371,119 @@ mod tests {
             };
             let quote_resp = execute_moose_quote_request(&workers, req).await;
             let q = quote_resp.result.expect("quote must succeed");
-            assert_eq!(q.simulation_block, 42_123);
-            assert_eq!(q.routes.len(), 1);
-            assert_eq!(q.routes[0].hops[0].pools[0].pool, [0x99; 20]);
+            let d = q.depth.expect("quote must include coherent depth snapshot");
+            assert_eq!(d.simulation_block, 42_123);
+            assert_eq!(d.routes.len(), 1);
+            assert_eq!(d.routes[0].hops[0].pools[0].pool, [0x99; 20]);
 
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn moose_worker_rejects_resized_own_pool_only_quote_instead_of_mixing_depth() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let quote_hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&quote_hits);
+            let rpc_result_hex = encode_sizing_result_hex(60_000_000, 50_000_000, 1_000_000);
+            let own_pool = "0x1111111111111111111111111111111111111111";
+
+            let srv = tokio::spawn(async move {
+                for _ in 0..8 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("GET /v1/config") {
+                        r#"{"chainId":143,"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","aggregator":{"address":"0xd1b844a2443704bcb2f737a7434513437438b65e"},"surplusFeeBps":0,"surplusFeeCapBps":0}"#.to_owned()
+                    } else if first_line.starts_with("POST /v1/quote") {
+                        let call_num = hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let pool = if call_num == 0 {
+                            "0x9999999999999999999999999999999999999999"
+                        } else {
+                            own_pool
+                        };
+                        let sim_blk = 42_000 + call_num;
+                        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
+                        format!(
+                            r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","simulationBlock":{{"blockNumber":{sim_blk}}},"trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"100000000","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"pools":[{{"pool":"{pool}","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
+                        )
+                    } else {
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{rpc_result_hex}"}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let base_url = format!("http://{addr}");
+            let cfg = Arc::new(sample_cfg(base_url.clone(), base_url));
+            let rpc = RpcClient::new(cfg.chain.rpc_urls.clone()).unwrap();
+            let moose = MooseClient::new(
+                cfg.taker.moose_api_url.clone(),
+                parse_address(&cfg.taker.moose_aggregator_address).unwrap(),
+                cfg.chain.chain_id,
+            )
+            .unwrap();
+            let (ev_tx, _ev_rx) = event_channel(16);
+            let workers = AsyncWorkers {
+                cfg,
+                rpc,
+                moose: Some(moose),
+                prop_amm: [0x11; 20],
+                wmon: [0x22; 20],
+                gas_refiller: None,
+                updater_addrs: vec![],
+                capital: Arc::new(NoopCapitalManager),
+                telemetry: Arc::new(NoopTelemetry),
+                custom_effects: Arc::new(NoopEffectHandler),
+                event_tx: ev_tx,
+                rt_handle: tokio::runtime::Handle::current(),
+            };
+            let snap = Arc::new(sample_snap());
+            let req = MooseQuoteRequest {
+                request_id: 3,
+                epoch: 1,
+                registry_generation: 1,
+                head: ChainBlockHead::new(100, [0x10; 32], None, 50_000_000_000),
+                snap: Arc::clone(&snap),
+                pair_label: "USDC->WMON".to_owned(),
+                pair_key: (snap.tokens[0].address, snap.tokens[1].address),
+                in_idx: 0,
+                out_idx: 1,
+                amount_in_raw: 100_000_000,
+                market_rate: 21.0,
+                extra_edge_bps: 0.0,
+                allow_risk_credit: false,
+                max_risk_credit_bps: 0,
+                min_trade_usd: 10.0,
+                max_trade_usd: 500.0,
+                taker_volume_buffer: 0.0,
+                use_onchain_sizing: true,
+                live_prices: vec![Some(1.0), Some(0.05)],
+            };
+            let resp = execute_moose_quote_request(&workers, req).await;
+            assert!(
+                resp.result.is_err(),
+                "resized quote containing only PropAMM must error rather than mixing q1 lanes with q2 routes"
+            );
+            assert_eq!(quote_hits.load(Ordering::SeqCst), 2);
             srv.abort();
         });
     }

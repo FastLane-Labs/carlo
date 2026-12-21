@@ -15,7 +15,7 @@ use crate::rpc::RpcClient;
 use crate::runtime::EventSender;
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::{
-    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
+    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion, ChainTxMetadata,
 };
 use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::wire::parse_address;
@@ -693,6 +693,20 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             for l in logs {
                 decoded_logs.push(decode_wire_log(l)?);
             }
+            let metadata = (to.is_some()
+                || max_fee_per_gas.is_some()
+                || max_priority_fee_per_gas.is_some()
+                || value_wei.is_some()
+                || input.is_some())
+            .then(|| {
+                Arc::new(ChainTxMetadata {
+                    to,
+                    max_fee_per_gas,
+                    max_priority_fee_per_gas,
+                    value_wei,
+                    input,
+                })
+            });
             Ok(ChainEvent::TxIncluded(ChainTxInclusion {
                 tx_hash: parse_hex_32(&tx_hash)?,
                 sender: parse_address(&sender)?,
@@ -704,12 +718,8 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 gas_used,
                 effective_gas_price: parse_u128_str(&effective_gas_price)?,
                 logs: decoded_logs,
-                to,
                 gas_limit,
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                value_wei,
-                input,
+                metadata,
             }))
         }
         WireExecEvent::Account {
@@ -1112,12 +1122,8 @@ mod tests {
         }"#;
         match parse_exec_event_json(minimal_tx).unwrap() {
             ChainEvent::TxIncluded(inc) => {
-                assert_eq!(inc.to, None);
                 assert_eq!(inc.gas_limit, None);
-                assert_eq!(inc.max_fee_per_gas, None);
-                assert_eq!(inc.max_priority_fee_per_gas, None);
-                assert_eq!(inc.value_wei, None);
-                assert_eq!(inc.input, None);
+                assert_eq!(inc.metadata, None);
                 assert_eq!(inc.billed_gas(), 80_000);
             }
             other => panic!("unexpected event: {other:?}"),
@@ -1142,13 +1148,14 @@ mod tests {
         }"#;
         match parse_exec_event_json(full_tx).unwrap() {
             ChainEvent::TxIncluded(inc) => {
-                assert_eq!(inc.to, Some([0x55; 20]));
                 assert_eq!(inc.gas_limit, Some(150_000));
-                assert_eq!(inc.max_fee_per_gas, Some(60_000_000_000));
-                assert_eq!(inc.max_priority_fee_per_gas, Some(5_000_000_000));
-                assert_eq!(inc.value_wei, Some(1_000_000_000_000_000_000));
-                assert_eq!(inc.input.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
                 assert_eq!(inc.billed_gas(), 150_000);
+                let meta = inc.metadata.as_deref().expect("metadata must be populated");
+                assert_eq!(meta.to, Some([0x55; 20]));
+                assert_eq!(meta.max_fee_per_gas, Some(60_000_000_000));
+                assert_eq!(meta.max_priority_fee_per_gas, Some(5_000_000_000));
+                assert_eq!(meta.value_wei, Some(1_000_000_000_000_000_000));
+                assert_eq!(meta.input.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -1167,8 +1174,9 @@ mod tests {
         }"#;
         match parse_exec_event_json(empty_calldata_tx).unwrap() {
             ChainEvent::TxIncluded(inc) => {
-                assert_eq!(inc.to, None);
-                assert_eq!(inc.input, Some(Vec::new()));
+                let meta = inc.metadata.as_deref().expect("input=0x sets metadata");
+                assert_eq!(meta.to, None);
+                assert_eq!(meta.input, Some(Vec::new()));
             }
             other => panic!("unexpected event: {other:?}"),
         }

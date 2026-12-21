@@ -325,6 +325,7 @@ impl<S: Strategy> EngineCore<S> {
                 taker_pair: Some((act.pair_key, act.pair_label.clone())),
                 receipt_poll_in_flight: false,
                 mined_nonce_recorded: false,
+                booked_billed_gas: None,
                 cancel: Some(Arc::clone(&cancel)),
             });
             self.active_assignments
@@ -435,6 +436,7 @@ impl<S: Strategy> EngineCore<S> {
             taker_pair: None,
             receipt_poll_in_flight: false,
             mined_nonce_recorded: false,
+            booked_billed_gas: None,
             cancel: Some(Arc::clone(&cancel)),
         });
         self.active_assignments
@@ -556,6 +558,7 @@ impl<S: Strategy> EngineCore<S> {
                 taker_pair: None,
                 receipt_poll_in_flight: false,
                 mined_nonce_recorded: false,
+                booked_billed_gas: None,
                 cancel: Some(Arc::clone(&cancel)),
             });
             self.active_assignments

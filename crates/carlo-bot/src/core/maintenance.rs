@@ -84,6 +84,7 @@ impl<S: Strategy> EngineCore<S> {
                 self.last_moose_depth_refresh = Some(now);
                 self.moose_depth_in_flight = true;
                 cmds.push(Command::RefreshMooseDepths {
+                    epoch: self.world.chain.chain_epoch(),
                     head: head.clone(),
                     snap: Arc::clone(&snap),
                 });

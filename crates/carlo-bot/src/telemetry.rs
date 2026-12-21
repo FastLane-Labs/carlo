@@ -40,6 +40,7 @@ pub trait TelemetrySink: Send + Sync + 'static {
         simulated: bool,
     );
 
+    /// Reports a confirmed Maker lane outcome (`gas_used` carries effective billed gas when known).
     fn on_maker_tx_outcome(
         &self,
         lane: u8,
@@ -58,6 +59,7 @@ pub trait TelemetrySink: Send + Sync + 'static {
         simulated: bool,
     );
 
+    /// Reports a confirmed Taker outcome (`gas_used` carries effective billed gas when known).
     fn on_taker_outcome(
         &self,
         pair: &str,

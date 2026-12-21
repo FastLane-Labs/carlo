@@ -246,16 +246,19 @@ fn setup_taker_world(
     world.moose_depths.insert(
         (usdc, wmon),
         CachedPairDepth {
-            lanes: vec![MooseLaneDepth {
-                max_input_raw: 5_000_000_000, // 5,000 USDC
-                start_offset_wad: 0,
-                slope_wad_per_input: 100_000, // ~1 bps per $1,000 USDC
-                quad_wad_per_input2: 0,
-            }],
-            routes: vec![],
-            simulation_block: 0,
-            est_tx_gas: 250_000,
-            est_execution_gas: 180_000,
+            epoch: 0,
+            depth: Arc::new(crate::moose::MooseDepthSnapshot {
+                lanes: vec![MooseLaneDepth {
+                    max_input_raw: 5_000_000_000, // 5,000 USDC
+                    start_offset_wad: 0,
+                    slope_wad_per_input: 100_000, // ~1 bps per $1,000 USDC
+                    quad_wad_per_input2: 0,
+                }],
+                routes: vec![],
+                simulation_block: 0,
+                est_tx_gas: 250_000,
+                est_execution_gas: 180_000,
+            }),
             updated_at: t0,
         },
     );
@@ -408,9 +411,7 @@ fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
                 est_tx_gas: 250_000,
                 est_execution_gas: 180_000,
                 used_onchain_sizing: false,
-                refreshed_lanes: None,
-                routes: vec![],
-                simulation_block: 0,
+                depth: None,
             }),
         }),
         t0 + Duration::from_millis(20),
@@ -500,9 +501,7 @@ fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
                 est_tx_gas: 250_000,
                 est_execution_gas: 180_000,
                 used_onchain_sizing: false,
-                refreshed_lanes: None,
-                routes: vec![],
-                simulation_block: 0,
+                depth: None,
             }),
         }),
         t0 + Duration::from_millis(5),
@@ -3245,6 +3244,7 @@ fn restore_in_flight_validates_advances_ids_resets_poll_flags_and_reserves_sende
         taker_pair: None,
         receipt_poll_in_flight: true, // stale flag from crashed process!
         mined_nonce_recorded: false,
+        booked_billed_gas: None,
         cancel: None,
     };
     // Duplicate dispatch_id MUST fail cleanly!
@@ -3308,6 +3308,7 @@ fn restore_in_flight_validates_advances_ids_resets_poll_flags_and_reserves_sende
         taker_pair: None,
         receipt_poll_in_flight: true,
         mined_nonce_recorded: false,
+        booked_billed_gas: None,
         cancel: None,
     }])
     .unwrap();
@@ -4156,6 +4157,7 @@ fn restore_in_flight_preserves_delayed_sync_fee_floor_pub_seq_and_validates_inpu
         taker_pair: None,
         receipt_poll_in_flight: false,
         mined_nonce_recorded: false,
+        booked_billed_gas: None,
         cancel: None,
     };
     let mut core = EngineCore::new(world, SpecificRaw(false, addr0, 60_000_000_000, 1_000_000_000));
@@ -4747,6 +4749,7 @@ async fn startup_hooks_compose_in_order_and_nonce_group_handles_multi_candidates
         taker_pair: None,
         receipt_poll_in_flight: false,
         mined_nonce_recorded: false,
+        booked_billed_gas: None,
         cancel: None,
     };
     let mut tracker = crate::world::InFlightTracker::default();
@@ -5105,14 +5108,19 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         ],
     }];
 
+    let cur_epoch = core.world.chain.chain_epoch();
+    let depth_v1 = Arc::new(crate::moose::MooseDepthSnapshot {
+        lanes: vec![lane.clone()],
+        routes: routes_v1,
+        simulation_block: 42_100,
+        est_tx_gas: 250_000,
+        est_execution_gas: 180_000,
+    });
     let _ = core.step(
         Event::MooseDepthUpdated {
             pair,
-            lanes: vec![lane.clone()],
-            routes: routes_v1,
-            simulation_block: 42_100,
-            est_tx_gas: 250_000,
-            est_execution_gas: 180_000,
+            epoch: cur_epoch,
+            depth: Arc::clone(&depth_v1),
         },
         t0 + Duration::from_millis(5),
         now_ns + 5_000_000,
@@ -5122,12 +5130,14 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         .moose_depths
         .get(&pair)
         .expect("MooseDepthUpdated must populate world.moose_depths");
-    assert_eq!(cached.simulation_block, 42_100);
-    assert_eq!(cached.routes.len(), 1);
+    assert_eq!(cached.epoch, cur_epoch);
+    assert_eq!(cached.depth.simulation_block, 42_100);
+    assert_eq!(cached.depth.routes.len(), 1);
+    assert!(Arc::ptr_eq(&cached.depth, &depth_v1), "Core must share Arc without deep cloning");
     let addrs: Vec<[u8; 20]> = cached.pool_addresses().collect();
     assert_eq!(addrs, vec![pool_a, pool_b]);
 
-    // Current-epoch MooseQuoteReady with refreshed_lanes updates routes & simulation_block atomically.
+    // Current-epoch MooseQuoteReady with coherent depth updates routes & simulation_block.
     let routes_v2 = vec![MooseRoute {
         curve: dummy_curve.clone(),
         hops: vec![MooseRouteHop {
@@ -5137,7 +5147,13 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
             }],
         }],
     }];
-    let cur_epoch = core.world.chain.chain_epoch();
+    let depth_v2 = Arc::new(crate::moose::MooseDepthSnapshot {
+        lanes: vec![lane],
+        routes: routes_v2,
+        simulation_block: 42_105,
+        est_tx_gas: 260_000,
+        est_execution_gas: 190_000,
+    });
     let _ = core.step(
         Event::MooseQuoteReady(MooseQuoteResponse {
             request_id: 1,
@@ -5156,17 +5172,67 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
                 est_tx_gas: 260_000,
                 est_execution_gas: 190_000,
                 used_onchain_sizing: false,
-                refreshed_lanes: Some(vec![lane]),
-                routes: routes_v2,
-                simulation_block: 42_105,
+                depth: Some(Arc::clone(&depth_v2)),
             }),
         }),
         t0 + Duration::from_millis(10),
         now_ns + 10_000_000,
     );
     let cached2 = core.world.moose_depths.get(&pair).unwrap();
-    assert_eq!(cached2.simulation_block, 42_105);
+    assert_eq!(cached2.depth.simulation_block, 42_105);
     assert_eq!(cached2.pool_addresses().collect::<Vec<_>>(), vec![pool_c]);
+    assert!(Arc::ptr_eq(&cached2.depth, &depth_v2));
+
+    // Delayed older-block MooseDepthUpdated from the SAME epoch must NOT regress the cache.
+    let _ = core.step(
+        Event::MooseDepthUpdated {
+            pair,
+            epoch: cur_epoch,
+            depth: Arc::clone(&depth_v1),
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    let after_stale = core.world.moose_depths.get(&pair).unwrap();
+    assert_eq!(after_stale.depth.simulation_block, 42_105);
+    assert_eq!(after_stale.updated_at, t0 + Duration::from_millis(10));
+
+    // Unversioned (simulation_block == 0) update in the same epoch must NOT clobber block-stamped entry.
+    let unversioned = Arc::new(crate::moose::MooseDepthSnapshot {
+        lanes: depth_v1.lanes.clone(),
+        routes: vec![],
+        simulation_block: 0,
+        est_tx_gas: 250_000,
+        est_execution_gas: 180_000,
+    });
+    let _ = core.step(
+        Event::MooseDepthUpdated {
+            pair,
+            epoch: cur_epoch,
+            depth: unversioned,
+        },
+        t0 + Duration::from_millis(25),
+        now_ns + 25_000_000,
+    );
+    assert_eq!(
+        core.world.moose_depths.get(&pair).unwrap().depth.simulation_block,
+        42_105
+    );
+
+    // After an epoch bump (reorg/rollback), a lower-block snapshot from the NEW epoch IS accepted.
+    let new_epoch = core.world.chain.bump_epoch();
+    let _ = core.step(
+        Event::MooseDepthUpdated {
+            pair,
+            epoch: new_epoch,
+            depth: Arc::clone(&depth_v1),
+        },
+        t0 + Duration::from_millis(30),
+        now_ns + 30_000_000,
+    );
+    let after_reorg = core.world.moose_depths.get(&pair).unwrap();
+    assert_eq!(after_reorg.epoch, new_epoch);
+    assert_eq!(after_reorg.depth.simulation_block, 42_100);
 }
 
 // =============================================================================
@@ -5213,25 +5279,57 @@ fn event_sender_priority_custom_helpers_preserve_fifo_with_chain_and_beat_normal
         Event::Custom(p) => assert_eq!(*p.downcast::<u32>().unwrap(), 101),
         _ => panic!("expected normal custom 101"),
     }
+
+    // Recoverable *_result helpers return the payload intact when full or disconnected.
+    let (tiny_tx, tiny_rx) = crate::runtime::event_channel(64);
+    for i in 0..256u32 {
+        assert_eq!(tiny_tx.try_send_custom_high_result(i), Ok(()));
+    }
+    assert_eq!(
+        tiny_tx.try_send_custom_high_result(999u32),
+        Err(crate::runtime::CustomSendError::Full(999u32))
+    );
+    for i in 0..64u32 {
+        assert_eq!(tiny_tx.try_send_custom_result(i), Ok(()));
+    }
+    assert_eq!(
+        tiny_tx.try_send_custom_result(888u32),
+        Err(crate::runtime::CustomSendError::Full(888u32))
+    );
+    drop(tiny_rx);
+    assert_eq!(
+        tiny_tx.try_send_custom_high_result(11u32),
+        Err(crate::runtime::CustomSendError::Disconnected(11u32))
+    );
+    assert_eq!(
+        tiny_tx.try_send_custom_result(12u32),
+        Err(crate::runtime::CustomSendError::Disconnected(12u32))
+    );
 }
 
 // =============================================================================
-// 37. Third-party ChainTxInclusion forwards metadata without polluting state,
-//     and tracked inclusions deduct billed_gas() (gas_limit on Monad)
+// 37. Speculative on_tx_observed preserves feed order; third-party skips state;
+//     on_tx_included stays reconciled; tracked pre-proposal receipts charge gas
+//     exactly once; header-only receipt gas matches final RPC telemetry; and
+//     rotated-sender restored publications still retire on same-nonce inclusion
 // =============================================================================
 
 #[test]
-fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked_uses_billed_gas() {
+fn tx_observed_separates_speculative_feed_order_from_reconciled_tx_included() {
     struct RecordingStrategy {
-        seen: Vec<ChainTxInclusion>,
+        observed: Vec<ChainTxInclusion>,
+        included: Vec<ChainTxInclusion>,
     }
     impl Strategy for RecordingStrategy {
         fn name(&self) -> &'static str {
             "recording-tx-strategy"
         }
         fn on_event(&mut self, _world: &WorldState, _event: &Event, _actions: &mut ActionBuf) {}
+        fn on_tx_observed(&mut self, inc: &ChainTxInclusion, _observed_at: Instant) {
+            self.observed.push(inc.clone());
+        }
         fn on_tx_included(&mut self, inc: &ChainTxInclusion, _observed_at: Instant) {
-            self.seen.push(inc.clone());
+            self.included.push(inc.clone());
         }
     }
 
@@ -5252,15 +5350,35 @@ fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked
         now_ns,
     )
     .unwrap();
-    let mut core = EngineCore::new(world, RecordingStrategy { seen: Vec::new() });
+    let mut core = EngineCore::new(
+        world,
+        RecordingStrategy {
+            observed: Vec::new(),
+            included: Vec::new(),
+        },
+    );
     core.seed_initial_state(
         head_id(100, 0x10, 0x09, t0),
         Arc::new(two_token_snap(100, 1)),
     )
     .unwrap();
 
-    // 1. Third-party tx for an in-progress proposal (0x20, not yet active) forwards immediately
-    //    with full optional metadata and NEVER pollutes ProposalTree or buffered_inclusions.
+    // 1. Pre-proposal tracked tx (tx_index 0) and third-party tx (tx_index 1) arrive for unseen
+    //    proposal 0x20. `on_tx_observed` MUST see [0, 1] immediately in feed order; third-party tx
+    //    MUST NOT pollute ProposalTree or buffered_inclusions; `on_tx_included` waits for Block 0x20.
+    let tracked_inc = ChainTxInclusion {
+        tx_hash: [0x33; 32],
+        sender: tracked_sender,
+        nonce: 4,
+        status: true,
+        block_number: 101,
+        proposal_id: Some([0x20; 32]),
+        tx_index: Some(0),
+        gas_used: 90_000,
+        effective_gas_price: 50_000_000_000,
+        gas_limit: Some(150_000),
+        ..Default::default()
+    };
     let external_inc = ChainTxInclusion {
         tx_hash: [0x11; 32],
         sender: external_sender,
@@ -5268,17 +5386,34 @@ fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked
         status: true,
         block_number: 101,
         proposal_id: Some([0x20; 32]),
-        tx_index: Some(0),
+        tx_index: Some(1),
         gas_used: 85_000,
         effective_gas_price: 55_000_000_000,
-        logs: vec![],
-        to: Some(target_contract),
         gas_limit: Some(200_000),
-        max_fee_per_gas: Some(60_000_000_000),
-        max_priority_fee_per_gas: Some(5_000_000_000),
-        value_wei: Some(0),
-        input: Some(vec![0x12, 0x34, 0x56, 0x78]),
+        metadata: Some(Arc::new(carlo_core::chain_feed::ChainTxMetadata {
+            to: Some(target_contract),
+            max_fee_per_gas: Some(60_000_000_000),
+            max_priority_fee_per_gas: Some(5_000_000_000),
+            value_wei: Some(0),
+            input: Some(vec![0x12, 0x34, 0x56, 0x78]),
+        })),
+        ..Default::default()
     };
+    let bal_before = core
+        .world
+        .senders
+        .as_ref()
+        .unwrap()
+        .balance_of(tracked_sender)
+        .unwrap();
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(tracked_inc.clone()),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(1),
+        now_ns + 1_000_000,
+    );
     let _ = core.step(
         Event::Chain {
             event: ChainEvent::TxIncluded(external_inc.clone()),
@@ -5287,8 +5422,10 @@ fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked
         t0 + Duration::from_millis(2),
         now_ns + 2_000_000,
     );
-    assert_eq!(core.strategy.seen.len(), 1);
-    assert_eq!(core.strategy.seen[0], external_inc);
+    assert_eq!(core.strategy.observed.len(), 2);
+    assert_eq!(core.strategy.observed[0].tx_index, Some(0));
+    assert_eq!(core.strategy.observed[1], external_inc);
+    assert!(core.strategy.included.is_empty());
     assert!(
         !core
             .world
@@ -5299,30 +5436,7 @@ fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked
             .contains_key(&external_sender),
         "third-party sender must never be inserted into ProposalTree"
     );
-    assert_eq!(
-        core.buffered_inclusions_len(),
-        0,
-        "third-party inclusions must never bloat buffered_inclusions"
-    );
-
-    // Confirm subsequent arrival of proposal 0x20 does NOT double-deliver the external inclusion.
-    let _ = core.step(
-        Event::Chain {
-            event: ChainEvent::Block {
-                head: head_id(101, 0x20, 0x10, t0 + Duration::from_millis(2)),
-                logs: vec![],
-                snapshot: None,
-            },
-            from_fallback: false,
-        },
-        t0 + Duration::from_millis(2),
-        now_ns + 2_500_000,
-    );
-    assert_eq!(
-        core.strategy.seen.len(),
-        1,
-        "third-party inclusion must not be double-delivered when its proposal activates"
-    );
+    assert_eq!(core.buffered_inclusions_len(), 1);
 
     // 2. Late third-party inclusion tagged with an already-rejected proposal is ignored.
     let _ = core.step(
@@ -5356,40 +5470,26 @@ fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked
         t0 + Duration::from_millis(4),
         now_ns + 4_000_000,
     );
-    assert_eq!(
-        core.strategy.seen.len(),
-        1,
-        "late inclusion for an already-rejected proposal must be ignored"
-    );
+    assert_eq!(core.strategy.observed.len(), 2);
 
-    // 3. Tracked sender inclusion deducts billed_gas() (gas_limit = 150_000, not gas_used = 90_000).
-    let bal_before = core
-        .world
-        .senders
-        .as_ref()
-        .unwrap()
-        .balance_of(tracked_sender)
-        .unwrap();
+    // 3. Activating proposal 0x20 replays the buffered tracked receipt BEFORE the zero-cost
+    //    fallback: nonce advances 4 -> 5, EXACT gas_limit * effective_gas_price is deducted, and
+    //    `on_tx_observed` is NOT double-fired!
     let _ = core.step(
         Event::Chain {
-            event: ChainEvent::TxIncluded(ChainTxInclusion {
-                tx_hash: [0x33; 32],
-                sender: tracked_sender,
-                nonce: 4,
-                status: true,
-                block_number: 101,
-                proposal_id: Some([0x20; 32]),
-                tx_index: Some(1),
-                gas_used: 90_000,
-                effective_gas_price: 50_000_000_000,
-                gas_limit: Some(150_000),
-                ..Default::default()
-            }),
+            event: ChainEvent::Block {
+                head: head_id(101, 0x20, 0x10, t0 + Duration::from_millis(5)),
+                logs: vec![],
+                snapshot: None,
+            },
             from_fallback: false,
         },
         t0 + Duration::from_millis(5),
         now_ns + 5_000_000,
     );
+    assert_eq!(core.strategy.observed.len(), 2, "replay must not double-fire on_tx_observed");
+    assert_eq!(core.strategy.included.len(), 1);
+    assert_eq!(core.strategy.included[0].tx_hash, [0x33; 32]);
     let bal_after = core
         .world
         .senders
@@ -5401,7 +5501,194 @@ fn third_party_tx_inclusions_forward_metadata_without_polluting_tree_and_tracked
     assert_eq!(
         bal_before - bal_after,
         150_000u128 * 50_000_000_000u128,
-        "tracked sender deduction must use billed_gas() (gas_limit when provided)"
+        "pre-proposal tracked receipt must deduct exact billed_gas() * effective_gas_price"
     );
-    assert_eq!(core.strategy.seen.len(), 2);
+}
+
+#[test]
+fn header_only_receipt_booked_gas_matches_rpc_telemetry_and_rotated_sender_retires_same_nonce() {
+    use std::sync::Mutex;
+
+    struct CaptureGasTelemetry(Arc<Mutex<Vec<(u8, u64, u128)>>>);
+    impl crate::telemetry::TelemetrySink for CaptureGasTelemetry {
+        fn name(&self) -> &'static str {
+            "capture-gas"
+        }
+        fn on_block(&self, _: u64, _: u128, _: &DecodedPoolSnapshot, _: bool) {}
+        fn on_maker_price_push(&self, _: &str, _: u64, _: u128, _: u128, _: u64, _: bool) {}
+        fn on_maker_tx_outcome(&self, lane: u8, _: bool, gas_used: u64, eff_price: u128) {
+            self.0.lock().unwrap().push((lane, gas_used, eff_price));
+        }
+        fn on_taker_attempt(&self, _: &str, _: &str, _: f64, _: f64, _: f64, _: bool) {}
+        fn on_taker_outcome(&self, _: &str, _: bool, _: u64, _: u128) {}
+        fn on_sender_balances(&self, _: &[carlo_core::execution::SenderStatusMetric]) {}
+        fn on_capital_cycle(&self, _: &str, _: usize, _: bool) {}
+        fn on_shadow_swap_probe(&self, _: &str, _: f64, _: f64, _: bool) {}
+    }
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 10, 100);
+    let sender = addrs[0];
+    let rotated_sender = [0xdd; 20];
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world.telemetry = Arc::new(CaptureGasTelemetry(Arc::clone(&captured)));
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+
+    // Restore a Maker publication belonging to a rotated-out sender (absent from SenderPool).
+    core.restore_in_flight(vec![crate::world::InFlightTx {
+        dispatch_id: 90,
+        client_tag: 0,
+        kind: carlo_core::execution::TxKind::MakerPrices,
+        sender: rotated_sender,
+        nonce: 7,
+        tx_hash: Some([0xaa; 32]),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 1_000_000_000,
+        is_fastlane: false,
+        publication_lane: Some(crate::tracker::LANE_PRICES),
+        publication_seq: Some(1),
+        publication_lane_seq: None,
+        publication_registry_generation: Some(1),
+        publication_valid_until_block: Some(105),
+        publication_sides_mask: Some(0x3),
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: false,
+        mined_nonce_recorded: false,
+        booked_billed_gas: None,
+        cancel: None,
+    }])
+    .unwrap();
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Another hash 0xbb consumes (rotated_sender, nonce 7) -> MUST retire restored hash 0xaa!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xbb; 32],
+                sender: rotated_sender,
+                nonce: 7,
+                status: true,
+                block_number: 100,
+                proposal_id: Some([0x10; 32]),
+                gas_used: 21_000,
+                effective_gas_price: 50_000_000_000,
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(1),
+        now_ns + 1_000_000,
+    );
+    assert!(core.world.in_flight.is_empty(), "rotated-sender restored tx must retire on same-nonce inclusion");
+    assert!(core.world.publications.pending_prices.is_empty());
+
+    // Now test header-only receipt with gas_limit=150_000 followed by RPC receipt (gas_limit=None, gas_used=95_000).
+    let tx_hash = [0xcc; 32];
+    core.world.in_flight.insert(crate::world::InFlightTx {
+        dispatch_id: 91,
+        client_tag: 0,
+        kind: carlo_core::execution::TxKind::MakerPrices,
+        sender,
+        nonce: 10,
+        tx_hash: Some(tx_hash),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 1_000_000_000,
+        is_fastlane: false,
+        publication_lane: Some(crate::tracker::LANE_PRICES),
+        publication_seq: Some(2),
+        publication_lane_seq: None,
+        publication_registry_generation: Some(1),
+        publication_valid_until_block: Some(105),
+        publication_sides_mask: Some(0x3),
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: false,
+        mined_nonce_recorded: false,
+        booked_billed_gas: None,
+        cancel: None,
+    });
+    let bal_before = core.world.senders.as_ref().unwrap().balance_of(sender).unwrap();
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash,
+                sender,
+                nonce: 10,
+                status: true,
+                block_number: 100,
+                proposal_id: Some([0x10; 32]),
+                gas_used: 95_000,
+                gas_limit: Some(150_000),
+                effective_gas_price: 50_000_000_000,
+                logs: vec![],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash,
+            sender,
+            nonce: 10,
+            inclusion: Some(ChainTxInclusion {
+                tx_hash,
+                sender,
+                nonce: 10,
+                status: true,
+                block_number: 100,
+                gas_used: 95_000,
+                effective_gas_price: 50_000_000_000,
+                logs: vec![lane1_log(core.world.prop_amm)],
+                ..Default::default()
+            }),
+            timed_out: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    let bal_after = core.world.senders.as_ref().unwrap().balance_of(sender).unwrap();
+    assert_eq!(bal_before - bal_after, 150_000u128 * 50_000_000_000u128);
+    let outcomes = captured.lock().unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        outcomes[0].1, 150_000,
+        "final RPC receipt telemetry must match gas_limit booked at header-only TxIncluded"
+    );
+    // Keep Event / ChainEvent / ChainTxInclusion compact by boxing ChainTxMetadata.
+    assert!(
+        std::mem::size_of::<ChainTxInclusion>() <= 192,
+        "ChainTxInclusion grew unexpectedly: {}",
+        std::mem::size_of::<ChainTxInclusion>()
+    );
+    assert!(
+        std::mem::size_of::<Event>() <= 288,
+        "Event grew unexpectedly: {}",
+        std::mem::size_of::<Event>()
+    );
 }

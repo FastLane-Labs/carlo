@@ -336,48 +336,83 @@ impl<S: Strategy> EngineCore<S> {
                             } else {
                                 cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
                             }
+                            if self.world.chain.active_key() == Some(key)
+                                && let Some(buffered) = self.buffered_inclusions.remove(&key)
+                            {
+                                for inc in &buffered {
+                                    self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
+                                }
+                            }
                             if !drained_accounts.is_empty()
                                 && let Some(pool) = self.world.senders.as_mut()
                             {
                                 for acct in drained_accounts {
+                                    self.world
+                                        .chain
+                                        .record_account_snapshot_for_proposal(
+                                            head.proposal_id,
+                                            acct.clone(),
+                                        );
                                     pool.reconcile_rpc_snapshot(acct);
                                 }
                             }
                         } else if head_changed
                             && let Some(new_tip) = self.world.chain.active().cloned()
-                            && let Some(pool) = self.world.senders.as_mut()
                         {
-                            // Apply buffered pre-proposal full account snapshots directly (preserving
-                            // exact balance, latest_nonce, and pending_nonce identically to post-block
-                            // `AccountUpdated` events), and advance nonces for receipt-only overlays.
-                            let mut acct_updated_addrs =
-                                std::collections::HashSet::with_capacity(drained_accounts.len());
-                            for acct in drained_accounts {
-                                acct_updated_addrs.insert(acct.address);
-                                pool.reconcile_rpc_snapshot(acct);
-                            }
-                            for &addr in &new_tip.dirty_senders {
-                                if acct_updated_addrs.contains(&addr) {
-                                    continue;
+                            // Replay buffered pre-proposal tracked receipts FIRST so exact gas
+                            // expenditure is deducted before any authoritative account snapshot or
+                            // nonce-only fallback runs.
+                            if self.world.chain.active_key() == Some(key)
+                                && let Some(buffered) = self.buffered_inclusions.remove(&key)
+                            {
+                                for inc in &buffered {
+                                    self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
                                 }
-                                if let Some(ov) = new_tip.senders.get(&addr)
-                                    && ov.next_nonce > 0
-                                {
-                                    pool.mark_mined_for_proposal(
-                                        addr,
-                                        ov.next_nonce - 1,
-                                        0,
-                                        new_tip.head.block_number,
-                                        new_tip.head.proposal_id,
+                            }
+                            if let Some(pool) = self.world.senders.as_mut() {
+                                // Apply buffered pre-proposal full account snapshots directly
+                                // (preserving exact balance, latest_nonce, and pending_nonce
+                                // without double-charging gas on top of an authoritative balance).
+                                let mut acct_updated_addrs =
+                                    std::collections::HashSet::with_capacity(
+                                        drained_accounts.len(),
                                     );
+                                for acct in drained_accounts {
+                                    acct_updated_addrs.insert(acct.address);
+                                    self.world
+                                        .chain
+                                        .record_account_snapshot_for_proposal(
+                                            new_tip.head.proposal_id,
+                                            acct.clone(),
+                                        );
+                                    pool.reconcile_rpc_snapshot(acct);
+                                }
+                                // Fallback for any receipt-only overlay whose buffered receipt was
+                                // absent or evicted: if a buffered receipt already advanced
+                                // `slot.nonce` to `ov.next_nonce`, this call is a no-op so gas
+                                // stays charged accurately.
+                                for &addr in &new_tip.dirty_senders {
+                                    if acct_updated_addrs.contains(&addr) {
+                                        continue;
+                                    }
+                                    if let Some(ov) = new_tip.senders.get(&addr)
+                                        && ov.next_nonce > 0
+                                    {
+                                        pool.mark_mined_for_proposal(
+                                            addr,
+                                            ov.next_nonce - 1,
+                                            0,
+                                            new_tip.head.block_number,
+                                            new_tip.head.proposal_id,
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        if self.world.chain.active_key() == Some(key)
+                        } else if self.world.chain.active_key() == Some(key)
                             && let Some(buffered) = self.buffered_inclusions.remove(&key)
                         {
                             for inc in &buffered {
-                                self.reconcile_tx_inclusion(inc, false, cmds);
+                                self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
                             }
                         }
                         if let Some(snap) = self.world.pool().cloned() {

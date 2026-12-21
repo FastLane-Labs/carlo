@@ -216,21 +216,33 @@ impl SignalFence {
     }
 }
 
+/// Error returned by recoverable non-blocking custom-event senders without dropping the payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomSendError<T> {
+    Full(T),
+    Disconnected(T),
+}
+
 /// Lock-free, cloneable priority sender pushing [`Event`]s into Core's ingress.
 ///
 /// - **Internal outcome lane** (`send_outcome`): wait-free unbounded lane reserved strictly for
 ///   Core-originated `TxBroadcaster` completions/rejections so external queue saturation can never
 ///   drop a reservation outcome or block `TxBroadcaster::shutdown`.
 /// - **High-priority lane** (`send_high` / `try_send_high` / `send_custom_high` /
-///   `try_send_custom_high`): chain heads, block starts, reorgs, resnapshots, RPC receipt
-///   resolutions, latency-critical custom events (delivered in strict FIFO order alongside
-///   `Event::Chain`), and **risk halts / side controls / invalidations** (automatically promoted
-///   by `send`/`try_send` so a later block can never overtake an earlier risk halt, with monotonic
-///   ingress sequencing ensuring older queued normal-lane deltas can never revive an invalidated
-///   signal!).
-/// - **Normal-priority lane** (`send` / `try_send` / `send_custom` / `try_send_custom`):
-///   routine valid market-data deltas, leader schedule refreshes, background worker completions,
-///   and routine custom events.
+///   `try_send_custom_high` / `try_send_custom_high_result`): chain heads, block starts, reorgs,
+///   resnapshots, RPC receipt resolutions, latency-critical custom events, and **risk halts / side
+///   controls / invalidations** (automatically promoted by `send`/`try_send` so a later block can
+///   never overtake an earlier risk halt, with monotonic ingress sequencing ensuring older queued
+///   normal-lane deltas can never revive an invalidated signal!).
+///   FIFO ordering holds among successfully enqueued events on the same lane, subject to the
+///   receiver's fairness yield (1 normal event after 32 consecutive high-priority drains). Note
+///   that ordinary `send`/`try_send` do **not** auto-promote [`Event::Chain`].
+/// - **Normal-priority lane** (`send` / `try_send` / `send_custom` / `try_send_custom` /
+///   `try_send_custom_result`): routine valid market-data deltas, leader schedule refreshes,
+///   background worker completions, and routine custom events.
+///
+/// **Warning:** Do not call blocking `send*` methods from `Strategy` callbacks, startup hooks,
+/// or Tokio worker threads, as a saturated bounded lane will block the calling OS thread.
 #[derive(Clone)]
 pub struct EventSender {
     outcome_tx: Sender<Event>,
@@ -326,6 +338,32 @@ impl EventSender {
         self.try_send(Event::Custom(Box::new(payload)))
     }
 
+    /// Recoverable non-blocking send of a typed [`Event::Custom`] payload on the normal-priority
+    /// lane, returning `payload` intact if the queue is full or disconnected.
+    #[inline]
+    pub fn try_send_custom_result<T: Any + Send + 'static>(
+        &self,
+        payload: T,
+    ) -> Result<(), CustomSendError<T>> {
+        let queued = self.wrap(Event::Custom(Box::new(payload)));
+        match self.normal_tx.try_send(queued) {
+            Ok(()) => {
+                self.enqueued.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
+            Err(TrySendError::Full(q)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                let Event::Custom(b) = q.ev else { unreachable!() };
+                Err(CustomSendError::Full(*b.downcast::<T>().unwrap()))
+            }
+            Err(TrySendError::Disconnected(q)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                let Event::Custom(b) = q.ev else { unreachable!() };
+                Err(CustomSendError::Disconnected(*b.downcast::<T>().unwrap()))
+            }
+        }
+    }
+
     /// Blocking send of a typed [`Event::Custom`] payload on the normal-priority lane.
     #[inline]
     pub fn send_custom<T: Any + Send + 'static>(&self, payload: T) -> bool {
@@ -334,17 +372,43 @@ impl EventSender {
 
     /// Non-blocking send of a typed [`Event::Custom`] payload on the high-priority lane.
     ///
-    /// Preserves strict FIFO causal ordering with [`Event::Chain`] events on the high-priority
-    /// lane and drains ahead of normal-lane market-data traffic.
+    /// Preserves FIFO ordering among successfully enqueued events on the high-priority lane
+    /// (subject to the receiver's 32-event fairness yield to normal traffic).
     #[inline]
     pub fn try_send_custom_high<T: Any + Send + 'static>(&self, payload: T) -> bool {
         self.try_send_high(Event::Custom(Box::new(payload)))
     }
 
+    /// Recoverable non-blocking send of a typed [`Event::Custom`] payload on the high-priority
+    /// lane, returning `payload` intact if the queue is full or disconnected.
+    #[inline]
+    pub fn try_send_custom_high_result<T: Any + Send + 'static>(
+        &self,
+        payload: T,
+    ) -> Result<(), CustomSendError<T>> {
+        let queued = self.wrap(Event::Custom(Box::new(payload)));
+        match self.high_tx.try_send(queued) {
+            Ok(()) => {
+                self.enqueued.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
+            Err(TrySendError::Full(q)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                let Event::Custom(b) = q.ev else { unreachable!() };
+                Err(CustomSendError::Full(*b.downcast::<T>().unwrap()))
+            }
+            Err(TrySendError::Disconnected(q)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                let Event::Custom(b) = q.ev else { unreachable!() };
+                Err(CustomSendError::Disconnected(*b.downcast::<T>().unwrap()))
+            }
+        }
+    }
+
     /// Blocking send of a typed [`Event::Custom`] payload on the high-priority lane.
     ///
-    /// Preserves strict FIFO causal ordering with [`Event::Chain`] events on the high-priority
-    /// lane and drains ahead of normal-lane market-data traffic.
+    /// Preserves FIFO ordering among successfully enqueued events on the high-priority lane
+    /// (subject to the receiver's 32-event fairness yield to normal traffic).
     #[inline]
     pub fn send_custom_high<T: Any + Send + 'static>(&self, payload: T) -> bool {
         self.send_high(Event::Custom(Box::new(payload)))

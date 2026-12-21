@@ -132,6 +132,24 @@ pub struct ChainLog {
     pub data: Vec<u8>,
 }
 
+/// Optional enriched EVM transaction header/calldata metadata attached to [`ChainTxInclusion`].
+///
+/// Boxed/shared behind `Option<Arc<ChainTxMetadata>>` so unrelated `Event` variants and receipt-only
+/// feeds pay zero heap allocation and avoid inflating the size of the event ring.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainTxMetadata {
+    /// Optional transaction destination (`None` for contract creations or receipt-only feeds).
+    pub to: Option<[u8; 20]>,
+    /// Optional EIP-1559 `maxFeePerGas` (or legacy `gasPrice`) in wei.
+    pub max_fee_per_gas: Option<u128>,
+    /// Optional EIP-1559 `maxPriorityFeePerGas` in wei.
+    pub max_priority_fee_per_gas: Option<u128>,
+    /// Optional native value transferred in wei.
+    pub value_wei: Option<u128>,
+    /// Optional transaction calldata bytes (`None` when omitted by the feed).
+    pub input: Option<Vec<u8>>,
+}
+
 /// Confirmed transaction inclusion & execution outcome (from execution events `TxnEnd`+`TxnLog`
 /// or RPC `eth_getTransactionReceipt`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,18 +167,10 @@ pub struct ChainTxInclusion {
     pub gas_used: u64,
     pub effective_gas_price: u128,
     pub logs: Vec<ChainLog>,
-    /// Optional transaction destination (`None` for contract creations or receipt-only feeds).
-    pub to: Option<[u8; 20]>,
     /// Optional declared transaction gas limit (used on chains such as Monad that bill `gas_limit`).
     pub gas_limit: Option<u64>,
-    /// Optional EIP-1559 `maxFeePerGas` (or legacy `gasPrice`) in wei.
-    pub max_fee_per_gas: Option<u128>,
-    /// Optional EIP-1559 `maxPriorityFeePerGas` in wei.
-    pub max_priority_fee_per_gas: Option<u128>,
-    /// Optional native value transferred in wei.
-    pub value_wei: Option<u128>,
-    /// Optional transaction calldata bytes (`None` when omitted by the feed; zero allocation).
-    pub input: Option<Vec<u8>>,
+    /// Optional enriched transaction header/calldata metadata (`None` = zero heap allocation).
+    pub metadata: Option<std::sync::Arc<ChainTxMetadata>>,
 }
 
 impl ChainTxInclusion {

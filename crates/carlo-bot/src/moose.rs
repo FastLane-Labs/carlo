@@ -153,6 +153,37 @@ pub struct MooseRoute {
     pub hops: Vec<MooseRouteHop>,
 }
 
+/// Immutable, shared Moose liquidity-depth snapshot constructed once on the async worker.
+///
+/// Bundles depth lanes, raw routes, gas estimates, and `simulation_block` into a single coherent
+/// object so `EngineCore` caches updates with one `Arc::clone` (zero nested `Vec` cloning on the
+/// hot thread).
+#[derive(Clone, Debug, Default)]
+pub struct MooseDepthSnapshot {
+    pub lanes: Vec<MooseLaneDepth>,
+    /// Raw Moose routes (with per-hop `[u8; 20]` pool addresses and per-pool curves) preserved from
+    /// `/v1/quote`. May contain duplicate addresses across routes and pools excluded from sizing
+    /// (such as the operator's own `PropAMM`).
+    pub routes: Vec<MooseRoute>,
+    /// Block number at which Moose simulated this quote (`0` if omitted by the API).
+    pub simulation_block: u64,
+    pub est_tx_gas: u64,
+    pub est_execution_gas: u64,
+}
+
+impl MooseDepthSnapshot {
+    /// Zero-allocation iterator over every `[u8; 20]` pool address appearing across all raw routes
+    /// and hops in this quote (may yield duplicates and includes pools excluded from sizing).
+    #[inline]
+    pub fn pool_addresses(&self) -> impl Iterator<Item = [u8; 20]> + '_ {
+        self.routes
+            .iter()
+            .flat_map(|r| r.hops.iter())
+            .flat_map(|h| h.pools.iter())
+            .map(|p| p.pool)
+    }
+}
+
 /// Verified Moose `/v1/quote` execution payload & depth routes (intentionally omitting Moose's
 /// stale `quote.amountOut` so callers can never accidentally treat Moose as a price oracle).
 #[derive(Clone, Debug)]

@@ -202,6 +202,16 @@ impl<S: Strategy> EngineCore<S> {
         from_rpc_receipt: bool,
         cmds: &mut Vec<Command>,
     ) {
+        self.reconcile_tx_inclusion_inner(inc, from_rpc_receipt, false, cmds);
+    }
+
+    pub(super) fn reconcile_tx_inclusion_inner(
+        &mut self,
+        inc: &ChainTxInclusion,
+        from_rpc_receipt: bool,
+        replayed_from_buffer: bool,
+        cmds: &mut Vec<Command>,
+    ) {
         let non_zero_proposal = if !from_rpc_receipt {
             inc.proposal_id
                 .filter(|id| *id != [0u8; 32])
@@ -216,6 +226,12 @@ impl<S: Strategy> EngineCore<S> {
             return;
         }
 
+        // Fire speculative feed-order observation once for every non-rejected execution-event tx
+        // (tracked and third-party on the same timeline) before buffering or reconciliation.
+        if !from_rpc_receipt && !replayed_from_buffer {
+            self.strategy.on_tx_observed(inc, self.world.now);
+        }
+
         let matched_id = if from_rpc_receipt {
             self.world
                 .in_flight
@@ -227,18 +243,21 @@ impl<S: Strategy> EngineCore<S> {
                 .find_id_by_hash_or_unhashed_sender_nonce(inc.tx_hash, inc.sender, inc.nonce)
         };
 
-        // Fast path for non-tracked third-party block transactions (e.g. when a ChainFeed
-        // streams full block transactions for ordering/execution analytics): forward straight
-        // to `Strategy::on_tx_included` without polluting `ProposalTree` overlays or
-        // `buffered_inclusions` with unrelated external addresses.
-        let is_tracked_sender = matched_id.is_some()
+        // Fast path for non-tracked third-party block transactions: skip `ProposalTree` overlays,
+        // `SenderPool`, and `buffered_inclusions`. Note we also check `has_sender_nonce` so a
+        // restored/rotated-out sender with an occupied `(sender, nonce)` still retires its
+        // impossible-to-mine pending entry when another hash consumes that nonce.
+        let is_tracked = matched_id.is_some()
+            || self
+                .world
+                .in_flight
+                .has_sender_nonce(inc.sender, inc.nonce)
             || self
                 .world
                 .senders
                 .as_ref()
                 .is_some_and(|pool| pool.contains_address(&inc.sender));
-        if !from_rpc_receipt && !is_tracked_sender {
-            self.strategy.on_tx_included(inc, self.world.now);
+        if !from_rpc_receipt && !is_tracked {
             return;
         }
 
@@ -311,6 +330,7 @@ impl<S: Strategy> EngineCore<S> {
                     c.store(true, Ordering::Release);
                 }
                 e.mined_nonce_recorded = true;
+                e.booked_billed_gas = Some(billed_gas);
                 e.receipt_poll_in_flight = true;
             }
             // Cancel and retire any OTHER same-nonce siblings or held replacements immediately
@@ -383,6 +403,7 @@ impl<S: Strategy> EngineCore<S> {
         let Some(meta) = taken else {
             return;
         };
+        let telemetry_gas = meta.booked_billed_gas.unwrap_or(billed_gas);
         self.active_assignments.remove(&meta.dispatch_id);
 
         if let Some(lane) = meta.publication_lane
@@ -400,7 +421,7 @@ impl<S: Strategy> EngineCore<S> {
             self.world.telemetry.on_maker_tx_outcome(
                 lane,
                 applied,
-                billed_gas,
+                telemetry_gas,
                 inc.effective_gas_price,
             );
             if applied {
@@ -434,7 +455,7 @@ impl<S: Strategy> EngineCore<S> {
             self.world.telemetry.on_taker_outcome(
                 &pair_label,
                 filled,
-                billed_gas,
+                telemetry_gas,
                 inc.effective_gas_price,
             );
         }

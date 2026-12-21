@@ -2,7 +2,7 @@
 //! exclusively by [`crate::core::EngineCore`] on a single pinned OS thread (zero locks!).
 
 use crate::leader::LeaderBlockInfo;
-use crate::moose::MooseRoute;
+use crate::moose::MooseDepthSnapshot;
 use crate::signals::{RateSlot, SignalState, ValSlot};
 use crate::telemetry::{NoopTelemetry, TelemetrySink};
 use crate::tracker::{ConfirmedRiskMeta, PublicationTracker};
@@ -13,7 +13,6 @@ use carlo_core::gas_scaler::GasScaler;
 use carlo_core::proposal_tree::ProposalTree;
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use carlo_core::taker::MooseLaneDepth;
 use carlo_core::wire::parse_address;
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -95,27 +94,20 @@ impl FastLaneSchedule {
 /// Cached Moose liquidity-depth profile for a directed pair.
 #[derive(Clone, Debug)]
 pub struct CachedPairDepth {
-    pub lanes: Vec<MooseLaneDepth>,
-    /// Raw Moose routes (with per-hop `[u8; 20]` pool addresses and per-pool curves) preserved from
-    /// `/v1/quote` so downstream strategies can inspect routed pools without polling Moose again.
-    pub routes: Vec<MooseRoute>,
-    /// Block number at which Moose simulated this quote (`0` if omitted by the API).
-    pub simulation_block: u64,
-    pub est_tx_gas: u64,
-    pub est_execution_gas: u64,
+    /// Chain epoch in which this snapshot was fetched (used to discard stale cross-fork updates).
+    pub epoch: u64,
+    /// Shared immutable depth snapshot (lanes + raw routes + `simulation_block` + gas estimates).
+    pub depth: Arc<MooseDepthSnapshot>,
     pub updated_at: Instant,
 }
 
 impl CachedPairDepth {
-    /// Zero-allocation iterator over every `[u8; 20]` pool address appearing across all routes and
-    /// hops in this cached quote (may yield duplicates when multiple routes share a pool).
+    /// Zero-allocation iterator over every `[u8; 20]` pool address appearing across all raw routes
+    /// and hops in this cached quote (may yield duplicates and includes pools excluded from sizing,
+    /// such as the operator's own `PropAMM`).
     #[inline]
     pub fn pool_addresses(&self) -> impl Iterator<Item = [u8; 20]> + '_ {
-        self.routes
-            .iter()
-            .flat_map(|r| r.hops.iter())
-            .flat_map(|h| h.pools.iter())
-            .map(|p| p.pool)
+        self.depth.pool_addresses()
     }
 }
 
@@ -173,6 +165,9 @@ pub struct InFlightTx {
     /// True after a header-only `TxIncluded` released the EOA nonce early while retaining this
     /// entry to fetch full log evidence via `Command::CheckReceipt` (prevents double-releasing).
     pub mined_nonce_recorded: bool,
+    /// Billed gas captured when a header-only `TxIncluded` released the EOA nonce early so the
+    /// final RPC receipt telemetry matches the exact sender balance deduction.
+    pub booked_billed_gas: Option<u64>,
     /// Optional per-dispatch cancellation flag shared with `TxBroadcaster`.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -240,6 +235,12 @@ impl InFlightTracker {
     #[inline]
     pub fn max_dispatch_id(&self) -> u64 {
         self.by_id.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// Returns whether any tracked dispatch currently occupies `(sender, nonce)`.
+    #[inline]
+    pub fn has_sender_nonce(&self, sender: [u8; 20], nonce: u64) -> bool {
+        self.by_sender_nonce.contains_key(&(sender, nonce))
     }
 
     /// Returns whether `tx_hash` is already indexed.

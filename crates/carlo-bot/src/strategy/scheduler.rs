@@ -92,6 +92,7 @@ pub trait SendScheduler: 'static {
         _is_fastlane: bool,
     ) {
     }
+    fn on_tx_observed(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
     fn on_tx_included(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
 }
 

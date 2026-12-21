@@ -40,17 +40,17 @@ pub mod world;
 pub use carlo_core;
 pub use core::EngineCore;
 pub use leader::LeaderBlockInfo;
-pub use moose::{MooseClient, MooseRoute, MooseRouteHop, MooseRoutePool};
+pub use moose::{MooseClient, MooseDepthSnapshot, MooseRoute, MooseRouteHop, MooseRoutePool};
 pub use protocol::{
     Action, ActionBuf, CancelSelector, Command, Event, SignedTxEnvelope, TxDispatch,
 };
 pub use replay::ReplayRunner;
 pub use rpc::{RpcBatchRequest, RpcClient, RpcClientConfig};
 pub use runtime::{
-    CapitalCycleInput, CapitalCycleOutcome, CapitalManager, DefaultLendingCapitalManager,
-    DirectPollResult, EffectHandler, EventSender, InlineEventProcessor, NoopCapitalManager,
-    NoopEffectHandler, NoopJournalSink, RpcTxTransport, RuntimeBuilder, RuntimeContext,
-    TxJournalSink, TxTransport,
+    CapitalCycleInput, CapitalCycleOutcome, CapitalManager, CustomSendError,
+    DefaultLendingCapitalManager, DirectPollResult, EffectHandler, EventSender,
+    InlineEventProcessor, NoopCapitalManager, NoopEffectHandler, NoopJournalSink, RpcTxTransport,
+    RuntimeBuilder, RuntimeContext, TxJournalSink, TxTransport,
 };
 pub use signals::{AuxSlot, RateSlot, SIDE_ASK, SIDE_BID, SIDES_BOTH, SignalDelta, SignalState, ValSlot, scoped_key};
 pub use strategy::{
