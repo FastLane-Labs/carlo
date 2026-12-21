@@ -1,0 +1,418 @@
+//! Transaction broadcast outcome handling, receipt reconciliation, and sender account updates.
+
+use super::EngineCore;
+use crate::protocol::Command;
+use crate::strategy::Strategy;
+use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS};
+use carlo_core::chain_feed::ChainTxInclusion;
+use carlo_core::sender_pool::{RpcErrorAction, SenderAccountSnapshot};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+impl<S: Strategy> EngineCore<S> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_tx_broadcast(
+        &mut self,
+        dispatch_id: u64,
+        sender: [u8; 20],
+        nonce: u64,
+        tx_hash: [u8; 32],
+        sent_at: Instant,
+        effective_fee_cap: u128,
+        effective_tip_cap: u128,
+    ) -> bool {
+        let already_mined = self
+            .world
+            .in_flight
+            .get_by_id(dispatch_id)
+            .is_some_and(|t| t.mined_nonce_recorded);
+        if !already_mined
+            && let Some(assign) = self.active_assignments.get(&dispatch_id).cloned()
+            && let Some(pool) = self.world.senders.as_mut()
+        {
+            let target_block = self
+                .world
+                .in_flight
+                .get_by_id(dispatch_id)
+                .map(|t| t.target_block)
+                .unwrap_or(0);
+            pool.mark_submitted(
+                &assign,
+                tx_hash,
+                target_block,
+                effective_fee_cap,
+                effective_tip_cap,
+            );
+        }
+        self.world.publications.attach_tx_hash(dispatch_id, tx_hash);
+        if let Some(meta) = self
+            .world
+            .in_flight
+            .attach_broadcast(dispatch_id, tx_hash, sent_at)
+            .cloned()
+        {
+            self.strategy.on_tx_broadcast(
+                tx_hash,
+                meta.target_block,
+                sent_at,
+                meta.is_fastlane,
+            );
+        } else {
+            // Inclusion already arrived and reconciled by (sender, nonce) before TxBroadcast!
+            let _ = (sender, nonce);
+            self.active_assignments.remove(&dispatch_id);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_tx_broadcast_failed(
+        &mut self,
+        dispatch_id: u64,
+        aborted_by_epoch: bool,
+        error: &str,
+        fee_cap: u128,
+        tip_cap: u128,
+        tx_hash: Option<[u8; 32]>,
+        sent_at: Option<Instant>,
+        cmds: &mut Vec<Command>,
+    ) -> bool {
+        let assign = self.active_assignments.remove(&dispatch_id);
+        if let Some(assign) = assign
+            && let Some(pool) = self.world.senders.as_mut()
+        {
+            // For exclusive same-nonce pairs, never cancel or release the shared EOA
+            // assignment while a sibling alternative is still live under the same
+            // `assignment_id` (both for epoch/claim aborts AND pre-send local rejections
+            // such as queue saturation or signing errors!).
+            let sibling_active = self
+                .active_assignments
+                .values()
+                .any(|a| a.assignment_id == assign.assignment_id);
+            if aborted_by_epoch {
+                if !sibling_active {
+                    pool.cancel_assignment(&assign);
+                }
+            } else if sibling_active && sent_at.is_none() {
+                // Local pre-send rejection on one leg while sibling still owns the EOA.
+            } else {
+                let action = pool.on_rpc_send_error(&assign, error, fee_cap, tip_cap);
+                match action {
+                    RpcErrorAction::AlreadyKnown => {
+                        let target_block = self
+                            .world
+                            .in_flight
+                            .get_by_id(dispatch_id)
+                            .map(|t| t.target_block)
+                            .unwrap_or(0);
+                        if let Some(h) = tx_hash {
+                            let ts = sent_at.unwrap_or(self.world.now);
+                            pool.mark_submitted(&assign, h, target_block, fee_cap, tip_cap);
+                            self.world.publications.attach_tx_hash(dispatch_id, h);
+                            let _ = self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
+                        }
+                        self.active_assignments.insert(dispatch_id, assign);
+                        return true;
+                    }
+                    RpcErrorAction::NeedsNonceResync | RpcErrorAction::InsufficientFunds => {
+                        if let Some(head) = self.world.head() {
+                            cmds.push(Command::PollSenders {
+                                targets: vec![(assign.address, None)],
+                                block_number: head.block_number,
+                            });
+                        }
+                    }
+                    RpcErrorAction::NeedsHigherFee | RpcErrorAction::TransientRelease => {}
+                }
+            }
+        }
+
+        let removed = self.world.in_flight.remove_by_id(dispatch_id);
+        self.world.publications.remove_dispatch(dispatch_id);
+        if let Some(meta) = removed
+            && !aborted_by_epoch
+        {
+            if let Some((pair_key, _)) = meta.taker_pair {
+                self.strategy
+                    .on_taker_dispatch_error(pair_key, self.world.now);
+            }
+            if let Some(lane) = meta.publication_lane {
+                self.world.publications.record_failure(lane, self.world.now);
+            }
+        }
+        true
+    }
+
+    pub(super) fn handle_rpc_receipt_resolved(
+        &mut self,
+        tx_hash: [u8; 32],
+        sender: [u8; 20],
+        inclusion: &Option<ChainTxInclusion>,
+        timed_out: bool,
+        cmds: &mut Vec<Command>,
+    ) -> bool {
+        if let Some(inc) = inclusion {
+            self.reconcile_tx_inclusion(inc, true, cmds);
+        } else if timed_out {
+            // Match strictly by exact `tx_hash` so a stale timeout for hash A can NEVER
+            // remove a newer replacement tx with hash B on the same (sender, nonce)!
+            if let Some(meta) = self.world.in_flight.take_by_hash(tx_hash) {
+                self.active_assignments.remove(&meta.dispatch_id);
+                self.world.publications.remove_dispatch(meta.dispatch_id);
+                if let Some((pair_key, _)) = meta.taker_pair {
+                    self.strategy
+                        .on_taker_confirmed(pair_key, false, self.world.now);
+                }
+                if let Some(head) = self.world.head() {
+                    cmds.push(Command::PollSenders {
+                        targets: vec![(sender, None)],
+                        block_number: head.block_number,
+                    });
+                }
+            }
+        } else if let Some(tx) = self.world.in_flight.get_mut_by_hash(tx_hash) {
+            // Receipt not ready yet; clear in-flight poll flag so sweeper can retry later.
+            tx.receipt_poll_in_flight = false;
+        }
+        false
+    }
+
+    pub(super) fn handle_senders_polled(
+        &mut self,
+        snapshots: &[(SenderAccountSnapshot, Option<u64>)],
+    ) -> bool {
+        for (snap, obs_id) in snapshots {
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.reconcile_rpc_snapshot_for_assignment(snap.clone(), *obs_id);
+            }
+            self.world.chain.record_account_snapshot(
+                snap.address,
+                snap.latest_nonce,
+                snap.balance_wei,
+                snap.block_number,
+            );
+        }
+        self.emit_sender_metrics();
+        false
+    }
+
+    pub(super) fn reconcile_tx_inclusion(
+        &mut self,
+        inc: &ChainTxInclusion,
+        from_rpc_receipt: bool,
+        cmds: &mut Vec<Command>,
+    ) {
+        // Ignore late inclusions from already-rejected proposals, and isolate BOTH known inactive
+        // siblings AND unseen future `proposal_id`s inside `ProposalTree` without mutating the
+        // active parent or `SenderPool`!
+        if !from_rpc_receipt
+            && let Some(pid) = inc.proposal_id.filter(|id| *id != [0u8; 32])
+        {
+            let pkey = carlo_core::proposal_tree::ProposalKey(pid);
+            if self.world.chain.is_rejected(pkey, [0u8; 32]) {
+                return;
+            }
+            if self.world.chain.active_key() != Some(pkey) {
+                let _ = self.world.chain.record_tx_inclusion(
+                    inc.proposal_id,
+                    inc.sender,
+                    inc.nonce,
+                    None,
+                    None,
+                );
+                if self.buffered_inclusions.len() >= 64
+                    && !self.buffered_inclusions.contains_key(&pkey)
+                    && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
+                {
+                    self.buffered_inclusions.remove(&first_key);
+                }
+                self.buffered_inclusions
+                    .entry(pkey)
+                    .or_default()
+                    .push(inc.clone());
+                return;
+            }
+        }
+
+        let matched_id = if from_rpc_receipt {
+            self.world
+                .in_flight
+                .get_mut_by_hash(inc.tx_hash)
+                .map(|t| t.dispatch_id)
+        } else {
+            self.world
+                .in_flight
+                .find_id_by_hash_or_unhashed_sender_nonce(inc.tx_hash, inc.sender, inc.nonce)
+        };
+        let already_recorded_nonce = matched_id
+            .and_then(|id| self.world.in_flight.get_by_id(id))
+            .is_some_and(|t| t.mined_nonce_recorded);
+
+        let mut balance_after = None;
+        if !already_recorded_nonce {
+            self.strategy.on_tx_included(inc, self.world.now);
+            let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.mark_mined_for_proposal(
+                    inc.sender,
+                    inc.nonce,
+                    gas_spent,
+                    inc.block_number,
+                    inc.proposal_id,
+                );
+                balance_after = pool.balance_of(inc.sender);
+            }
+        }
+
+        // Header-only receipt from a fast execution-events feed (status == true, logs == empty):
+        // release the EOA nonce immediately (above!), keep the in-flight entry alive, and schedule
+        // an RPC receipt lookup so Maker lane application & Taker fill evidence are verified from
+        // full logs exactly once!
+        if !from_rpc_receipt
+            && inc.status
+            && inc.logs.is_empty()
+            && let Some(id) = matched_id
+            && let Some(entry) = self.world.in_flight.get_by_id(id)
+            && (entry.publication_lane.is_some() || entry.taker_pair.is_some())
+        {
+            if entry.tx_hash.is_none() {
+                let _ = self
+                    .world
+                    .in_flight
+                    .attach_broadcast(id, inc.tx_hash, self.world.now);
+                self.world.publications.attach_tx_hash(id, inc.tx_hash);
+            }
+            if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
+                if let Some(c) = e.cancel.as_ref() {
+                    c.store(true, Ordering::Release);
+                }
+                e.mined_nonce_recorded = true;
+                e.receipt_poll_in_flight = true;
+            }
+            // Cancel and retire any OTHER same-nonce siblings or held replacements immediately
+            // now that the nonce has been consumed onchain, while preserving `id` for full log check.
+            let other_siblings = self.world.in_flight.take_other_for_sender_nonce(
+                inc.sender,
+                inc.nonce,
+                id,
+            );
+            for sib in &other_siblings {
+                if let Some(c) = sib.cancel.as_ref() {
+                    c.store(true, Ordering::Release);
+                }
+                self.active_assignments.remove(&sib.dispatch_id);
+                self.world.publications.remove_dispatch(sib.dispatch_id);
+            }
+            let _ = self.world.chain.record_tx_inclusion(
+                inc.proposal_id,
+                inc.sender,
+                inc.nonce,
+                balance_after,
+                None,
+            );
+            cmds.push(Command::CheckReceipt {
+                tx_hash: inc.tx_hash,
+                sender: inc.sender,
+                nonce: inc.nonce,
+                timed_out: false,
+            });
+            return;
+        }
+
+        let taken = matched_id.and_then(|id| self.world.in_flight.remove_by_id(id));
+        if let Some(ref t) = taken
+            && let Some(c) = t.cancel.as_ref()
+        {
+            c.store(true, Ordering::Release);
+        }
+        // Since EVM consensus executes at most ONE transaction for a given `(sender, nonce)`,
+        // revoke broadcaster authorization and retire any other same-nonce sibling/replacement
+        // entries so held work can NEVER fire after the nonce is already consumed!
+        let siblings_retired = self
+            .world
+            .in_flight
+            .take_all_for_sender_nonce(inc.sender, inc.nonce);
+        for sib in &siblings_retired {
+            if let Some(c) = sib.cancel.as_ref() {
+                c.store(true, Ordering::Release);
+            }
+            self.active_assignments.remove(&sib.dispatch_id);
+            self.world.publications.remove_dispatch(sib.dispatch_id);
+        }
+        let applied_price_seq = taken.as_ref().and_then(|t| {
+            (t.publication_lane == Some(LANE_PRICES)
+                && inc.status
+                && inc.has_maker_page_updated(&self.world.prop_amm, LANE_PRICES))
+            .then_some(t.publication_seq)
+            .flatten()
+        });
+        if !already_recorded_nonce {
+            let _ = self.world.chain.record_tx_inclusion(
+                inc.proposal_id,
+                inc.sender,
+                inc.nonce,
+                balance_after,
+                applied_price_seq,
+            );
+        }
+
+        let Some(meta) = taken else {
+            return;
+        };
+        self.active_assignments.remove(&meta.dispatch_id);
+
+        if let Some(lane) = meta.publication_lane
+            && let Some(snap) = self.world.pool().cloned()
+        {
+            let (applied, risk_meta, confirmed_seq) = self.world.publications.on_lane_inclusion(
+                lane,
+                meta.dispatch_id,
+                meta.publication_seq,
+                &self.world.prop_amm,
+                &snap,
+                inc,
+                self.world.now,
+            );
+            self.world.telemetry.on_maker_tx_outcome(
+                lane,
+                applied,
+                inc.gas_used,
+                inc.effective_gas_price,
+            );
+            if applied {
+                if lane == LANE_RISK {
+                    if let Some(rm) = risk_meta.or(meta.risk_meta) {
+                        if let Some(rev) = rm.shorts_rev {
+                            self.world.publications.last_risk_shorts_rev =
+                                self.world.publications.last_risk_shorts_rev.max(rev);
+                        }
+                        if rm.clears_capital_refresh {
+                            self.world.publications.pending_capital_risk_refresh = false;
+                        }
+                    }
+                    if let Some(seq) = confirmed_seq {
+                        self.strategy.on_risk_confirmed(seq, inc.block_number);
+                    }
+                } else if lane == LANE_WRAPPERS
+                    && let Some(seq) = confirmed_seq
+                {
+                    self.strategy.on_wrappers_confirmed(seq, inc.block_number);
+                }
+            }
+        }
+
+        if let Some((pair_key, pair_label)) = meta.taker_pair {
+            let filled = inc.status
+                && !inc.has_fastlane_call_failed(&self.world.prop_amm)
+                && inc.has_taker_execution_completed(&self.world.prop_amm);
+            self.strategy
+                .on_taker_confirmed(pair_key, filled, self.world.now);
+            self.world.telemetry.on_taker_outcome(
+                &pair_label,
+                filled,
+                inc.gas_used,
+                inc.effective_gas_price,
+            );
+        }
+    }
+}
