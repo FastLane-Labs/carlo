@@ -36,9 +36,10 @@ pub fn load_config_for_run(
 /// subsystems via [`BotModules`].
 ///
 /// Start from `BotModules::defaults(&cfg, effective_shadow)?`, replace only the module(s) you want
-/// via `.with_*()`, and call this function. Hot-path module overrides (`ExecutionPricingModule`,
-/// `SendTimingModule`, `MetricsPublisherModule`) execute as direct synchronous trait calls with
-/// nanosecond overhead — no IPC, no sidecar serialization, and no fork of `monte-prop-amm`.
+/// via `.with_*()`, and call this function. Hot-path module overrides (`PolicyModule`,
+/// `ExecutionPricingModule`, `SendTimingModule`, `MetricsPublisherModule`) execute as direct
+/// synchronous trait calls with nanosecond overhead — no IPC, no sidecar serialization, and no
+/// fork of `carlo`.
 pub async fn run_bot_with_modules(
     cfg: prop_amm_core::config::BotConfig,
     shadow_mode: Option<prop_amm_core::config::ShadowMode>,

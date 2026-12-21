@@ -1,6 +1,6 @@
 # Pluggable Chain Ingestion (`ChainFeed`): Execution Events or RPC
 
-`prop-amm-bot` and `monte-prop-amm-inprocess` decouple chain state ingestion from trading logic behind a minimal [`ChainFeed`](../crates/prop-amm-bot/src/chain_feed.rs) interface. You can run on **hosted HTTP JSON-RPC alone** (default) or plug in **any custom Monad execution-events listener** — with automatic, zero-downtime fallback to HTTP JSON-RPC if your execution-events feed disconnects or goes silent.
+Carlo's `prop-amm-bot` and `monte-prop-amm-inprocess` binaries decouple chain state ingestion from trading logic behind a minimal [`ChainFeed`](../crates/prop-amm-bot/src/chain_feed.rs) interface. You can run on **hosted HTTP JSON-RPC alone** (default) or plug in **any custom Monad execution-events listener** — with automatic, zero-downtime fallback to HTTP JSON-RPC if your execution-events feed disconnects or goes silent.
 
 ---
 

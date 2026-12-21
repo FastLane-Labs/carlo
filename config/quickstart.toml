@@ -1,5 +1,5 @@
 # =============================================================================
-# Monte PropAMM + Moose Taker — Minimal 2-Token Quickstart (USDC / WMON)
+# Carlo (PropAMM Maker + Moose Taker) — Minimal 2-Token Quickstart (USDC / WMON)
 # =============================================================================
 # Designed to work out-of-the-box with:
 #   - `config/monte_signals.example.json`

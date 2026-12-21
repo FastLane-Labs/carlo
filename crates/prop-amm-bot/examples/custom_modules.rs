@@ -1,5 +1,5 @@
 //! Zero-fork customization example showing how a downstream operator crate can replace
-//! ANY subset of `prop-amm-bot`'s 7 pluggable modules while keeping all upstream defaults,
+//! ANY subset of Carlo's (`prop-amm-bot`) 8 pluggable modules while keeping all upstream defaults,
 //! zero IPC latency on hot paths, and effortless upstream upgrades (`cargo update`).
 //!
 //! Companion guide: `docs/CUSTOM_MODULES_GUIDE.md`
@@ -439,8 +439,8 @@ fn main() -> Result<()> {
             }
         });
 
-        // Start from ALL built-in defaults (Moose taker, basic pricing, cadence timing,
-        // Neverland/Euler capital, FastLane/PGA executor, Prometheus/Grafana metrics)
+        // Start from ALL 8 built-in defaults (Moose taker, basic pricing, cadence timing,
+        // Neverland/Euler capital, FastLane/PGA executor, Prometheus/Grafana metrics, default policy)
         // and replace ONLY the modules you want!
         let modules = BotModules::defaults(&cfg, shadow_mode)?
             .with_pricing_module(Arc::new(VolatilityScaledPricing {

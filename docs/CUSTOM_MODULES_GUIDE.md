@@ -1,6 +1,6 @@
 # Custom Modules & Bespoke Trading Logic Guide
 
-This guide explains how to replace any (or all) of `monte-prop-amm`'s built-in Rust modules — and, if desired, the onchain `takerContract` — with your own proprietary trading logic **without forking this repository, without IPC/sidecar latency, and without breaking upstream upgrades**.
+This guide explains how to replace any (or all) of Carlo's built-in Rust modules — and, if desired, the onchain `takerContract` — with your own proprietary Maker and Taker trading logic **without forking this repository, without IPC/sidecar latency, and without breaking upstream upgrades**.
 
 For the high-level module table and built-in Prometheus metric definitions, see [`MODULES.md`](./MODULES.md). For chain-feed JSON envelopes and execution-events deployment options, see [`CHAIN_FEED.md`](./CHAIN_FEED.md).
 
@@ -17,9 +17,10 @@ For the high-level module table and built-in Prometheus metric definitions, see 
 7. [Replacing Module 5: `TxExecutionModule` (Relays, Bundles & Multi-RPC Spray)](#7-replacing-module-5-txexecutionmodule-relays-bundles--multi-rpc-spray)
 8. [Replacing Module 6: `MetricsPublisherModule` (Datadog, ClickHouse, OTLP)](#8-replacing-module-6-metricspublishermodule-datadog-clickhouse-otlp)
 9. [Replacing Module 7: `ChainFeed` (Custom Execution-Events Listeners)](#9-replacing-module-7-chainfeed-custom-execution-events-listeners)
-10. [Injecting Custom Valuations, Market Rates & Shorts Directly in Rust](#10-injecting-custom-valuations-market-rates--shorts-directly-in-rust)
-11. [Testing & Safe Rollout Checklist](#11-testing--safe-rollout-checklist)
-12. [Common Pitfalls & Invariants Checklist](#12-common-pitfalls--invariants-checklist)
+10. [Replacing Module 8: `PolicyModule` (Unified Maker + Taker Risk & Wrappers)](#10-replacing-module-8-policymodule-unified-maker--taker-risk--wrappers)
+11. [Injecting Custom Valuations, Market Rates & Shorts Directly in Rust](#11-injecting-custom-valuations-market-rates--shorts-directly-in-rust)
+12. [Testing & Safe Rollout Checklist](#12-testing--safe-rollout-checklist)
+13. [Common Pitfalls & Invariants Checklist](#13-common-pitfalls--invariants-checklist)
 
 ---
 
@@ -94,12 +95,13 @@ Every decision in `PublisherService` has a single authoritative owner. When you 
 | `CapitalManagementModule` | Async periodic single-flight task | Seconds (CEX/RPC OK) | **Yes** — runs off the hot loop; live mode only |
 | `TxExecutionModule` | Async per-submission task | Milliseconds (RPC/relay OK) | **Yes** — runs inside single-flight lane tasks |
 | `ChainFeed` | Dedicated async producer task | Event-driven stream | **Yes** — pushes into bounded `mpsc::Sender<ChainEvent>` |
+| `PolicyModule` | Sync hot path (`&self`) + Async Lane 2 / xStock | Nanoseconds to microseconds (sync methods) | **No** on sync methods (`evaluate_maker_prices`, `evaluate_taker_policy`, `should_push_*`, `on_*`); **Yes** on `build_risk_params` & `check_stale_xstock_multipliers` |
 
 ---
 
 ## 2. Zero-Fork Project Setup (NATS Mode vs. In-Process Signals)
 
-Create a small private repository (e.g., `my-prop-amm-runner`) that depends on `prop-amm-bot` and `prop-amm-core`. Because all 7 traits live in the library API, you keep your proprietary strategies private and pull upstream fixes with a single `cargo update`.
+Create a small private repository (e.g., `my-carlo-runner`) that depends on `prop-amm-bot` and `prop-amm-core`. Because all 8 traits live in the library API, you keep your proprietary strategies private and pull upstream fixes with a single `cargo update`.
 
 ### `Cargo.toml`
 
@@ -116,13 +118,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Pin to a commit hash or tag in production; track `main` during development.
-prop-amm-bot = { git = "https://github.com/FastLane-Labs/monte-prop-amm.git", branch = "main" }
-prop-amm-core = { git = "https://github.com/FastLane-Labs/monte-prop-amm.git", branch = "main" }
+prop-amm-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+prop-amm-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
 ```
 
 ### Pattern A: Minimal Runner (Using Monte NATS Feeds)
 
-Start with `BotModules::defaults(&cfg, effective_shadow)?` — which activates all 7 built-in defaults (`MooseTakerModule`, `DefaultExecutionPricingModule`, `DefaultSendTimingModule`, `DefaultCapitalManagementModule`, `DefaultTxExecutionModule`, `PrometheusMetricsModule`, and RPC/`[chain.exec_events]` chain feed) — then replace **only** the module(s) you want:
+Start with `BotModules::defaults(&cfg, effective_shadow)?` — which activates all 8 built-in defaults (`MooseTakerModule`, `DefaultExecutionPricingModule`, `DefaultSendTimingModule`, `DefaultCapitalManagementModule`, `DefaultTxExecutionModule`, `PrometheusMetricsModule`, `DefaultPolicyModule`, and RPC/`[chain.exec_events]` chain feed) — then replace **only** the module(s) you want:
 
 ```rust
 use anyhow::Result;
@@ -151,7 +153,7 @@ fn main() -> Result<()> {
             let effective_shadow = shadow_override.unwrap_or(cfg.shadow.mode);
 
             let modules = BotModules::defaults(&cfg, effective_shadow)?
-                // Override any subset of the 7 modules:
+                // Override any subset of the 8 modules:
                 // .with_chain_feed(Box::new(my_feed))
                 // .with_taker_module(Arc::new(my_taker))
                 // .with_pricing_module(Arc::new(my_pricer))
@@ -159,6 +161,7 @@ fn main() -> Result<()> {
                 // .with_capital_module(Arc::new(my_hedger))
                 // .with_execution_module(Arc::new(my_relay_executor))
                 // .with_metrics_module(Arc::new(my_metrics))
+                // .with_policy_module(Arc::new(my_policy))
                 ;
 
             let (tx, rx) = watch::channel(false);
@@ -191,9 +194,10 @@ fn main() -> Result<()> {
         registry,
         |cfg, shadow_mode| {
             Ok(BotModules::defaults(cfg, shadow_mode)?
-                // Override any subset of the 7 modules here:
+                // Override any subset of the 8 modules here:
                 // .with_pricing_module(Arc::new(my_pricer))
                 // .with_timing_module(Arc::new(my_timing))
+                // .with_policy_module(Arc::new(my_policy))
             )
         },
     )
@@ -1062,13 +1066,48 @@ Plug in any custom Monad execution-events ring (`monad-event-ring` / `monad-exec
 Safety guarantees built into `PublisherService` for every `ChainFeed`:
 - **Partial feeds work automatically:** Any capability set to `false` in `ChainFeedCapabilities` is automatically covered by HTTP JSON-RPC.
 - **Head freshness is tracked independently from receipt traffic:** A receipt-only feed (`provides_heads = false`) or a stalled head stream immediately fails over to HTTP JSON-RPC after `fallback_timeout_ms`.
-- **Reorg / gap / structural-event protection:** Any non-contiguous block jump, parent-hash mismatch, `ChainEvent::ResyncRequired`, or structural log (Lane 2/4/8, token add/retire, lending exposure change) triggers an atomic pinned `getPoolData(0, 20)` RPC resnapshot.
+- **Reorg / gap / structural-event protection:** Routine Lanes 1/2/4/8 and lending exposure logs update `DecodedPoolSnapshot` in **O(1)** with zero RPC. Rejected speculative proposals unwind only the affected branch via lineage history, while structural/admin mutations (token add/retire, Neverland/Euler admin changes, upgrades), uncached gaps, or `ChainEvent::ResyncRequired` suspend trading authorization and trigger a fence-tagged non-blocking background `getPoolData(0, 20)` resnapshot.
 
 See [`CHAIN_FEED.md`](./CHAIN_FEED.md) for full `ChainEvent` payloads, NATS JSON envelopes, and code samples.
 
 ---
 
-## 10. Injecting Custom Valuations, Market Rates & Shorts Directly in Rust
+## 10. Replacing Module 8: `PolicyModule` (Unified Maker + Taker Risk & Wrappers)
+
+`PolicyModule` provides one authoritative risk, pricing, and wrapper control plane shared by **both** Maker and Taker. Every method except `name()` has a production-safe default matching `DefaultPolicyModule`, so downstream crates only override the controls they want to customize:
+
+- **Shared Maker + Taker halts & overlays:** `compute_compromised_categories` feeds directly into `evaluate_maker_prices` (used identically by live Maker pushes, shadow simulation, and bundled Taker pushes) and into Taker execution, while `evaluate_taker_policy` returns a zero-allocation `TakerPolicyOverlay` (`halt_all_taking`, `blocked_categories`, `allowed_sides_override`, `extra_edge_bps`, `valuation_overrides_usd`, `max_trade_notional_scale`).
+- **Dynamic Maker Lanes 2 & 4:** Override `should_push_risk` / `build_risk_params` (with zero-RPC option if lending exposures come from execution events) and `should_push_wrappers` / `build_wrapper_params` (with lock-free atomic clean-wrapper caching in `DefaultPolicyModule`).
+- **Zero-RPC xStock sync & lifecycle hooks:** Override `check_stale_xstock_multipliers`, `on_block_state`, `on_risk_confirmed`, and `on_wrappers_confirmed`.
+
+```rust
+use prop_amm_bot::modules::{
+    DefaultPolicyModule, PolicyModule, TakerPolicyContext, TakerPolicyOverlay,
+};
+
+pub struct CustomPolicy {
+    pub base: DefaultPolicyModule,
+    pub extra_edge_bps: f64,
+}
+
+impl PolicyModule for CustomPolicy {
+    fn name(&self) -> &'static str {
+        "custom-policy"
+    }
+
+    fn evaluate_taker_policy(&self, ctx: &TakerPolicyContext<'_>) -> TakerPolicyOverlay {
+        let mut overlay = self.base.evaluate_taker_policy(ctx);
+        overlay.extra_edge_bps += self.extra_edge_bps;
+        overlay
+    }
+}
+```
+
+See the full compile-verified example in [`crates/prop-amm-bot/examples/custom_modules.rs`](../crates/prop-amm-bot/examples/custom_modules.rs).
+
+---
+
+## 11. Injecting Custom Valuations, Market Rates & Shorts Directly in Rust
 
 You are not limited to NATS for feeding signals into `PublisherService`. If you embed Monte's `SignalGraph` (like `crates/monte-inprocess`) **or** run your own proprietary valuation/alpha engine in the same Rust process, pass `accept_nats_valuations = false` to `PublisherService::new_with_modules(...)` and write directly into the shared lock-free/RwLock stores:
 
@@ -1118,7 +1157,7 @@ service.run(shutdown_rx).await?;
 
 ---
 
-## 11. Testing & Safe Rollout Checklist
+## 12. Testing & Safe Rollout Checklist
 
 Follow this four-stage validation ladder before ever deploying custom modules against live funds:
 
@@ -1149,12 +1188,12 @@ Follow the exact harness pattern in [`crates/prop-amm-bot/src/publisher/tests.rs
 
 ---
 
-## 12. Common Pitfalls & Invariants Checklist
+## 13. Common Pitfalls & Invariants Checklist
 
 | Pitfall | Consequence | Fix |
 | --- | --- | --- |
-| Performing HTTP/RPC `.await` or blocking locks inside `ExecutionPricingModule`, `SendTimingModule`, or `MetricsPublisherModule` | Stalls the main loop and misses 300ms Monad blocks | Keep all 3 hot-path modules purely synchronous and in-memory; push external telemetry via `try_send` |
-| Setting `target_block` expecting `TxExecutionModule` to sleep until that block | Broadcasts immediately with a mismatched target block | Return `UpdateRoute::Skip` / `allow_send: false` on earlier ticks to defer sending |
+| Performing HTTP/RPC `.await` or blocking locks inside `ExecutionPricingModule`, `SendTimingModule`, `MetricsPublisherModule`, or sync `PolicyModule` hooks | Stalls the main loop and misses 300ms Monad blocks | Keep all hot-path sync methods purely in-memory; push external telemetry via `try_send` |
+| Setting `target_block` without `send_at` expecting `TxExecutionModule` to sleep until that block | Broadcasts immediately with a mismatched target block | Return `UpdateRoute::Skip` / `allow_send: false` on earlier ticks, or set `send_at: Some(Instant)` for pre-signed precision release guarded by `reorg_fence` |
 | Deferring `TriggerReason::SidesChanged` inside a custom `SendTimingModule` | Leaves invalidated quotes exposed onchain until `maxAge` expires | Always let side-disabling transitions bypass heartbeat delays |
 | Omitting `max_allowed_tip_wei` / `max_effective_tip_cap` | `SenderPool`'s >=15% replacement bump can blow your PGA cap or make a taker swap negative EV | Always compute a tight per-gas tip ceiling from your remaining surplus & cap |
 | Forgetting to call `cancel_assignment` / `on_rpc_send_error` / `mark_submitted` in a custom `TxExecutionModule` | Leaked in-flight slots or wedged updater nonces | Follow the 4-step `SenderPool` lifecycle (or wrap `DefaultTxExecutionModule`) |

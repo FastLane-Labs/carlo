@@ -1,6 +1,6 @@
 # CLI Reference & Production Operations Runbook
 
-This guide covers every CLI command across `prop-amm-bot` and `monte-prop-amm-inprocess`, day-2 pool management workflows (adding/retiring tokens, inventory funding, EOA refills, lending, beacon upgrades), and emergency incident procedures.
+This guide covers every CLI command in Carlo across `prop-amm-bot` and `monte-prop-amm-inprocess`, day-2 pool management workflows (adding/retiring tokens, inventory funding, EOA refills, lending, beacon upgrades), and emergency incident procedures.
 
 ---
 

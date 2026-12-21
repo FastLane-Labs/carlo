@@ -1,4 +1,4 @@
-//! Core offchain mirror of `PropAMMMooseTaker` onchain sizing & simplified takerbot fire gate.
+//! Core offchain mirror of `PropAMMMooseTaker` onchain sizing & simplified taker fire gate.
 //!
 //! Design principles:
 //! 1. Moose calldata is used ONLY for adaptive onchain routing and liquidity depth (`maxInput`,
@@ -889,7 +889,7 @@ pub struct TakerFireDecision {
     pub reason: &'static str,
 }
 
-/// Simplified takerbot fire gate:
+/// Simplified taker fire gate:
 /// fires iff `expected_surplus_usd - raw_gas_cost_usd * required_surplus_gas_multiplier > min_net_surplus_usd`,
 /// accounts for both FastLane's transaction priority fee and `max_pga_tip_mon` hard cap, and returns
 /// an explicit `max_allowed_tip_wei` ceiling for EOA replacement-bump safety.
