@@ -170,12 +170,12 @@ impl ChainFeed for RpcPollingChainFeed {
                             if synthetic_last.elapsed() >= block_time {
                                 synthetic_last = Instant::now();
                                 last_block = last_block.saturating_add(1);
-                                let head = ChainBlockHead {
-                                    block_number: last_block,
-                                    block_hash: [0u8; 32],
-                                    parent_hash: None,
-                                    base_fee_wei: ctx.initial_head.base_fee_wei,
-                                };
+                                let head = ChainBlockHead::new(
+                                    last_block,
+                                    [0u8; 32],
+                                    None,
+                                    ctx.initial_head.base_fee_wei,
+                                );
                                 if tx.send(ChainEvent::Block { head, logs: Vec::new(), snapshot: None }).await.is_err() {
                                     break;
                                 }
@@ -188,12 +188,12 @@ impl ChainFeed for RpcPollingChainFeed {
                                 if next.block_number <= last_block {
                                     continue;
                                 }
-                                let head = ChainBlockHead {
-                                    block_number: next.block_number,
-                                    block_hash: next.block_hash,
-                                    parent_hash: None,
-                                    base_fee_wei: next.base_fee_wei,
-                                };
+                                let head = ChainBlockHead::new(
+                                    next.block_number,
+                                    next.block_hash,
+                                    None,
+                                    next.base_fee_wei,
+                                );
                                 if ctx.synthetic_local {
                                     last_block = next.block_number;
                                     if tx.send(ChainEvent::Block { head, logs: Vec::new(), snapshot: None }).await.is_err() {
@@ -309,10 +309,27 @@ enum WireExecEvent {
         block_hash: Option<String>,
         #[serde(default)]
         parent_hash: Option<String>,
+        #[serde(default)]
+        proposal_id: Option<String>,
         /// Decimal or `0x`-hex wei string (prevents JSON float/u64 precision loss).
         base_fee_wei: String,
         #[serde(default)]
+        round: Option<u64>,
+        #[serde(default)]
+        proposer: Option<String>,
+        #[serde(default)]
+        proposal_epoch_ns: Option<u64>,
+        #[serde(default)]
         logs: Vec<WireChainLog>,
+    },
+    ProposalRejected {
+        block_number: u64,
+        #[serde(default)]
+        block_hash: Option<String>,
+        #[serde(default)]
+        proposal_id: Option<String>,
+        #[serde(default)]
+        reason: String,
     },
     Tx {
         tx_hash: String,
@@ -320,6 +337,8 @@ enum WireExecEvent {
         nonce: u64,
         status: bool,
         block_number: u64,
+        #[serde(default)]
+        proposal_id: Option<String>,
         gas_used: u64,
         /// Decimal or `0x`-hex wei string.
         effective_gas_price: String,
@@ -359,7 +378,11 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             block_number,
             block_hash,
             parent_hash,
+            proposal_id,
             base_fee_wei,
+            round,
+            proposer,
+            proposal_epoch_ns,
             logs,
         } => {
             let block_hash = match block_hash.as_deref() {
@@ -367,6 +390,14 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 _ => [0u8; 32],
             };
             let parent_hash = match parent_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            let proposer = match proposer.as_deref() {
                 Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
                 _ => None,
             };
@@ -380,10 +411,40 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                     block_number,
                     block_hash,
                     parent_hash,
+                    proposal_id,
                     base_fee_wei,
+                    round,
+                    proposer,
+                    proposal_epoch_ns,
+                    received_at: Some(Instant::now()),
                 },
                 logs: decoded_logs,
                 snapshot: None,
+            })
+        }
+        WireExecEvent::ProposalRejected {
+            block_number,
+            block_hash,
+            proposal_id,
+            reason,
+        } => {
+            let block_hash = match block_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => parse_hex_32(h)?,
+                _ => [0u8; 32],
+            };
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            Ok(ChainEvent::ProposalRejected {
+                block_number,
+                block_hash,
+                proposal_id,
+                reason: if reason.is_empty() {
+                    "proposal rejected".to_owned()
+                } else {
+                    reason
+                },
             })
         }
         WireExecEvent::Tx {
@@ -392,10 +453,15 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             nonce,
             status,
             block_number,
+            proposal_id,
             gas_used,
             effective_gas_price,
             logs,
         } => {
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
             let mut decoded_logs = Vec::with_capacity(logs.len());
             for l in logs {
                 decoded_logs.push(decode_wire_log(l)?);
@@ -406,6 +472,7 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 nonce,
                 status,
                 block_number,
+                proposal_id,
                 gas_used,
                 effective_gas_price: parse_u128_str(&effective_gas_price)?,
                 logs: decoded_logs,
@@ -587,6 +654,9 @@ mod tests {
             "block_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
             "parent_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
             "base_fee_wei": "50000000000",
+            "round": 77,
+            "proposer": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "proposal_epoch_ns": 1700000000000000000,
             "logs": [{
                 "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "topics": ["0x3333333333333333333333333333333333333333333333333333333333333333"],
@@ -599,6 +669,10 @@ mod tests {
                 assert_eq!(head.block_hash, [0x11; 32]);
                 assert_eq!(head.parent_hash, Some([0x22; 32]));
                 assert_eq!(head.base_fee_wei, 50_000_000_000);
+                assert_eq!(head.round, Some(77));
+                assert_eq!(head.proposer, Some([0x55; 32]));
+                assert_eq!(head.proposal_epoch_ns, Some(1_700_000_000_000_000_000));
+                assert!(head.received_at.is_some());
                 assert!(snapshot.is_none());
                 assert_eq!(logs.len(), 1);
                 assert_eq!(logs[0].address, [0xaa; 20]);
@@ -651,5 +725,27 @@ mod tests {
             parse_exec_event_json(resync_json).unwrap(),
             ChainEvent::ResyncRequired { .. }
         ));
+
+        let reject_json = br#"{
+            "type": "proposal_rejected",
+            "block_number": 42002,
+            "block_hash": "0x9999999999999999999999999999999999999999999999999999999999999999",
+            "proposal_id": "0x8888888888888888888888888888888888888888888888888888888888888888",
+            "reason": "timeout certificate"
+        }"#;
+        match parse_exec_event_json(reject_json).unwrap() {
+            ChainEvent::ProposalRejected {
+                block_number,
+                block_hash,
+                proposal_id,
+                reason,
+            } => {
+                assert_eq!(block_number, 42002);
+                assert_eq!(block_hash, [0x99; 32]);
+                assert_eq!(proposal_id, Some([0x88; 32]));
+                assert_eq!(reason, "timeout certificate");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

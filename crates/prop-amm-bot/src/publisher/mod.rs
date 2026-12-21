@@ -58,11 +58,14 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 const EARLY_INCLUSION_RING_CAPACITY: usize = 32;
 const EARLY_INCLUSION_TTL: Duration = Duration::from_secs(5);
+const SNAPSHOT_HISTORY_CAPACITY: usize = 8;
+const RECEIPT_RPC_DEFER_MS: u64 = 1_500;
+const RECEIPT_TIMEOUT_SECS: u64 = 6;
 
 /// Panic-safe RAII single-flight concurrency guard releasing an `AtomicBool` on drop.
 struct BusyGuard(Arc<AtomicBool>);
@@ -99,11 +102,271 @@ struct InFlightTxMeta {
     sender: [u8; 20],
     nonce: u64,
     nonce_released: bool,
+    submitted_at: Instant,
     publication_lane: Option<u8>,
     publication_seq: Option<u16>,
     risk_meta: Option<tracker::ConfirmedRiskMeta>,
     is_fastlane: bool,
     taker_pair: Option<TakerPairMeta>,
+}
+
+struct AsyncResnapshotResult {
+    head: BlockHead,
+    ev_head: ChainBlockHead,
+    snap: Arc<DecodedPoolSnapshot>,
+    from_fallback: bool,
+    refresh_senders: bool,
+    requested_fence: u64,
+    allow_lower_height: bool,
+}
+
+struct AsyncResnapshotDone {
+    result: Option<AsyncResnapshotResult>,
+}
+
+struct PendingResnapRequest {
+    target_head: Option<(BlockHead, ChainBlockHead)>,
+    from_fallback: bool,
+    refresh_senders: bool,
+    requested_fence: u64,
+    allow_lower_height: bool,
+    reason: &'static str,
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    head: BlockHead,
+    parent_hash: [u8; 32],
+    proposal_id: Option<[u8; 32]>,
+    snap: Arc<DecodedPoolSnapshot>,
+}
+
+/// Outcome of pruning a rejected consensus proposal from [`SnapshotHistory`].
+#[derive(Debug)]
+enum RejectionOutcome {
+    /// The rejected proposal was NOT on the active branch (e.g. a late rejection of an already-
+    /// superseded sibling proposal or a pre-`BlockEnd` rejection); active `head` stays intact.
+    InactiveBranchPruned,
+    /// The rejected proposal lay on the active branch and was rolled back in O(1) to this
+    /// surviving ancestor snapshot with zero RPC calls.
+    RolledBack(BlockHead, Arc<DecodedPoolSnapshot>),
+    /// The rejected proposal affected (or could not be proven disjoint from) the active branch,
+    /// and no surviving ancestor exists in the ring; caller must fail closed and resnapshot.
+    NeedsRecoveryResnapshot,
+}
+
+/// Bounded ring of recent canonical/optimistic snapshots with explicit `parent_hash` &
+/// `proposal_id` lineage enabling O(1) zero-RPC rollback on Monad `ProposalRejected` without
+/// disturbing valid sibling branches.
+#[derive(Default)]
+struct SnapshotHistory {
+    entries: VecDeque<HistoryEntry>,
+}
+
+impl SnapshotHistory {
+    fn push(
+        &mut self,
+        head: BlockHead,
+        parent_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+        snap: Arc<DecodedPoolSnapshot>,
+    ) {
+        if let Some(last) = self.entries.back()
+            && last.head.block_number == head.block_number
+            && last.head.block_hash == head.block_hash
+            && last.proposal_id == proposal_id
+        {
+            self.entries.pop_back();
+        }
+        self.entries.push_back(HistoryEntry {
+            head,
+            parent_hash,
+            proposal_id,
+            snap,
+        });
+        while self.entries.len() > SNAPSHOT_HISTORY_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    fn find_by_hash(&self, hash: [u8; 32]) -> Option<(&BlockHead, &Arc<DecodedPoolSnapshot>)> {
+        if hash == [0u8; 32] {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.head.block_hash == hash)
+            .map(|e| (&e.head, &e.snap))
+    }
+
+    /// Prunes `(rejected_block, rejected_hash, rejected_proposal_id)` and ONLY its true
+    /// descendants (via `parent_hash` lineage), leaving valid sibling branches and their children
+    /// intact while failing closed if ancestry of `active_head` cannot be established.
+    fn rollback_rejected(
+        &mut self,
+        active_head: &BlockHead,
+        rejected_block: u64,
+        rejected_hash: [u8; 32],
+        rejected_proposal_id: Option<[u8; 32]>,
+    ) -> RejectionOutcome {
+        let len = self.entries.len();
+        let mut is_rejected = vec![false; len];
+        let mut rejected_hashes: HashSet<[u8; 32]> = HashSet::new();
+        if rejected_hash != [0u8; 32] {
+            rejected_hashes.insert(rejected_hash);
+        }
+
+        // 1. Mark direct matches for the rejected proposal.
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.head.block_number != rejected_block {
+                continue;
+            }
+            let matched = match (rejected_proposal_id, entry.proposal_id) {
+                (Some(rp), Some(ep)) => rp == ep,
+                _ if rejected_hash != [0u8; 32] && entry.head.block_hash != [0u8; 32] => {
+                    entry.head.block_hash == rejected_hash
+                }
+                _ => rejected_hash == [0u8; 32] && rejected_proposal_id.is_none(),
+            };
+            if matched {
+                is_rejected[idx] = true;
+                if entry.head.block_hash != [0u8; 32] {
+                    rejected_hashes.insert(entry.head.block_hash);
+                }
+            }
+        }
+
+        // 2. Fixed-point propagate rejection ONLY to true descendants via `parent_hash`
+        //    (wildcard rejections with zero hash and no proposal_id also reject higher heights).
+        let is_wildcard = rejected_hash == [0u8; 32] && rejected_proposal_id.is_none();
+        loop {
+            let mut changed = false;
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if is_rejected[idx] || entry.head.block_number <= rejected_block {
+                    continue;
+                }
+                let child_of_rejected = is_wildcard
+                    || (entry.parent_hash != [0u8; 32]
+                        && rejected_hashes.contains(&entry.parent_hash));
+                if child_of_rejected {
+                    is_rejected[idx] = true;
+                    if entry.head.block_hash != [0u8; 32] {
+                        rejected_hashes.insert(entry.head.block_hash);
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 3. Determine whether `active_head` lies on (or cannot be proven disjoint from) the
+        //    rejected branch before removing entries.
+        let active_affected = if rejected_block > active_head.block_number {
+            // Rejection of a higher/in-progress proposal (e.g. before BlockEnd) cannot invalidate
+            // an already-accepted lower canonical head.
+            false
+        } else if is_wildcard {
+            true
+        } else {
+            let active_idx = self.entries.iter().rposition(|e| {
+                e.head.block_number == active_head.block_number
+                    && e.head.block_hash == active_head.block_hash
+            });
+            if let Some(aidx) = active_idx {
+                if is_rejected[aidx] {
+                    true
+                } else if rejected_block == active_head.block_number {
+                    // Active head is a different sibling at the exact same height -> unaffected!
+                    false
+                } else {
+                    // `rejected_block < active_head.block_number`: walk `parent_hash` lineage
+                    // backward to prove `active_head` passes through a NON-rejected sibling at
+                    // `rejected_block`. If the lineage chain breaks before `rejected_block`,
+                    // fail closed and treat `active_head` as affected.
+                    let mut cur_idx = aidx;
+                    let mut proven_disjoint = false;
+                    for _ in 0..=SNAPSHOT_HISTORY_CAPACITY {
+                        let cur = &self.entries[cur_idx];
+                        if cur.head.block_number == rejected_block {
+                            proven_disjoint = !is_rejected[cur_idx];
+                            break;
+                        }
+                        if cur.head.block_number < rejected_block {
+                            break;
+                        }
+                        let p_hash = cur.parent_hash;
+                        if p_hash == [0u8; 32] {
+                            break;
+                        }
+                        if let Some(pidx) = self.entries.iter().rposition(|e| {
+                            e.head.block_number < cur.head.block_number
+                                && e.head.block_hash == p_hash
+                        }) {
+                            if is_rejected[pidx] {
+                                break;
+                            }
+                            cur_idx = pidx;
+                        } else {
+                            break;
+                        }
+                    }
+                    !proven_disjoint
+                }
+            } else {
+                // Active head not found in ring: fail closed unless clearly a different hash at
+                // the same height.
+                !(rejected_block == active_head.block_number
+                    && rejected_hash != [0u8; 32]
+                    && active_head.block_hash != [0u8; 32]
+                    && rejected_hash != active_head.block_hash)
+            }
+        };
+
+        // 4. Capture the rejected proposal's parent hash (if known) before pruning, then retain
+        //    only non-rejected entries.
+        let rejected_parent_hash = self
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(idx, e)| is_rejected[*idx] && e.head.block_number == rejected_block)
+            .map(|(_, e)| e.parent_hash)
+            .unwrap_or([0u8; 32]);
+
+        let mut keep_iter = is_rejected.into_iter();
+        self.entries.retain(|_| !keep_iter.next().unwrap_or(false));
+
+        if !active_affected {
+            return RejectionOutcome::InactiveBranchPruned;
+        }
+
+        // Prefer the exact parent snapshot of the rejected proposal; otherwise pick the highest
+        // surviving entry strictly below `rejected_block`.
+        if rejected_parent_hash != [0u8; 32]
+            && let Some(parent) = self
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.head.block_hash == rejected_parent_hash)
+        {
+            return RejectionOutcome::RolledBack(parent.head.clone(), Arc::clone(&parent.snap));
+        }
+        if let Some(ancestor) = self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.head.block_number < rejected_block)
+        {
+            return RejectionOutcome::RolledBack(
+                ancestor.head.clone(),
+                Arc::clone(&ancestor.snap),
+            );
+        }
+        RejectionOutcome::NeedsRecoveryResnapshot
+    }
 }
 
 
@@ -124,7 +387,7 @@ struct SharedRuntime {
     metrics: Arc<dyn MetricsPublisherModule>,
     policy: Arc<dyn PolicyModule>,
     latest_head: Arc<RwLock<BlockHead>>,
-    latest_snap: Arc<RwLock<DecodedPoolSnapshot>>,
+    latest_snap: Arc<RwLock<Arc<DecodedPoolSnapshot>>>,
     sender_pool: Option<Arc<Mutex<SenderPool>>>,
     gas_refiller_signer: Option<LocalSigner>,
     gas_scaler: Arc<Mutex<GasScaler>>,
@@ -158,6 +421,8 @@ struct SharedRuntime {
     taker_depth_busy: Arc<AtomicBool>,
     shadow_probe_busy: Arc<AtomicBool>,
     sender_poll_busy: Arc<AtomicBool>,
+    resnap_busy: Arc<AtomicBool>,
+    receipt_sweep_busy: Arc<AtomicBool>,
     last_calibrated_gen: Arc<AtomicU32>,
     last_risk_calibrated_gen: Arc<AtomicU32>,
     last_wrapper_calibrated_gen: Arc<AtomicU32>,
@@ -302,7 +567,7 @@ impl PublisherService {
                     block_hash: [0u8; 32],
                     base_fee_wei: 0,
                 })),
-                latest_snap: Arc::new(RwLock::new(empty_placeholder_snapshot())),
+                latest_snap: Arc::new(RwLock::new(Arc::new(empty_placeholder_snapshot()))),
                 sender_pool,
                 gas_refiller_signer,
                 gas_scaler: Arc::new(Mutex::new(gas_scaler)),
@@ -331,6 +596,8 @@ impl PublisherService {
                 taker_depth_busy: Arc::new(AtomicBool::new(false)),
                 shadow_probe_busy: Arc::new(AtomicBool::new(false)),
                 sender_poll_busy: Arc::new(AtomicBool::new(false)),
+                resnap_busy: Arc::new(AtomicBool::new(false)),
+                receipt_sweep_busy: Arc::new(AtomicBool::new(false)),
                 last_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_risk_calibrated_gen: Arc::new(AtomicU32::new(0)),
                 last_wrapper_calibrated_gen: Arc::new(AtomicU32::new(0)),
@@ -484,13 +751,20 @@ impl PublisherService {
             Err(err) => return Err(err),
         };
         *rt.latest_head.write().expect("latest_head lock") = head.clone();
-        let mut snap = if synthetic_local {
+        let mut snap = Arc::new(if synthetic_local {
             build_synthetic_local_snapshot(&rt.cfg, &head)?
         } else {
             rt.rpc.read_prop_amm_state_at(rt.prop_amm, &head.block_tag()).await?
-        };
+        });
         validate_shadow_mode_snapshot(rt.shadow_mode, rt.prop_amm, &snap, &rt.cfg.chain.rpc_urls)?;
-        *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+        *rt.latest_snap.write().expect("latest_snap lock") = Arc::clone(&snap);
+        let mut snap_history = SnapshotHistory::default();
+        snap_history.push(
+            head.clone(),
+            snap.parent_block_hash,
+            None,
+            Arc::clone(&snap),
+        );
 
         match rt.shadow_mode {
             ShadowMode::Off => {
@@ -541,7 +815,7 @@ impl PublisherService {
             }
         }
         if rt.shadow_mode != ShadowMode::Local {
-            let _ = rt.poll_senders_rpc(head.block_number, true).await;
+            let _ = rt.poll_senders_rpc(head.block_number, true, true).await;
         }
         rt.policy.on_block_state(&head, &snap);
         rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, false);
@@ -648,12 +922,12 @@ impl PublisherService {
                 chain_id: rt.cfg.chain.chain_id,
                 prop_amm: rt.prop_amm,
                 tracked_senders,
-                initial_head: ChainBlockHead {
-                    block_number: head.block_number,
-                    block_hash: head.block_hash,
-                    parent_hash: None,
-                    base_fee_wei: head.base_fee_wei,
-                },
+                initial_head: ChainBlockHead::new(
+                    head.block_number,
+                    head.block_hash,
+                    None,
+                    head.base_fee_wei,
+                ),
                 synthetic_local,
                 offline_clock,
                 block_time_ms: rt.cfg.chain.block_time_ms,
@@ -668,14 +942,17 @@ impl PublisherService {
         let fallback_timeout =
             Duration::from_millis(rt.cfg.chain.exec_events.fallback_timeout_ms.max(500));
 
-        // Unified state-acceptance gate shared by `ChainEvent::Block`, `ResyncRequired`, and fallback RPC poll:
-        // enforces monotonic block progression, Onchain shadow-mode fail-closed shutdown, tracker reconciliation,
-        // `latest_head`/`latest_snap` publication, and metrics recording.
+        // Unified state-acceptance gate shared by `ChainEvent::Block`, async resnapshots, and fallback RPC poll:
+        // enforces Onchain shadow-mode fail-closed shutdown, tracker reconciliation, zero-copy
+        // `Arc<DecodedPoolSnapshot>` publication, parent-history retention, and metrics recording.
         let accept_snapshot = |rt: &SharedRuntime,
                                head: &mut BlockHead,
-                               snap: &mut DecodedPoolSnapshot,
+                               snap: &mut Arc<DecodedPoolSnapshot>,
+                               history: &mut SnapshotHistory,
                                next_head: BlockHead,
-                               next_snap: DecodedPoolSnapshot,
+                               parent_hash: [u8; 32],
+                               proposal_id: Option<[u8; 32]>,
+                               next_snap: Arc<DecodedPoolSnapshot>,
                                using_fallback: bool|
          -> bool {
             if rt.shadow_mode == ShadowMode::Onchain && !next_snap.shadow_mode {
@@ -709,7 +986,13 @@ impl PublisherService {
                     .on_wrappers_confirmed(wrapper_seq, next_head.block_number);
             }
             *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
-            *rt.latest_snap.write().expect("latest_snap lock") = next_snap.clone();
+            *rt.latest_snap.write().expect("latest_snap lock") = Arc::clone(&next_snap);
+            history.push(
+                next_head.clone(),
+                parent_hash,
+                proposal_id,
+                Arc::clone(&next_snap),
+            );
             *head = next_head;
             *snap = next_snap;
             rt.policy.on_block_state(head, snap);
@@ -718,12 +1001,34 @@ impl PublisherService {
             true
         };
 
+        let (resnap_tx, mut resnap_rx) = mpsc::channel::<AsyncResnapshotDone>(4);
+        let mut pending_resnap: Option<PendingResnapRequest> = None;
+        // Fail-closed trading authorization gate: while a known state gap (`ResyncRequired`,
+        // uncached-ancestor rejection, or pending structural resnapshot) is recovering off-loop,
+        // suspend evaluation/trading so stale snapshots cannot authorize new broadcasts.
+        let mut state_synced = true;
+        // Tracks a specific structural/gap block awaiting resnapshot while `head` itself remains
+        // a valid clean ancestor; if that pending block is rejected, `head` stays valid!
+        let mut unsynced_pending_block: Option<(u64, [u8; 32], Option<[u8; 32]>)> = None;
+
+        let schedule_resnap = |rt: &SharedRuntime,
+                               resnap_tx: &mpsc::Sender<AsyncResnapshotDone>,
+                               pending: &mut Option<PendingResnapRequest>,
+                               req: PendingResnapRequest| {
+            if let Some(unstarted) = rt.spawn_async_resnapshot(resnap_tx.clone(), req) {
+                // Keep the latest outstanding resnapshot request instead of dropping it while busy.
+                *pending = Some(unstarted);
+            }
+        };
+
         // 5. Main event loop (event-driven wakeups on ChainEvent, lock-free signal updates, and
-        // exact timing deadlines; slow maintenance runs in background tasks and defers in quiet windows).
+        // exact timing deadlines; ALL HTTP RPC resnapshots & maintenance run off-loop in background tasks!).
         let mut fallback_poll_tick =
             tokio::time::interval(Duration::from_millis(rt.cfg.chain.head_poll_ms.max(25)));
         let mut eval_tick =
             tokio::time::interval(Duration::from_millis(rt.cfg.cadence.eval_interval_ms.max(1)));
+        let mut receipt_sweep_tick =
+            tokio::time::interval(Duration::from_millis(250));
         let mut sender_tick =
             tokio::time::interval(Duration::from_millis(rt.cfg.senders.rpc_poll_interval_ms.max(100)));
         let mut risk_tick =
@@ -761,6 +1066,66 @@ impl PublisherService {
                     info!("shutdown signal received; stopping PropAMM publisher");
                     break;
                 }
+                Some(done) = resnap_rx.recv() => {
+                    let current_fence = rt.reorg_fence.load(Ordering::Acquire);
+                    if let Some(next_req) = pending_resnap.take()
+                        && next_req.requested_fence == current_fence
+                    {
+                        schedule_resnap(&rt, &resnap_tx, &mut pending_resnap, next_req);
+                    }
+                    if let Some(res) = done.result {
+                        // Discard delayed RPC results from a superseded/rejected branch!
+                        if res.requested_fence != current_fence {
+                            warn!(
+                                block = res.head.block_number,
+                                hash = %format!("0x{}", hex::encode(res.head.block_hash)),
+                                requested_fence = res.requested_fence,
+                                current_fence,
+                                "discarded obsolete async resnapshot from superseded fence"
+                            );
+                            continue;
+                        }
+                        let height_ok = res.allow_lower_height
+                            || res.head.block_number > head.block_number
+                            || (res.head.block_number == head.block_number
+                                && (!state_synced
+                                    || res.head.block_hash == head.block_hash
+                                    || head.block_hash == [0u8; 32]));
+                        if height_ok {
+                            let parent_hash = res
+                                .ev_head
+                                .parent_hash
+                                .unwrap_or(res.snap.parent_block_hash);
+                            if !accept_snapshot(
+                                &rt,
+                                &mut head,
+                                &mut snap,
+                                &mut snap_history,
+                                res.head,
+                                parent_hash,
+                                res.ev_head.proposal_id,
+                                res.snap,
+                                res.from_fallback,
+                            ) {
+                                break;
+                            }
+                            state_synced = true;
+                            unsynced_pending_block = None;
+                            rt.timing.on_block_observed(&res.ev_head);
+                            if res.refresh_senders && rt.shadow_mode != ShadowMode::Local {
+                                rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, |rt_bg, head_bg, _snap_bg| async move {
+                                    let _ = rt_bg.poll_senders_rpc(head_bg.block_number, true, true).await;
+                                });
+                            }
+                            rt.dispatch_eval_cycle(
+                                &head,
+                                &snap,
+                                &mut last_calibration_attempt,
+                                &mut last_hedge_risk_attempt,
+                            );
+                        }
+                    }
+                }
                 maybe_ev = chain_rx.recv(), if chain_rx_open => {
                     let Some(ev) = maybe_ev else {
                         chain_rx_open = false;
@@ -771,15 +1136,19 @@ impl PublisherService {
                             );
                             head_fallback_active = true;
                             rt.exec_events_receipts_active.store(false, Ordering::Release);
+                            rt.reorg_fence.fetch_add(1, Ordering::AcqRel);
                         }
                         continue;
                     };
                     match ev {
                         ChainEvent::Block { head: ev_head, logs, snapshot } => {
-                            // Never let a delayed/buffered feed message rewind the accepted head backwards!
+                            // Drop strictly older blocks and duplicate hashes at the current height.
+                            // Same-height blocks with a DIFFERENT non-zero hash are accepted as
+                            // replacement proposals (e.g. MonadBFT higher-round reproposal)!
                             if ev_head.block_number < head.block_number
                                 || (ev_head.block_number == head.block_number
-                                    && ev_head.block_hash == head.block_hash
+                                    && (ev_head.block_hash == head.block_hash
+                                        || ev_head.block_hash == [0u8; 32])
                                     && head.block_hash != [0u8; 32])
                             {
                                 continue;
@@ -804,11 +1173,24 @@ impl PublisherService {
                                 base_fee_wei: ev_head.base_fee_wei,
                             };
                             if synthetic_local {
+                                let parent_hash = ev_head.parent_hash.unwrap_or(head.block_hash);
+                                let mut next_snap = (*snap).clone();
+                                next_snap.block_number = next_head.block_number;
+                                next_snap.parent_block_hash = parent_hash;
+                                next_snap.base_fee_per_gas = next_head.base_fee_wei;
+                                let next_arc = Arc::new(next_snap);
                                 *rt.latest_head.write().expect("latest_head lock") = next_head.clone();
+                                *rt.latest_snap.write().expect("latest_snap lock") = Arc::clone(&next_arc);
+                                snap_history.push(
+                                    next_head.clone(),
+                                    parent_hash,
+                                    ev_head.proposal_id,
+                                    Arc::clone(&next_arc),
+                                );
                                 head = next_head;
-                                snap.block_number = head.block_number;
-                                snap.base_fee_per_gas = head.base_fee_wei;
-                                *rt.latest_snap.write().expect("latest_snap lock") = snap.clone();
+                                snap = next_arc;
+                                state_synced = true;
+                                unsynced_pending_block = None;
                                 rt.timing.on_block_observed(&ev_head);
                                 rt.policy.on_block_state(&head, &snap);
                                 rt.metrics.on_block(head.block_number, head.base_fee_wei, &snap, head_fallback_active);
@@ -821,33 +1203,75 @@ impl PublisherService {
                                 continue;
                             }
 
+                            let is_same_height_replacement =
+                                ev_head.block_number == head.block_number
+                                    && ev_head.block_hash != head.block_hash;
                             let parent_mismatch = ev_head.block_number == head.block_number.saturating_add(1)
                                 && ev_head.parent_hash.is_some_and(|p| {
                                     head.block_hash != [0u8; 32] && p != head.block_hash
                                 });
-                            let is_reorg_or_gap = ev_head.block_number != head.block_number.saturating_add(1)
-                                || parent_mismatch;
-
-                            // Adopt full snapshot if supplied, else apply incremental PropAMM logs in O(1),
-                            // falling back to one pinned `getPoolData(0, 20)` on gaps/reorgs/structural events.
-                            let next_snap_opt: Option<DecodedPoolSnapshot> = if let Some(s) = snapshot {
-                                Some(*s)
-                            } else if !feed_caps.provides_pool_events || recovered_from_fallback || is_reorg_or_gap {
-                                match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
-                                    Ok(s) => Some(s),
-                                    Err(err) => {
-                                        warn!(
-                                            block = next_head.block_number,
-                                            is_reorg_or_gap,
-                                            error = %err,
-                                            "atomic getPoolData resnapshot failed after ChainEvent::Block"
-                                        );
-                                        None
-                                    }
+                            if is_same_height_replacement || parent_mismatch {
+                                rt.reorg_fence.fetch_add(1, Ordering::AcqRel);
+                                if is_same_height_replacement
+                                    && let Some(pool_arc) = rt.sender_pool.as_ref()
+                                {
+                                    let mut pool = pool_arc.lock().expect("sender pool lock");
+                                    pool.mark_reorg_resync_for_proposal(ev_head.block_number, None);
                                 }
-                            } else {
-                                let mut candidate = snap.clone();
+                            }
+                            let current_fence = rt.reorg_fence.load(Ordering::Acquire);
+
+                            // Resolve parent base snapshot in O(1): direct `snap` for consecutive
+                            // canonical blocks, or cached `parent_hash` from `snap_history` for
+                            // same-height / round-replacement proposals!
+                            let base_opt: Option<([u8; 32], &Arc<DecodedPoolSnapshot>)> =
+                                if ev_head.block_number == head.block_number.saturating_add(1)
+                                    && !parent_mismatch
+                                {
+                                    Some((head.block_hash, &snap))
+                                } else if let Some(p_hash) = ev_head.parent_hash {
+                                    snap_history
+                                        .find_by_hash(p_hash)
+                                        .map(|(ph, ps)| (ph.block_hash, ps))
+                                } else {
+                                    None
+                                };
+
+                            if let Some(s) = snapshot {
+                                let parent_hash =
+                                    ev_head.parent_hash.unwrap_or(s.parent_block_hash);
+                                let next_arc = Arc::new(*s);
+                                if !accept_snapshot(
+                                    &rt,
+                                    &mut head,
+                                    &mut snap,
+                                    &mut snap_history,
+                                    next_head,
+                                    parent_hash,
+                                    ev_head.proposal_id,
+                                    next_arc,
+                                    head_fallback_active,
+                                ) {
+                                    break;
+                                }
+                                state_synced = true;
+                                unsynced_pending_block = None;
+                                rt.timing.on_block_observed(&ev_head);
+                                rt.dispatch_eval_cycle(
+                                    &head,
+                                    &snap,
+                                    &mut last_calibration_attempt,
+                                    &mut last_hedge_risk_attempt,
+                                );
+                            } else if let Some((base_hash, base_snap)) = base_opt.filter(|_| {
+                                state_synced
+                                    && feed_caps.provides_pool_events
+                                    && !recovered_from_fallback
+                            }) {
+                                let parent_hash = ev_head.parent_hash.unwrap_or(base_hash);
+                                let mut candidate = (**base_snap).clone();
                                 candidate.block_number = next_head.block_number;
+                                candidate.parent_block_hash = parent_hash;
                                 candidate.base_fee_per_gas = next_head.base_fee_wei;
                                 let mut needs_resnap: Option<&'static str> = None;
                                 for log in &logs {
@@ -859,34 +1283,191 @@ impl PublisherService {
                                     }
                                 }
                                 if let Some(why) = needs_resnap {
-                                    match rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await {
-                                        Ok(s) => Some(s),
-                                        Err(err) => {
-                                            warn!(
-                                                block = next_head.block_number,
-                                                reason = why,
-                                                error = %err,
-                                                "atomic getPoolData resnapshot failed on structural event"
-                                            );
-                                            None
-                                        }
-                                    }
+                                    state_synced = false;
+                                    unsynced_pending_block = Some((
+                                        next_head.block_number,
+                                        next_head.block_hash,
+                                        ev_head.proposal_id,
+                                    ));
+                                    schedule_resnap(
+                                        &rt,
+                                        &resnap_tx,
+                                        &mut pending_resnap,
+                                        PendingResnapRequest {
+                                            target_head: Some((next_head, ev_head)),
+                                            from_fallback: head_fallback_active,
+                                            refresh_senders: false,
+                                            requested_fence: current_fence,
+                                            allow_lower_height: false,
+                                            reason: why,
+                                        },
+                                    );
                                 } else {
-                                    Some(candidate)
+                                    let next_arc = Arc::new(candidate);
+                                    if !accept_snapshot(
+                                        &rt,
+                                        &mut head,
+                                        &mut snap,
+                                        &mut snap_history,
+                                        next_head,
+                                        parent_hash,
+                                        ev_head.proposal_id,
+                                        next_arc,
+                                        head_fallback_active,
+                                    ) {
+                                        break;
+                                    }
+                                    state_synced = true;
+                                    unsynced_pending_block = None;
+                                    rt.timing.on_block_observed(&ev_head);
+                                    rt.dispatch_eval_cycle(
+                                        &head,
+                                        &snap,
+                                        &mut last_calibration_attempt,
+                                        &mut last_hedge_risk_attempt,
+                                    );
                                 }
+                            } else {
+                                // Never block the main event loop on HTTP RPC — suspend trading
+                                // authorization until the off-loop resnapshot restores coherent state!
+                                state_synced = false;
+                                unsynced_pending_block = None;
+                                schedule_resnap(
+                                    &rt,
+                                    &resnap_tx,
+                                    &mut pending_resnap,
+                                    PendingResnapRequest {
+                                        target_head: Some((next_head, ev_head)),
+                                        from_fallback: head_fallback_active,
+                                        refresh_senders: false,
+                                        requested_fence: current_fence,
+                                        allow_lower_height: false,
+                                        reason: "gap/reorg/no_pool_events",
+                                    },
+                                );
+                            }
+                        }
+                        ChainEvent::ProposalRejected {
+                            block_number,
+                            block_hash,
+                            proposal_id,
+                            reason,
+                        } => {
+                            rt.timing
+                                .on_proposal_rejected(block_number, block_hash, proposal_id);
+
+                            // Always reconcile any senders whose speculative nonce may have
+                            // advanced on the rejected proposal (including pre-BlockEnd rejects!).
+                            let affected_senders = if let Some(pool_arc) = rt.sender_pool.as_ref() {
+                                let mut pool = pool_arc.lock().expect("sender pool lock");
+                                pool.mark_reorg_resync_for_proposal(block_number, proposal_id)
+                            } else {
+                                0
                             };
 
-                            if let Some(next_snap) = next_snap_opt {
-                                if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active) {
-                                    break;
-                                }
-                                rt.timing.on_block_observed(&ev_head);
-                                rt.dispatch_eval_cycle(
-                                    &head,
-                                    &snap,
-                                    &mut last_calibration_attempt,
-                                    &mut last_hedge_risk_attempt,
+                            // If the rejected proposal was a pending structural resnapshot whose
+                            // ancestor `head` is still intact, invalidate its in-flight RPC by
+                            // bumping `reorg_fence` and restore `state_synced = true` cleanly!
+                            let rejected_pending_resnap = unsynced_pending_block.is_some_and(
+                                |(p_num, p_hash, p_id)| {
+                                    p_num == block_number
+                                        && (proposal_id.is_some() && p_id == proposal_id
+                                            || (block_hash != [0u8; 32] && p_hash == block_hash)
+                                            || (block_hash == [0u8; 32] && proposal_id.is_none()))
+                                },
+                            );
+                            if rejected_pending_resnap {
+                                let new_gen = rt.reorg_fence.fetch_add(1, Ordering::AcqRel) + 1;
+                                unsynced_pending_block = None;
+                                state_synced = true;
+                                warn!(
+                                    chain_feed = feed_name,
+                                    block = block_number,
+                                    hash = %format!("0x{}", hex::encode(block_hash)),
+                                    reason = %reason,
+                                    reorg_fence = new_gen,
+                                    "rejected pending structural proposal; invalidated in-flight resnapshot and retained clean ancestor"
                                 );
+                            }
+
+                            match snap_history.rollback_rejected(
+                                &head,
+                                block_number,
+                                block_hash,
+                                proposal_id,
+                            ) {
+                                RejectionOutcome::InactiveBranchPruned => {
+                                    warn!(
+                                        chain_feed = feed_name,
+                                        block = block_number,
+                                        hash = %format!("0x{}", hex::encode(block_hash)),
+                                        active_block = head.block_number,
+                                        affected_senders,
+                                        reason = %reason,
+                                        "pruned inactive/pre-BlockEnd rejected proposal without disrupting canonical branch"
+                                    );
+                                }
+                                RejectionOutcome::RolledBack(prev_head, prev_snap) => {
+                                    let new_gen = rt.reorg_fence.fetch_add(1, Ordering::AcqRel) + 1;
+                                    warn!(
+                                        chain_feed = feed_name,
+                                        block = block_number,
+                                        hash = %format!("0x{}", hex::encode(block_hash)),
+                                        rolled_back_to = prev_head.block_number,
+                                        affected_senders,
+                                        reason = %reason,
+                                        reorg_fence = new_gen,
+                                        "optimistic proposal on active branch rejected; bumped reorg_fence and rolled back in O(1)"
+                                    );
+                                    *rt.latest_head.write().expect("latest_head lock") =
+                                        prev_head.clone();
+                                    *rt.latest_snap.write().expect("latest_snap lock") =
+                                        Arc::clone(&prev_snap);
+                                    head = prev_head;
+                                    snap = prev_snap;
+                                    state_synced = true;
+                                    unsynced_pending_block = None;
+                                    rt.tracker.lock().expect("tracker lock").on_rollback(&snap);
+                                    rt.policy.on_block_state(&head, &snap);
+                                }
+                                RejectionOutcome::NeedsRecoveryResnapshot => {
+                                    let new_gen = rt.reorg_fence.fetch_add(1, Ordering::AcqRel) + 1;
+                                    state_synced = false;
+                                    unsynced_pending_block = None;
+                                    warn!(
+                                        chain_feed = feed_name,
+                                        block = block_number,
+                                        hash = %format!("0x{}", hex::encode(block_hash)),
+                                        affected_senders,
+                                        reason = %reason,
+                                        reorg_fence = new_gen,
+                                        "active proposal rejected without cached ancestor; suspending trading until RPC resnapshot recovers"
+                                    );
+                                    if !synthetic_local {
+                                        schedule_resnap(
+                                            &rt,
+                                            &resnap_tx,
+                                            &mut pending_resnap,
+                                            PendingResnapRequest {
+                                                target_head: None,
+                                                from_fallback: head_fallback_active,
+                                                refresh_senders: true,
+                                                requested_fence: new_gen,
+                                                allow_lower_height: true,
+                                                reason: "proposal_rejected_no_ancestor",
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+
+                            if affected_senders > 0
+                                && (!feed_caps.provides_account_updates || head_fallback_active)
+                                && rt.shadow_mode != ShadowMode::Local
+                            {
+                                rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, |rt_bg, head_bg, _snap_bg| async move {
+                                    let _ = rt_bg.poll_senders_rpc(head_bg.block_number, false, false).await;
+                                });
                             }
                         }
                         ChainEvent::TxIncluded(inc) => {
@@ -900,18 +1481,29 @@ impl PublisherService {
                             }
                         }
                         ChainEvent::ResyncRequired { reason } => {
-                            warn!(chain_feed = feed_name, reason = %reason, "ChainFeed requested resync; fetching pinned RPC snapshot");
-                            rt.reorg_fence.fetch_add(1, Ordering::AcqRel);
-                            if let Ok(next_head) = rt.rpc.latest_block_head().await
-                                && next_head.block_number >= head.block_number
-                                && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
-                            {
-                                if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, head_fallback_active) {
-                                    break;
-                                }
-                                if rt.shadow_mode != ShadowMode::Local {
-                                    let _ = rt.poll_senders_rpc(head.block_number, true).await;
-                                }
+                            let new_gen = rt.reorg_fence.fetch_add(1, Ordering::AcqRel) + 1;
+                            state_synced = false;
+                            unsynced_pending_block = None;
+                            warn!(
+                                chain_feed = feed_name,
+                                reason = %reason,
+                                reorg_fence = new_gen,
+                                "ChainFeed requested resync; suspending trading until non-blocking RPC snapshot completes"
+                            );
+                            if !synthetic_local {
+                                schedule_resnap(
+                                    &rt,
+                                    &resnap_tx,
+                                    &mut pending_resnap,
+                                    PendingResnapRequest {
+                                        target_head: None,
+                                        from_fallback: head_fallback_active,
+                                        refresh_senders: true,
+                                        requested_fence: new_gen,
+                                        allow_lower_height: true,
+                                        reason: "resync_required",
+                                    },
+                                );
                             }
                         }
                         ChainEvent::Disconnected { reason } => {
@@ -923,69 +1515,13 @@ impl PublisherService {
                                 );
                                 head_fallback_active = true;
                                 rt.exec_events_receipts_active.store(false, Ordering::Release);
+                                rt.reorg_fence.fetch_add(1, Ordering::AcqRel);
                             }
                         }
                     }
                 }
                 _ = rt.valuations.notified() => {
-                    rt.dispatch_eval_cycle(
-                        &head,
-                        &snap,
-                        &mut last_calibration_attempt,
-                        &mut last_hedge_risk_attempt,
-                    );
-                }
-                _ = rt.market_rates.notified() => {
-                    rt.dispatch_eval_cycle(
-                        &head,
-                        &snap,
-                        &mut last_calibration_attempt,
-                        &mut last_hedge_risk_attempt,
-                    );
-                }
-                _ = rt.shorts.notified() => {
-                    rt.dispatch_eval_cycle(
-                        &head,
-                        &snap,
-                        &mut last_calibration_attempt,
-                        &mut last_hedge_risk_attempt,
-                    );
-                }
-                _ = timing_wake_fut => {
-                    rt.dispatch_eval_cycle(
-                        &head,
-                        &snap,
-                        &mut last_calibration_attempt,
-                        &mut last_hedge_risk_attempt,
-                    );
-                }
-                _ = fallback_poll_tick.tick(), if is_external_feed => {
-                    if !head_fallback_active && last_head_event.elapsed() < fallback_timeout {
-                        continue;
-                    }
-                    if !head_fallback_active {
-                        warn!(
-                            chain_feed = feed_name,
-                            silent_ms = last_head_event.elapsed().as_millis() as u64,
-                            "external ChainFeed head stream silent past fallback_timeout_ms; failing over to HTTP JSON-RPC head polling"
-                        );
-                        head_fallback_active = true;
-                        rt.exec_events_receipts_active.store(false, Ordering::Release);
-                    }
-                    if let Ok(next_head) = rt.rpc.latest_block_head().await
-                        && next_head.block_number > head.block_number
-                        && let Ok(next_snap) = rt.rpc.read_prop_amm_state_at(rt.prop_amm, &next_head.block_tag()).await
-                    {
-                        let ev_head = ChainBlockHead {
-                            block_number: next_head.block_number,
-                            block_hash: next_head.block_hash,
-                            parent_hash: None,
-                            base_fee_wei: next_head.base_fee_wei,
-                        };
-                        if !accept_snapshot(&rt, &mut head, &mut snap, next_head, next_snap, true) {
-                            break;
-                        }
-                        rt.timing.on_block_observed(&ev_head);
+                    if state_synced {
                         rt.dispatch_eval_cycle(
                             &head,
                             &snap,
@@ -994,24 +1530,106 @@ impl PublisherService {
                         );
                     }
                 }
-                _ = sender_tick.tick() => {
-                    if rt.shadow_mode != ShadowMode::Local && !rt.timing.is_quiet_window() {
-                        // Never block the main event loop awaiting sequential RPC sender polls!
-                        rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, |rt_bg, head_bg, _snap_bg| async move {
-                            let _ = rt_bg.poll_senders_rpc(head_bg.block_number, false).await;
+                _ = rt.market_rates.notified() => {
+                    if state_synced {
+                        rt.dispatch_eval_cycle(
+                            &head,
+                            &snap,
+                            &mut last_calibration_attempt,
+                            &mut last_hedge_risk_attempt,
+                        );
+                    }
+                }
+                _ = rt.shorts.notified() => {
+                    if state_synced {
+                        rt.dispatch_eval_cycle(
+                            &head,
+                            &snap,
+                            &mut last_calibration_attempt,
+                            &mut last_hedge_risk_attempt,
+                        );
+                    }
+                }
+                _ = timing_wake_fut => {
+                    if state_synced {
+                        rt.dispatch_eval_cycle(
+                            &head,
+                            &snap,
+                            &mut last_calibration_attempt,
+                            &mut last_hedge_risk_attempt,
+                        );
+                    }
+                }
+                _ = fallback_poll_tick.tick(), if is_external_feed => {
+                    if state_synced && !head_fallback_active && last_head_event.elapsed() < fallback_timeout {
+                        continue;
+                    }
+                    if !head_fallback_active && last_head_event.elapsed() >= fallback_timeout {
+                        warn!(
+                            chain_feed = feed_name,
+                            silent_ms = last_head_event.elapsed().as_millis() as u64,
+                            "external ChainFeed head stream silent past fallback_timeout_ms; failing over to HTTP JSON-RPC head polling"
+                        );
+                        head_fallback_active = true;
+                        rt.exec_events_receipts_active.store(false, Ordering::Release);
+                    }
+                    if !synthetic_local {
+                        let current_fence = rt.reorg_fence.load(Ordering::Acquire);
+                        schedule_resnap(
+                            &rt,
+                            &resnap_tx,
+                            &mut pending_resnap,
+                            PendingResnapRequest {
+                                target_head: None,
+                                from_fallback: head_fallback_active,
+                                refresh_senders: !state_synced,
+                                requested_fence: current_fence,
+                                allow_lower_height: !state_synced,
+                                reason: if state_synced {
+                                    "fallback_rpc_poll"
+                                } else {
+                                    "unsynced_recovery_retry"
+                                },
+                            },
+                        );
+                    }
+                }
+                _ = receipt_sweep_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Local && rt.has_overdue_receipts() {
+                        rt.spawn_single_flight(&rt.receipt_sweep_busy, &head, &snap, |rt_bg, _head_bg, _snap_bg| async move {
+                            rt_bg.sweep_overdue_receipts().await;
                         });
                     }
                 }
+                _ = sender_tick.tick() => {
+                    if rt.shadow_mode != ShadowMode::Local && !rt.timing.is_quiet_window() {
+                        let poll_idle = !feed_caps.provides_account_updates || head_fallback_active;
+                        let needs_poll = rt.sender_pool.as_ref().is_some_and(|pool_arc| {
+                            pool_arc
+                                .lock()
+                                .expect("sender pool lock")
+                                .has_poll_targets(head.block_number, false, poll_idle)
+                        });
+                        if needs_poll {
+                            // Never block the main event loop awaiting sequential RPC sender polls!
+                            rt.spawn_single_flight(&rt.sender_poll_busy, &head, &snap, move |rt_bg, head_bg, _snap_bg| async move {
+                                let _ = rt_bg.poll_senders_rpc(head_bg.block_number, false, poll_idle).await;
+                            });
+                        }
+                    }
+                }
                 _ = eval_tick.tick() => {
-                    rt.dispatch_eval_cycle(
-                        &head,
-                        &snap,
-                        &mut last_calibration_attempt,
-                        &mut last_hedge_risk_attempt,
-                    );
+                    if state_synced {
+                        rt.dispatch_eval_cycle(
+                            &head,
+                            &snap,
+                            &mut last_calibration_attempt,
+                            &mut last_hedge_risk_attempt,
+                        );
+                    }
                 }
                 _ = risk_tick.tick() => {
-                    if rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused
+                    if state_synced && rt.shadow_mode != ShadowMode::Local && snap.token_count > 0 && !snap.paused
                         && let RiskPushDecision::Push { reason } = rt.policy.should_push_risk(&RiskPolicyContext {
                             cfg: &rt.cfg,
                             head: &head,
@@ -1055,7 +1673,8 @@ impl PublisherService {
                     // Custom modules halt automatically when `snap.paused == true` unless they
                     // explicitly opt in via `runs_when_paused()` (like `DefaultCapitalManagementModule`,
                     // which restricts itself to protective emergency repays & collateral top-ups).
-                    if rt.shadow_mode == ShadowMode::Off
+                    if state_synced
+                        && rt.shadow_mode == ShadowMode::Off
                         && rt.capital.is_enabled()
                         && snap.token_count > 0
                         && (!snap.paused || rt.capital.runs_when_paused())
@@ -1084,11 +1703,12 @@ impl PublisherService {
                                         // `eval_tick` retries once clear, while routing immediate dispatch through
                                         // `PolicyModule::should_push_risk` so custom risk gating is honored.
                                         rt_bg.pending_capital_risk_refresh.store(true, Ordering::Release);
+                                        let post_snap = Arc::new(outcome.latest_snapshot);
                                         if let RiskPushDecision::Push { reason } =
                                             rt_bg.policy.should_push_risk(&RiskPolicyContext {
                                                 cfg: &rt_bg.cfg,
                                                 head: &outcome.latest_head,
-                                                snap: &outcome.latest_snapshot,
+                                                snap: &post_snap,
                                                 valuations: &rt_bg.valuations,
                                                 shorts: &rt_bg.shorts,
                                                 pending_capital_risk_refresh: true,
@@ -1101,7 +1721,7 @@ impl PublisherService {
                                         {
                                             rt_bg.spawn_risk_publish(
                                                 &outcome.latest_head,
-                                                &outcome.latest_snapshot,
+                                                &post_snap,
                                                 reason,
                                             );
                                         }
@@ -1161,7 +1781,7 @@ impl SharedRuntime {
     fn dispatch_eval_cycle(
         &self,
         head: &BlockHead,
-        snap: &DecodedPoolSnapshot,
+        snap: &Arc<DecodedPoolSnapshot>,
         last_calibration_attempt: &mut Instant,
         last_hedge_risk_attempt: &mut Instant,
     ) {
@@ -1297,7 +1917,7 @@ impl SharedRuntime {
                 let taker_guard = try_acquire_busy(&self.taker_busy);
                 let rt_bg = self.clone();
                 let head_bg = head.clone();
-                let snap_bg = snap.clone();
+                let snap_bg = Arc::clone(snap);
                 tokio::spawn(async move {
                     let _trading_guard = trading_guard;
                     rt_bg
@@ -1363,16 +1983,16 @@ impl SharedRuntime {
     }
 
     /// Atomically acquires a single-flight `busy` flag and spawns an async background worker
-    /// that unconditionally releases the flag upon completion or panic.
+    /// sharing `Arc<DecodedPoolSnapshot>` zero-copy and releasing the flag on completion or panic.
     fn spawn_single_flight<F, Fut>(
         &self,
         busy: &Arc<AtomicBool>,
         head: &BlockHead,
-        snap: &DecodedPoolSnapshot,
+        snap: &Arc<DecodedPoolSnapshot>,
         task_fn: F,
     ) -> bool
     where
-        F: FnOnce(SharedRuntime, BlockHead, DecodedPoolSnapshot) -> Fut + Send + 'static,
+        F: FnOnce(SharedRuntime, BlockHead, Arc<DecodedPoolSnapshot>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let Some(guard) = try_acquire_busy(busy) else {
@@ -1380,7 +2000,7 @@ impl SharedRuntime {
         };
         let rt_bg = self.clone();
         let head_bg = head.clone();
-        let snap_bg = snap.clone();
+        let snap_bg = Arc::clone(snap);
         tokio::spawn(async move {
             let _guard = guard;
             task_fn(rt_bg, head_bg, snap_bg).await;
@@ -1388,6 +2008,92 @@ impl SharedRuntime {
         true
     }
 
+    /// Spawns a single-flight non-blocking HTTP RPC `getPoolData` resnapshot off the main `select!`
+    /// loop so slow/stalled RPC nodes can never delay `ChainEvent`, `ProposalRejected`, or signals.
+    /// Returns `Some(req)` if a resnapshot is already running so the caller can retain the latest
+    /// outstanding request instead of dropping it.
+    fn spawn_async_resnapshot(
+        &self,
+        resnap_tx: mpsc::Sender<AsyncResnapshotDone>,
+        req: PendingResnapRequest,
+    ) -> Option<PendingResnapRequest> {
+        let Some(guard) = try_acquire_busy(&self.resnap_busy) else {
+            return Some(req);
+        };
+        let rt_bg = self.clone();
+        tokio::spawn(async move {
+            let PendingResnapRequest {
+                target_head,
+                from_fallback,
+                refresh_senders,
+                requested_fence,
+                allow_lower_height,
+                reason,
+            } = req;
+            let fetched = match target_head {
+                Some((bh, ev_h)) => match rt_bg
+                    .rpc
+                    .read_prop_amm_state_at(rt_bg.prop_amm, &bh.block_tag())
+                    .await
+                {
+                    Ok(s) => Some((bh, ev_h, s)),
+                    Err(err) => {
+                        warn!(
+                            block = bh.block_number,
+                            reason,
+                            error = %err,
+                            "async getPoolData resnapshot failed"
+                        );
+                        None
+                    }
+                },
+                None => match rt_bg.rpc.latest_block_head().await {
+                    Ok(bh) => match rt_bg
+                        .rpc
+                        .read_prop_amm_state_at(rt_bg.prop_amm, &bh.block_tag())
+                        .await
+                    {
+                        Ok(s) => {
+                            let ev_h = ChainBlockHead::new(
+                                bh.block_number,
+                                bh.block_hash,
+                                None,
+                                bh.base_fee_wei,
+                            );
+                            Some((bh, ev_h, s))
+                        }
+                        Err(err) => {
+                            warn!(
+                                block = bh.block_number,
+                                reason,
+                                error = %err,
+                                "async getPoolData resnapshot failed"
+                            );
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        warn!(reason, error = %err, "async latest_block_head resnapshot failed");
+                        None
+                    }
+                },
+            };
+            let result = fetched.map(|(bh, ev_h, s)| AsyncResnapshotResult {
+                head: bh,
+                ev_head: ev_h,
+                snap: Arc::new(s),
+                from_fallback,
+                refresh_senders,
+                requested_fence,
+                allow_lower_height,
+            });
+            // Release single-flight busy flag BEFORE notifying the receiver so any queued
+            // `pending_resnap` can immediately launch without racing `resnap_busy`.
+            drop(guard);
+            let _ = resnap_tx.send(AsyncResnapshotDone { result }).await;
+        });
+        None
+    }
 
     fn acknowledge_confirmed_risk(&self, rm: tracker::ConfirmedRiskMeta) {
         if let Some(rev) = rm.shorts_rev {
@@ -1400,7 +2106,12 @@ impl SharedRuntime {
 
     /// Launches a non-blocking single-flight background risk publication if not pending or backed off.
     /// Returns `true` if a background publication task was spawned.
-    fn spawn_risk_publish(&self, head: &BlockHead, snap: &DecodedPoolSnapshot, reason: &'static str) -> bool {
+    fn spawn_risk_publish(
+        &self,
+        head: &BlockHead,
+        snap: &Arc<DecodedPoolSnapshot>,
+        reason: &'static str,
+    ) -> bool {
         let can_send = {
             let trk = self.tracker.lock().expect("tracker lock");
             trk.pending_risk.is_none() && !trk.is_backed_off(LANE_RISK)
@@ -1418,13 +2129,18 @@ impl SharedRuntime {
     }
 
     /// Polls senders needing RPC sync. Returns `true` only if EVERY requested sender snapshot succeeded.
-    pub(super) async fn poll_senders_rpc(&self, head_block: u64, force_all: bool) -> bool {
+    pub(super) async fn poll_senders_rpc(
+        &self,
+        head_block: u64,
+        force_all: bool,
+        poll_idle: bool,
+    ) -> bool {
         let Some(pool_arc) = self.sender_pool.as_ref() else {
             return true;
         };
         let targets = {
             let pool = pool_arc.lock().expect("sender pool lock");
-            pool.poll_targets(head_block, force_all)
+            pool.poll_targets_with_options(head_block, force_all, poll_idle)
         };
         let mut all_ok = true;
         for (addr, observed_assignment_id) in targets {
@@ -1508,6 +2224,7 @@ impl SharedRuntime {
                     sender,
                     nonce,
                     nonce_released: early_inc.is_some(),
+                    submitted_at: sent_at,
                     publication_lane,
                     publication_seq,
                     risk_meta,
@@ -1519,59 +2236,84 @@ impl SharedRuntime {
 
         if let Some(inc) = early_inc {
             self.handle_tx_inclusion(&inc, true);
-            return;
         }
+    }
 
-        // Receipt watcher settles via RPC (or defers 1.5s while a healthy execution-events feed
-        // is delivering `ChainEvent::TxIncluded` confirmations in sub-ms, acting purely as a safety net).
-        let rt_watch = self.clone();
-        let addr = sender;
-        tokio::spawn(async move {
-            let started = sent_at;
-            let deadline = started + Duration::from_secs(6);
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let still_pending = rt_watch
-                    .in_flight_txs
-                    .lock()
-                    .expect("in_flight_txs lock")
-                    .contains_key(&tx_hash);
-                if !still_pending {
-                    return;
-                }
-                // While exec-events receipts are active, avoid redundant RPC receipt calls during the first 1.5s.
-                if rt_watch.exec_events_receipts_active.load(Ordering::Acquire)
-                    && started.elapsed() < Duration::from_millis(1_500)
-                {
-                    continue;
-                }
-                if let Ok(Some(rcpt)) = rt_watch.rpc.get_receipt(tx_hash).await {
-                    let inc = rpc_receipt_to_inclusion(tx_hash, addr, nonce, &rcpt);
-                    rt_watch.handle_tx_inclusion(&inc, false);
-                    return;
+    /// Fast O(1) check determining whether the single periodic receipt sweeper has any overdue
+    /// or timed-out in-flight transactions to inspect (returns `false` immediately on hot paths
+    /// when execution events settle receipts within 1.5s).
+    fn has_overdue_receipts(&self) -> bool {
+        let inflight = self.in_flight_txs.lock().expect("in_flight_txs lock");
+        if inflight.is_empty() {
+            return false;
+        }
+        let exec_active = self.exec_events_receipts_active.load(Ordering::Acquire);
+        let defer = Duration::from_millis(RECEIPT_RPC_DEFER_MS);
+        let timeout = Duration::from_secs(RECEIPT_TIMEOUT_SECS);
+        inflight.values().any(|m| {
+            let age = m.submitted_at.elapsed();
+            age >= timeout || !exec_active || age >= defer
+        })
+    }
+
+    /// Single-flight periodic receipt safety-net sweeper replacing per-tx watcher task spawns:
+    /// expires timed-out transactions (`>= 6s`) and polls RPC receipts ONLY for transactions that
+    /// have not already settled via `ChainEvent::TxIncluded` past the deferral threshold.
+    pub(super) async fn sweep_overdue_receipts(&self) {
+        let exec_active = self.exec_events_receipts_active.load(Ordering::Acquire);
+        let defer = Duration::from_millis(RECEIPT_RPC_DEFER_MS);
+        let timeout = Duration::from_secs(RECEIPT_TIMEOUT_SECS);
+
+        let mut to_poll: Vec<([u8; 32], [u8; 20], u64)> = Vec::new();
+        let mut timed_out: Vec<([u8; 32], InFlightTxMeta)> = Vec::new();
+        {
+            let mut inflight = self.in_flight_txs.lock().expect("in_flight_txs lock");
+            let mut expired_hashes = Vec::new();
+            for (&tx_hash, meta) in inflight.iter() {
+                let age = meta.submitted_at.elapsed();
+                if age >= timeout {
+                    expired_hashes.push(tx_hash);
+                } else if !exec_active || age >= defer {
+                    to_poll.push((tx_hash, meta.sender, meta.nonce));
                 }
             }
-            let timed_out = rt_watch
+            for h in expired_hashes {
+                if let Some(meta) = inflight.remove(&h) {
+                    timed_out.push((h, meta));
+                }
+            }
+        }
+
+        for (tx_hash, meta) in timed_out {
+            if let Some(lane) = meta.publication_lane {
+                let mut trk = self.tracker.lock().expect("tracker lock");
+                trk.on_tx_timeout(lane, tx_hash);
+            }
+            if let Some(tp) = meta.taker_pair {
+                self.taker.on_tx_confirmed(tp.key, false);
+                self.metrics.on_taker_outcome(&tp.label, false, 0, 0);
+                warn!(
+                    pair = %tp.label,
+                    tx = %format!("0x{}", hex::encode(tx_hash)),
+                    "taker receipt timed out; applying taker exponential backoff"
+                );
+            }
+        }
+
+        for (tx_hash, addr, nonce) in to_poll {
+            let still_pending = self
                 .in_flight_txs
                 .lock()
                 .expect("in_flight_txs lock")
-                .remove(&tx_hash);
-            if let Some(meta) = timed_out {
-                if let Some(lane) = meta.publication_lane {
-                    let mut trk = rt_watch.tracker.lock().expect("tracker lock");
-                    trk.on_tx_timeout(lane, tx_hash);
-                }
-                if let Some(tp) = meta.taker_pair {
-                    rt_watch.taker.on_tx_confirmed(tp.key, false);
-                    rt_watch.metrics.on_taker_outcome(&tp.label, false, 0, 0);
-                    warn!(
-                        pair = %tp.label,
-                        tx = %format!("0x{}", hex::encode(tx_hash)),
-                        "taker receipt timed out; applying taker exponential backoff"
-                    );
-                }
+                .contains_key(&tx_hash);
+            if !still_pending {
+                continue;
             }
-        });
+            if let Ok(Some(rcpt)) = self.rpc.get_receipt(tx_hash).await {
+                let inc = rpc_receipt_to_inclusion(tx_hash, addr, nonce, &rcpt);
+                self.handle_tx_inclusion(&inc, false);
+            }
+        }
     }
 
     async fn submit_updater_tx(
@@ -1882,7 +2624,13 @@ impl SharedRuntime {
                     let mut pool = pool_arc.lock().expect("sender pool lock");
                     let tracked = pool.contains_address(&inc.sender);
                     if tracked {
-                        pool.mark_mined(inc.sender, inc.nonce, gas_spent, inc.block_number);
+                        pool.mark_mined_for_proposal(
+                            inc.sender,
+                            inc.nonce,
+                            gas_spent,
+                            inc.block_number,
+                            inc.proposal_id,
+                        );
                     }
                     tracked
                 };
@@ -1903,7 +2651,13 @@ impl SharedRuntime {
         if !meta.nonce_released {
             if let Some(pool_arc) = self.sender_pool.as_ref() {
                 let mut pool = pool_arc.lock().expect("sender pool lock");
-                pool.mark_mined(meta.sender, meta.nonce, gas_spent, inc.block_number);
+                pool.mark_mined_for_proposal(
+                    meta.sender,
+                    meta.nonce,
+                    gas_spent,
+                    inc.block_number,
+                    inc.proposal_id,
+                );
                 if meta.is_fastlane {
                     pool.mark_needs_balance_refresh(meta.sender);
                 }
@@ -2040,6 +2794,7 @@ pub(super) fn rpc_receipt_to_inclusion(
         nonce,
         status: rcpt.status,
         block_number: rcpt.block_number,
+        proposal_id: None,
         gas_used: rcpt.gas_used,
         effective_gas_price: rcpt.effective_gas_price,
         logs: rcpt

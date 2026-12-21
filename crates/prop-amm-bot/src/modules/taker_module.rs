@@ -88,7 +88,7 @@ pub struct TakerPlanContext<'a> {
     pub rpc: &'a RpcClient,
     pub leader: &'a FastLaneLeaderClient,
     pub latest_head: &'a Arc<RwLock<BlockHead>>,
-    pub latest_snap: &'a Arc<RwLock<DecodedPoolSnapshot>>,
+    pub latest_snap: &'a Arc<RwLock<Arc<DecodedPoolSnapshot>>>,
     pub head: &'a BlockHead,
     pub snap: &'a DecodedPoolSnapshot,
     pub prop_amm: [u8; 20],

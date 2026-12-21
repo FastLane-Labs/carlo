@@ -136,6 +136,14 @@ impl PublicationTracker {
                 && !sequence_advances(self.highest_applied_price_seq, tx_seq))
     }
 
+    /// Rewinds receipt-driven speculative sequence bookkeeping back to the rolled-back ancestor
+    /// snapshot after an active-branch `ProposalRejected`, so rejected price pushes never suppress
+    /// backoff or look superseded on the replacement branch.
+    pub(super) fn on_rollback(&mut self, snap: &DecodedPoolSnapshot) {
+        self.last_seen_gen = snap.registry_generation;
+        self.highest_applied_price_seq = snap.price_sequence;
+    }
+
     /// Reconciles pending publications against the confirmed canonical onchain snapshot.
     /// Reports any newly confirmed Lane 2 (`risk`) and Lane 4 (`wrapper_seq`) updates so the
     /// publisher advances `last_risk_shorts_rev`, clears `pending_capital_risk_refresh`, and
