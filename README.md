@@ -23,6 +23,8 @@ Together, Monte and Carlo split market intelligence from onchain execution:
         swaps onchain      inventory & updates balances
 ```
 
+Carlo is **modular and customizable without forking**. Start with the built-in defaults, then swap in your own bespoke trading strategy, risk controls, bidding and fee logic, send-timing schedule, custom market-data or chain feeds, transaction transport, capital manager, or Solidity taker contract whenever you need them.
+
 ---
 
 ## Start Here (Recommended Learning Path)
