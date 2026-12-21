@@ -5,10 +5,13 @@
 //! direct trait call (~nanoseconds) with zero IPC overhead and no repository fork required.
 
 use crate::cadence::{CadenceSnapshot, UpdateRoute};
+use crate::chain_feed::{ChainBlockHead, ChainTxInclusion};
 use crate::config::{CadenceConfig, GasConfig};
 use crate::refill::mon_to_wei;
 use crate::signer::{AccessListEntry, base_fee_cap};
 use crate::taker::{TakerFireDecision, TakerFireInputs, evaluate_taker_fire};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 // -----------------------------------------------------------------------------
 // 1. Execution Pricing Module (MEV bids, priority gas fees, taker fire gate)
@@ -199,6 +202,10 @@ pub struct MakerSendDecision {
     pub route: UpdateRoute,
     pub target_block: u64,
     pub valid_until_block: u64,
+    /// Optional precision wall-clock release time (`None` = broadcast immediately).
+    /// When `Some`, `TxExecutionModule` pre-signs immediately and holds wire release until
+    /// `send_at`, aborting cleanly if `reorg_fence` advances first.
+    pub send_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -218,12 +225,14 @@ pub struct TakerSendDecision {
     pub target_block: u64,
     pub valid_until_block: u64,
     pub reason: &'static str,
+    /// Optional precision wall-clock release time (`None` = broadcast immediately).
+    pub send_at: Option<Instant>,
 }
 
 /// Pluggable send-timing scheduler deciding *when* Maker price pushes and Taker swaps should fire,
-/// which block they target for inclusion (`target_block` is the lookahead inclusion target, NOT a
-/// sleep timer — to delay sending until a later tick, return `UpdateRoute::Skip` / `allow_send: false`),
-/// and their `validUntilBlock` window.
+/// which block they target for inclusion (`target_block`), their `validUntilBlock` window,
+/// optional precision `send_at` release times, wake deadlines, quiet windows, and optional
+/// dynamic FastLane leader overrides.
 ///
 /// The default implementation ([`DefaultSendTimingModule`]) uses only the repo's simple block/bps/spread
 /// cadence thresholds (`3 blocks / 6 bps / 30% spread` + separate FastLane thresholds) with ZERO
@@ -235,6 +244,39 @@ pub trait SendTimingModule: Send + Sync + 'static {
     fn decide_maker_send(&self, ctx: &MakerTimingContext<'_>) -> MakerSendDecision;
 
     fn decide_taker_send(&self, ctx: &TakerTimingContext<'_>) -> TakerSendDecision;
+
+    /// Optional next exact deadline when `PublisherService` should wake and re-evaluate.
+    fn next_wake_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// When `true`, `PublisherService` defers non-critical background RPC ticks (sender polls,
+    /// refills, shadow probes, depth refreshes) to eliminate jitter right before a send deadline.
+    fn is_quiet_window(&self) -> bool {
+        false
+    }
+
+    /// Optional dynamic FastLane override for `target_block`. Return `None` to fall back to
+    /// `FastLaneLeaderClient`.
+    fn is_fastlane_enabled(&self, _target_block: u64) -> Option<bool> {
+        None
+    }
+
+    /// Zero-allocation hook invoked on every accepted block head.
+    fn on_block_observed(&self, _head: &ChainBlockHead) {}
+
+    /// Zero-allocation hook invoked immediately after a transaction is broadcast.
+    fn on_tx_submitted(
+        &self,
+        _kind: TxKind,
+        _target_block: u64,
+        _tx_hash: [u8; 32],
+        _submitted_at: Instant,
+    ) {
+    }
+
+    /// Zero-allocation hook invoked when a transaction inclusion/receipt is observed.
+    fn on_tx_included(&self, _inc: &ChainTxInclusion) {}
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +307,7 @@ impl SendTimingModule for DefaultSendTimingModule {
             route,
             target_block,
             valid_until_block,
+            send_at: None,
         }
     }
 
@@ -280,6 +323,7 @@ impl SendTimingModule for DefaultSendTimingModule {
                 target_block,
                 valid_until_block,
                 reason: "taker backed off",
+                send_at: None,
             };
         }
         if ctx.in_cooldown {
@@ -288,6 +332,7 @@ impl SendTimingModule for DefaultSendTimingModule {
                 target_block,
                 valid_until_block,
                 reason: "pair in cooldown",
+                send_at: None,
             };
         }
         TakerSendDecision {
@@ -295,6 +340,7 @@ impl SendTimingModule for DefaultSendTimingModule {
             target_block,
             valid_until_block,
             reason: "ok",
+            send_at: None,
         }
     }
 }
@@ -325,6 +371,38 @@ pub enum TxRouteIntent {
     DirectPga,
 }
 
+/// Preferred updater EOA funding tier when acquiring a signer from [`crate::sender_pool::SenderPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SenderTier {
+    /// Standard round-robin across all synced updater EOAs (default).
+    #[default]
+    Any,
+    /// Prefer high-balance EOAs (e.g. taker PGA / EOA-funded FastLane bids), falling back to
+    /// standard EOAs if all high-balance EOAs are busy or underfunded.
+    HighBalance,
+    /// Prefer standard-balance EOAs (e.g. Maker price/risk pushes), falling back to high-balance
+    /// EOAs if all standard EOAs are busy or underfunded.
+    Standard,
+}
+
+/// Tight CPU spin until `send_at`, checking `reorg_fence` on every spin iteration so an
+/// invalidated proposal / reorg aborts wire release within nanoseconds.
+///
+/// Returns `true` if `send_at` was reached cleanly, or `false` if `reorg_fence` changed from
+/// `expected_gen` (when `expected_gen != 0`).
+#[inline]
+pub fn spin_until_send_at(send_at: Instant, reorg_fence: &AtomicU64, expected_gen: u64) -> bool {
+    loop {
+        if expected_gen != 0 && reorg_fence.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        if Instant::now() >= send_at {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TxExecutionRequest {
     pub kind: TxKind,
@@ -341,6 +419,17 @@ pub struct TxExecutionRequest {
     pub access_list: Vec<AccessListEntry>,
     pub head_block: u64,
     pub target_block: u64,
+    /// Optional precision wall-clock release time (`None` = broadcast immediately).
+    pub send_at: Option<Instant>,
+    /// When `true` on `TxRouteIntent::FastLaneBid`, the outer `flashExecutionBid` tx carries
+    /// `value = req.value_wei` (usually `0`) so `PropAMM.fastLaneCall` pays the bid directly from
+    /// the contract's native MON / WMON reserve instead of draining the updater EOA.
+    pub bid_funded_by_contract: bool,
+    /// Preferred updater EOA funding tier in `SenderPool`.
+    pub sender_tier: SenderTier,
+    /// Snapshot of `reorg_fence` at planning time (`0` = fence check disabled). If the fence
+    /// advances before broadcast, the executor aborts cleanly without hitting the wire.
+    pub claim_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

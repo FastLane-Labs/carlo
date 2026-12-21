@@ -3,7 +3,7 @@
 
 use super::planning::PricePlan;
 use super::tracker::{ConfirmedRiskMeta, LANE_PRICES, LANE_RISK, LANE_WRAPPERS, PendingLaneTx};
-use super::{SharedRuntime, TakerPairMeta};
+use super::{BatchTxSubmissionItem, SharedRuntime, TakerPairMeta};
 use crate::modules::{
     PolicyContext, RiskBuildContext, TakerPlanContext, WrapperBuildContext, XStockCheckContext,
 };
@@ -13,7 +13,7 @@ use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute};
 use prop_amm_core::config::ShadowMode;
 use prop_amm_core::modules::{
     MaintenancePricingContext, MaintenanceTxKind, MakerExecutionPrice, MakerPricingContext,
-    MakerTimingContext, TxExecutionRequest, TxKind, TxRouteIntent, TxSubmissionReceipt,
+    MakerTimingContext, SenderTier, TxExecutionRequest, TxKind, TxRouteIntent, TxSubmissionReceipt,
 };
 use prop_amm_core::signer::{AccessListEntry, base_fee_cap};
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
@@ -32,6 +32,7 @@ pub(super) struct EvaluatedMakerPriceRoute {
     pub(super) route: UpdateRoute,
     pub(super) target_block: u64,
     pub(super) valid_until_block: u64,
+    pub(super) send_at: Option<Instant>,
     pub(super) priced: MakerExecutionPrice,
     pub(super) gas_limit: u64,
     pub(super) lane_name: &'static str,
@@ -71,7 +72,10 @@ impl SharedRuntime {
         let lookahead_target = head.block_number + self.cfg.cadence.fastlane.lookahead_blocks.max(1);
         let leader_stale =
             Duration::from_millis(self.cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
-        let target_fastlane = self.leader.is_fastlane_enabled(lookahead_target, leader_stale);
+        let target_fastlane = self
+            .timing
+            .is_fastlane_enabled(lookahead_target)
+            .or_else(|| self.leader.is_fastlane_enabled(lookahead_target, leader_stale));
 
         let cadence_snap = CadenceSnapshot {
             current_block: head.block_number,
@@ -98,7 +102,9 @@ impl SharedRuntime {
         let actual_target_fastlane = if target_block == lookahead_target {
             target_fastlane
         } else {
-            self.leader.is_fastlane_enabled(target_block, leader_stale)
+            self.timing
+                .is_fastlane_enabled(target_block)
+                .or_else(|| self.leader.is_fastlane_enabled(target_block, leader_stale))
         };
         if let UpdateRoute::UrgentFastLane { reason } = &route
             && actual_target_fastlane != Some(true)
@@ -145,6 +151,7 @@ impl SharedRuntime {
             route,
             target_block,
             valid_until_block,
+            send_at: timing_decision.send_at,
             priced,
             gas_limit,
             lane_name,
@@ -207,7 +214,15 @@ impl SharedRuntime {
         }
     }
 
-    pub(super) async fn maybe_publish_prices(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
+    pub(super) async fn maybe_publish_prices_with_fence(
+        &self,
+        head: &BlockHead,
+        snap: &DecodedPoolSnapshot,
+        claim_gen: u64,
+    ) {
+        if claim_gen != 0 && self.reorg_fence.load(Ordering::Acquire) != claim_gen {
+            return;
+        }
         let plan = match self.policy.evaluate_maker_prices(&PolicyContext {
             cfg: &self.cfg,
             head,
@@ -238,6 +253,9 @@ impl SharedRuntime {
             return;
         };
 
+        if claim_gen != 0 && self.reorg_fence.load(Ordering::Acquire) != claim_gen {
+            return;
+        }
         // Atomically reserve the next admissible price sequence BEFORE any async broadcast
         // so concurrent Maker and price-bundled Taker submissions can never collide on sequence!
         let Some((reservation_id, seq)) = ({
@@ -307,6 +325,10 @@ impl SharedRuntime {
             access_list,
             head_block: head.block_number,
             target_block: eval.target_block,
+            send_at: eval.send_at,
+            bid_funded_by_contract: false,
+            sender_tier: SenderTier::Standard,
+            claim_generation: claim_gen,
         };
 
         match self
@@ -350,9 +372,28 @@ impl SharedRuntime {
     }
 
 
-    pub(super) async fn maybe_run_taker(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
+    /// Evaluates and dispatches 0..=N conflict-free taker trades via `TakerModule::plan_executions`
+    /// and `TxExecutionModule::execute_batch`.
+    ///
+    /// Returns `true` if at least one taker transaction successfully broadcast bundled fresh Maker
+    /// prices (`executeTakerWithPrices`), allowing the coordinated eval pass to skip a duplicate
+    /// standalone Maker `pushPrices` for the same block.
+    pub(super) async fn maybe_run_taker(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> bool {
+        let claim_gen = self.reorg_fence.load(Ordering::Acquire);
+        self.maybe_run_taker_with_fence(head, snap, claim_gen).await
+    }
+
+    pub(super) async fn maybe_run_taker_with_fence(
+        &self,
+        head: &BlockHead,
+        snap: &DecodedPoolSnapshot,
+        claim_gen: u64,
+    ) -> bool {
         if !self.taker.is_enabled() {
-            return;
+            return false;
+        }
+        if claim_gen != 0 && self.reorg_fence.load(Ordering::Acquire) != claim_gen {
+            return false;
         }
 
         let can_bundle_prices = self.shadow_mode == ShadowMode::Off
@@ -362,9 +403,9 @@ impl SharedRuntime {
                 !trk.is_backed_off(LANE_PRICES)
                     && trk.next_admissible_price_sequence(snap.price_sequence).is_some()
             };
-        let Some(plan) = self
+        let plans = self
             .taker
-            .plan_execution(&TakerPlanContext {
+            .plan_executions(&TakerPlanContext {
                 cfg: &self.cfg,
                 rpc: &self.rpc,
                 leader: &self.leader,
@@ -383,90 +424,110 @@ impl SharedRuntime {
                 timing: self.timing.as_ref(),
                 policy: self.policy.as_ref(),
             })
-            .await
-        else {
-            return;
-        };
+            .await;
+        if plans.is_empty() {
+            return false;
+        }
 
         // Publisher-level authorization guard: protects against buggy custom `TakerModule`s
         // returning `should_fire == false`, empty calldata, zero gas, or expired validity windows!
-        if !plan.decision.should_fire
-            || plan.outer_gas_limit == 0
-            || plan.taker_calldata.is_empty()
-            || plan.tokens_touched.is_empty()
-            || plan.valid_until_block < plan.fresh_head.block_number
-        {
-            warn!(
-                module = self.taker.name(),
-                pair = %plan.pair_label,
-                should_fire = plan.decision.should_fire,
-                reason = plan.decision.reason,
-                gas_limit = plan.outer_gas_limit,
-                valid_until = plan.valid_until_block,
-                head_block = plan.fresh_head.block_number,
-                "publisher rejected unauthorized or malformed TakerExecutionPlan"
-            );
-            return;
+        let mut valid_plans = Vec::with_capacity(plans.len());
+        for plan in plans {
+            if !plan.decision.should_fire
+                || plan.outer_gas_limit == 0
+                || plan.taker_calldata.is_empty()
+                || plan.tokens_touched.is_empty()
+                || plan.valid_until_block < plan.fresh_head.block_number
+            {
+                warn!(
+                    module = self.taker.name(),
+                    pair = %plan.pair_label,
+                    should_fire = plan.decision.should_fire,
+                    reason = plan.decision.reason,
+                    gas_limit = plan.outer_gas_limit,
+                    valid_until = plan.valid_until_block,
+                    head_block = plan.fresh_head.block_number,
+                    "publisher rejected unauthorized or malformed TakerExecutionPlan"
+                );
+                continue;
+            }
+            valid_plans.push(plan);
+        }
+        if valid_plans.is_empty() {
+            return false;
         }
 
         // In BOTH Local and Onchain shadow modes, NEVER submit any real taker transaction!
         if self.shadow_mode != ShadowMode::Off {
-            self.taker.on_attempt_dispatched(plan.pair_key);
-            let (sim_fills, sim_net_total) = {
-                let mut vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
-                vs.sim_taker_fills = vs.sim_taker_fills.saturating_add(1);
-                vs.sim_taker_net_surplus_usd += plan.decision.net_surplus_usd;
-                (vs.sim_taker_fills, vs.sim_taker_net_surplus_usd)
-            };
             let tag = if self.shadow_mode == ShadowMode::Local {
                 "[SHADOW-LOCAL]"
             } else {
                 "[SHADOW-ONCHAIN]"
             };
-            let (route_name, payment_desc, bid_or_tip_mon) = match plan.decision.payment {
-                TakerPayment::FastLane { bid_wei } => (
-                    "taker_fastlane",
-                    format!("fastlane_bid={:.5} MON", (bid_wei as f64) / 1e18),
-                    (bid_wei as f64) / 1e18,
-                ),
-                TakerPayment::DirectPga { priority_fee_wei } => (
-                    "taker_pga",
-                    format!("pga_tip={:.2} gwei", (priority_fee_wei as f64) / 1e9),
-                    ((u128::from(plan.outer_gas_limit).saturating_mul(priority_fee_wei)) as f64) / 1e18,
-                ),
-            };
-            self.metrics.on_taker_attempt(
-                &plan.pair_label,
-                route_name,
-                plan.expected_surplus_usd,
-                plan.decision.net_surplus_usd,
-                bid_or_tip_mon,
-                true,
-            );
-            info!(
-                module = self.taker.name(),
-                mode = %self.shadow_mode,
-                route = route_name,
-                pair = %plan.pair_label,
-                amount_in_raw = plan.amount_in_raw,
-                expected_gross_out = format!("{:.6}", plan.expected_gross_out_human),
-                expected_net_out = format!("{:.6}", plan.expected_net_out_human),
-                planned_min_out_raw = plan.planned_min_amount_out_raw,
-                protocol_fee_usd = format!("{:.4}", plan.protocol_fee_usd),
-                expected_surplus_usd = format!("{:.4}", plan.expected_surplus_usd),
-                gas_hurdle_usd = format!("{:.4}", plan.decision.min_gas_hurdle_usd),
-                net_surplus_usd = format!("{:.4}", plan.decision.net_surplus_usd),
-                payment = %payment_desc,
-                outer_gas_limit = plan.outer_gas_limit,
-                onchain_sized = plan.used_onchain_sizing,
-                total_sim_fills = sim_fills,
-                cum_sim_net_usd = format!("{:.4}", sim_net_total),
-                "{tag} simulated taker fill (trades disabled; no taker tx sent)"
-            );
-            return;
+            for plan in valid_plans {
+                self.taker.on_attempt_dispatched(plan.pair_key);
+                let (sim_fills, sim_net_total) = {
+                    let mut vs = self.virtual_shadow.lock().expect("virtual_shadow lock");
+                    vs.sim_taker_fills = vs.sim_taker_fills.saturating_add(1);
+                    vs.sim_taker_net_surplus_usd += plan.decision.net_surplus_usd;
+                    (vs.sim_taker_fills, vs.sim_taker_net_surplus_usd)
+                };
+                let (route_name, payment_desc, bid_or_tip_mon) = match plan.decision.payment {
+                    TakerPayment::FastLane { bid_wei } => (
+                        "taker_fastlane",
+                        format!("fastlane_bid={:.5} MON", (bid_wei as f64) / 1e18),
+                        (bid_wei as f64) / 1e18,
+                    ),
+                    TakerPayment::DirectPga { priority_fee_wei } => (
+                        "taker_pga",
+                        format!("pga_tip={:.2} gwei", (priority_fee_wei as f64) / 1e9),
+                        ((u128::from(plan.outer_gas_limit).saturating_mul(priority_fee_wei)) as f64)
+                            / 1e18,
+                    ),
+                };
+                self.metrics.on_taker_attempt(
+                    &plan.pair_label,
+                    route_name,
+                    plan.expected_surplus_usd,
+                    plan.decision.net_surplus_usd,
+                    bid_or_tip_mon,
+                    true,
+                );
+                info!(
+                    module = self.taker.name(),
+                    mode = %self.shadow_mode,
+                    route = route_name,
+                    pair = %plan.pair_label,
+                    amount_in_raw = plan.amount_in_raw,
+                    expected_gross_out = format!("{:.6}", plan.expected_gross_out_human),
+                    expected_net_out = format!("{:.6}", plan.expected_net_out_human),
+                    planned_min_out_raw = plan.planned_min_amount_out_raw,
+                    protocol_fee_usd = format!("{:.4}", plan.protocol_fee_usd),
+                    expected_surplus_usd = format!("{:.4}", plan.expected_surplus_usd),
+                    gas_hurdle_usd = format!("{:.4}", plan.decision.min_gas_hurdle_usd),
+                    net_surplus_usd = format!("{:.4}", plan.decision.net_surplus_usd),
+                    payment = %payment_desc,
+                    outer_gas_limit = plan.outer_gas_limit,
+                    onchain_sized = plan.used_onchain_sizing,
+                    total_sim_fills = sim_fills,
+                    cum_sim_net_usd = format!("{:.4}", sim_net_total),
+                    "{tag} simulated taker fill (trades disabled; no taker tx sent)"
+                );
+            }
+            return false;
         }
 
-        let valid_until_block = plan.valid_until_block;
+        // Abort immediately if consensus rejected/forked the bound proposal while planning awaited.
+        if claim_gen != 0 && self.reorg_fence.load(Ordering::Acquire) != claim_gen {
+            warn!(
+                module = self.taker.name(),
+                count = valid_plans.len(),
+                claim_gen,
+                "aborting taker batch: reorg fence advanced during planning"
+            );
+            return false;
+        }
+
         // Re-check latest pool state against generation/pause right before reserving & submitting.
         let latest_snap = self.latest_snap.read().expect("latest_snap lock").clone();
         if latest_snap.paused
@@ -476,10 +537,10 @@ impl SharedRuntime {
         {
             warn!(
                 module = self.taker.name(),
-                pair = %plan.pair_label,
-                "aborting taker submission: pool paused, unset takerContract, or generation changed"
+                count = valid_plans.len(),
+                "aborting taker batch: pool paused, unset takerContract, or generation changed"
             );
-            return;
+            return false;
         }
         let canon_price_seq = if latest_snap.registry_generation == snap.registry_generation {
             latest_snap.price_sequence
@@ -487,178 +548,221 @@ impl SharedRuntime {
             snap.price_sequence
         };
 
-        // Optionally bundle the exact coherent post-HTTP PricePlan via `PropAMM.executeTakerWithPrices`,
-        // using atomic sequence reservation so Maker & Taker never collide on the same sequence!
-        // NEVER silently downgrade a price-dependent taker trade to plain `executeTaker`!
-        let mut bundled_reservation_id: Option<u64> = None;
-        let mut bundled_price_seq: Option<u16> = None;
-        let prop_amm_calldata = if let Some(price_plan) = plan.bundled_price_plan {
-            let reserved = {
-                let mut trk = self.tracker.lock().expect("tracker lock");
-                if trk.is_backed_off(LANE_PRICES) {
-                    None
-                } else {
-                    trk.reserve_price_sequence(
-                        canon_price_seq,
-                        snap.registry_generation,
-                        valid_until_block,
-                        plan.fresh_head.block_number,
-                        price_plan.sides_mask,
-                        price_plan.prices_usd.clone(),
-                    )
-                }
-            };
-            if let Some((res_id, seq)) = reserved {
-                if let Ok(valid_until_u32) = u32::try_from(valid_until_block)
-                    && let Ok(packed_prices) = pack_prices_payload(
-                        seq,
-                        true,
-                        price_plan.sides_mask,
-                        snap.registry_generation,
-                        valid_until_u32,
-                        &price_plan.packed_prices,
-                    )
-                {
-                    bundled_reservation_id = Some(res_id);
-                    bundled_price_seq = Some(seq);
-                    encode_execute_taker_with_prices_call(
-                        &plan.tokens_touched,
-                        &plan.taker_calldata,
-                        &packed_prices,
-                        0,
-                    )
-                } else {
-                    self.tracker
-                        .lock()
-                        .expect("tracker lock")
-                        .cancel_price_reservation(res_id);
-                    if plan.requires_bundled_prices {
-                        warn!(
-                            module = self.taker.name(),
-                            pair = %plan.pair_label,
-                            "aborting price-dependent taker tx: failed packing bundled prices"
-                        );
-                        return;
+        struct PreparedTakerLeg {
+            pair_label: String,
+            pair_key: ([u8; 20], [u8; 20]),
+            amount_in_raw: u128,
+            expected_surplus_usd: f64,
+            net_surplus_usd: f64,
+            outer_gas_limit: u64,
+            used_onchain_sizing: bool,
+            route_name: &'static str,
+            bid_or_tip_mon: f64,
+            bundled_reservation_id: Option<u64>,
+        }
+
+        let mut prepared_legs = Vec::with_capacity(valid_plans.len());
+        let mut batch_items = Vec::with_capacity(valid_plans.len());
+
+        for plan in valid_plans {
+            let valid_until_block = plan.valid_until_block;
+            let mut bundled_reservation_id: Option<u64> = None;
+            let mut bundled_price_seq: Option<u16> = None;
+            let prop_amm_calldata = if let Some(price_plan) = plan.bundled_price_plan {
+                let reserved = {
+                    let mut trk = self.tracker.lock().expect("tracker lock");
+                    if trk.is_backed_off(LANE_PRICES) {
+                        None
+                    } else {
+                        trk.reserve_price_sequence(
+                            canon_price_seq,
+                            snap.registry_generation,
+                            valid_until_block,
+                            plan.fresh_head.block_number,
+                            price_plan.sides_mask,
+                            price_plan.prices_usd.clone(),
+                        )
                     }
+                };
+                if let Some((res_id, seq)) = reserved {
+                    if let Ok(valid_until_u32) = u32::try_from(valid_until_block)
+                        && let Ok(packed_prices) = pack_prices_payload(
+                            seq,
+                            true,
+                            price_plan.sides_mask,
+                            snap.registry_generation,
+                            valid_until_u32,
+                            &price_plan.packed_prices,
+                        )
+                    {
+                        bundled_reservation_id = Some(res_id);
+                        bundled_price_seq = Some(seq);
+                        encode_execute_taker_with_prices_call(
+                            &plan.tokens_touched,
+                            &plan.taker_calldata,
+                            &packed_prices,
+                            plan.taker_gas_limit,
+                        )
+                    } else {
+                        self.tracker
+                            .lock()
+                            .expect("tracker lock")
+                            .cancel_price_reservation(res_id);
+                        if plan.requires_bundled_prices {
+                            warn!(
+                                module = self.taker.name(),
+                                pair = %plan.pair_label,
+                                "aborting price-dependent taker tx: failed packing bundled prices"
+                            );
+                            continue;
+                        }
+                        encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
+                    }
+                } else if plan.requires_bundled_prices {
+                    warn!(
+                        module = self.taker.name(),
+                        pair = %plan.pair_label,
+                        "aborting price-dependent taker tx: bundled price sequence unavailable"
+                    );
+                    continue;
+                } else {
                     encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
                 }
             } else if plan.requires_bundled_prices {
                 warn!(
                     module = self.taker.name(),
                     pair = %plan.pair_label,
-                    "aborting price-dependent taker tx: bundled price sequence unavailable"
+                    "aborting price-dependent taker tx: no bundled price plan"
                 );
-                return;
+                continue;
             } else {
                 encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
-            }
-        } else if plan.requires_bundled_prices {
-            warn!(
-                module = self.taker.name(),
-                pair = %plan.pair_label,
-                "aborting price-dependent taker tx: no bundled price plan"
-            );
-            return;
-        } else {
-            encode_execute_taker_call(&plan.tokens_touched, &plan.taker_calldata)
-        };
+            };
 
-        let (tx_route, tip_wei, route_name, bid_or_tip_mon) = match plan.decision.payment {
-            TakerPayment::FastLane { bid_wei } => (
-                TxRouteIntent::FastLaneBid {
-                    auction_address: self.fastlane_auction,
-                    bid_wei,
-                    expiry_block: valid_until_block.max(plan.target_block),
-                },
-                plan.min_pga_tip_wei,
-                "taker_fastlane",
-                (bid_wei as f64) / 1e18,
-            ),
-            TakerPayment::DirectPga { priority_fee_wei } => (
-                TxRouteIntent::DirectPga,
-                priority_fee_wei,
-                "taker_pga",
-                ((u128::from(plan.outer_gas_limit).saturating_mul(priority_fee_wei)) as f64) / 1e18,
-            ),
-        };
-        let fee_cap = base_fee_cap(
-            plan.fresh_head.base_fee_wei,
-            self.cfg.gas.base_fee_headroom_blocks,
-        )
-        .saturating_add(tip_wei)
-        .max(tip_wei);
+            let (tx_route, tip_wei, route_name, bid_or_tip_mon) = match plan.decision.payment {
+                TakerPayment::FastLane { bid_wei } => (
+                    TxRouteIntent::FastLaneBid {
+                        auction_address: self.fastlane_auction,
+                        bid_wei,
+                        expiry_block: valid_until_block.max(plan.target_block),
+                    },
+                    plan.min_pga_tip_wei,
+                    "taker_fastlane",
+                    (bid_wei as f64) / 1e18,
+                ),
+                TakerPayment::DirectPga { priority_fee_wei } => (
+                    TxRouteIntent::DirectPga,
+                    priority_fee_wei,
+                    "taker_pga",
+                    ((u128::from(plan.outer_gas_limit).saturating_mul(priority_fee_wei)) as f64)
+                        / 1e18,
+                ),
+            };
+            let fee_cap = base_fee_cap(
+                plan.fresh_head.base_fee_wei,
+                self.cfg.gas.base_fee_headroom_blocks,
+            )
+            .saturating_add(tip_wei)
+            .max(tip_wei);
 
-        let pub_lane = bundled_reservation_id.map(|_| LANE_PRICES);
-        let exec_req = TxExecutionRequest {
-            kind: TxKind::TakerSwap,
-            route: tx_route,
-            target_contract: self.prop_amm,
-            calldata: prop_amm_calldata,
-            value_wei: 0,
-            gas_limit: plan.outer_gas_limit,
-            priority_fee_wei: tip_wei,
-            max_fee_per_gas_wei: fee_cap,
-            max_effective_tip_cap: Some(plan.decision.max_allowed_tip_wei),
-            access_list: Vec::new(),
-            head_block: plan.fresh_head.block_number,
-            target_block: plan.target_block,
-        };
-        match self
-            .submit_updater_tx(
-                exec_req,
-                pub_lane,
-                bundled_price_seq,
-                None,
-                Some(TakerPairMeta {
+            let pub_lane = bundled_reservation_id.map(|_| LANE_PRICES);
+            let exec_req = TxExecutionRequest {
+                kind: TxKind::TakerSwap,
+                route: tx_route,
+                target_contract: self.prop_amm,
+                calldata: prop_amm_calldata,
+                value_wei: 0,
+                gas_limit: plan.outer_gas_limit,
+                priority_fee_wei: tip_wei,
+                max_fee_per_gas_wei: fee_cap,
+                max_effective_tip_cap: Some(plan.decision.max_allowed_tip_wei),
+                access_list: plan.access_list,
+                head_block: plan.fresh_head.block_number,
+                target_block: plan.target_block,
+                send_at: plan.send_at,
+                bid_funded_by_contract: plan.bid_funded_by_contract,
+                sender_tier: plan.sender_tier,
+                claim_generation: claim_gen,
+            };
+            batch_items.push(BatchTxSubmissionItem {
+                req: exec_req,
+                publication_lane: pub_lane,
+                publication_seq: bundled_price_seq,
+                price_reservation_id: bundled_reservation_id,
+                risk_meta: None,
+                taker_pair: Some(TakerPairMeta {
                     key: plan.pair_key,
                     label: plan.pair_label.clone(),
                 }),
-            )
-            .await
-        {
-            Ok(rcpt) => {
-                if let Some(res_id) = bundled_reservation_id {
-                    let mut trk = self.tracker.lock().expect("tracker lock");
-                    trk.commit_price_reservation(res_id, rcpt.tx_hash);
+            });
+            prepared_legs.push(PreparedTakerLeg {
+                pair_label: plan.pair_label,
+                pair_key: plan.pair_key,
+                amount_in_raw: plan.amount_in_raw,
+                expected_surplus_usd: plan.expected_surplus_usd,
+                net_surplus_usd: plan.decision.net_surplus_usd,
+                outer_gas_limit: plan.outer_gas_limit,
+                used_onchain_sizing: plan.used_onchain_sizing,
+                route_name,
+                bid_or_tip_mon,
+                bundled_reservation_id,
+            });
+        }
+
+        if batch_items.is_empty() {
+            return false;
+        }
+
+        let results = self.submit_updater_tx_batch(batch_items).await;
+        let mut any_bundled_broadcast = false;
+        for (leg, res) in prepared_legs.into_iter().zip(results) {
+            match res {
+                Ok(rcpt) => {
+                    if let Some(res_id) = leg.bundled_reservation_id {
+                        let mut trk = self.tracker.lock().expect("tracker lock");
+                        trk.commit_price_reservation(res_id, rcpt.tx_hash);
+                        any_bundled_broadcast = true;
+                    }
+                    // Only set pair cooldown on broadcast; backoff reset waits for confirmed receipt!
+                    self.taker.on_attempt_dispatched(leg.pair_key);
+                    self.metrics.on_taker_attempt(
+                        &leg.pair_label,
+                        leg.route_name,
+                        leg.expected_surplus_usd,
+                        leg.net_surplus_usd,
+                        leg.bid_or_tip_mon,
+                        false,
+                    );
+                    info!(
+                        module = self.taker.name(),
+                        route = leg.route_name,
+                        pair = %leg.pair_label,
+                        amount_in = leg.amount_in_raw,
+                        expected_surplus_usd = format!("{:.4}", leg.expected_surplus_usd),
+                        net_surplus_usd = format!("{:.4}", leg.net_surplus_usd),
+                        gas_limit = leg.outer_gas_limit,
+                        onchain_sized = leg.used_onchain_sizing,
+                        tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
+                        "submitted taker transaction"
+                    );
                 }
-                // Only set pair cooldown on broadcast; backoff reset waits for confirmed receipt!
-                self.taker.on_attempt_dispatched(plan.pair_key);
-                self.metrics.on_taker_attempt(
-                    &plan.pair_label,
-                    route_name,
-                    plan.expected_surplus_usd,
-                    plan.decision.net_surplus_usd,
-                    bid_or_tip_mon,
-                    false,
-                );
-                info!(
-                    module = self.taker.name(),
-                    route = route_name,
-                    pair = %plan.pair_label,
-                    amount_in = plan.amount_in_raw,
-                    expected_surplus_usd = format!("{:.4}", plan.expected_surplus_usd),
-                    net_surplus_usd = format!("{:.4}", plan.decision.net_surplus_usd),
-                    gas_limit = plan.outer_gas_limit,
-                    onchain_sized = plan.used_onchain_sizing,
-                    tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),
-                    "submitted taker transaction"
-                );
-            }
-            Err(err) => {
-                if let Some(res_id) = bundled_reservation_id {
-                    let mut trk = self.tracker.lock().expect("tracker lock");
-                    trk.cancel_price_reservation(res_id);
+                Err(err) => {
+                    if let Some(res_id) = leg.bundled_reservation_id {
+                        let mut trk = self.tracker.lock().expect("tracker lock");
+                        trk.cancel_price_reservation(res_id);
+                    }
+                    self.taker.on_dispatch_error(leg.pair_key);
+                    warn!(
+                        module = self.taker.name(),
+                        route = leg.route_name,
+                        pair = %leg.pair_label,
+                        error = %err,
+                        "taker submission failed"
+                    );
                 }
-                self.taker.on_dispatch_error(plan.pair_key);
-                warn!(
-                    module = self.taker.name(),
-                    route = route_name,
-                    pair = %plan.pair_label,
-                    error = %err,
-                    "taker submission failed"
-                );
             }
         }
+        any_bundled_broadcast
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -692,6 +796,10 @@ impl SharedRuntime {
                 access_list: Vec::new(),
                 head_block: head.block_number,
                 target_block: head.block_number + 1,
+                send_at: None,
+                bid_funded_by_contract: false,
+                sender_tier: SenderTier::Standard,
+                claim_generation: 0,
             },
             publication_lane,
             None,

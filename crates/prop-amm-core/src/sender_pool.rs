@@ -7,9 +7,12 @@
 //! - Automatic detection and canonical RPC recovery of desynced nonces
 //! - Monad-compatible fee bumps (>= 115%) when replacing an unmined nonce
 
+use crate::modules::SenderTier;
 use crate::signer::LocalSigner;
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub const DEFAULT_REPLACEMENT_BUMP_PCT: u128 = 15;
 
 #[derive(Clone, Debug)]
 pub struct SenderAccountSnapshot {
@@ -59,6 +62,7 @@ pub struct SenderStatus {
     pub balance_wei: u128,
     pub in_use: bool,
     pub needs_resync: bool,
+    pub high_balance: bool,
     pub last_target_block: u64,
     pub last_tx_hash: Option<[u8; 32]>,
     pub desync_recoveries: u64,
@@ -67,6 +71,7 @@ pub struct SenderStatus {
 struct SenderSlot {
     signer: LocalSigner,
     address: [u8; 20],
+    high_balance: bool,
     nonce: u64,
     /// Highest nonce strictly confirmed mined via canonical receipt or RPC `latest_nonce`.
     /// Prevents a load-balanced lagging RPC backend from rolling `nonce` backward after `mark_mined`.
@@ -94,9 +99,11 @@ pub struct SenderPool {
     slots: Vec<SenderSlot>,
     by_address: HashMap<[u8; 20], usize>,
     next_cursor: usize,
+    high_cursor: usize,
     next_assignment_id: u64,
     reuse_after_blocks: u64,
     idle_poll_interval_blocks: u64,
+    replacement_bump_pct: u128,
 }
 
 impl SenderPool {
@@ -123,6 +130,7 @@ impl SenderPool {
             slots.push(SenderSlot {
                 signer,
                 address: addr,
+                high_balance: false,
                 nonce: 0,
                 confirmed_nonce: 0,
                 pending_nonce: 0,
@@ -145,10 +153,52 @@ impl SenderPool {
             slots,
             by_address,
             next_cursor: 0,
+            high_cursor: 0,
             next_assignment_id: 1,
             reuse_after_blocks: reuse_after_blocks.max(1),
             idle_poll_interval_blocks: idle_poll_interval_blocks.max(1),
+            replacement_bump_pct: DEFAULT_REPLACEMENT_BUMP_PCT,
         })
+    }
+
+    /// Configures the minimum percentage fee bump applied when replacing an unmined nonce
+    /// (default: `15` for +15%; configurable to match target mempool rules).
+    pub fn with_replacement_bump_pct(mut self, pct: u128) -> Self {
+        self.replacement_bump_pct = pct.max(1);
+        self
+    }
+
+    /// Designates a subset of updater addresses as high-balance EOAs preferred for
+    /// [`SenderTier::HighBalance`] requests (e.g. taker bids/PGA) while leaving the rest as
+    /// standard EOAs preferred for [`SenderTier::Standard`] requests (e.g. Maker updates).
+    pub fn with_high_balance_senders(mut self, addresses: &[[u8; 20]]) -> Self {
+        let set: HashSet<[u8; 20]> = addresses.iter().copied().collect();
+        for slot in &mut self.slots {
+            slot.high_balance = set.contains(&slot.address);
+        }
+        self
+    }
+
+    pub fn replacement_bump_pct(&self) -> u128 {
+        self.replacement_bump_pct
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns a cloned [`LocalSigner`] for `address`, enabling custom `TxExecutionModule`s to
+    /// initialize per-EOA signing scratch state at startup.
+    pub fn signer_for(&self, address: [u8; 20]) -> Option<LocalSigner> {
+        self.by_address
+            .get(&address)
+            .map(|&idx| self.slots[idx].signer.clone())
+    }
+
+    /// Returns `true` if `address` is one of this pool's managed updater EOAs.
+    #[inline]
+    pub fn contains_address(&self, address: &[u8; 20]) -> bool {
+        self.by_address.contains_key(address)
     }
 
     /// Flag an EOA so the next poll refreshes its canonical RPC balance/nonce
@@ -173,6 +223,7 @@ impl SenderPool {
                 balance_wei: s.balance_wei,
                 in_use: s.in_use,
                 needs_resync: s.needs_resync,
+                high_balance: s.high_balance,
                 last_target_block: s.last_target_block,
                 last_tx_hash: s.last_tx_hash,
                 desync_recoveries: s.desync_recoveries,
@@ -332,67 +383,116 @@ impl SenderPool {
         value_wei: u128,
         max_effective_tip_cap: Option<u128>,
     ) -> Result<SenderAssignment> {
+        self.acquire_for_tx_tiered(
+            gas_limit,
+            desired_fee_cap,
+            desired_tip_cap,
+            value_wei,
+            max_effective_tip_cap,
+            SenderTier::Any,
+        )
+    }
+
+    /// Tier-aware EOA acquisition with replacement-bump enforcement and optional effective tip cap.
+    ///
+    /// - [`SenderTier::Any`]: standard round-robin across all synced EOAs.
+    /// - [`SenderTier::HighBalance`]: prefers EOAs marked `high_balance`, falling back to standard
+    ///   EOAs only if no high-balance EOA is eligible.
+    /// - [`SenderTier::Standard`]: prefers non-`high_balance` EOAs, falling back to high-balance
+    ///   EOAs only if no standard EOA is eligible.
+    pub fn acquire_for_tx_tiered(
+        &mut self,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+        max_effective_tip_cap: Option<u128>,
+        tier: SenderTier,
+    ) -> Result<SenderAssignment> {
         let len = self.slots.len();
         let mut saw_synced = false;
         let mut saw_idle = false;
         let mut saw_tip_eligible = false;
         let mut min_needed_wei = u128::MAX;
-        for offset in 0..len {
-            let idx = (self.next_cursor + offset) % len;
-            let slot = &mut self.slots[idx];
-            if !slot.initialized || slot.needs_resync {
-                continue;
-            }
-            saw_synced = true;
-            if slot.in_use {
-                continue;
-            }
-            saw_idle = true;
+        let bump_pct = self.replacement_bump_pct;
 
-            // Compute replacement minimums FIRST so budget & affordability checks use final fees.
-            let (min_fee, min_tip) = if !slot.was_last_mined && slot.last_fee_cap > 0 {
-                (
-                    bump_15_pct(slot.last_fee_cap),
-                    bump_15_pct(slot.last_tip_cap).max(1),
-                )
-            } else {
-                (0, 0)
+        let passes: [Option<bool>; 2] = match tier {
+            SenderTier::Any => [None, None],
+            SenderTier::HighBalance => [Some(true), Some(false)],
+            SenderTier::Standard => [Some(false), Some(true)],
+        };
+        let pass_count = if tier == SenderTier::Any { 1 } else { 2 };
+
+        for filter_high in passes.into_iter().take(pass_count) {
+            let start_cursor = match filter_high {
+                Some(true) => self.high_cursor,
+                _ => self.next_cursor,
             };
-            let effective_tip = desired_tip_cap.max(min_tip);
-            if let Some(max_tip) = max_effective_tip_cap
-                && effective_tip > max_tip
-            {
-                continue;
+            for offset in 0..len {
+                let idx = (start_cursor + offset) % len;
+                let slot = &mut self.slots[idx];
+                if let Some(want_high) = filter_high
+                    && slot.high_balance != want_high
+                {
+                    continue;
+                }
+                if !slot.initialized || slot.needs_resync {
+                    continue;
+                }
+                saw_synced = true;
+                if slot.in_use {
+                    continue;
+                }
+                saw_idle = true;
+
+                // Compute replacement minimums FIRST so budget & affordability checks use final fees.
+                let (min_fee, min_tip) = if !slot.was_last_mined && slot.last_fee_cap > 0 {
+                    (
+                        bump_by_pct(slot.last_fee_cap, bump_pct),
+                        bump_by_pct(slot.last_tip_cap, bump_pct).max(1),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let effective_tip = desired_tip_cap.max(min_tip);
+                if let Some(max_tip) = max_effective_tip_cap
+                    && effective_tip > max_tip
+                {
+                    continue;
+                }
+                saw_tip_eligible = true;
+                let effective_fee = desired_fee_cap.max(min_fee).max(effective_tip);
+                let required_balance = u128::from(gas_limit)
+                    .saturating_mul(effective_fee)
+                    .saturating_add(value_wei);
+                min_needed_wei = min_needed_wei.min(required_balance);
+
+                if slot.balance_wei < required_balance {
+                    continue;
+                }
+
+                let assignment_id = self.next_assignment_id;
+                self.next_assignment_id += 1;
+                slot.in_use = true;
+                slot.broadcast_pending = true;
+                slot.assignment_id = assignment_id;
+                match filter_high {
+                    Some(true) => self.high_cursor = (idx + 1) % len,
+                    _ => self.next_cursor = (idx + 1) % len,
+                }
+
+                return Ok(SenderAssignment {
+                    assignment_id,
+                    address: slot.address,
+                    signer: slot.signer.clone(),
+                    nonce: slot.nonce,
+                    balance_wei: slot.balance_wei,
+                    effective_fee_cap: effective_fee,
+                    effective_tip_cap: effective_tip,
+                    min_replacement_fee_cap: min_fee,
+                    min_replacement_tip_cap: min_tip,
+                });
             }
-            saw_tip_eligible = true;
-            let effective_fee = desired_fee_cap.max(min_fee).max(effective_tip);
-            let required_balance = u128::from(gas_limit)
-                .saturating_mul(effective_fee)
-                .saturating_add(value_wei);
-            min_needed_wei = min_needed_wei.min(required_balance);
-
-            if slot.balance_wei < required_balance {
-                continue;
-            }
-
-            let assignment_id = self.next_assignment_id;
-            self.next_assignment_id += 1;
-            slot.in_use = true;
-            slot.broadcast_pending = true;
-            slot.assignment_id = assignment_id;
-            self.next_cursor = (idx + 1) % len;
-
-            return Ok(SenderAssignment {
-                assignment_id,
-                address: slot.address,
-                signer: slot.signer.clone(),
-                nonce: slot.nonce,
-                balance_wei: slot.balance_wei,
-                effective_fee_cap: effective_fee,
-                effective_tip_cap: effective_tip,
-                min_replacement_fee_cap: min_fee,
-                min_replacement_tip_cap: min_tip,
-            });
         }
 
         if !saw_synced {
@@ -532,8 +632,10 @@ impl SenderPool {
     }
 }
 
-fn bump_15_pct(v: u128) -> u128 {
-    v.saturating_mul(115).div_ceil(100).max(v.saturating_add(1))
+fn bump_by_pct(v: u128, pct: u128) -> u128 {
+    v.saturating_mul(100u128.saturating_add(pct))
+        .div_ceil(100)
+        .max(v.saturating_add(1))
 }
 
 #[cfg(test)]
@@ -845,5 +947,58 @@ mod tests {
         );
         let a2 = pool.acquire_for_tx(100_000, 100, 10, 0).unwrap();
         assert_eq!(a2.nonce, 10);
+    }
+
+    #[test]
+    fn tiered_acquisition_and_configurable_replacement_bump_work_cleanly() {
+        let signers = test_signers();
+        let std_addr = signers[0].address();
+        let hi_addr = signers[1].address();
+        let mut pool = SenderPool::new(signers, 2)
+            .unwrap()
+            .with_replacement_bump_pct(11)
+            .with_high_balance_senders(&[hi_addr]);
+        assert_eq!(pool.replacement_bump_pct(), 11);
+
+        for (addr, bal) in [
+            (std_addr, 5_000_000_000_000_000_000u128),
+            (hi_addr, 500_000_000_000_000_000_000u128),
+        ] {
+            pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+                address: addr,
+                latest_nonce: 1,
+                pending_nonce: 1,
+                balance_wei: bal,
+                block_number: 100,
+            });
+        }
+
+        // HighBalance prefers hi_addr even when cursor starts at std_addr!
+        let hi = pool
+            .acquire_for_tx_tiered(10_000, 100, 10, 0, None, SenderTier::HighBalance)
+            .unwrap();
+        assert_eq!(hi.address, hi_addr);
+
+        // Standard prefers std_addr.
+        let std_a = pool
+            .acquire_for_tx_tiered(10_000, 100, 10, 0, None, SenderTier::Standard)
+            .unwrap();
+        assert_eq!(std_a.address, std_addr);
+
+        // Verify configured RBF bump on unmined replacement (1000 -> 1110, not default 1150).
+        pool.mark_submitted(&hi, [0xaa; 32], 101, 1_000, 1_000);
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: hi_addr,
+            latest_nonce: 1,
+            pending_nonce: 2,
+            balance_wei: 500_000_000_000_000_000_000,
+            block_number: 105,
+        });
+        let rbf = pool
+            .acquire_for_tx_tiered(10_000, 1_000, 1_000, 0, Some(1_120), SenderTier::HighBalance)
+            .unwrap();
+        assert_eq!(rbf.address, hi_addr);
+        assert_eq!(rbf.min_replacement_fee_cap, 1_110);
+        assert_eq!(rbf.effective_tip_cap, 1_110);
     }
 }

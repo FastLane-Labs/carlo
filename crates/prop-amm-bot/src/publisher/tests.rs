@@ -862,6 +862,7 @@ fn all_seven_pluggable_modules_wire_cleanly_through_bot_modules_and_record_metri
                 },
                 target_block: ctx.cadence.current_block + 1,
                 valid_until_block: ctx.cadence.current_block + 4,
+                send_at: None,
             }
         }
         fn decide_taker_send(&self, ctx: &TakerTimingContext<'_>) -> TakerSendDecision {
@@ -870,6 +871,7 @@ fn all_seven_pluggable_modules_wire_cleanly_through_bot_modules_and_record_metri
                 target_block: ctx.head_block + 1,
                 valid_until_block: ctx.head_block + 4,
                 reason: "custom_ok",
+                send_at: None,
             }
         }
     }
@@ -1053,6 +1055,11 @@ async fn atomic_sequence_reservation_custom_taker_guard_and_receipt_completeness
                         reason: "below_gas_surplus_hurdle",
                     },
                     outer_gas_limit: 500_000,
+                    taker_gas_limit: 0,
+                    access_list: Vec::new(),
+                    send_at: None,
+                    bid_funded_by_contract: false,
+                    sender_tier: prop_amm_core::modules::SenderTier::HighBalance,
                     taker_calldata: vec![0xde, 0xad, 0xbe, 0xef],
                     used_onchain_sizing: false,
                     fresh_head: h.clone(),
@@ -1336,10 +1343,10 @@ async fn taker_enforces_post_http_max_notional_signed_min_out_and_direct_pga_gas
     impl SendTimingModule for ShiftTiming {
         fn name(&self) -> &'static str { "shift-timing" }
         fn decide_maker_send(&self, ctx: &MakerTimingContext<'_>) -> MakerSendDecision {
-            MakerSendDecision { route: UpdateRoute::Skip, target_block: ctx.cadence.current_block + 2, valid_until_block: ctx.cadence.current_block + 6 }
+            MakerSendDecision { route: UpdateRoute::Skip, target_block: ctx.cadence.current_block + 2, valid_until_block: ctx.cadence.current_block + 6, send_at: None }
         }
         fn decide_taker_send(&self, ctx: &TakerTimingContext<'_>) -> TakerSendDecision {
-            TakerSendDecision { allow_send: true, target_block: ctx.head_block + 2, valid_until_block: ctx.head_block + 6, reason: "ok" }
+            TakerSendDecision { allow_send: true, target_block: ctx.head_block + 2, valid_until_block: ctx.head_block + 6, reason: "ok", send_at: None }
         }
     }
     let timing = ShiftTiming;
@@ -2188,4 +2195,577 @@ async fn custom_policy_module_governs_maker_risk_wrappers_and_taker_overlays() {
     );
     assert_eq!(policy.risk_confirmations.load(Ordering::Acquire), 1);
     assert_eq!(policy.wrapper_confirmations.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn batch_taker_execution_composite_coordination_and_reorg_fence_abort_work() {
+    use crate::modules::{
+        MakerSendDecision, SenderTier, TakerExecutionPlan, TakerSendDecision, TakerTimingContext,
+        wait_until_send_at,
+    };
+    use prop_amm_core::signer::AccessListEntry;
+    use prop_amm_core::taker::TakerFireDecision;
+
+    // 1. Verify `wait_until_send_at` aborts immediately when `reorg_fence` bumps.
+    let fence = Arc::new(AtomicU64::new(7));
+    let fence_bg = fence.clone();
+    let bumper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        fence_bg.fetch_add(1, Ordering::AcqRel);
+    });
+    let ok = wait_until_send_at(
+        Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(45),
+        &fence,
+        7,
+    )
+    .await;
+    bumper.join().unwrap();
+    assert!(!ok, "wait_until_send_at must abort when reorg_fence advances");
+
+    // 2. Verify parallel multi-trade `plan_executions` -> `execute_batch`, forwarding
+    //    `taker_gas_limit`, `access_list`, `bid_funded_by_contract`, and suppressing
+    //    duplicate standalone Maker `pushPrices` during `run_coordinated_trading_pass`!
+    struct CaptureBatchExec {
+        batch_sizes: Mutex<Vec<usize>>,
+        captured: Mutex<Vec<TxExecutionRequest>>,
+    }
+    impl TxExecutionModule for CaptureBatchExec {
+        fn name(&self) -> &'static str {
+            "capture-batch-exec"
+        }
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a TxExecutionContext,
+            req: TxExecutionRequest,
+        ) -> crate::modules::BoxFuture<'a, Result<TxSubmissionReceipt>> {
+            let mut g = self.captured.lock().unwrap();
+            let idx = g.len() as u8;
+            let used_fl = matches!(req.route, prop_amm_core::modules::TxRouteIntent::FastLaneBid { .. });
+            g.push(req);
+            Box::pin(async move {
+                Ok(TxSubmissionReceipt {
+                    tx_hash: [0x10 + idx; 32],
+                    sender: [0x22; 20],
+                    nonce: u64::from(idx),
+                    effective_priority_fee_wei: 1_000_000_000,
+                    effective_max_fee_wei: 51_000_000_000,
+                    used_fastlane: used_fl,
+                })
+            })
+        }
+        fn execute_batch<'a>(
+            &'a self,
+            ctx: &'a TxExecutionContext,
+            reqs: Vec<TxExecutionRequest>,
+        ) -> crate::modules::BoxFuture<'a, Vec<Result<TxSubmissionReceipt>>> {
+            self.batch_sizes.lock().unwrap().push(reqs.len());
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(reqs.len());
+                for r in reqs {
+                    out.push(self.execute(ctx, r).await);
+                }
+                out
+            })
+        }
+    }
+
+    struct TwoTradeBatchTaker {
+        emit_trades: AtomicBool,
+    }
+    impl TakerModule for TwoTradeBatchTaker {
+        fn name(&self) -> &'static str {
+            "two-trade-batch-taker"
+        }
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn refresh_interval(&self) -> Duration {
+            Duration::from_secs(30)
+        }
+        fn on_startup<'a>(&'a self, _: &'a TakerContext<'a>) -> crate::modules::BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn refresh_liquidity<'a>(&'a self, _: &'a TakerContext<'a>) -> crate::modules::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn plan_execution<'a>(
+            &'a self,
+            _: &'a TakerPlanContext<'a>,
+        ) -> crate::modules::BoxFuture<'a, Option<TakerExecutionPlan>> {
+            Box::pin(async { None })
+        }
+        fn plan_executions<'a>(
+            &'a self,
+            ctx: &'a TakerPlanContext<'a>,
+        ) -> crate::modules::BoxFuture<'a, Vec<TakerExecutionPlan>> {
+            let emit = self.emit_trades.load(Ordering::Acquire);
+            let h = ctx.head.clone();
+            let bundled = build_price_plan(ctx.cfg, ctx.snap, ctx.valuations, ctx.shorts).ok();
+            Box::pin(async move {
+                if !emit {
+                    return Vec::new();
+                }
+                let base_dec = TakerFireDecision {
+                    should_fire: true,
+                    raw_gas_cost_usd: 0.1,
+                    min_gas_hurdle_usd: 0.2,
+                    net_surplus_usd: 5.0,
+                    payment: TakerPayment::FastLane { bid_wei: 5_000_000_000_000_000 },
+                    max_allowed_tip_wei: 100_000_000_000,
+                    reason: "ok",
+                };
+                vec![
+                    TakerExecutionPlan {
+                        pair_label: "USDC->WETH".into(),
+                        pair_key: ([0x01; 20], [0x02; 20]),
+                        tokens_touched: vec![[0x01; 20], [0x02; 20]],
+                        amount_in_raw: 1_000_000,
+                        planned_min_amount_out_raw: 1,
+                        expected_gross_out_human: 1.0,
+                        expected_net_out_human: 1.0,
+                        protocol_fee_usd: 0.0,
+                        expected_surplus_usd: 5.1,
+                        decision: base_dec.clone(),
+                        outer_gas_limit: 900_000,
+                        taker_gas_limit: 420_000,
+                        access_list: vec![AccessListEntry {
+                            address: [0xaa; 20],
+                            storage_keys: vec![[0x11; 32]],
+                        }],
+                        send_at: None,
+                        bid_funded_by_contract: true,
+                        sender_tier: SenderTier::HighBalance,
+                        taker_calldata: vec![0xca, 0xfe],
+                        used_onchain_sizing: false,
+                        fresh_head: h.clone(),
+                        target_block: h.block_number + 1,
+                        valid_until_block: h.block_number + 4,
+                        min_pga_tip_wei: 1_000_000_000,
+                        bundled_price_plan: bundled,
+                        requires_bundled_prices: true,
+                    },
+                    TakerExecutionPlan {
+                        pair_label: "WMON->USDT".into(),
+                        pair_key: ([0x03; 20], [0x04; 20]),
+                        tokens_touched: vec![[0x03; 20], [0x04; 20]],
+                        amount_in_raw: 2_000_000,
+                        planned_min_amount_out_raw: 1,
+                        expected_gross_out_human: 1.0,
+                        expected_net_out_human: 1.0,
+                        protocol_fee_usd: 0.0,
+                        expected_surplus_usd: 3.1,
+                        decision: base_dec,
+                        outer_gas_limit: 700_000,
+                        taker_gas_limit: 0,
+                        access_list: Vec::new(),
+                        send_at: None,
+                        bid_funded_by_contract: false,
+                        sender_tier: SenderTier::HighBalance,
+                        taker_calldata: vec![0xbe, 0xef],
+                        used_onchain_sizing: false,
+                        fresh_head: h.clone(),
+                        target_block: h.block_number + 1,
+                        valid_until_block: h.block_number + 4,
+                        min_pga_tip_wei: 1_000_000_000,
+                        bundled_price_plan: None,
+                        requires_bundled_prices: false,
+                    },
+                ]
+            })
+        }
+        fn is_backed_off(&self) -> bool {
+            false
+        }
+        fn on_attempt_dispatched(&self, _: ([u8; 20], [u8; 20])) {}
+        fn on_dispatch_error(&self, _: ([u8; 20], [u8; 20])) {}
+        fn on_tx_confirmed(&self, _: ([u8; 20], [u8; 20]), _: bool) {}
+    }
+
+    struct DynamicFastLaneTiming {
+        submitted_count: AtomicU32,
+        fl_override: AtomicBool,
+    }
+    impl SendTimingModule for DynamicFastLaneTiming {
+        fn name(&self) -> &'static str {
+            "dynamic-fl-timing"
+        }
+        fn decide_maker_send(&self, ctx: &MakerTimingContext<'_>) -> MakerSendDecision {
+            MakerSendDecision {
+                route: UpdateRoute::UrgentFastLane {
+                    reason: prop_amm_core::cadence::TriggerReason::InitialBootstrap,
+                },
+                target_block: ctx.cadence.current_block + 1,
+                valid_until_block: ctx.cadence.current_block + 5,
+                send_at: None,
+            }
+        }
+        fn decide_taker_send(&self, ctx: &TakerTimingContext<'_>) -> TakerSendDecision {
+            TakerSendDecision {
+                allow_send: true,
+                target_block: ctx.head_block + 1,
+                valid_until_block: ctx.head_block + 5,
+                reason: "ok",
+                send_at: None,
+            }
+        }
+        fn is_fastlane_enabled(&self, _target_block: u64) -> Option<bool> {
+            Some(self.fl_override.load(Ordering::Acquire))
+        }
+        fn on_tx_submitted(
+            &self,
+            _kind: prop_amm_core::modules::TxKind,
+            _target_block: u64,
+            _tx_hash: [u8; 32],
+            _submitted_at: Instant,
+        ) {
+            self.submitted_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let mut cfg = base_cfg(
+        vec![TokenConfig {
+            symbol: "USDC".into(),
+            address: format_address(&[0x01; 20]),
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            fixed_price_usd: Some(1.0),
+            monte_valuation_key: None,
+            monte_position_instrument: None,
+            monte_position_unit_scale: 1.0,
+            monte_strategy_id: None,
+            bid_spread_bps: 1.0,
+            ask_spread_bps: 1.0,
+            volume_rate_bps_per_1000_usd: 0.0,
+            wrapper_kind: 0,
+            wrapper_coeff: 0.0,
+            wrapper_refund_permille: 0,
+        }],
+        vec![],
+    );
+    cfg.contract.prop_amm_address = format_address(&[0xaa; 20]);
+    cfg.senders.refill.enabled = false;
+    cfg.senders.updater_keys_env = "PROP_AMM_TEST_BATCH_UPDATER_KEY".into();
+    // SAFETY: Unit test sets a unique test-only env var for live-mode SenderPool initialization.
+    unsafe {
+        std::env::set_var(
+            "PROP_AMM_TEST_BATCH_UPDATER_KEY",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        );
+    }
+
+    let exec = Arc::new(CaptureBatchExec {
+        batch_sizes: Mutex::new(Vec::new()),
+        captured: Mutex::new(Vec::new()),
+    });
+    let taker = Arc::new(TwoTradeBatchTaker {
+        emit_trades: AtomicBool::new(true),
+    });
+    let timing = Arc::new(DynamicFastLaneTiming {
+        submitted_count: AtomicU32::new(0),
+        fl_override: AtomicBool::new(true),
+    });
+    let mods = BotModules::defaults(&cfg, ShadowMode::Off)
+        .unwrap()
+        .with_taker_module(taker.clone())
+        .with_timing_module(timing.clone())
+        .with_execution_module(exec.clone());
+    let svc = PublisherService::new_with_modules(
+        cfg.clone(),
+        ValuationStore::new(),
+        OffchainShortStore::new(),
+        true,
+        Some(ShadowMode::Off),
+        mods,
+    )
+    .unwrap();
+
+    let head = BlockHead {
+        block_number: 2000,
+        block_hash: [0u8; 32],
+        base_fee_wei: 50_000_000_000,
+    };
+    let mut snap = build_synthetic_local_snapshot(&cfg, &head).unwrap();
+    snap.shadow_mode = false;
+    snap.taker_contract = [0x99; 20];
+    *svc.rt.latest_snap.write().unwrap() = snap.clone();
+
+    // Pass 1: Taker emits 2 trades, leg #0 bundles prices -> execute_batch(2) called,
+    //         and NO duplicate standalone Maker pushPrices is submitted!
+    svc.rt.run_coordinated_trading_pass(&head, &snap).await;
+    assert_eq!(*exec.batch_sizes.lock().unwrap(), vec![2]);
+    {
+        let cap = exec.captured.lock().unwrap();
+        assert_eq!(cap.len(), 2, "must not submit a 3rd duplicate standalone Maker tx");
+        assert_eq!(cap[0].kind, prop_amm_core::modules::TxKind::TakerSwap);
+        assert!(cap[0].bid_funded_by_contract);
+        assert_eq!(cap[0].access_list.len(), 1);
+        assert_eq!(cap[0].sender_tier, SenderTier::HighBalance);
+        // Verify encoded takerGasLimit (420_000 = 0x668a0) appears in executeTakerWithPrices calldata!
+        let mut expected_word = [0u8; 32];
+        expected_word[24..].copy_from_slice(&420_000u64.to_be_bytes());
+        assert!(
+            cap[0].calldata.windows(32).any(|w| w == expected_word),
+            "executeTakerWithPrices calldata must carry taker_gas_limit = 420_000"
+        );
+        assert_eq!(cap[1].kind, prop_amm_core::modules::TxKind::TakerSwap);
+        assert!(!cap[1].bid_funded_by_contract);
+    }
+    assert_eq!(timing.submitted_count.load(Ordering::Acquire), 2);
+
+    // Pass 2: Taker emits 0 trades -> immediately falls through to standalone Maker pushPrices,
+    //         honoring `timing.is_fastlane_enabled() == Some(true)`.
+    taker.emit_trades.store(false, Ordering::Release);
+    svc.rt.run_coordinated_trading_pass(&head, &snap).await;
+    {
+        let cap = exec.captured.lock().unwrap();
+        assert_eq!(cap.len(), 3);
+        assert_eq!(cap[2].kind, prop_amm_core::modules::TxKind::MakerPrices);
+        assert_eq!(cap[2].sender_tier, SenderTier::Standard);
+        assert!(matches!(
+            cap[2].route,
+            prop_amm_core::modules::TxRouteIntent::FastLaneBid { .. }
+        ));
+    }
+    assert_eq!(timing.submitted_count.load(Ordering::Acquire), 3);
+}
+
+#[tokio::test]
+async fn fork_during_planning_urgent_pull_exclusivity_and_early_batch_leg_tracking_hold() {
+    use crate::modules::{BoxFuture, SenderTier, TakerExecutionPlan, TxKind};
+    use prop_amm_core::taker::TakerFireDecision;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct ControlledPlanner {
+        calls: AtomicU32,
+        started: Notify,
+        resume: Notify,
+    }
+    impl TakerModule for ControlledPlanner {
+        fn name(&self) -> &'static str {
+            "controlled-planner"
+        }
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn refresh_interval(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        fn on_startup<'a>(&'a self, _: &'a TakerContext<'a>) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn refresh_liquidity<'a>(&'a self, _: &'a TakerContext<'a>) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn is_backed_off(&self) -> bool {
+            false
+        }
+        fn on_attempt_dispatched(&self, _: ([u8; 20], [u8; 20])) {}
+        fn on_dispatch_error(&self, _: ([u8; 20], [u8; 20])) {}
+        fn on_tx_confirmed(&self, _: ([u8; 20], [u8; 20]), _: bool) {}
+        fn plan_execution<'a>(
+            &'a self,
+            _: &'a TakerPlanContext<'a>,
+        ) -> BoxFuture<'a, Option<TakerExecutionPlan>> {
+            Box::pin(async { None })
+        }
+        fn plan_executions<'a>(
+            &'a self,
+            ctx: &'a TakerPlanContext<'a>,
+        ) -> BoxFuture<'a, Vec<TakerExecutionPlan>> {
+            Box::pin(async move {
+                let h = ctx.head.clone();
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                self.started.notify_one();
+                self.resume.notified().await;
+                [1u8, 3]
+                    .into_iter()
+                    .map(|k| TakerExecutionPlan {
+                        pair_label: format!("pair-{k}"),
+                        pair_key: ([k; 20], [k + 1; 20]),
+                        tokens_touched: vec![[k; 20], [k + 1; 20]],
+                        amount_in_raw: 1_000_000,
+                        planned_min_amount_out_raw: 1,
+                        expected_gross_out_human: 1.0,
+                        expected_net_out_human: 1.0,
+                        protocol_fee_usd: 0.0,
+                        expected_surplus_usd: 1.0,
+                        decision: TakerFireDecision {
+                            should_fire: true,
+                            raw_gas_cost_usd: 0.1,
+                            min_gas_hurdle_usd: 0.2,
+                            net_surplus_usd: 0.8,
+                            payment: TakerPayment::DirectPga {
+                                priority_fee_wei: 1,
+                            },
+                            max_allowed_tip_wei: 2,
+                            reason: "ok",
+                        },
+                        outer_gas_limit: 500_000,
+                        taker_gas_limit: 0,
+                        access_list: vec![],
+                        send_at: None,
+                        bid_funded_by_contract: false,
+                        sender_tier: SenderTier::Any,
+                        taker_calldata: vec![k],
+                        used_onchain_sizing: false,
+                        fresh_head: h.clone(),
+                        target_block: h.block_number + 1,
+                        valid_until_block: h.block_number + 2,
+                        min_pga_tip_wei: 1,
+                        bundled_price_plan: None,
+                        requires_bundled_prices: false,
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct StagedExec {
+        seen_gens: Mutex<Vec<u64>>,
+        second_started: Notify,
+        resume_second: Notify,
+    }
+    impl TxExecutionModule for StagedExec {
+        fn name(&self) -> &'static str {
+            "staged-exec"
+        }
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a TxExecutionContext,
+            req: TxExecutionRequest,
+        ) -> BoxFuture<'a, Result<TxSubmissionReceipt>> {
+            Box::pin(async move {
+                if req.claim_generation != 0
+                    && req.claim_generation != ctx.reorg_fence.load(Ordering::Acquire)
+                {
+                    anyhow::bail!("reorg fence invalidated");
+                }
+                let mut n = 1u8;
+                if req.kind == TxKind::TakerSwap {
+                    let mut g = self.seen_gens.lock().unwrap();
+                    g.push(req.claim_generation);
+                    n = g.len() as u8;
+                }
+                if n == 2 {
+                    self.second_started.notify_one();
+                    self.resume_second.notified().await;
+                }
+                Ok(TxSubmissionReceipt {
+                    tx_hash: [n; 32],
+                    sender: [n; 20],
+                    nonce: 0,
+                    effective_priority_fee_wei: 1,
+                    effective_max_fee_wei: 2,
+                    used_fastlane: false,
+                })
+            })
+        }
+    }
+
+    let make_rt = || {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        let mut cfg = BotConfig::load_with_options(&path, true).unwrap();
+        cfg.taker.bundle_fresh_prices = true;
+        let vals = ValuationStore::new();
+        vals.update("mon_fair_usd", 1.0, true, "test");
+        let planner = Arc::new(ControlledPlanner::default());
+        let exec = Arc::new(StagedExec::default());
+        let mut rt = PublisherService::new_with_options(
+            cfg,
+            vals,
+            OffchainShortStore::new(),
+            false,
+            Some(ShadowMode::Local),
+        )
+        .unwrap()
+        .with_taker_module(planner.clone())
+        .with_execution_module(exec.clone())
+        .rt;
+        rt.shadow_mode = ShadowMode::Off;
+        let (key, _) = LocalSigner::generate_random().unwrap();
+        rt.sender_pool = Some(Arc::new(Mutex::new(
+            SenderPool::new(vec![LocalSigner::from_hex(&key).unwrap()], 3).unwrap(),
+        )));
+        let head = BlockHead {
+            block_number: 100,
+            block_hash: [1; 32],
+            base_fee_wei: 10,
+        };
+        let mut snap = build_synthetic_local_snapshot(&rt.cfg, &head).unwrap();
+        snap.taker_contract = [9; 20];
+        snap.shadow_mode = false;
+        *rt.latest_head.write().unwrap() = head.clone();
+        *rt.latest_snap.write().unwrap() = snap.clone();
+        (rt, head, snap, planner, exec)
+    };
+
+    // 1. Fork during async planning must abort before reaching executor (never adopt new fence).
+    {
+        let (rt, h, s, p, x) = make_rt();
+        let worker = rt.clone();
+        let task = tokio::spawn(async move { worker.maybe_run_taker(&h, &s).await });
+        tokio::time::timeout(Duration::from_secs(1), p.started.notified())
+            .await
+            .unwrap();
+        rt.reorg_fence.fetch_add(1, Ordering::AcqRel);
+        rt.latest_head.write().unwrap().block_hash = [2; 32];
+        p.resume.notify_one();
+        x.resume_second.notify_one();
+        task.await.unwrap();
+        assert!(
+            x.seen_gens.lock().unwrap().is_empty(),
+            "stale taker plan must never reach executor after fence bump"
+        );
+    }
+
+    // 2. Urgent Maker side pull must NOT start a second concurrent Taker planner.
+    {
+        let (rt, h, s, p, _) = make_rt();
+        let mut last_cal = Instant::now();
+        let mut last_hedge = Instant::now();
+        rt.dispatch_eval_cycle(&h, &s, &mut last_cal, &mut last_hedge);
+        tokio::time::timeout(Duration::from_secs(1), p.started.notified())
+            .await
+            .unwrap();
+        assert!(rt.trading_busy.load(Ordering::Acquire));
+        assert!(rt.taker_busy.load(Ordering::Acquire));
+        rt.valuations.invalidate("mon_fair_usd", "test");
+        rt.dispatch_eval_cycle(&h, &s, &mut last_cal, &mut last_hedge);
+        let _ = tokio::time::timeout(Duration::from_millis(80), p.started.notified()).await;
+        assert_eq!(p.calls.load(Ordering::Acquire), 1);
+    }
+
+    // 3. Fast leg in execute_batch is tracked immediately before slower sibling finishes.
+    {
+        let (rt, h, s, p, x) = make_rt();
+        p.resume.notify_one();
+        let worker = rt.clone();
+        let task = tokio::spawn(async move { worker.maybe_run_taker(&h, &s).await });
+        tokio::time::timeout(Duration::from_secs(1), x.second_started.notified())
+            .await
+            .unwrap();
+        let inc = ChainTxInclusion {
+            tx_hash: [1; 32],
+            sender: [1; 20],
+            nonce: 0,
+            block_number: 101,
+            status: false,
+            gas_used: 1,
+            effective_gas_price: 1,
+            logs: vec![],
+        };
+        let tracked = rt.handle_tx_inclusion(&inc, true);
+        x.resume_second.notify_one();
+        task.await.unwrap();
+        assert!(tracked, "fast leg inclusion must be tracked immediately");
+        assert!(
+            !rt.in_flight_txs.lock().unwrap().contains_key(&[1; 32]),
+            "already-settled fast leg must not be re-inserted after batch returns"
+        );
+    }
 }

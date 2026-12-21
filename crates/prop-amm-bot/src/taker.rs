@@ -146,6 +146,7 @@ pub struct TakerSubmission {
     pub fresh_head: BlockHead,
     pub target_block: u64,
     pub valid_until_block: u64,
+    pub send_at: Option<Instant>,
     pub min_pga_tip_wei: u128,
     /// Coherent post-HTTP Maker price plan built from the exact same validated Monte snapshot.
     pub bundled_price_plan: Option<PricePlan>,
@@ -511,7 +512,13 @@ pub async fn plan_best_taker_submission_with_policy(
     let leader_stale = Duration::from_millis(cfg.cadence.fastlane.leader_poll_ms.saturating_mul(6).max(2000));
     let lookahead = cfg.cadence.fastlane.lookahead_blocks.max(1);
     let check_fastlane_target = |target_blk: u64| -> bool {
-        cfg.cadence.fastlane.enabled && leader.is_fastlane_enabled(target_blk, leader_stale) == Some(true)
+        if !cfg.cadence.fastlane.enabled {
+            return false;
+        }
+        timing
+            .is_fastlane_enabled(target_blk)
+            .or_else(|| leader.is_fastlane_enabled(target_blk, leader_stale))
+            == Some(true)
     };
     let compute_min_tip = |base_fee_wei: u128| -> u128 {
         prop_amm_core::modules::DefaultExecutionPricingModule::compute_priority_fee(
@@ -1168,6 +1175,7 @@ pub async fn plan_best_taker_submission_with_policy(
         fresh_head,
         target_block,
         valid_until_block,
+        send_at: timing_dec.send_at,
         min_pga_tip_wei: min_pga_tip_now,
         bundled_price_plan,
         requires_bundled_prices,

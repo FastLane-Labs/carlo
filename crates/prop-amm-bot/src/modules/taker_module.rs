@@ -21,12 +21,13 @@ use crate::taker::{
 };
 use anyhow::Result;
 use prop_amm_core::config::{BotConfig, ShadowMode};
-use prop_amm_core::modules::{ExecutionPricingModule, SendTimingModule};
+use prop_amm_core::modules::{ExecutionPricingModule, SendTimingModule, SenderTier};
+use prop_amm_core::signer::AccessListEntry;
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::taker::TakerFireDecision;
 use prop_amm_core::wire::parse_address;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// Generic taker execution plan returned by ANY [`TakerModule`] (default Moose or user custom).
@@ -46,6 +47,19 @@ pub struct TakerExecutionPlan {
     pub expected_surplus_usd: f64,
     pub decision: TakerFireDecision,
     pub outer_gas_limit: u64,
+    /// Inner `takerGasLimit` forwarded to `PropAMM.executeTakerWithPrices(..., takerGasLimit)`
+    /// (`0` = forward full available gas; nonzero protects bundled Maker price updates when an
+    /// inner taker leg reverts).
+    pub taker_gas_limit: u64,
+    /// Optional EIP-2930 access list attached to the outer taker transaction.
+    pub access_list: Vec<AccessListEntry>,
+    /// Optional precision wall-clock release time (`None` = broadcast immediately).
+    pub send_at: Option<Instant>,
+    /// When `true` on FastLane bids, outer tx carries `msg.value = 0` so `PropAMM.fastLaneCall`
+    /// funds the bid directly from contract native MON / WMON reserves.
+    pub bid_funded_by_contract: bool,
+    /// Preferred updater EOA funding tier in `SenderPool`.
+    pub sender_tier: SenderTier,
     /// ABI calldata executed against `PropAMM.takerContract` via `executeTaker` / `executeTakerWithPrices`.
     pub taker_calldata: Vec<u8>,
     pub used_onchain_sizing: bool,
@@ -108,6 +122,18 @@ pub trait TakerModule: Send + Sync + 'static {
         &'a self,
         ctx: &'a TakerPlanContext<'a>,
     ) -> BoxFuture<'a, Option<TakerExecutionPlan>>;
+
+    /// Evaluates current market conditions and returns 0..=N conflict-free [`TakerExecutionPlan`]s
+    /// to dispatch concurrently in a single pass via `TxExecutionModule::execute_batch`.
+    ///
+    /// Defaults to wrapping [`TakerModule::plan_execution`] into a 0-or-1 element `Vec` so
+    /// single-trade modules need not override this.
+    fn plan_executions<'a>(
+        &'a self,
+        ctx: &'a TakerPlanContext<'a>,
+    ) -> BoxFuture<'a, Vec<TakerExecutionPlan>> {
+        Box::pin(async move { self.plan_execution(ctx).await.into_iter().collect() })
+    }
 
     fn is_backed_off(&self) -> bool;
 
@@ -296,6 +322,11 @@ impl TakerModule for MooseTakerModule {
                 expected_surplus_usd: sub.expected_surplus_usd,
                 decision: sub.decision,
                 outer_gas_limit: sub.outer_gas_limit,
+                taker_gas_limit: 0,
+                access_list: Vec::new(),
+                send_at: sub.send_at,
+                bid_funded_by_contract: false,
+                sender_tier: SenderTier::HighBalance,
                 taker_calldata: sub.taker_calldata,
                 used_onchain_sizing: sub.used_onchain_sizing,
                 fresh_head: sub.fresh_head,

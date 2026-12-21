@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -526,6 +526,13 @@ pub struct SendersConfig {
     /// Blocks between periodic RPC balance sweeps for idle EOAs (discovers external funding).
     #[serde(default = "default_idle_poll_interval_blocks")]
     pub idle_poll_interval_blocks: u64,
+    /// Minimum percentage fee bump when replacing an unmined nonce (default: 15).
+    #[serde(default = "default_replacement_bump_pct")]
+    pub replacement_bump_pct: u64,
+    /// Optional subset of updater EOA addresses (`0x...`) designated as high-balance senders
+    /// preferred for taker bids/PGA (`SenderTier::HighBalance`).
+    #[serde(default)]
+    pub high_balance_senders: Vec<String>,
     #[serde(default)]
     pub refill: RefillConfig,
 }
@@ -538,6 +545,8 @@ impl Default for SendersConfig {
             reuse_after_blocks: default_reuse_after_blocks(),
             rpc_poll_interval_ms: default_sender_poll_ms(),
             idle_poll_interval_blocks: default_idle_poll_interval_blocks(),
+            replacement_bump_pct: default_replacement_bump_pct(),
+            high_balance_senders: Vec::new(),
             refill: RefillConfig::default(),
         }
     }
@@ -1058,6 +1067,14 @@ impl BotConfig {
         if self.senders.refill.enabled && self.senders.refill.trigger_mon > self.senders.refill.target_mon {
             bail!("senders.refill.trigger_mon cannot exceed target_mon");
         }
+        if self.senders.replacement_bump_pct == 0 || self.senders.replacement_bump_pct > 200 {
+            bail!("senders.replacement_bump_pct must be in 1..=200");
+        }
+        for addr in &self.senders.high_balance_senders {
+            parse_address(addr).with_context(|| {
+                format!("invalid senders.high_balance_senders address '{addr}'")
+            })?;
+        }
         if !self.shadow.probe_usd.is_finite() || self.shadow.probe_usd <= 0.0 {
             bail!("shadow.probe_usd must be finite and > 0");
         }
@@ -1293,6 +1310,9 @@ fn default_max_price_tx_age_blocks() -> u32 {
     6
 }
 fn default_idle_poll_interval_blocks() -> u64 {
+    15
+}
+fn default_replacement_bump_pct() -> u64 {
     15
 }
 fn default_xstock_sync_interval_secs() -> u64 {
