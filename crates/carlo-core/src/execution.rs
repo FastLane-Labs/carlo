@@ -2,7 +2,7 @@
 //! `carlo-bot`, and downstream strategies.
 
 use crate::signer::base_fee_cap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Sender tier hint for EOA acquisition when separating high-balance / large-bid EOAs from
@@ -18,6 +18,8 @@ pub enum SenderTier {
     /// Prefer standard (non-high-balance) EOAs (falling back to high-balance EOAs if none are
     /// available).
     Standard,
+    /// Acquire one specific updater EOA address (never falls back to another EOA).
+    Specific([u8; 20]),
 }
 
 /// Classification of a transaction dispatched through Carlo's parallel `TxBroadcaster`.
@@ -44,7 +46,49 @@ pub enum TxRouteIntent {
         bid_wei: u128,
         target_block: u64,
         bid_funded_by_contract: bool,
+        /// Forwarded as `executeOnLoss` to `FastLaneAuction.flashExecutionBid` (default: `true`).
+        execute_on_loss: bool,
+        /// Forwarded as `payBidOnFail` to `FastLaneAuction.flashExecutionBid` (default: `false`).
+        pay_bid_on_fail: bool,
     },
+}
+
+impl TxRouteIntent {
+    /// Constructs a standard `FastLaneBid` route (`execute_on_loss = true`, `pay_bid_on_fail = false`).
+    #[inline]
+    pub const fn fastlane_bid(
+        fastlane_auction: [u8; 20],
+        bid_wei: u128,
+        target_block: u64,
+        bid_funded_by_contract: bool,
+    ) -> Self {
+        Self::FastLaneBid {
+            fastlane_auction,
+            bid_wei,
+            target_block,
+            bid_funded_by_contract,
+            execute_on_loss: true,
+            pay_bid_on_fail: false,
+        }
+    }
+}
+
+/// Structured reason reported to `Strategy::on_action_rejected` whenever Core drops an emitted
+/// trading/transaction `Action` prior to broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionRejectReason {
+    ChainNotReady,
+    ShadowModeBlocked,
+    PoolPaused,
+    ExpiredValidUntilBlock,
+    NoTakerContract,
+    BundledPricesRequired,
+    InvalidAction,
+    SenderUnavailable,
+    TipCapExceeded,
+    InsufficientFunds,
+    SequenceExhausted,
+    EncodingFailed,
 }
 
 /// Priced Maker update route + EIP-1559 fee parameters.
@@ -106,20 +150,25 @@ pub fn compute_fee_cap(base_fee_wei: u128, headroom_blocks: u64, tip_wei: u128) 
 }
 
 /// Waits until `deadline` using coarse OS sleeps followed by a tight `spin_window` busy-spin,
-/// aborting immediately (`false`) if `epoch_fence` diverges from `expected_epoch`.
-///
-/// Designed to run directly on dedicated `TxBroadcaster` OS worker threads with zero Tokio timer
-/// jitter.
+/// aborting immediately (`false`) if `epoch_fence` diverges from `expected_epoch`, `shutdown` is
+/// set, or the optional per-dispatch `cancel` flag is set.
 #[inline]
-pub fn wait_until_send_at_blocking(
+pub fn wait_until_send_at_cancellable(
     deadline: Instant,
     epoch_fence: &AtomicU64,
     expected_epoch: u64,
+    cancel: Option<&AtomicBool>,
+    shutdown: Option<&AtomicBool>,
     spin_window: Duration,
 ) -> bool {
     const COARSE_SLICE: Duration = Duration::from_millis(2);
+    let aborted = || {
+        epoch_fence.load(Ordering::Acquire) != expected_epoch
+            || shutdown.is_some_and(|s| s.load(Ordering::Acquire))
+            || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    };
     loop {
-        if epoch_fence.load(Ordering::Acquire) != expected_epoch {
+        if aborted() {
             return false;
         }
         let now = Instant::now();
@@ -134,7 +183,25 @@ pub fn wait_until_send_at_blocking(
             break;
         }
     }
-    spin_until_send_at(deadline, epoch_fence, expected_epoch)
+    while Instant::now() < deadline {
+        if aborted() {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    !aborted()
+}
+
+/// Waits until `deadline` using coarse OS sleeps followed by a tight `spin_window` busy-spin,
+/// aborting immediately (`false`) if `epoch_fence` diverges from `expected_epoch`.
+#[inline]
+pub fn wait_until_send_at_blocking(
+    deadline: Instant,
+    epoch_fence: &AtomicU64,
+    expected_epoch: u64,
+    spin_window: Duration,
+) -> bool {
+    wait_until_send_at_cancellable(deadline, epoch_fence, expected_epoch, None, None, spin_window)
 }
 
 /// Tight CPU spin until `deadline`, aborting immediately (`false`) if `epoch_fence` changes.

@@ -31,19 +31,21 @@ use monte_signals::{SignalNotification, SignalRegistry, SignalSnapshot};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-/// Callback invoked inline on Core's OS thread whenever a watched signal updates.
-/// Arguments: `(&signal_id, signal_index, &snapshot, rx_unix_ns)`.
+/// Callback invoked inline on Core's OS thread whenever a watched or dirty signal updates.
+/// Receives `&mut WorldState` so downstream bots can write directly into `world.extensions` with
+/// zero locks, zero atomics, and zero allocations.
+/// Arguments: `(&mut world, &signal_id, signal_index, &snapshot, rx_unix_ns)`.
 pub type SignalObserver =
-    Arc<dyn Fn(&SignalId, usize, &SignalSnapshot, u64) + Send + Sync + 'static>;
+    Arc<dyn Fn(&mut WorldState, &SignalId, usize, &SignalSnapshot, u64) + Send + Sync + 'static>;
 
 /// Callback invoked ONCE per completed signal flush batch on Core's OS thread after all dirty
-/// valuations, aux signals, and market rates from the same market-data generation have committed.
-/// Arguments: `(signal_generation, rx_unix_ns)`.
-pub type BatchFlushObserver = Arc<dyn Fn(u64, u64) + Send + Sync + 'static>;
+/// valuations, aux signals, and market rates from the same micro-batch have committed.
+/// Arguments: `(&mut world, signal_generation, rx_unix_ns)`.
+pub type BatchFlushObserver = Arc<dyn Fn(&mut WorldState, u64, u64) + Send + Sync + 'static>;
 
 /// A market-data packet injected directly into the inline Monte `MarketDataEngine`, bypassing NATS.
 #[derive(Clone, Debug)]
@@ -55,22 +57,48 @@ pub struct DirectMarketPacket {
     pub stale_override: Option<bool>,
 }
 
-/// Non-blocking sender pushing [`DirectMarketPacket`]s straight into Core's single ingress channel.
+/// Zero-allocation, lock-free sender pushing [`DirectMarketPacket`]s straight into Core's inline
+/// Monte ring buffer (no `Box<dyn Any>` allocation per packet, micro-batch coalesced by Core).
 #[derive(Clone)]
 pub struct DirectPacketSender {
+    direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
     event_tx: EventSender,
+    wake_armed: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl DirectPacketSender {
-    pub fn new(event_tx: EventSender) -> Self {
-        Self { event_tx }
+    pub(crate) fn from_parts(
+        direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
+        event_tx: EventSender,
+        wake_armed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            direct_tx,
+            event_tx,
+            wake_armed,
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
     }
 
-    /// Enqueues a packet without blocking (e.g. from a direct CEX WebSocket reader thread).
+    /// Enqueues a packet without blocking or heap-boxing (e.g. from a direct CEX WebSocket reader
+    /// thread). Only sends an `Event::Wake` signal when Core is actively sleeping in `recv_timeout`.
     #[inline]
     pub fn try_send(&self, msg: DirectMarketPacket) -> bool {
-        self.event_tx
-            .try_send(Event::Custom(Box::new(MonteInbound::Direct(msg))))
+        match self.direct_tx.try_send(msg) {
+            Ok(()) => {
+                if self.wake_armed.load(Ordering::SeqCst)
+                    && self.wake_armed.swap(false, Ordering::SeqCst)
+                {
+                    let _ = self.event_tx.try_send(Event::Wake);
+                }
+                true
+            }
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
     }
 
     #[inline]
@@ -84,19 +112,18 @@ impl DirectPacketSender {
 
     #[inline]
     pub fn dropped_count(&self) -> u64 {
-        self.event_tx.dropped_count()
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 
-/// Internal message envelope carried over Core's single `Event::Custom` channel.
+/// Internal NATS message envelope carried over Core's `Event::Custom` channel.
 pub(crate) enum MonteInbound {
-    Direct(DirectMarketPacket),
-    NatsEnvelope {
+    Envelope {
         env: Box<ParsedEnvelope>,
         received_ns: u64,
     },
-    NatsDisconnected,
-    NatsReconnected,
+    Disconnected,
+    Reconnected,
 }
 
 #[derive(Clone, Debug)]
@@ -153,11 +180,54 @@ pub(crate) struct MonteProcessorConfig {
     pub heartbeat_interval: Duration,
     pub signal_observer: Option<SignalObserver>,
     pub batch_observer: Option<BatchFlushObserver>,
+    pub direct_rx: Option<crossbeam_channel::Receiver<DirectMarketPacket>>,
+    pub wake_armed: Arc<AtomicBool>,
+}
+
+/// O(1) bitset deduplicator + dense list of dirty signal indices (zero linear scans, O(dirty) clear).
+struct DirtyTracker {
+    bits: Vec<u64>,
+    indices: Vec<usize>,
+}
+
+impl DirtyTracker {
+    fn new(num_signals: usize) -> Self {
+        Self {
+            bits: vec![0u64; num_signals.div_ceil(64).max(1)],
+            indices: Vec::with_capacity(32),
+        }
+    }
+
+    #[inline]
+    fn mark(&mut self, idx: usize) {
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        if (self.bits[word] & mask) == 0 {
+            self.bits[word] |= mask;
+            self.indices.push(idx);
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for &idx in &self.indices {
+            self.bits[idx >> 6] = 0;
+        }
+        self.indices.clear();
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
 }
 
 struct GraphApplyHandler<'a> {
     engine: &'a mut MarketDataEngine,
-    dirty_indices: &'a mut Vec<usize>,
+    dirty: &'a mut DirtyTracker,
 }
 
 impl EventLoopHandler for GraphApplyHandler<'_> {
@@ -169,9 +239,9 @@ impl EventLoopHandler for GraphApplyHandler<'_> {
             let n1 = self
                 .engine
                 .on_time_clock(ts_ns, &tick.time_clock_intervals_ns);
-            collect_dirty_indices(self.engine, &n1, self.dirty_indices);
+            collect_dirty_indices(self.engine, &n1, self.dirty);
             let n2 = self.engine.on_time_clock_cleanup();
-            collect_dirty_indices(self.engine, &n2, self.dirty_indices);
+            collect_dirty_indices(self.engine, &n2, self.dirty);
         }
         Ok(())
     }
@@ -181,25 +251,24 @@ impl EventLoopHandler for GraphApplyHandler<'_> {
         packet: MarketDataPacket,
     ) -> std::result::Result<(), Self::Error> {
         let n1 = self.engine.on_packet_signal_notifications(packet);
-        collect_dirty_indices(self.engine, &n1, self.dirty_indices);
+        collect_dirty_indices(self.engine, &n1, self.dirty);
         let n2 = self.engine.on_before_end_of_packet();
-        collect_dirty_indices(self.engine, &n2, self.dirty_indices);
+        collect_dirty_indices(self.engine, &n2, self.dirty);
         let n3 = self.engine.on_after_packet();
-        collect_dirty_indices(self.engine, &n3, self.dirty_indices);
+        collect_dirty_indices(self.engine, &n3, self.dirty);
         Ok(())
     }
 }
 
+#[inline]
 fn collect_dirty_indices(
     engine: &MarketDataEngine,
     notifs: &[SignalNotification],
-    out: &mut Vec<usize>,
+    dirty: &mut DirtyTracker,
 ) {
     for n in notifs {
-        if let Some(idx) = engine.signal_index(&n.id)
-            && !out.contains(&idx)
-        {
-            out.push(idx);
+        if let Some(idx) = engine.signal_index(&n.id) {
+            dirty.mark(idx);
         }
     }
 }
@@ -224,9 +293,11 @@ pub(crate) struct MonteSignalProcessor {
     aux_by_sig_idx: HashMap<usize, Vec<usize>>,
     /// Index -> SignalId table for zero-allocation `SignalObserver` delivery across all signals.
     index_to_id: Vec<Option<SignalId>>,
-    dirty_scratch: Vec<usize>,
+    dirty: DirtyTracker,
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
+    direct_rx: Option<crossbeam_channel::Receiver<DirectMarketPacket>>,
+    wake_armed: Arc<AtomicBool>,
 }
 
 impl MonteSignalProcessor {
@@ -314,6 +385,7 @@ impl MonteSignalProcessor {
         let silence = FeedSilence::new(stale_age_ns, &cfg.per_instrument_silence_secs);
         let sequences = FeedSequences::with_gap_hold_ns(cfg.gap_hold_ns);
 
+        let num_signals = index_to_id.len().max(cfg.strategy.signals.len());
         let mut processor = Self {
             engine,
             event_loop,
@@ -331,9 +403,11 @@ impl MonteSignalProcessor {
             rate_by_sig_idx,
             aux_by_sig_idx,
             index_to_id,
-            dirty_scratch: Vec::with_capacity(32),
+            dirty: DirtyTracker::new(num_signals),
             signal_observer: cfg.signal_observer,
             batch_observer: cfg.batch_observer,
+            direct_rx: cfg.direct_rx,
+            wake_armed: cfg.wake_armed,
         };
         // Publish any immediately-valid feed-independent signals (e.g. `Constant`) at startup.
         processor.sync_all(world, world.now_unix_ns);
@@ -352,7 +426,9 @@ impl MonteSignalProcessor {
         deps.iter().all(|inst| self.engine.feed_is_valid(inst))
     }
 
-    fn apply_direct(&mut self, world: &mut WorldState, msg: DirectMarketPacket) -> usize {
+    /// Applies one [`DirectMarketPacket`] into `self.engine`, accumulating dirty signal indices
+    /// into `self.dirty` without flushing yet (supports zero-alloc micro-batch coalescing).
+    fn ingest_direct(&mut self, msg: DirectMarketPacket) -> (bool, u64) {
         let now_ns = self
             .engine
             .set_live_now_ns(msg.received_ns.unwrap_or_else(unix_now_ns));
@@ -381,26 +457,19 @@ impl MonteSignalProcessor {
 
         if is_unexpected_snapshot(&msg.packet, &self.engine) {
             validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
-            if validity_changed {
-                return self.sync_all(world, now_ns);
-            }
-            return 0;
+            return (validity_changed, now_ns);
         }
         let Some(packet) =
             without_seeded_recorder_snapshots(msg.packet, &self.engine, &mut self.sequences)
         else {
             validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
-            if validity_changed {
-                return self.sync_all(world, now_ns);
-            }
-            return 0;
+            return (validity_changed, now_ns);
         };
 
-        self.dirty_scratch.clear();
         {
             let mut handler = GraphApplyHandler {
                 engine: &mut self.engine,
-                dirty_indices: &mut self.dirty_scratch,
+                dirty: &mut self.dirty,
             };
             let _ = self
                 .event_loop
@@ -410,11 +479,7 @@ impl MonteSignalProcessor {
         validity_changed |= self
             .sequences
             .release_expired_holds(&mut self.engine, now_ns);
-        if validity_changed {
-            self.sync_all(world, now_ns)
-        } else {
-            self.sync_dirty(world, now_ns)
-        }
+        (validity_changed, now_ns)
     }
 
     fn apply_nats_envelope(
@@ -468,11 +533,11 @@ impl MonteSignalProcessor {
             };
         };
 
-        self.dirty_scratch.clear();
+        self.dirty.clear();
         {
             let mut handler = GraphApplyHandler {
                 engine: &mut self.engine,
-                dirty_indices: &mut self.dirty_scratch,
+                dirty: &mut self.dirty,
             };
             let _ = self
                 .event_loop
@@ -487,14 +552,14 @@ impl MonteSignalProcessor {
     }
 
     fn sync_dirty(&mut self, world: &mut WorldState, now_ns: u64) -> usize {
-        if self.dirty_scratch.is_empty() {
+        if self.dirty.is_empty() {
             return 0;
         }
         let now = world.now;
         let mut changed = 0usize;
-        let indices = std::mem::take(&mut self.dirty_scratch);
+        let mut obs_notified = 0usize;
 
-        for &sig_idx in &indices {
+        for &sig_idx in &self.dirty.indices {
             let Some(snap) = self.engine.signal_snapshot_by_index(sig_idx) else {
                 continue;
             };
@@ -561,18 +626,18 @@ impl MonteSignalProcessor {
             if let Some(obs) = &self.signal_observer
                 && let Some(Some(sig_id)) = self.index_to_id.get(sig_idx)
             {
-                obs(sig_id, sig_idx, snap, now_ns);
+                obs(world, sig_id, sig_idx, snap, now_ns);
+                obs_notified += 1;
             }
         }
 
-        self.dirty_scratch = indices;
-        self.dirty_scratch.clear();
+        self.dirty.clear();
 
         let generation = world.signals.advance_generation();
         if let Some(batch_obs) = &self.batch_observer {
-            batch_obs(generation, now_ns);
+            batch_obs(world, generation, now_ns);
         }
-        changed
+        changed.max(obs_notified)
     }
 
     /// Full freshness & validity sync across all watched signals (updates monotonic timestamps for
@@ -581,6 +646,7 @@ impl MonteSignalProcessor {
         self.last_full_refresh = world.now;
         let now = world.now;
         let mut changed = 0usize;
+        let mut obs_notified = 0usize;
 
         for v in &self.valuations {
             let deps_ok = self.deps_valid(&v.feed_deps);
@@ -641,21 +707,22 @@ impl MonteSignalProcessor {
         }
 
         if let Some(obs) = &self.signal_observer {
-            for &sig_idx in &self.dirty_scratch {
+            for &sig_idx in &self.dirty.indices {
                 if let Some(snap) = self.engine.signal_snapshot_by_index(sig_idx)
                     && let Some(Some(sig_id)) = self.index_to_id.get(sig_idx)
                 {
-                    obs(sig_id, sig_idx, snap, now_ns);
+                    obs(world, sig_id, sig_idx, snap, now_ns);
+                    obs_notified += 1;
                 }
             }
         }
-        self.dirty_scratch.clear();
+        self.dirty.clear();
 
         let generation = world.signals.advance_generation();
         if let Some(batch_obs) = &self.batch_observer {
-            batch_obs(generation, now_ns);
+            batch_obs(world, generation, now_ns);
         }
-        changed
+        changed.max(obs_notified)
     }
 }
 
@@ -670,18 +737,17 @@ impl InlineEventProcessor for MonteSignalProcessor {
         };
 
         let dirty = match inbound {
-            MonteInbound::Direct(msg) => self.apply_direct(world, msg),
-            MonteInbound::NatsEnvelope { env, received_ns } => {
+            MonteInbound::Envelope { env, received_ns } => {
                 self.apply_nats_envelope(world, *env, received_ns)
             }
-            MonteInbound::NatsDisconnected => {
+            MonteInbound::Disconnected => {
                 for inst in &self.feed_instruments {
                     self.engine.set_feed_stale(inst, true);
                 }
                 self.sequences.on_reconnect(&self.feed_instruments);
                 self.sync_all(world, world.now_unix_ns)
             }
-            MonteInbound::NatsReconnected => {
+            MonteInbound::Reconnected => {
                 self.sequences.on_reconnect(&self.feed_instruments);
                 0
             }
@@ -709,9 +775,48 @@ impl InlineEventProcessor for MonteSignalProcessor {
         }
     }
 
+    fn poll_direct(&mut self, world: &mut WorldState, max_coalesce: usize) -> usize {
+        let Some(rx) = self.direct_rx.take() else {
+            return 0;
+        };
+        let limit = max_coalesce.max(1);
+        let mut processed = 0usize;
+        let mut any_validity_changed = false;
+        let mut latest_now_ns = world.now_unix_ns;
+        self.dirty.clear();
+
+        while processed < limit {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    let (vc, ts_ns) = self.ingest_direct(msg);
+                    any_validity_changed |= vc;
+                    latest_now_ns = ts_ns;
+                    processed += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        self.direct_rx = Some(rx);
+
+        if processed == 0 {
+            return 0;
+        }
+        let heartbeat_due =
+            world.now.saturating_duration_since(self.last_full_refresh) >= self.heartbeat_interval;
+        if any_validity_changed || heartbeat_due {
+            self.sync_all(world, latest_now_ns)
+        } else {
+            self.sync_dirty(world, latest_now_ns)
+        }
+    }
+
+    fn arm_wake(&self, armed: bool) {
+        self.wake_armed.store(armed, Ordering::SeqCst);
+    }
+
     fn on_tick(&mut self, world: &mut WorldState) -> bool {
         let now_ns = self.engine.set_live_now_ns(world.now_unix_ns);
-        self.dirty_scratch.clear();
+        self.dirty.clear();
         if self
             .event_loop
             .next_live_clock_ns()
@@ -719,7 +824,7 @@ impl InlineEventProcessor for MonteSignalProcessor {
         {
             let mut handler = GraphApplyHandler {
                 engine: &mut self.engine,
-                dirty_indices: &mut self.dirty_scratch,
+                dirty: &mut self.dirty,
             };
             let _ = self.event_loop.process_live_clock(now_ns, &mut handler);
         }
@@ -734,7 +839,7 @@ impl InlineEventProcessor for MonteSignalProcessor {
         {
             return self.sync_all(world, now_ns) > 0;
         }
-        if !self.dirty_scratch.is_empty() {
+        if !self.dirty.is_empty() {
             return self.sync_dirty(world, now_ns) > 0;
         }
         false
@@ -781,7 +886,7 @@ pub(crate) fn spawn_monte_nats_reader(
                         info!(addr = %nats_addr, subjects = subjects.len(), "connected to Monte NATS market data");
                         if connected_once {
                             let _ = event_tx.try_send(Event::Custom(Box::new(
-                                MonteInbound::NatsReconnected,
+                                MonteInbound::Reconnected,
                             )));
                         }
                         connected_once = true;
@@ -800,7 +905,7 @@ pub(crate) fn spawn_monte_nats_reader(
                                     if let Ok(Some(env)) = parse_market_data_envelope(&msg.payload)
                                     {
                                         let _ = event_tx.try_send(Event::Custom(Box::new(
-                                            MonteInbound::NatsEnvelope {
+                                            MonteInbound::Envelope {
                                                 env: Box::new(env),
                                                 received_ns,
                                             },
@@ -811,7 +916,7 @@ pub(crate) fn spawn_monte_nats_reader(
                                 Err(err) => {
                                     warn!(error = %err, "Monte NATS read error; marking feeds stale and reconnecting in 1s");
                                     let _ = event_tx.try_send(Event::Custom(Box::new(
-                                        MonteInbound::NatsDisconnected,
+                                        MonteInbound::Disconnected,
                                     )));
                                     break;
                                 }

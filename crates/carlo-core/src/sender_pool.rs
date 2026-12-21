@@ -24,6 +24,54 @@ pub struct SenderAccountSnapshot {
     pub block_number: u64,
 }
 
+/// Read-only preview of the exact EOA, nonce, and post-replacement fees that
+/// [`SenderPool::acquire_for_tx_tiered`] would assign without mutating pool state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderPreview {
+    pub address: [u8; 20],
+    pub nonce: u64,
+    pub balance_wei: u128,
+    pub effective_fee_cap: u128,
+    pub effective_tip_cap: u128,
+    pub min_replacement_fee_cap: u128,
+    pub min_replacement_tip_cap: u128,
+    pub is_replacement: bool,
+}
+
+/// Typed failure classification returned by [`SenderPool::preview_acquire_tiered`] and
+/// [`SenderPool::acquire_for_tx_tiered_typed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderAcquireError {
+    NoSyncedSenders,
+    AllSendersBusy,
+    SpecificSenderUnavailable,
+    TipCapExceeded,
+    InsufficientFunds { min_needed_wei: u128 },
+}
+
+impl std::fmt::Display for SenderAcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSyncedSenders => {
+                f.write_str("no synced updater EOAs available (waiting for RPC account sync)")
+            }
+            Self::AllSendersBusy => f.write_str("all updater EOAs currently in use"),
+            Self::SpecificSenderUnavailable => {
+                f.write_str("requested specific updater EOA is unknown, unsynced, or busy")
+            }
+            Self::TipCapExceeded => f.write_str(
+                "no idle updater EOA fits effective priority fee cap (replacement bump too high)",
+            ),
+            Self::InsufficientFunds { min_needed_wei } => write!(
+                f,
+                "no idle updater EOA has at least {min_needed_wei} wei MON (including replacement bump)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SenderAcquireError {}
+
 #[derive(Clone, Debug)]
 pub struct SenderAssignment {
     pub assignment_id: u64,
@@ -106,6 +154,7 @@ pub struct SenderPool {
     reuse_after_blocks: u64,
     idle_poll_interval_blocks: u64,
     replacement_bump_pct: u128,
+    proportional_replacement_tip: bool,
 }
 
 impl SenderPool {
@@ -161,6 +210,7 @@ impl SenderPool {
             reuse_after_blocks: reuse_after_blocks.max(1),
             idle_poll_interval_blocks: idle_poll_interval_blocks.max(1),
             replacement_bump_pct: DEFAULT_REPLACEMENT_BUMP_PCT,
+            proportional_replacement_tip: true,
         })
     }
 
@@ -168,6 +218,14 @@ impl SenderPool {
     /// (default: `15` for +15%; configurable to match target mempool rules).
     pub fn with_replacement_bump_pct(mut self, pct: u128) -> Self {
         self.replacement_bump_pct = pct.max(1);
+        self
+    }
+
+    /// When `true` (default), if replacing an unmined nonce bumps `effective_fee_cap` above
+    /// `desired_fee_cap`, proportionally scales `desired_tip_cap` (ceiling-rounded, floored at
+    /// `min_replacement_tip_cap` and capped at `effective_fee_cap`).
+    pub fn with_proportional_replacement_tip(mut self, enabled: bool) -> Self {
+        self.proportional_replacement_tip = enabled;
         self
     }
 
@@ -438,6 +496,75 @@ impl SenderPool {
         )
     }
 
+    /// Read-only preview of the EOA, nonce, and final post-replacement fees that
+    /// [`Self::acquire_for_tx_tiered`] would assign — lets strategies inspect exact gas/RBF spend
+    /// and affordability before building calldata or committing local reservations.
+    pub fn preview_acquire_tiered(
+        &self,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+        max_effective_tip_cap: Option<u128>,
+        tier: SenderTier,
+    ) -> std::result::Result<SenderPreview, SenderAcquireError> {
+        let (_, preview, _) = self.select_candidate_slot(
+            gas_limit,
+            desired_fee_cap,
+            desired_tip_cap,
+            value_wei,
+            max_effective_tip_cap,
+            tier,
+        )?;
+        Ok(preview)
+    }
+
+    /// Typed variant of [`Self::acquire_for_tx_tiered`] returning [`SenderAcquireError`] directly
+    /// so callers can classify exact rejection reasons without string matching.
+    pub fn acquire_for_tx_tiered_typed(
+        &mut self,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+        max_effective_tip_cap: Option<u128>,
+        tier: SenderTier,
+    ) -> std::result::Result<SenderAssignment, SenderAcquireError> {
+        let (idx, preview, used_high_cursor) = self.select_candidate_slot(
+            gas_limit,
+            desired_fee_cap,
+            desired_tip_cap,
+            value_wei,
+            max_effective_tip_cap,
+            tier,
+        )?;
+        let len = self.slots.len();
+        let assignment_id = self.next_assignment_id;
+        self.next_assignment_id += 1;
+        let slot = &mut self.slots[idx];
+        slot.in_use = true;
+        slot.broadcast_pending = true;
+        slot.assignment_id = assignment_id;
+        if !matches!(tier, SenderTier::Specific(_)) {
+            if used_high_cursor {
+                self.high_cursor = (idx + 1) % len;
+            } else {
+                self.next_cursor = (idx + 1) % len;
+            }
+        }
+        Ok(SenderAssignment {
+            assignment_id,
+            address: preview.address,
+            signer: slot.signer.clone(),
+            nonce: preview.nonce,
+            balance_wei: preview.balance_wei,
+            effective_fee_cap: preview.effective_fee_cap,
+            effective_tip_cap: preview.effective_tip_cap,
+            min_replacement_fee_cap: preview.min_replacement_fee_cap,
+            min_replacement_tip_cap: preview.min_replacement_tip_cap,
+        })
+    }
+
     /// Tier-aware EOA acquisition with replacement-bump enforcement and optional effective tip cap.
     ///
     /// - [`SenderTier::Any`]: standard round-robin across all synced EOAs.
@@ -445,6 +572,7 @@ impl SenderPool {
     ///   EOAs only if no high-balance EOA is eligible.
     /// - [`SenderTier::Standard`]: prefers non-`high_balance` EOAs, falling back to high-balance
     ///   EOAs only if no standard EOA is eligible.
+    /// - [`SenderTier::Specific`]: acquires one exact EOA address (never falls back to another).
     pub fn acquire_for_tx_tiered(
         &mut self,
         gas_limit: u64,
@@ -454,17 +582,115 @@ impl SenderPool {
         max_effective_tip_cap: Option<u128>,
         tier: SenderTier,
     ) -> Result<SenderAssignment> {
+        self.acquire_for_tx_tiered_typed(
+            gas_limit,
+            desired_fee_cap,
+            desired_tip_cap,
+            value_wei,
+            max_effective_tip_cap,
+            tier,
+        )
+        .map_err(anyhow::Error::new)
+    }
+
+    fn evaluate_slot_fees(
+        &self,
+        slot: &SenderSlot,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+        max_effective_tip_cap: Option<u128>,
+    ) -> std::result::Result<SenderPreview, SenderAcquireError> {
+        let is_replacement = !slot.was_last_mined && slot.last_fee_cap > 0;
+        let (min_fee, min_tip) = if is_replacement {
+            (
+                bump_by_pct(slot.last_fee_cap, self.replacement_bump_pct),
+                bump_by_pct(slot.last_tip_cap, self.replacement_bump_pct).max(1),
+            )
+        } else {
+            (0, 0)
+        };
+        let mut effective_fee = desired_fee_cap.max(min_fee);
+        let mut effective_tip = desired_tip_cap.max(min_tip);
+        if self.proportional_replacement_tip
+            && is_replacement
+            && desired_tip_cap > 0
+            && desired_fee_cap > 0
+            && effective_fee > desired_fee_cap
+        {
+            let scaled = crate::wire::mul_div_ceil_u128(
+                desired_tip_cap,
+                effective_fee,
+                desired_fee_cap,
+            );
+            effective_tip = effective_tip.max(scaled);
+        }
+        effective_fee = effective_fee.max(effective_tip);
+        if let Some(max_tip) = max_effective_tip_cap
+            && effective_tip > max_tip
+        {
+            return Err(SenderAcquireError::TipCapExceeded);
+        }
+        let required_balance = u128::from(gas_limit)
+            .saturating_mul(effective_fee)
+            .saturating_add(value_wei);
+        if slot.balance_wei < required_balance {
+            return Err(SenderAcquireError::InsufficientFunds {
+                min_needed_wei: required_balance,
+            });
+        }
+        Ok(SenderPreview {
+            address: slot.address,
+            nonce: slot.nonce,
+            balance_wei: slot.balance_wei,
+            effective_fee_cap: effective_fee,
+            effective_tip_cap: effective_tip,
+            min_replacement_fee_cap: min_fee,
+            min_replacement_tip_cap: min_tip,
+            is_replacement,
+        })
+    }
+
+    fn select_candidate_slot(
+        &self,
+        gas_limit: u64,
+        desired_fee_cap: u128,
+        desired_tip_cap: u128,
+        value_wei: u128,
+        max_effective_tip_cap: Option<u128>,
+        tier: SenderTier,
+    ) -> std::result::Result<(usize, SenderPreview, bool), SenderAcquireError> {
+        if let SenderTier::Specific(addr) = tier {
+            let Some(&idx) = self.by_address.get(&addr) else {
+                return Err(SenderAcquireError::SpecificSenderUnavailable);
+            };
+            let slot = &self.slots[idx];
+            if !slot.initialized || slot.needs_resync || slot.in_use {
+                return Err(SenderAcquireError::SpecificSenderUnavailable);
+            }
+            let preview = self.evaluate_slot_fees(
+                slot,
+                gas_limit,
+                desired_fee_cap,
+                desired_tip_cap,
+                value_wei,
+                max_effective_tip_cap,
+            )?;
+            return Ok((idx, preview, slot.high_balance));
+        }
+
         let len = self.slots.len();
         let mut saw_synced = false;
         let mut saw_idle = false;
         let mut saw_tip_eligible = false;
         let mut min_needed_wei = u128::MAX;
-        let bump_pct = self.replacement_bump_pct;
 
         let passes: [Option<bool>; 2] = match tier {
             SenderTier::Any => [None, None],
             SenderTier::HighBalance => [Some(true), Some(false)],
             SenderTier::Standard => [Some(false), Some(true)],
+            SenderTier::Specific(_) => unreachable!(),
         };
         let pass_count = if tier == SenderTier::Any { 1 } else { 2 };
 
@@ -475,7 +701,7 @@ impl SenderPool {
             };
             for offset in 0..len {
                 let idx = (start_cursor + offset) % len;
-                let slot = &mut self.slots[idx];
+                let slot = &self.slots[idx];
                 if let Some(want_high) = filter_high
                     && slot.high_balance != want_high
                 {
@@ -490,69 +716,37 @@ impl SenderPool {
                 }
                 saw_idle = true;
 
-                // Compute replacement minimums FIRST so budget & affordability checks use final fees.
-                let (min_fee, min_tip) = if !slot.was_last_mined && slot.last_fee_cap > 0 {
-                    (
-                        bump_by_pct(slot.last_fee_cap, bump_pct),
-                        bump_by_pct(slot.last_tip_cap, bump_pct).max(1),
-                    )
-                } else {
-                    (0, 0)
-                };
-                let effective_tip = desired_tip_cap.max(min_tip);
-                if let Some(max_tip) = max_effective_tip_cap
-                    && effective_tip > max_tip
-                {
-                    continue;
+                match self.evaluate_slot_fees(
+                    slot,
+                    gas_limit,
+                    desired_fee_cap,
+                    desired_tip_cap,
+                    value_wei,
+                    max_effective_tip_cap,
+                ) {
+                    Ok(preview) => {
+                        return Ok((idx, preview, filter_high == Some(true)));
+                    }
+                    Err(SenderAcquireError::TipCapExceeded) => continue,
+                    Err(SenderAcquireError::InsufficientFunds { min_needed_wei: need }) => {
+                        saw_tip_eligible = true;
+                        min_needed_wei = min_needed_wei.min(need);
+                    }
+                    Err(_) => continue,
                 }
-                saw_tip_eligible = true;
-                let effective_fee = desired_fee_cap.max(min_fee).max(effective_tip);
-                let required_balance = u128::from(gas_limit)
-                    .saturating_mul(effective_fee)
-                    .saturating_add(value_wei);
-                min_needed_wei = min_needed_wei.min(required_balance);
-
-                if slot.balance_wei < required_balance {
-                    continue;
-                }
-
-                let assignment_id = self.next_assignment_id;
-                self.next_assignment_id += 1;
-                slot.in_use = true;
-                slot.broadcast_pending = true;
-                slot.assignment_id = assignment_id;
-                match filter_high {
-                    Some(true) => self.high_cursor = (idx + 1) % len,
-                    _ => self.next_cursor = (idx + 1) % len,
-                }
-
-                return Ok(SenderAssignment {
-                    assignment_id,
-                    address: slot.address,
-                    signer: slot.signer.clone(),
-                    nonce: slot.nonce,
-                    balance_wei: slot.balance_wei,
-                    effective_fee_cap: effective_fee,
-                    effective_tip_cap: effective_tip,
-                    min_replacement_fee_cap: min_fee,
-                    min_replacement_tip_cap: min_tip,
-                });
             }
         }
 
         if !saw_synced {
-            bail!("no synced updater EOAs available (waiting for RPC account sync)");
+            return Err(SenderAcquireError::NoSyncedSenders);
         }
         if !saw_idle {
-            bail!("all updater EOAs currently in use");
+            return Err(SenderAcquireError::AllSendersBusy);
         }
         if !saw_tip_eligible {
-            bail!(
-                "no idle updater EOA fits effective priority fee cap {:?} (replacement bump too high)",
-                max_effective_tip_cap
-            );
+            return Err(SenderAcquireError::TipCapExceeded);
         }
-        bail!("no idle updater EOA has at least {min_needed_wei} wei MON (including replacement bump)")
+        Err(SenderAcquireError::InsufficientFunds { min_needed_wei })
     }
 
     /// Record successful broadcast of a signed tx for `assignment`.
@@ -1160,5 +1354,71 @@ mod tests {
         assert_eq!(rbf.address, hi_addr);
         assert_eq!(rbf.min_replacement_fee_cap, 1_110);
         assert_eq!(rbf.effective_tip_cap, 1_110);
+    }
+
+    #[test]
+    fn preview_specific_sender_and_proportional_tip_toggle() {
+        let signers = test_signers();
+        let addr0 = signers[0].address();
+        let addr1 = signers[1].address();
+        let mut pool = SenderPool::new(signers, 1)
+            .unwrap()
+            .with_replacement_bump_pct(15)
+            .with_proportional_replacement_tip(true);
+        for &addr in &[addr0, addr1] {
+            pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+                address: addr,
+                latest_nonce: 5,
+                pending_nonce: 5,
+                balance_wei: 100_000_000_000_000_000_000,
+                block_number: 100,
+            });
+        }
+
+        // Read-only preview matches Specific acquisition without consuming the EOA.
+        let prev = pool
+            .preview_acquire_tiered(100_000, 1_000, 100, 0, None, SenderTier::Specific(addr1))
+            .unwrap();
+        assert_eq!(prev.address, addr1);
+        assert_eq!(prev.nonce, 5);
+        assert!(!prev.is_replacement);
+
+        let a1 = pool
+            .acquire_for_tx_tiered_typed(100_000, 1_000, 100, 0, None, SenderTier::Specific(addr1))
+            .unwrap();
+        assert_eq!(a1.address, addr1);
+        assert_eq!(a1.nonce, prev.nonce);
+
+        // Specific(addr1) while busy MUST NOT fall back to addr0!
+        assert!(matches!(
+            pool.preview_acquire_tiered(100_000, 1_000, 100, 0, None, SenderTier::Specific(addr1)),
+            Err(SenderAcquireError::SpecificSenderUnavailable)
+        ));
+
+        // Simulate unmined replacement where prior fee_cap = 2000 (bump -> 2300) and prior tip = 100
+        // (bump -> 115). With desired (fee=1000, tip=200):
+        // - proportional=true scales tip by 2300/1000 => 460
+        // - proportional=false keeps desired_tip.max(min_tip) => 200
+        pool.mark_submitted(&a1, [0x11; 32], 101, 2_000, 100);
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr1,
+            latest_nonce: 5,
+            pending_nonce: 6,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 103,
+        });
+        let p_prop = pool
+            .preview_acquire_tiered(100_000, 1_000, 200, 0, None, SenderTier::Specific(addr1))
+            .unwrap();
+        assert!(p_prop.is_replacement);
+        assert_eq!(p_prop.effective_fee_cap, 2_300);
+        assert_eq!(p_prop.effective_tip_cap, 460);
+
+        let pool_flat = pool.with_proportional_replacement_tip(false);
+        let p_flat = pool_flat
+            .preview_acquire_tiered(100_000, 1_000, 200, 0, None, SenderTier::Specific(addr1))
+            .unwrap();
+        assert_eq!(p_flat.effective_fee_cap, 2_300);
+        assert_eq!(p_flat.effective_tip_cap, 200);
     }
 }

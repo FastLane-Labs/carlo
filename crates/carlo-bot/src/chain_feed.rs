@@ -10,7 +10,9 @@
 //! or goes silent past `fallback_timeout_ms`) is fulfilled automatically by Carlo's
 //! built-in HTTP JSON-RPC fallback path.
 
+use crate::protocol::Event;
 use crate::rpc::RpcClient;
+use crate::runtime::EventSender;
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::{
     ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
@@ -18,6 +20,8 @@ use carlo_core::chain_feed::{
 use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::wire::parse_address;
 use serde::Deserialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -57,6 +61,63 @@ pub trait ChainFeed: Send + 'static {
         ctx: ChainFeedContext,
         shutdown: watch::Receiver<bool>,
     ) -> mpsc::Receiver<ChainEvent>;
+
+    /// Optional zero-hop fast path pushing [`Event::Chain`] directly into Core's priority
+    /// [`EventSender`] (avoiding an intermediate Tokio channel hop).
+    ///
+    /// Implementations that override `spawn_direct` should update `last_block_ms` (via
+    /// `Ordering::Release`) whenever a primary `Block` / `BlockStart` arrives so Carlo's automatic
+    /// RPC fallback watchdog knows the primary feed is alive. The default implementation bridges
+    /// [`Self::spawn`] cleanly for full compatibility.
+    fn spawn_direct(
+        self: Box<Self>,
+        ctx: ChainFeedContext,
+        event_tx: EventSender,
+        last_block_ms: Arc<AtomicU64>,
+        primary_disconnected: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        let is_rpc_primary = self.name() == "rpc-polling";
+        let mut rx = self.spawn(ctx, shutdown.clone());
+        let mut sd = shutdown;
+        let epoch_origin = Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sd.changed() => if *sd.borrow() { break; },
+                    maybe_ev = rx.recv() => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                if matches!(ev, ChainEvent::Block { .. } | ChainEvent::BlockStart(_)) {
+                                    let ms = epoch_origin.elapsed().as_millis() as u64;
+                                    last_block_ms.store(ms.max(1), Ordering::Release);
+                                    primary_disconnected.store(false, Ordering::Release);
+                                } else if matches!(ev, ChainEvent::Disconnected { .. }) {
+                                    primary_disconnected.store(true, Ordering::Release);
+                                }
+                                let _ = event_tx.send_high(Event::Chain {
+                                    event: ev,
+                                    from_fallback: false,
+                                });
+                            }
+                            None => {
+                                if !is_rpc_primary {
+                                    primary_disconnected.store(true, Ordering::Release);
+                                    let _ = event_tx.send_high(Event::Chain {
+                                        event: ChainEvent::Disconnected {
+                                            reason: "primary chain feed channel closed".to_owned(),
+                                        },
+                                        from_fallback: true,
+                                    });
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -320,9 +381,36 @@ enum WireExecEvent {
         #[serde(default)]
         proposer: Option<String>,
         #[serde(default)]
+        timestamp: Option<u64>,
+        #[serde(default)]
         proposal_epoch_ns: Option<u64>,
         #[serde(default)]
         logs: Vec<WireChainLog>,
+    },
+    BlockStart {
+        block_number: u64,
+        #[serde(default)]
+        block_hash: Option<String>,
+        #[serde(default)]
+        parent_hash: Option<String>,
+        #[serde(default)]
+        proposal_id: Option<String>,
+        /// Decimal or `0x`-hex wei string.
+        base_fee_wei: String,
+        #[serde(default)]
+        round: Option<u64>,
+        #[serde(default)]
+        proposer: Option<String>,
+        #[serde(default)]
+        timestamp: Option<u64>,
+        #[serde(default)]
+        proposal_epoch_ns: Option<u64>,
+    },
+    BlockQc {
+        block_number: u64,
+        block_id: String,
+        round: u64,
+        epoch: u64,
     },
     ProposalRejected {
         block_number: u64,
@@ -348,6 +436,8 @@ enum WireExecEvent {
         block_number: u64,
         #[serde(default)]
         proposal_id: Option<String>,
+        #[serde(default)]
+        tx_index: Option<u32>,
         gas_used: u64,
         /// Decimal or `0x`-hex wei string.
         effective_gas_price: String,
@@ -362,6 +452,18 @@ enum WireExecEvent {
         /// Decimal or `0x`-hex wei string.
         balance_wei: String,
         block_number: u64,
+        #[serde(default)]
+        proposal_id: Option<String>,
+    },
+    Storage {
+        block_number: u64,
+        #[serde(default)]
+        proposal_id: Option<String>,
+        #[serde(default)]
+        tx_index: Option<u32>,
+        address: String,
+        slot: String,
+        value: String,
     },
     Resync {
         #[serde(default)]
@@ -391,6 +493,7 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             base_fee_wei,
             round,
             proposer,
+            timestamp,
             proposal_epoch_ns,
             logs,
         } => {
@@ -424,6 +527,7 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                     base_fee_wei,
                     round,
                     proposer,
+                    timestamp,
                     proposal_epoch_ns,
                     received_at: Some(Instant::now()),
                 },
@@ -431,6 +535,57 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 snapshot: None,
             })
         }
+        WireExecEvent::BlockStart {
+            block_number,
+            block_hash,
+            parent_hash,
+            proposal_id,
+            base_fee_wei,
+            round,
+            proposer,
+            timestamp,
+            proposal_epoch_ns,
+        } => {
+            let block_hash = match block_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => parse_hex_32(h)?,
+                _ => [0u8; 32],
+            };
+            let parent_hash = match parent_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            let proposer = match proposer.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            Ok(ChainEvent::BlockStart(ChainBlockHead {
+                block_number,
+                block_hash,
+                parent_hash,
+                proposal_id,
+                base_fee_wei: parse_u128_str(&base_fee_wei)?,
+                round,
+                proposer,
+                timestamp,
+                proposal_epoch_ns,
+                received_at: Some(Instant::now()),
+            }))
+        }
+        WireExecEvent::BlockQc {
+            block_number,
+            block_id,
+            round,
+            epoch,
+        } => Ok(ChainEvent::BlockQc {
+            block_number,
+            block_id: parse_hex_32(&block_id)?,
+            round,
+            epoch,
+        }),
         WireExecEvent::ProposalRejected {
             block_number,
             block_hash,
@@ -482,6 +637,7 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             status,
             block_number,
             proposal_id,
+            tx_index,
             gas_used,
             effective_gas_price,
             logs,
@@ -501,6 +657,7 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 status,
                 block_number,
                 proposal_id,
+                tx_index,
                 gas_used,
                 effective_gas_price: parse_u128_str(&effective_gas_price)?,
                 logs: decoded_logs,
@@ -512,13 +669,44 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             pending_nonce,
             balance_wei,
             block_number,
-        } => Ok(ChainEvent::AccountUpdated(SenderAccountSnapshot {
-            address: parse_address(&address)?,
-            latest_nonce,
-            pending_nonce: pending_nonce.unwrap_or(latest_nonce),
-            balance_wei: parse_u128_str(&balance_wei)?,
+            proposal_id,
+        } => {
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            Ok(ChainEvent::AccountUpdated {
+                snapshot: SenderAccountSnapshot {
+                    address: parse_address(&address)?,
+                    latest_nonce,
+                    pending_nonce: pending_nonce.unwrap_or(latest_nonce),
+                    balance_wei: parse_u128_str(&balance_wei)?,
+                    block_number,
+                },
+                proposal_id,
+            })
+        }
+        WireExecEvent::Storage {
             block_number,
-        })),
+            proposal_id,
+            tx_index,
+            address,
+            slot,
+            value,
+        } => {
+            let proposal_id = match proposal_id.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
+                _ => None,
+            };
+            Ok(ChainEvent::StorageUpdated {
+                block_number,
+                proposal_id,
+                tx_index,
+                address: parse_address(&address)?,
+                slot: parse_hex_32(&slot)?,
+                value: parse_hex_32(&value)?,
+            })
+        }
         WireExecEvent::Resync { reason } => Ok(ChainEvent::ResyncRequired {
             reason: if reason.is_empty() {
                 "external feed requested resync".to_owned()
@@ -739,11 +927,15 @@ mod tests {
             "block_number": 42001
         }"#;
         match parse_exec_event_json(acct_json).unwrap() {
-            ChainEvent::AccountUpdated(a) => {
+            ChainEvent::AccountUpdated {
+                snapshot: a,
+                proposal_id,
+            } => {
                 assert_eq!(a.address, [0xcc; 20]);
                 assert_eq!(a.latest_nonce, 5);
                 assert_eq!(a.pending_nonce, 5);
                 assert_eq!(a.balance_wei, 44_000_000_000_000_000_000);
+                assert!(proposal_id.is_none());
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -775,5 +967,85 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+
+        let block_start_json = br#"{
+            "type": "block_start",
+            "block_number": 42003,
+            "block_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "parent_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "proposal_id": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "base_fee_wei": "50000000000",
+            "timestamp": 1700001234,
+            "round": 88
+        }"#;
+        match parse_exec_event_json(block_start_json).unwrap() {
+            ChainEvent::BlockStart(head) => {
+                assert_eq!(head.block_number, 42003);
+                assert_eq!(head.timestamp, Some(1_700_001_234));
+                assert_eq!(head.round, Some(88));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let qc_json = br#"{
+            "type": "block_qc",
+            "block_number": 42003,
+            "block_id": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "round": 88,
+            "epoch": 7
+        }"#;
+        assert!(matches!(
+            parse_exec_event_json(qc_json).unwrap(),
+            ChainEvent::BlockQc {
+                block_number: 42003,
+                round: 88,
+                epoch: 7,
+                ..
+            }
+        ));
+
+        let storage_json = br#"{
+            "type": "storage",
+            "block_number": 42003,
+            "proposal_id": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "address": "0xdddddddddddddddddddddddddddddddddddddddd",
+            "slot": "0x0000000000000000000000000000000000000000000000000000000000000007",
+            "value": "0x00000000000000000000000000000000000000000000000000000000000000ff",
+            "tx_index": 3
+        }"#;
+        match parse_exec_event_json(storage_json).unwrap() {
+            ChainEvent::StorageUpdated {
+                block_number,
+                proposal_id,
+                address,
+                slot,
+                value,
+                tx_index,
+            } => {
+                assert_eq!(block_number, 42003);
+                assert_eq!(proposal_id, Some([0x55; 32]));
+                assert_eq!(address, [0xdd; 20]);
+                assert_eq!(slot[31], 7);
+                assert_eq!(value[31], 0xff);
+                assert_eq!(tx_index, Some(3));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let scoped_acct_json = br#"{
+            "type": "account",
+            "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "latest_nonce": 6,
+            "balance_wei": "43000000000000000000",
+            "block_number": 42003,
+            "proposal_id": "0x5555555555555555555555555555555555555555555555555555555555555555"
+        }"#;
+        assert!(matches!(
+            parse_exec_event_json(scoped_acct_json).unwrap(),
+            ChainEvent::AccountUpdated {
+                proposal_id: Some(p),
+                ..
+            } if p == [0x55; 32]
+        ));
     }
 }

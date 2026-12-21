@@ -653,6 +653,7 @@ impl TakerPlanner for MooseTakerPlanner {
         );
 
         out.push(Action::ExecuteTaker(Box::new(TakerAction {
+            client_tag: 0,
             pair_label: resp.pair_label.clone(),
             pair_key: resp.pair_key,
             tokens_touched: vec![resp.pair_key.0, resp.pair_key.1],

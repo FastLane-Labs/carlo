@@ -1,6 +1,7 @@
 //! Single-owner unified [`WorldState`] read directly by [`crate::strategy::Strategy`] and mutated
 //! exclusively by [`crate::core::EngineCore`] on a single pinned OS thread (zero locks!).
 
+use crate::leader::LeaderBlockInfo;
 use crate::signals::SignalState;
 use crate::telemetry::{NoopTelemetry, TelemetrySink};
 use crate::tracker::{ConfirmedRiskMeta, PublicationTracker};
@@ -16,25 +17,65 @@ use carlo_core::wire::parse_address;
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// In-memory FastLane validator schedule owned by [`WorldState`] (zero `RwLock`!).
+///
+/// Retains all public leader metadata (`round`, `epoch`, `leader_id`, `leader_secp_pubkey`,
+/// `leader_coinbase`, `fastlane_enabled`) plus monotonic `generation` and `last_refresh` provenance
+/// for custom schedulers.
 #[derive(Clone, Debug, Default)]
 pub struct FastLaneSchedule {
-    by_block: BTreeMap<u64, bool>,
+    by_block: BTreeMap<u64, LeaderBlockInfo>,
+    generation: u64,
     last_refresh: Option<Instant>,
 }
 
 impl FastLaneSchedule {
-    pub fn update(&mut self, entries: &[(u64, bool)], fetched_at: Instant) {
-        for &(block, enabled) in entries {
-            self.by_block.insert(block, enabled);
+    pub fn update(&mut self, entries: &[LeaderBlockInfo], fetched_at: Instant) {
+        for info in entries {
+            self.by_block.insert(info.block_number, info.clone());
         }
         if let Some(&max_block) = self.by_block.keys().next_back() {
             let cutoff = max_block.saturating_sub(32);
             self.by_block.retain(|&b, _| b >= cutoff);
         }
+        self.generation = self.generation.saturating_add(1);
         self.last_refresh = Some(fetched_at);
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub fn last_refresh(&self) -> Option<Instant> {
+        self.last_refresh
+    }
+
+    /// Returns the full [`LeaderBlockInfo`] for `target_block` if the schedule is fresher than
+    /// `max_stale`.
+    #[inline]
+    pub fn entry(
+        &self,
+        target_block: u64,
+        now: Instant,
+        max_stale: Duration,
+    ) -> Option<&LeaderBlockInfo> {
+        let last = self.last_refresh?;
+        if now.saturating_duration_since(last) > max_stale {
+            return None;
+        }
+        self.by_block.get(&target_block)
+    }
+
+    /// Returns the full [`LeaderBlockInfo`] for `target_block` regardless of staleness (useful
+    /// when a strategy implements its own staleness/provenance policy via [`Self::last_refresh`]).
+    #[inline]
+    pub fn entry_unchecked(&self, target_block: u64) -> Option<&LeaderBlockInfo> {
+        self.by_block.get(&target_block)
     }
 
     #[inline]
@@ -44,11 +85,8 @@ impl FastLaneSchedule {
         now: Instant,
         max_stale: Duration,
     ) -> Option<bool> {
-        let last = self.last_refresh?;
-        if now.saturating_duration_since(last) > max_stale {
-            return None;
-        }
-        self.by_block.get(&target_block).copied()
+        self.entry(target_block, now, max_stale)
+            .map(|e| e.fastlane_enabled)
     }
 }
 
@@ -84,6 +122,8 @@ pub type PairKey = ([u8; 20], [u8; 20]);
 #[derive(Clone, Debug)]
 pub struct InFlightTx {
     pub dispatch_id: u64,
+    /// Caller-assigned correlation tag (`0` if unset), echoed back in broadcast/failure events.
+    pub client_tag: u64,
     pub kind: TxKind,
     pub sender: [u8; 20],
     pub nonce: u64,
@@ -100,6 +140,8 @@ pub struct InFlightTx {
     /// True after a header-only `TxIncluded` released the EOA nonce early while retaining this
     /// entry to fetch full log evidence via `Command::CheckReceipt` (prevents double-releasing).
     pub mined_nonce_recorded: bool,
+    /// Optional per-dispatch cancellation flag shared with `TxBroadcaster`.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Single-owner in-flight transaction table indexed deterministically by `dispatch_id`
@@ -131,6 +173,8 @@ impl InFlightTracker {
         tx.tx_hash = Some(tx_hash);
         tx.broadcast_at = Some(sent_at);
         self.by_hash.insert(tx_hash, dispatch_id);
+        self.by_sender_nonce
+            .insert((tx.sender, tx.nonce), dispatch_id);
         Some(tx)
     }
 
@@ -138,6 +182,13 @@ impl InFlightTracker {
         let tx = self.by_id.remove(&dispatch_id)?;
         if self.by_sender_nonce.get(&(tx.sender, tx.nonce)) == Some(&dispatch_id) {
             self.by_sender_nonce.remove(&(tx.sender, tx.nonce));
+            if let Some((&sib_id, _)) = self
+                .by_id
+                .iter()
+                .find(|(_, other)| other.sender == tx.sender && other.nonce == tx.nonce)
+            {
+                self.by_sender_nonce.insert((tx.sender, tx.nonce), sib_id);
+            }
         }
         if let Some(h) = tx.tx_hash
             && self.by_hash.get(&h) == Some(&dispatch_id)

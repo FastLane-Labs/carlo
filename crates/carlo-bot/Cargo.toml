@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+crossbeam-channel.workspace = true
 hex.workspace = true
 carlo-core = { path = "../carlo-core" }
 reqwest.workspace = true

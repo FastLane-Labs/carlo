@@ -1255,13 +1255,33 @@ pub fn decode_u64_return(ret: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(b))
 }
 
-/// ABI-encode FastLane AuctionHandler `flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)`.
-/// Matches Monad's live FastLane AuctionHandler (`0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58`).
+/// ABI-encode FastLane AuctionHandler `flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)`
+/// using standard defaults (`executeOnLoss = true`, `payBidOnFail = false`).
 pub fn encode_fastlane_flash_bid(
     bid_wei: u128,
     target_block_number: u64,
     prop_amm: [u8; 20],
     searcher_calldata: &[u8],
+) -> Vec<u8> {
+    encode_fastlane_flash_bid_with_flags(
+        bid_wei,
+        target_block_number,
+        prop_amm,
+        searcher_calldata,
+        true,
+        false,
+    )
+}
+
+/// ABI-encode FastLane AuctionHandler `flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)`
+/// with explicit `execute_on_loss` and `pay_bid_on_fail` flags.
+pub fn encode_fastlane_flash_bid_with_flags(
+    bid_wei: u128,
+    target_block_number: u64,
+    prop_amm: [u8; 20],
+    searcher_calldata: &[u8],
+    execute_on_loss: bool,
+    pay_bid_on_fail: bool,
 ) -> Vec<u8> {
     let sel = *SEL_FLASH_EXECUTION_BID;
     let padded_payload = searcher_calldata.len().div_ceil(32) * 32;
@@ -1271,8 +1291,8 @@ pub fn encode_fastlane_flash_bid(
     out.extend_from_slice(&Word::from_u128(bid_wei).0); // bidAmount
     out.extend_from_slice(&Word::from_u64(7 * 32).0); // offset(txHashes)
     out.extend_from_slice(&Word::from_u64(target_block_number).0); // targetBlockNumber
-    out.extend_from_slice(&Word::from_u64(1).0); // executeOnLoss = true
-    out.extend_from_slice(&Word::from_u64(0).0); // payBidOnFail = false
+    out.extend_from_slice(&Word::from_u64(u64::from(execute_on_loss)).0);
+    out.extend_from_slice(&Word::from_u64(u64::from(pay_bid_on_fail)).0);
     let mut addr_word = [0u8; 32];
     addr_word[12..32].copy_from_slice(&prop_amm);
     out.extend_from_slice(&addr_word); // searcherToAddress
@@ -1644,5 +1664,28 @@ mod tests {
         assert!(!decoded_shadow.pair_enabled);
         assert!(decoded_shadow.passes_quote_caps);
         assert!(decoded_shadow.passes_settle_caps);
+    }
+
+    #[test]
+    fn encode_fastlane_flash_bid_with_flags_encodes_custom_booleans() {
+        let target = [0x44; 20];
+        let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let default_enc = encode_fastlane_flash_bid(1234, 999, target, &payload);
+        let f_f = encode_fastlane_flash_bid_with_flags(1234, 999, target, &payload, false, false);
+        let t_f = encode_fastlane_flash_bid_with_flags(1234, 999, target, &payload, true, false);
+        let f_t = encode_fastlane_flash_bid_with_flags(1234, 999, target, &payload, false, true);
+        let t_t = encode_fastlane_flash_bid_with_flags(1234, 999, target, &payload, true, true);
+        assert_eq!(default_enc, t_f);
+
+        // ABI args: (uint256 bid [4..36], offset(bytes32[]) [36..68], uint256 targetBlock [68..100],
+        // bool executeOnLoss [100..132], bool payBidOnFail [132..164], address target [164..196], ...).
+        assert_eq!(f_f[131], 0);
+        assert_eq!(f_f[163], 0);
+        assert_eq!(t_f[131], 1);
+        assert_eq!(t_f[163], 0);
+        assert_eq!(f_t[131], 0);
+        assert_eq!(f_t[163], 1);
+        assert_eq!(t_t[131], 1);
+        assert_eq!(t_t[163], 1);
     }
 }

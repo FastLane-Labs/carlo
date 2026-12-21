@@ -135,6 +135,7 @@ fn head_with_id(block_number: u64, id_byte: u8, parent_byte: u8, now: Instant) -
         parent_hash: Some([parent_byte; 32]),
         proposal_id: Some([id_byte; 32]),
         base_fee_wei: 50_000_000_000,
+        timestamp: Some(1_700_000_000 + block_number),
         round: Some(block_number),
         proposer: Some([0xee; 32]),
         proposal_epoch_ns: Some(block_number * 1_000_000_000),
@@ -454,6 +455,7 @@ fn proposal_rollback_restores_sender_nonce_without_rpc_and_late_sibling_reject_p
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0xaa; 32]),
+                tx_index: Some(0),
                 gas_used: 21_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
@@ -611,6 +613,7 @@ fn direct_sibling_replacement_reorg_restores_sender_nonce_without_rpc() {
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0xaa; 32]),
+                tx_index: Some(0),
                 gas_used: 21_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
@@ -857,6 +860,7 @@ fn early_tx_inclusion_before_tx_broadcast_reconciles_cleanly_by_sender_and_nonce
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0x10; 32]),
+                tx_index: Some(0),
                 gas_used: 95_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![carlo_core::chain_feed::ChainLog {
@@ -880,10 +884,12 @@ fn early_tx_inclusion_before_tx_broadcast_reconciles_cleanly_by_sender_and_nonce
     let _ = core.step(
         Event::TxBroadcast {
             dispatch_id: dispatch.dispatch_id,
+            client_tag: 0,
             sender,
             nonce: 10,
             tx_hash: [0x55; 32],
             sent_at: t0 + Duration::from_millis(2),
+            returned_at: t0 + Duration::from_millis(3),
             effective_fee_cap: dispatch.assignment.effective_fee_cap,
             effective_tip_cap: dispatch.assignment.effective_tip_cap,
         },
@@ -946,6 +952,7 @@ fn parallel_taker_batch_allocates_distinct_tiered_eoas_and_broadcaster_aborts_st
                 return;
             }
             let make_leg = |tier: SenderTier, send_at: Option<Instant>, label: &str| TakerAction {
+                client_tag: 0,
                 pair_label: label.to_owned(),
                 pair_key: ([0x01; 20], [0x02; 20]),
                 tokens_touched: vec![[0x01; 20], [0x02; 20]],

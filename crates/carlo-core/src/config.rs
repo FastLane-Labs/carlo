@@ -62,10 +62,22 @@ pub struct RuntimeTuningConfig {
     /// (default: 4, range: 1..=32).
     #[serde(default = "default_broadcast_workers")]
     pub broadcast_workers: usize,
+    /// Optional per-worker Linux CPU core IDs for pinning `TxBroadcaster` OS threads (empty = unpinned).
+    #[serde(default)]
+    pub broadcast_pin_cpus: Vec<usize>,
     /// Final tight CPU spin window (microseconds) before a scheduled `send_at` release deadline
     /// (default: 500 us).
     #[serde(default = "default_precision_spin_window_us")]
     pub precision_spin_window_us: u64,
+    /// Optional tight CPU spin threshold (microseconds) before a Core `next_deadline()` wakeup
+    /// when `busy_poll == false` (default: 0 = pure OS sleep; set e.g. 250-500 us to eliminate
+    /// kernel wake jitter on timed deadlines without 100% CPU burn).
+    #[serde(default)]
+    pub spin_before_timer_us: u64,
+    /// Upper bound on consecutive direct market-data packets coalesced into one inline flush before
+    /// waking `Strategy::on_event` (default: 64; 1 disables coalescing).
+    #[serde(default = "default_max_signal_coalesce")]
+    pub max_signal_coalesce: usize,
     /// Maximum speculative proposal nodes retained in `ProposalTree` (default: 16).
     #[serde(default = "default_proposal_tree_capacity")]
     pub proposal_tree_capacity: usize,
@@ -126,7 +138,10 @@ impl Default for RuntimeTuningConfig {
             event_queue_capacity: default_event_queue_capacity(),
             max_events_per_turn: default_max_events_per_turn(),
             broadcast_workers: default_broadcast_workers(),
+            broadcast_pin_cpus: Vec::new(),
             precision_spin_window_us: default_precision_spin_window_us(),
+            spin_before_timer_us: 0,
+            max_signal_coalesce: default_max_signal_coalesce(),
             proposal_tree_capacity: default_proposal_tree_capacity(),
             receipt_rpc_defer_ms: default_receipt_rpc_defer_ms(),
             receipt_timeout_secs: default_receipt_timeout_secs(),
@@ -152,6 +167,7 @@ fn default_event_queue_capacity() -> usize { 8192 }
 fn default_max_events_per_turn() -> usize { 256 }
 fn default_broadcast_workers() -> usize { 4 }
 fn default_precision_spin_window_us() -> u64 { 500 }
+fn default_max_signal_coalesce() -> usize { 64 }
 fn default_proposal_tree_capacity() -> usize { 16 }
 fn default_receipt_rpc_defer_ms() -> u64 { 1_500 }
 fn default_receipt_timeout_secs() -> u64 { 6 }
@@ -256,6 +272,24 @@ pub struct ChainConfig {
     pub chain_id: u64,
     /// Ordered list of HTTP JSON-RPC endpoints (first is primary, rest are failover).
     pub rpc_urls: Vec<String>,
+    /// Optional dedicated HTTP JSON-RPC endpoint list used exclusively for `eth_sendRawTransaction`
+    /// so raw broadcasts never contend on connection pools with background reads (defaults to `rpc_urls`).
+    #[serde(default)]
+    pub submit_rpc_urls: Vec<String>,
+    /// Enable `TCP_NODELAY` on RPC HTTP connections (default: true).
+    #[serde(default = "default_true")]
+    pub rpc_tcp_nodelay: bool,
+    /// Maximum concurrent read/state JSON-RPC calls (default: 32; 0 = unlimited).
+    #[serde(default = "default_max_concurrent_rpc_calls")]
+    pub max_concurrent_rpc_calls: usize,
+    /// Maximum concurrent high-gas `eth_call` requests exceeding `high_gas_eth_call_threshold`
+    /// (default: 2; 0 = unlimited).
+    #[serde(default = "default_max_concurrent_high_gas_calls")]
+    pub max_concurrent_high_gas_calls: usize,
+    /// Gas-limit boundary classifying an `eth_call` as high-gas for dedicated concurrency gating
+    /// (default: 8_100_000).
+    #[serde(default = "default_high_gas_eth_call_threshold")]
+    pub high_gas_eth_call_threshold: u64,
     /// Block time in milliseconds (Monad = 300ms).
     #[serde(default = "default_block_time_ms")]
     pub block_time_ms: u64,
@@ -666,6 +700,10 @@ pub struct SendersConfig {
     /// Minimum percentage fee bump when replacing an unmined nonce (default: 15).
     #[serde(default = "default_replacement_bump_pct")]
     pub replacement_bump_pct: u64,
+    /// Scale desired priority fee proportionally when a replacement fee bump raises `maxFeePerGas`
+    /// above the requested fee cap (default: true).
+    #[serde(default = "default_true")]
+    pub proportional_replacement_tip: bool,
     /// Optional subset of updater EOA addresses (`0x...`) designated as high-balance senders
     /// preferred for taker bids/PGA (`SenderTier::HighBalance`).
     #[serde(default)]
@@ -683,6 +721,7 @@ impl Default for SendersConfig {
             rpc_poll_interval_ms: default_sender_poll_ms(),
             idle_poll_interval_blocks: default_idle_poll_interval_blocks(),
             replacement_bump_pct: default_replacement_bump_pct(),
+            proportional_replacement_tip: true,
             high_balance_senders: Vec::new(),
             refill: RefillConfig::default(),
         }
@@ -1483,6 +1522,15 @@ fn default_xstock_sync_interval_secs() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_max_concurrent_rpc_calls() -> usize {
+    32
+}
+fn default_max_concurrent_high_gas_calls() -> usize {
+    2
+}
+fn default_high_gas_eth_call_threshold() -> u64 {
+    8_100_000
 }
 fn default_leader_api_url() -> String {
     MONAD_DEFAULT_LEADER_API.to_owned()

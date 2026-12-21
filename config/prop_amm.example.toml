@@ -65,6 +65,18 @@ rpc_urls = [
   # "https://your-backup-rpc.example.com",
 ]
 
+# Optional dedicated endpoints reserved exclusively for raw transaction submission (bypasses read
+# concurrency limits and quiet-window deferral; defaults to `rpc_urls` when empty).
+# submit_rpc_urls = ["http://127.0.0.1:8545"]
+
+# Enable TCP_NODELAY on HTTP JSON-RPC sockets (default: true).
+rpc_tcp_nodelay = true
+
+# Optional read-RPC concurrency controls (0 = unlimited; high-gas eth_call uses its own cap).
+max_concurrent_rpc_calls = 0
+max_concurrent_high_gas_calls = 0
+high_gas_eth_call_threshold = 5000000
+
 # block_time_ms — Expected nominal block interval in milliseconds (informational / timing
 #   reference; actual quote expiration and cadence count onchain block numbers directly).
 #   Depends on: Monad consensus block cadence (~300ms).
@@ -1192,6 +1204,11 @@ rpc_poll_interval_ms = 300
 #   Decrease (e.g. 3): faster idle balance discovery; slightly higher RPC calls per EOA.
 idle_poll_interval_blocks = 15
 
+# proportional_replacement_tip — When replacing an unmined nonce whose bumped maxFeePerGas exceeds
+#   the desired fee cap, proportionally scale the desired priority tip as well (default: true; set
+#   false to enforce only the flat replacement_bump_pct floor on priority fees).
+proportional_replacement_tip = true
+
 # -----------------------------------------------------------------------------
 # [senders.refill] — Atomic Updater Gas Refills & WMON/MON Reserve Maintenance
 # -----------------------------------------------------------------------------
@@ -1802,13 +1819,25 @@ event_queue_capacity = 8192
 # max_events_per_turn — Max queued events drained in one Core turn before ticking timers (default: 256).
 max_events_per_turn = 256
 
-# broadcast_workers — Number of dedicated OS worker threads in the parallel TxBroadcaster pool
-#   (signs EIP-1559 txs and handles precision `send_at` release concurrently; range: 1..=32).
+# broadcast_workers — Number of dedicated OS worker threads in the work-stealing TxBroadcaster pool
+#   (signs EIP-1559 txs with thread-local RLP scratch and handles precision `send_at` release
+#   concurrently; range: 1..=32).
 broadcast_workers = 4
+
+# broadcast_pin_cpus — Optional per-worker Linux CPU core pins for `TxBroadcaster` OS threads.
+# broadcast_pin_cpus = [3, 4, 5, 6]
 
 # precision_spin_window_us — Final tight CPU spin window (microseconds) before a scheduled `send_at`
 #   release deadline (default: 500 us).
 precision_spin_window_us = 500
+
+# spin_before_timer_us — Optional sub-millisecond Core spin window (microseconds) before a due
+#   Strategy/inline timer deadline when `busy_poll = false` (default: 0 = sleep full duration).
+spin_before_timer_us = 0
+
+# max_signal_coalesce — Max consecutive direct-ring market-data packets coalesced into one
+#   `SignalsUpdated` micro-batch flush in `carlo-inprocess` (default: 32).
+max_signal_coalesce = 32
 
 # proposal_tree_capacity — Max speculative proposal DAG nodes retained in `ProposalTree` (default: 16).
 proposal_tree_capacity = 16

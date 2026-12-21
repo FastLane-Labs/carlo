@@ -15,9 +15,10 @@ use carlo_core::wire::{
     encode_shadow_simulate_swap_call, format_address, function_selector,
 };
 use serde_json::{Value, json};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 static SEL_BALANCE_OF: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("balanceOf(address)"));
 static SEL_TOTAL_SUPPLY: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("totalSupply()"));
@@ -72,6 +73,7 @@ pub struct BlockHead {
     pub block_number: u64,
     pub block_hash: [u8; 32],
     pub base_fee_wei: u128,
+    pub timestamp: Option<u64>,
 }
 
 impl BlockHead {
@@ -82,7 +84,9 @@ impl BlockHead {
 
 impl From<BlockHead> for carlo_core::chain_feed::ChainBlockHead {
     fn from(h: BlockHead) -> Self {
-        Self::new(h.block_number, h.block_hash, None, h.base_fee_wei)
+        let mut head = Self::new(h.block_number, h.block_hash, None, h.base_fee_wei);
+        head.timestamp = h.timestamp;
+        head
     }
 }
 
@@ -92,6 +96,7 @@ impl From<&carlo_core::chain_feed::ChainBlockHead> for BlockHead {
             block_number: h.block_number,
             block_hash: h.block_hash,
             base_fee_wei: h.base_fee_wei,
+            timestamp: h.timestamp,
         }
     }
 }
@@ -107,6 +112,7 @@ pub struct ReceiptLog {
 pub struct TxReceipt {
     pub status: bool,
     pub block_number: u64,
+    pub tx_index: Option<u32>,
     pub gas_used: u64,
     pub effective_gas_price: u128,
     pub logs: Vec<ReceiptLog>,
@@ -202,29 +208,137 @@ impl FactoryPoolStatus {
     }
 }
 
+/// Configurable transport, concurrency, high-gas `eth_call` lane, and quiet-window gating options
+/// for [`RpcClient`].
+#[derive(Clone, Debug)]
+pub struct RpcClientConfig {
+    pub tcp_nodelay: bool,
+    pub timeout: Duration,
+    /// Maximum concurrent read/state RPC calls (`0` = unlimited).
+    pub max_concurrent_calls: usize,
+    /// Maximum concurrent high-gas `eth_call`s above `high_gas_threshold` (`0` = unlimited).
+    pub max_concurrent_high_gas_calls: usize,
+    /// Gas limit above which an `eth_call` additionally acquires a high-gas permit.
+    pub high_gas_threshold: u64,
+    /// Optional shared quiet-window flag (driven by Core's `Strategy::is_quiet_window`); while
+    /// `true`, gated background read calls pause briefly so colocated RPC capacity stays free for
+    /// transaction broadcasts. `send_raw_transaction` always bypasses this gate!
+    pub quiet_window: Option<Arc<AtomicBool>>,
+    /// Maximum time a gated read call will defer while `quiet_window` stays true before proceeding.
+    pub max_quiet_defer: Duration,
+}
+
+impl Default for RpcClientConfig {
+    fn default() -> Self {
+        Self {
+            tcp_nodelay: true,
+            timeout: Duration::from_secs(5),
+            max_concurrent_calls: 0,
+            max_concurrent_high_gas_calls: 0,
+            high_gas_threshold: 8_100_000,
+            quiet_window: None,
+            max_quiet_defer: Duration::from_millis(120),
+        }
+    }
+}
+
+/// Single entry inside a JSON-RPC 2.0 batch submitted via [`RpcClient::call_batch`].
+#[derive(Clone, Debug)]
+pub struct RpcBatchRequest {
+    pub method: String,
+    pub params: Value,
+}
+
+impl RpcBatchRequest {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            method: method.into(),
+            params,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     urls: Vec<String>,
     http: reqwest::Client,
-    next_id: std::sync::Arc<AtomicUsize>,
+    next_id: Arc<AtomicUsize>,
+    read_sem: Option<Arc<Semaphore>>,
+    high_gas_sem: Option<Arc<Semaphore>>,
+    high_gas_threshold: u64,
+    quiet_window: Option<Arc<AtomicBool>>,
+    max_quiet_defer: Duration,
 }
 
 impl RpcClient {
     pub fn new(urls: Vec<String>) -> Result<Self> {
+        Self::with_config(urls, RpcClientConfig::default())
+    }
+
+    pub fn with_config(urls: Vec<String>, cfg: RpcClientConfig) -> Result<Self> {
         if urls.is_empty() {
             bail!("at least one RPC URL is required");
         }
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .tcp_nodelay(cfg.tcp_nodelay)
+            .pool_max_idle_per_host(16)
+            .timeout(cfg.timeout)
             .build()?;
         Ok(Self {
             urls,
             http,
-            next_id: std::sync::Arc::new(AtomicUsize::new(1)),
+            next_id: Arc::new(AtomicUsize::new(1)),
+            read_sem: (cfg.max_concurrent_calls > 0)
+                .then(|| Arc::new(Semaphore::new(cfg.max_concurrent_calls))),
+            high_gas_sem: (cfg.max_concurrent_high_gas_calls > 0)
+                .then(|| Arc::new(Semaphore::new(cfg.max_concurrent_high_gas_calls))),
+            high_gas_threshold: cfg.high_gas_threshold,
+            quiet_window: cfg.quiet_window,
+            max_quiet_defer: cfg.max_quiet_defer,
         })
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+    /// Returns a clone of this client's configured URL list.
+    pub fn urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    async fn wait_quiet_window_if_needed(&self) {
+        let Some(flag) = self.quiet_window.as_ref() else {
+            return;
+        };
+        if !flag.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = Instant::now() + self.max_quiet_defer;
+        while flag.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn call_inner(&self, method: &str, params: Value, gas_hint: Option<u64>, bypass_gate: bool) -> Result<Value> {
+        let _read_permit = if !bypass_gate {
+            self.wait_quiet_window_if_needed().await;
+            match self.read_sem.as_ref() {
+                Some(sem) => Some(sem.acquire().await.map_err(|_| anyhow!("rpc semaphore closed"))?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let _high_gas_permit = if !bypass_gate
+            && gas_hint.is_some_and(|g| g > self.high_gas_threshold)
+            && let Some(sem) = self.high_gas_sem.as_ref()
+        {
+            Some(
+                sem.acquire()
+                    .await
+                    .map_err(|_| anyhow!("high-gas rpc semaphore closed"))?,
+            )
+        } else {
+            None
+        };
+
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({
             "jsonrpc": "2.0",
@@ -274,6 +388,84 @@ impl RpcClient {
         Err(last_err.unwrap_or_else(|| anyhow!("all RPC endpoints failed for {method}")))
     }
 
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_inner(method, params, None, false).await
+    }
+
+    /// Executes a JSON-RPC 2.0 batch in a single HTTP round trip (occupying one read concurrency
+    /// permit), returning per-request results aligned with `requests`.
+    pub async fn call_batch(&self, requests: &[RpcBatchRequest]) -> Result<Vec<Result<Value>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.wait_quiet_window_if_needed().await;
+        let _read_permit = match self.read_sem.as_ref() {
+            Some(sem) => Some(sem.acquire().await.map_err(|_| anyhow!("rpc semaphore closed"))?),
+            None => None,
+        };
+        let mut ids = Vec::with_capacity(requests.len());
+        let mut batch = Vec::with_capacity(requests.len());
+        for req in requests {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            ids.push(id);
+            batch.push(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": req.method,
+                "params": req.params,
+            }));
+        }
+        let mut last_err = None;
+        for url in &self.urls {
+            match self.http.post(url).json(&batch).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.as_u16() == 429 || status.is_server_error() {
+                        last_err = Some(anyhow!("{url} HTTP {status} for batch"));
+                        continue;
+                    }
+                    let items: Vec<Value> = match resp.json().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_err = Some(anyhow!("{url} batch decode error: {e}"));
+                            continue;
+                        }
+                    };
+                    let mut by_id: std::collections::HashMap<usize, Result<Value>> =
+                        std::collections::HashMap::with_capacity(items.len());
+                    for item in items {
+                        let Some(id) = item.get("id").and_then(|v| v.as_u64()).map(|n| n as usize)
+                        else {
+                            continue;
+                        };
+                        if let Some(err_obj) = item.get("error") {
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown rpc error");
+                            by_id.insert(id, Err(anyhow!("rpc batch error: {msg}")));
+                        } else if let Some(res) = item.get("result") {
+                            by_id.insert(id, Ok(res.clone()));
+                        } else {
+                            by_id.insert(id, Err(anyhow!("missing result in rpc batch item")));
+                        }
+                    }
+                    let out = ids
+                        .into_iter()
+                        .map(|id| {
+                            by_id
+                                .remove(&id)
+                                .unwrap_or_else(|| Err(anyhow!("missing id {id} in rpc batch response")))
+                        })
+                        .collect();
+                    return Ok(out);
+                }
+                Err(e) => last_err = Some(anyhow!("{url} batch transport error: {e}")),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("all RPC endpoints failed for batch")))
+    }
+
     pub async fn chain_id(&self) -> Result<u64> {
         let res = self.call("eth_chainId", json!([])).await?;
         parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad chainId result"))?)
@@ -290,11 +482,16 @@ impl RpcClient {
             .get("baseFeePerGas")
             .and_then(|v| v.as_str())
             .unwrap_or("0x0");
+        let timestamp = blk
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_hex_u64(s).ok());
         let block_hash = parse_hex_word(hash_hex).map(|w| w.0).unwrap_or([0u8; 32]);
         Ok(BlockHead {
             block_number: parse_hex_u64(num_hex)?,
             block_hash,
             base_fee_wei: parse_hex_u128(base_hex)?,
+            timestamp,
         })
     }
 
@@ -411,7 +608,9 @@ impl RpcClient {
         if let Some(gas) = gas_limit {
             obj["gas"] = json!(format!("0x{gas:x}"));
         }
-        let res = self.call("eth_call", json!([obj, block_tag])).await?;
+        let res = self
+            .call_inner("eth_call", json!([obj, block_tag]), gas_limit, false)
+            .await?;
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
@@ -451,8 +650,14 @@ impl RpcClient {
     }
 
     pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<[u8; 32]> {
+        // Raw transaction broadcast ALWAYS bypasses quiet-window and read concurrency gates!
         let res = self
-            .call("eth_sendRawTransaction", json!([format!("0x{}", hex::encode(raw_tx))]))
+            .call_inner(
+                "eth_sendRawTransaction",
+                json!([format!("0x{}", hex::encode(raw_tx))]),
+                None,
+                true,
+            )
             .await?;
         let bytes = parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad tx hash"))?)?;
         if bytes.len() != 32 {
@@ -475,6 +680,11 @@ impl RpcClient {
         }
         let status = parse_hex_u64(res.get("status").and_then(|v| v.as_str()).unwrap_or("0x0"))? == 1;
         let block_number = parse_hex_u64(res.get("blockNumber").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
+        let tx_index = res
+            .get("transactionIndex")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_hex_u64(s).ok())
+            .and_then(|n| u32::try_from(n).ok());
         let gas_used = parse_hex_u64(res.get("gasUsed").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
         let effective_gas_price = parse_hex_u128(
             res.get("effectiveGasPrice")
@@ -512,6 +722,7 @@ impl RpcClient {
         Ok(Some(TxReceipt {
             status,
             block_number,
+            tx_index,
             gas_used,
             effective_gas_price,
             logs,
@@ -1173,5 +1384,117 @@ mod tests {
         let mut tainted = base;
         tainted.has_used_unsupported_impl = true;
         assert!(!tainted.has_valid_forward_upgrade());
+    }
+
+    #[tokio::test]
+    async fn rpc_batch_call_and_quiet_window_gate_bypass_for_send_raw_tx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let resp_body = if let Some(arr) = parsed.as_array() {
+                        // Return batch elements in REVERSE order to prove `call_batch` aligns by id!
+                        let out: Vec<Value> = arr
+                            .iter()
+                            .rev()
+                            .map(|item| {
+                                let id = item.get("id").cloned().unwrap_or(json!(0));
+                                let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": format!("0x{}", hex::encode(method.as_bytes()))
+                                })
+                            })
+                            .collect();
+                        serde_json::to_string(&out).unwrap()
+                    } else {
+                        let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                        let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                        let result = if method == "eth_sendRawTransaction" {
+                            json!("0x1111111111111111111111111111111111111111111111111111111111111111")
+                        } else {
+                            json!("0x000000000000000000000000000000000000000000000000000000000000002a")
+                        };
+                        json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let quiet = Arc::new(AtomicBool::new(false));
+        let client = RpcClient::with_config(
+            vec![format!("http://{addr}")],
+            RpcClientConfig {
+                tcp_nodelay: true,
+                timeout: Duration::from_secs(2),
+                max_concurrent_calls: 4,
+                max_concurrent_high_gas_calls: 1,
+                high_gas_threshold: 1_000_000,
+                quiet_window: Some(Arc::clone(&quiet)),
+                max_quiet_defer: Duration::from_millis(80),
+            },
+        )
+        .unwrap();
+
+        // 1. JSON-RPC batch aligns out-of-order responses back to caller order!
+        let batch_res = client
+            .call_batch(&[
+                RpcBatchRequest::new("eth_blockNumber", json!([])),
+                RpcBatchRequest::new("eth_gasPrice", json!([])),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(batch_res.len(), 2);
+        assert_eq!(
+            batch_res[0].as_ref().unwrap().as_str().unwrap(),
+            format!("0x{}", hex::encode("eth_blockNumber"))
+        );
+        assert_eq!(
+            batch_res[1].as_ref().unwrap().as_str().unwrap(),
+            format!("0x{}", hex::encode("eth_gasPrice"))
+        );
+
+        // 2. While quiet_window is active, send_raw_transaction bypasses it immediately, while
+        //    eth_call_at defers up to `max_quiet_defer`!
+        quiet.store(true, Ordering::Release);
+        let t_send = Instant::now();
+        let tx_hash = client.send_raw_transaction(&[0x02, 0xc0]).await.unwrap();
+        let send_elapsed = t_send.elapsed();
+        assert_eq!(tx_hash, [0x11; 32]);
+        assert!(
+            send_elapsed < Duration::from_millis(50),
+            "send_raw_transaction must bypass quiet_window immediately (took {send_elapsed:?})"
+        );
+
+        let t_call = Instant::now();
+        let out = client.eth_call_at([0xaa; 20], &[0xde, 0xad], "latest").await.unwrap();
+        let call_elapsed = t_call.elapsed();
+        assert_eq!(out[31], 0x2a);
+        assert!(
+            call_elapsed >= Duration::from_millis(65),
+            "eth_call_at must defer during quiet_window (took {call_elapsed:?})"
+        );
+        quiet.store(false, Ordering::Release);
+        server.abort();
     }
 }

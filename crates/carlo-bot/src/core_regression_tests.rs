@@ -156,6 +156,7 @@ fn head_id(block_number: u64, id_byte: u8, parent_byte: u8, now: Instant) -> Cha
         parent_hash: Some([parent_byte; 32]),
         proposal_id: Some([id_byte; 32]),
         base_fee_wei: 50_000_000_000,
+        timestamp: Some(1_700_000_000 + block_number),
         round: Some(block_number),
         proposer: Some([0xee; 32]),
         proposal_epoch_ns: Some(block_number * 1_000_000_000),
@@ -743,6 +744,7 @@ fn unconfirmed_urgent_side_pull_retries_next_block_and_bypasses_backoff() {
     let _ = core.step(
         Event::TxBroadcastFailed {
             dispatch_id: first_tx.dispatch_id,
+            client_tag: 0,
             sender: first_tx.assignment.address,
             nonce: first_tx.assignment.nonce,
             aborted_by_epoch: false,
@@ -751,6 +753,7 @@ fn unconfirmed_urgent_side_pull_retries_next_block_and_bypasses_backoff() {
             tip_cap: first_tx.assignment.effective_tip_cap,
             tx_hash: None,
             sent_at: None,
+            returned_at: None,
         },
         t0 + Duration::from_millis(500),
         now_ns + 500_000_000,
@@ -1166,6 +1169,7 @@ fn pre_proposal_tx_inclusion_isolates_rejection_and_reconciles_on_acceptance() {
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0xaa; 32]),
+                tx_index: Some(0),
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![lane1_log(core.world.prop_amm)],
@@ -1212,6 +1216,7 @@ fn pre_proposal_tx_inclusion_isolates_rejection_and_reconciles_on_acceptance() {
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0xbb; 32]),
+                tx_index: Some(0),
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![lane1_log(core.world.prop_amm)],
@@ -1290,6 +1295,7 @@ fn delayed_old_sibling_block_end_never_regresses_active_tip() {
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0xaa; 32]),
+                tx_index: Some(0),
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
@@ -1409,6 +1415,7 @@ fn conflicting_block_finalized_switches_atomically_or_suspends_trading() {
                 status: true,
                 block_number: 101,
                 proposal_id: Some([0xbb; 32]),
+                tx_index: Some(0),
                 gas_used: 90_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
@@ -1677,10 +1684,12 @@ fn stale_rpc_receipt_timeout_preserves_replacement_tx_on_same_sender_nonce() {
     let _ = core.step(
         Event::TxBroadcast {
             dispatch_id: d1.dispatch_id,
+            client_tag: 0,
             sender,
             nonce: 7,
             tx_hash: hash_b,
             sent_at: t0 + Duration::from_millis(5),
+            returned_at: t0 + Duration::from_millis(6),
             effective_fee_cap: d1.assignment.effective_fee_cap,
             effective_tip_cap: d1.assignment.effective_tip_cap,
         },
@@ -1754,6 +1763,7 @@ fn already_known_broadcast_error_preserves_tracking_and_attaches_hash() {
     let _ = core.step(
         Event::TxBroadcastFailed {
             dispatch_id: d.dispatch_id,
+            client_tag: 0,
             sender,
             nonce: 3,
             aborted_by_epoch: false,
@@ -1762,6 +1772,7 @@ fn already_known_broadcast_error_preserves_tracking_and_attaches_hash() {
             tip_cap: d.assignment.effective_tip_cap,
             tx_hash: Some(known_hash),
             sent_at: Some(t0 + Duration::from_millis(5)),
+            returned_at: Some(t0 + Duration::from_millis(6)),
         },
         t0 + Duration::from_millis(6),
         now_ns + 6_000_000,
@@ -1832,6 +1843,7 @@ fn header_only_tx_inclusion_releases_nonce_and_checks_rpc_receipt() {
                 status: true,
                 block_number: 100,
                 proposal_id: Some([0x10; 32]),
+                tx_index: Some(0),
                 gas_used: 95_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![],
@@ -1868,6 +1880,7 @@ fn header_only_tx_inclusion_releases_nonce_and_checks_rpc_receipt() {
                 status: true,
                 block_number: 100,
                 proposal_id: None,
+                tx_index: Some(0),
                 gas_used: 95_000,
                 effective_gas_price: 50_000_000_000,
                 logs: vec![lane1_log(core.world.prop_amm)],
@@ -1922,6 +1935,7 @@ fn dummy_dispatch(id: u64, epoch: u64, send_at: Option<Instant>, signer: &LocalS
         .unwrap();
     TxDispatch {
         dispatch_id: id,
+        client_tag: 0,
         epoch,
         kind: carlo_core::execution::TxKind::MakerPrices,
         label: "test".to_owned(),
@@ -1936,6 +1950,8 @@ fn dummy_dispatch(id: u64, epoch: u64, send_at: Option<Instant>, signer: &LocalS
         head_block: 100,
         target_block: 101,
         send_at,
+        cancel: None,
+        exclusive_claim: None,
     }
 }
 
@@ -2089,6 +2105,7 @@ fn replay_runner_receipt_poll_ordering_is_strictly_deterministic() {
             self.fired = true;
             for i in 0..8u8 {
                 out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    client_tag: 0,
                     label: "raw-burst",
                     to: [0x22; 20],
                     calldata: vec![i, 0x01, 0x02],
@@ -2102,6 +2119,7 @@ fn replay_runner_receipt_poll_ordering_is_strictly_deterministic() {
                     sender_tier: carlo_core::execution::SenderTier::Any,
                     send_at: None,
                     target_block: 101,
+                    cancel: None,
                 }));
             }
         }
@@ -2138,10 +2156,12 @@ fn replay_runner_receipt_poll_ordering_is_strictly_deterministic() {
                     now_ns + 5_000_000,
                     Event::TxBroadcast {
                         dispatch_id: d.dispatch_id,
+                        client_tag: 0,
                         sender: d.assignment.address,
                         nonce: d.assignment.nonce,
                         tx_hash: [idx as u8 + 1; 32],
                         sent_at: t0 + Duration::from_millis(5),
+                        returned_at: t0 + Duration::from_millis(6),
                         effective_fee_cap: d.assignment.effective_fee_cap,
                         effective_tip_cap: d.assignment.effective_tip_cap,
                     },
@@ -2174,4 +2194,694 @@ fn replay_runner_receipt_poll_ordering_is_strictly_deterministic() {
             "CheckReceipt ordering across 8 in-flight txs must be strictly deterministic"
         );
     }
+}
+
+// =============================================================================
+// 22. Two-lane priority EventSender drains high-priority lane before normal burst
+// =============================================================================
+
+#[test]
+fn two_lane_event_channel_prioritizes_high_lane_over_normal_burst() {
+    let (tx, mut rx) = event_channel(256);
+    for _ in 0..100 {
+        assert!(tx.try_send(Event::TimerTick));
+    }
+    assert!(tx.try_send_high(Event::ResnapshotFailed {
+        epoch: 7,
+        reason: "urgent".to_owned(),
+    }));
+
+    match rx.try_recv().unwrap() {
+        Event::ResnapshotFailed { epoch, .. } => assert_eq!(epoch, 7),
+        _ => panic!("high-priority event must drain before queued normal-lane burst"),
+    }
+}
+
+// =============================================================================
+// 23. Work-stealing TxBroadcaster: no head-of-line blocking, sync fast path & journal sink
+// =============================================================================
+
+#[test]
+fn broadcaster_work_stealing_sync_fast_path_and_journal_sink() {
+    use crate::runtime::TxJournalSink;
+    use std::sync::Mutex;
+
+    struct SyncRecordingTransport {
+        sent: AtomicUsize,
+    }
+    impl TxTransport for SyncRecordingTransport {
+        fn name(&self) -> &'static str {
+            "sync-recording"
+        }
+        fn send_raw_tx<'a>(
+            &'a self,
+            _env: &'a SignedTxEnvelope,
+        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+            panic!("sync fast path must bypass async send_raw_tx");
+        }
+        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Option<Result<(), anyhow::Error>> {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Some(Ok(()))
+        }
+    }
+
+    struct RecordingJournal {
+        dispatched: Mutex<Vec<u64>>,
+        results: Mutex<Vec<(u64, bool)>>,
+    }
+    impl TxJournalSink for RecordingJournal {
+        fn on_tx_dispatched(&self, env: &SignedTxEnvelope, _sent_at: Instant) {
+            self.dispatched.lock().unwrap().push(env.client_tag);
+        }
+        fn on_tx_result(
+            &self,
+            env: &SignedTxEnvelope,
+            sent_at: Instant,
+            returned_at: Instant,
+            error: Option<&str>,
+        ) {
+            assert!(returned_at >= sent_at);
+            self.results
+                .lock()
+                .unwrap()
+                .push((env.client_tag, error.is_none()));
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let signer = LocalSigner::from_hex(
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+    )
+    .unwrap();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let transport = Arc::new(SyncRecordingTransport {
+        sent: AtomicUsize::new(0),
+    });
+    let journal = Arc::new(RecordingJournal {
+        dispatched: Mutex::new(Vec::new()),
+        results: Mutex::new(Vec::new()),
+    });
+    let (ev_tx, mut ev_rx) = event_channel(128);
+    let mut b = TxBroadcaster::spawn_with_options(
+        2,
+        &[],
+        Duration::from_micros(200),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        Arc::clone(&journal) as Arc<dyn TxJournalSink>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+
+    // Job 1 holds worker 0 for +250ms; immediate jobs 2..=5 MUST steal onto worker 1 right away!
+    let t_start = Instant::now();
+    let mut slow = dummy_dispatch(1, 1, Some(t_start + Duration::from_millis(250)), &signer);
+    slow.client_tag = 1001;
+    b.submit(slow);
+    for id in 2..=5u64 {
+        let mut fast = dummy_dispatch(id, 1, None, &signer);
+        fast.client_tag = 1000 + id;
+        b.submit(fast);
+    }
+
+    let mut fast_done = 0usize;
+    while fast_done < 4 {
+        match ev_rx.recv_timeout(Duration::from_millis(120)).unwrap() {
+            Event::TxBroadcast {
+                dispatch_id,
+                client_tag,
+                sent_at,
+                returned_at,
+                ..
+            } => {
+                assert!((2..=5).contains(&dispatch_id));
+                assert_eq!(client_tag, 1000 + dispatch_id);
+                assert!(returned_at >= sent_at);
+                fast_done += 1;
+            }
+            _ => panic!("unexpected event while waiting for fast siblings"),
+        }
+    }
+    assert!(
+        t_start.elapsed() < Duration::from_millis(150),
+        "immediate sibling jobs must NOT be head-of-line blocked by a send_at-held job"
+    );
+
+    b.shutdown();
+    assert_eq!(transport.sent.load(Ordering::Relaxed), 4);
+    assert_eq!(journal.dispatched.lock().unwrap().len(), 4);
+    assert_eq!(journal.results.lock().unwrap().len(), 4);
+}
+
+// =============================================================================
+// 24. SubmitExclusivePair shares ONE (sender, nonce), broadcasts <= 1, preserves winner EOA
+// =============================================================================
+
+#[test]
+fn submit_exclusive_pair_shares_nonce_broadcasts_at_most_one_and_preserves_winner_eoa() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 9, 100);
+    let sender = addrs[0];
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct PairStrategy {
+        emitted: bool,
+    }
+    impl Strategy for PairStrategy {
+        fn name(&self) -> &'static str {
+            "pair-strategy"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if self.emitted || !matches!(event, Event::TimerTick) || !world.is_chain_ready() {
+                return;
+            }
+            self.emitted = true;
+            let mk = |tag: u64, byte: u8| crate::protocol::RawTxAction {
+                client_tag: tag,
+                label: "pair-leg",
+                to: [0x22; 20],
+                calldata: vec![byte, 0x01, 0x02],
+                value_wei: 0,
+                gas_limit: 100_000,
+                priority_fee_wei: 1_000_000_000,
+                max_fee_per_gas_wei: 60_000_000_000,
+                max_effective_tip_cap: None,
+                route: carlo_core::execution::TxRouteIntent::DirectPga,
+                access_list: vec![],
+                target_block: 101,
+                send_at: None,
+                sender_tier: carlo_core::execution::SenderTier::Any,
+                cancel: None,
+            };
+            out.push(Action::SubmitExclusivePair {
+                primary: Box::new(mk(101, 0xaa)),
+                fallback: Box::new(mk(102, 0xbb)),
+            });
+        }
+    }
+
+    let mut core = EngineCore::new(world, PairStrategy { emitted: false });
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let batch = cmds
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitBatch(b) => Some(b),
+            _ => None,
+        })
+        .expect("SubmitExclusivePair must emit SubmitBatch of 2 dispatches");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].assignment.address, sender);
+    assert_eq!(batch[1].assignment.address, sender);
+    assert_eq!(batch[0].assignment.nonce, 9);
+    assert_eq!(batch[1].assignment.nonce, 9);
+    assert_eq!(batch[0].client_tag, 101);
+    assert_eq!(batch[1].client_tag, 102);
+    assert!(Arc::ptr_eq(
+        batch[0].exclusive_claim.as_ref().unwrap(),
+        batch[1].exclusive_claim.as_ref().unwrap()
+    ));
+
+    // Execute both legs concurrently on a 2-worker TxBroadcaster -> EXACTLY ONE may broadcast!
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let epoch = Arc::new(AtomicU64::new(core.world.chain.chain_epoch()));
+    let transport = Arc::new(DelayedTransport {
+        delay: Duration::ZERO,
+        sent: AtomicUsize::new(0),
+    });
+    let (ev_tx, mut ev_rx) = event_channel(64);
+    let mut b = TxBroadcaster::spawn(
+        2,
+        Duration::from_micros(200),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+    b.submit_batch(batch);
+
+    let mut outcomes = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while outcomes.len() < 2 && Instant::now() < deadline {
+        if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(50)) {
+            outcomes.push(ev);
+        }
+    }
+    b.shutdown();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(
+        transport.sent.load(Ordering::Relaxed),
+        1,
+        "shared exclusive_claim must guarantee at most ONE broadcast"
+    );
+
+    // Feed the loser's TxBroadcastFailed FIRST, then the winner's TxBroadcast into Core:
+    // the EOA MUST remain reserved for the winner and NEVER be freed early!
+    outcomes.sort_by_key(|ev| matches!(ev, Event::TxBroadcast { .. }));
+    assert!(matches!(outcomes[0], Event::TxBroadcastFailed { aborted_by_epoch: true, .. }));
+    assert!(matches!(outcomes[1], Event::TxBroadcast { .. }));
+    for (idx, ev) in outcomes.into_iter().enumerate() {
+        let _ = core.step(
+            ev,
+            t0 + Duration::from_millis((idx as u64 + 1) * 5),
+            now_ns + (idx as u64 + 1) * 5_000_000,
+        );
+    }
+    assert!(
+        core.world.senders.as_ref().unwrap().statuses()[0].in_use,
+        "winning sibling must keep EOA reserved after losing sibling aborts"
+    );
+    assert_eq!(core.world.in_flight.len(), 1);
+}
+
+// =============================================================================
+// 25. Action::CancelDispatch aborts one send_at-held tx without bumping epoch
+// =============================================================================
+
+#[test]
+fn cancel_dispatch_aborts_scheduled_tx_without_bumping_global_epoch() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(2, 1, 100);
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct CancelStrategy {
+        step: u8,
+    }
+    impl Strategy for CancelStrategy {
+        fn name(&self) -> &'static str {
+            "cancel-strategy"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if !matches!(event, Event::TimerTick) || !world.is_chain_ready() {
+                return;
+            }
+            if self.step == 0 {
+                self.step = 1;
+                let mk = |tag: u64, delay_ms: u64| crate::protocol::RawTxAction {
+                    client_tag: tag,
+                    label: "sched",
+                    to: [0x22; 20],
+                    calldata: vec![0xaa, tag as u8],
+                    value_wei: 0,
+                    gas_limit: 80_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    max_effective_tip_cap: None,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: vec![],
+                    target_block: 101,
+                    send_at: Some(Instant::now() + Duration::from_millis(delay_ms)),
+                    sender_tier: carlo_core::execution::SenderTier::Any,
+                    cancel: None,
+                };
+                out.push(Action::RawTx(mk(77, 250)));
+                out.push(Action::RawTx(mk(88, 25)));
+            } else if self.step == 1 {
+                self.step = 2;
+                out.push(Action::CancelDispatch(77));
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, CancelStrategy { step: 0 });
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let epoch_before = core.world.chain.chain_epoch();
+    let cmds1 = core.step(Event::TimerTick, t0, now_ns);
+    let dispatches: Vec<TxDispatch> = cmds1
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatches.len(), 2);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let epoch = Arc::new(AtomicU64::new(epoch_before));
+    let transport = Arc::new(DelayedTransport {
+        delay: Duration::ZERO,
+        sent: AtomicUsize::new(0),
+    });
+    let (ev_tx, mut ev_rx) = event_channel(64);
+    let mut b = TxBroadcaster::spawn(
+        2,
+        Duration::from_micros(200),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+    b.submit_batch(dispatches);
+
+    // Cancel ONLY client_tag=77 -> global epoch MUST stay unchanged and tag=88 MUST still send!
+    let cmds2 = core.step(Event::TimerTick, t0 + Duration::from_millis(5), now_ns + 5_000_000);
+    assert_eq!(core.world.chain.chain_epoch(), epoch_before);
+    assert!(!cmds2.iter().any(|c| matches!(c, Command::BumpEpoch(_))));
+
+    let mut saw_cancelled_77 = false;
+    let mut saw_sent_88 = false;
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while !(saw_cancelled_77 && saw_sent_88) && Instant::now() < wait_until {
+        if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(50)) {
+            match ev {
+                Event::TxBroadcastFailed {
+                    client_tag: 77,
+                    aborted_by_epoch: true,
+                    ..
+                } => saw_cancelled_77 = true,
+                Event::TxBroadcast { client_tag: 88, .. } => saw_sent_88 = true,
+                _ => {}
+            }
+        }
+    }
+    b.shutdown();
+    assert!(saw_cancelled_77, "CancelDispatch(77) must abort tag 77 before send_at");
+    assert!(saw_sent_88, "unrelated sibling tag 88 must still broadcast cleanly");
+    assert_eq!(transport.sent.load(Ordering::Relaxed), 1);
+}
+
+// =============================================================================
+// 26. Strategy::on_action_rejected delivers exact reason + client_tag synchronously
+// =============================================================================
+
+#[test]
+fn on_action_rejected_delivers_exact_reason_and_client_tag_synchronously() {
+    use carlo_core::execution::{ActionRejectReason, SenderTier};
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(1, 1, 100);
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct RejectProbeStrategy {
+        fired: bool,
+        rejected: Vec<(u64, ActionRejectReason)>,
+    }
+    impl Strategy for RejectProbeStrategy {
+        fn name(&self) -> &'static str {
+            "reject-probe"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if self.fired || !matches!(event, Event::TimerTick) || !world.is_chain_ready() {
+                return;
+            }
+            self.fired = true;
+            let base = crate::protocol::RawTxAction {
+                client_tag: 0,
+                label: "probe",
+                to: [0x22; 20],
+                calldata: vec![0xaa],
+                value_wei: 0,
+                gas_limit: 100_000,
+                priority_fee_wei: 5_000_000_000,
+                max_fee_per_gas_wei: 60_000_000_000,
+                max_effective_tip_cap: None,
+                route: carlo_core::execution::TxRouteIntent::DirectPga,
+                access_list: vec![],
+                target_block: 101,
+                send_at: None,
+                sender_tier: SenderTier::Any,
+                cancel: None,
+            };
+
+            // 501: Tip exceeds max_effective_tip_cap
+            let mut tip_cap = base.clone();
+            tip_cap.client_tag = 501;
+            tip_cap.max_effective_tip_cap = Some(1_000_000_000);
+            out.push(Action::RawTx(tip_cap));
+
+            // 502: Value exceeds EOA balance (100 MON -> request 500 MON)
+            let mut poor = base.clone();
+            poor.client_tag = 502;
+            poor.value_wei = 500_000_000_000_000_000_000;
+            out.push(Action::RawTx(poor));
+
+            // 503: Specific unknown EOA
+            let mut missing = base;
+            missing.client_tag = 503;
+            missing.sender_tier = SenderTier::Specific([0x99; 20]);
+            out.push(Action::RawTx(missing));
+        }
+        fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
+            self.rejected.push((client_tag, reason));
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        RejectProbeStrategy {
+            fired: false,
+            rejected: Vec::new(),
+        },
+    );
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
+        "all three rejected actions must emit zero tx submissions"
+    );
+    assert_eq!(
+        core.strategy.rejected,
+        vec![
+            (501, ActionRejectReason::TipCapExceeded),
+            (502, ActionRejectReason::InsufficientFunds),
+            (503, ActionRejectReason::SenderUnavailable),
+        ]
+    );
+}
+
+// =============================================================================
+// 27. Early consensus events wake Strategy & LeaderSchedule preserves full LeaderBlockInfo
+// =============================================================================
+
+#[test]
+fn early_consensus_events_wake_strategy_and_leader_schedule_preserves_full_metadata() {
+    use crate::leader::LeaderBlockInfo;
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, addrs) = sender_pool(1, 4, 100);
+    let sender = addrs[0];
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct ConsensusObserver {
+        starts: usize,
+        qcs: usize,
+        storages: usize,
+    }
+    impl Strategy for ConsensusObserver {
+        fn name(&self) -> &'static str {
+            "consensus-observer"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, _out: &mut ActionBuf) {
+            if let Event::Chain { event: cev, .. } = event {
+                match cev {
+                    ChainEvent::BlockStart(_) => self.starts += 1,
+                    ChainEvent::BlockQc { .. } => self.qcs += 1,
+                    ChainEvent::StorageUpdated { .. } => self.storages += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        ConsensusObserver {
+            starts: 0,
+            qcs: 0,
+            storages: 0,
+        },
+    );
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // LeaderScheduleUpdated preserves full metadata + bumps monotonic generation!
+    assert_eq!(core.world.leader.generation(), 0);
+    let _ = core.step(
+        Event::LeaderScheduleUpdated {
+            entries: vec![LeaderBlockInfo {
+                block_number: 101,
+                round: Some(901),
+                epoch: Some(7),
+                leader_id: Some(42),
+                leader_secp_pubkey: Some("0x02aabb".to_owned()),
+                leader_coinbase: Some([0xee; 20]),
+                fastlane_enabled: true,
+            }],
+            fetched_at: t0,
+        },
+        t0,
+        now_ns,
+    );
+    assert_eq!(core.world.leader.generation(), 1);
+    let entry = core
+        .world
+        .leader
+        .entry(101, t0, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(entry.round, Some(901));
+    assert_eq!(entry.epoch, Some(7));
+    assert_eq!(entry.leader_id, Some(42));
+    assert_eq!(entry.leader_coinbase, Some([0xee; 20]));
+    assert!(entry.fastlane_enabled);
+
+    // BlockStart, BlockQc, StorageUpdated wake Strategy without mutating head (still block 100)!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockStart(head_id(101, 0xaa, 0x10, t0)),
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 1,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockQc {
+                block_number: 101,
+                block_id: [0xaa; 32],
+                round: 101,
+                epoch: 7,
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 2,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::StorageUpdated {
+                block_number: 101,
+                proposal_id: Some([0xaa; 32]),
+                address: [0xdd; 20],
+                slot: [0x01; 32],
+                value: [0x02; 32],
+                tx_index: Some(0),
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 3,
+    );
+    // Proposal-scoped AccountUpdated for unseen proposal 0xaa stays isolated until 0xaa lands!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::AccountUpdated {
+                snapshot: SenderAccountSnapshot {
+                    address: sender,
+                    latest_nonce: 5,
+                    pending_nonce: 5,
+                    balance_wei: 99_000_000_000_000_000_000,
+                    block_number: 101,
+                },
+                proposal_id: Some([0xaa; 32]),
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns + 4,
+    );
+
+    assert_eq!(core.strategy.starts, 1);
+    assert_eq!(core.strategy.qcs, 1);
+    assert_eq!(core.strategy.storages, 1);
+    assert_eq!(core.world.head().unwrap().block_number, 100);
+    assert_eq!(
+        core.world.senders.as_ref().unwrap().statuses()[0].nonce,
+        4,
+        "proposal-scoped AccountUpdated for unseen 0xaa must not prematurely mutate active SenderPool"
+    );
+
+    // Once proposal 0xaa lands, its drained overlay applies cleanly!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0xaa, 0x10, t0 + Duration::from_millis(10)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert_eq!(core.world.head().unwrap().block_number, 101);
+    assert_eq!(
+        core.world.chain.active().unwrap().senders[&sender].next_nonce,
+        5
+    );
 }

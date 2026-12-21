@@ -10,26 +10,26 @@ Carlo is designed so operators can start immediately with battle-tested defaults
 
 ```text
   ┌────────────────────────── ASYNC I/O INGRESS EDGES ──────────────────────────┐
-  │  ChainFeed (ExecEvents / RPC)  │  Monte NATS / Direct CEX  │  Leader / RPC  │
+  │  ChainFeed (ExecEvents / RPC)  │  Monte NATS / Direct Ring  │  Leader / RPC │
   └───────────────────────────────┬─────────────────────────────────────────────┘
-                                  │ single bounded channel (Event)
+                                  │ lock-free two-lane priority queue (Event)
                                   ▼
   ┌──────────────────── SINGLE-THREADED DETERMINISTIC CORE ─────────────────────┐
-  │  Pinned OS thread (--pin-cpu / --busy-poll), ZERO locks, ZERO .await        │
+  │  Pinned OS thread (--pin-cpu / --busy-poll / spin_before_timer_us)          │
   │  • Optional InlineEventProcessor: Monte MarketDataEngine + SignalGraph      │
-  │    updates WorldState.signals directly in L1 cache (zero seqlock/hop!)      │
+  │    coalesces direct ring packets in L1 cache (zero alloc, zero locks!)      │
   │  • WorldState: ProposalTree DAG + SignalState + SenderPool + InFlightTracker│
   │  • Strategy::on_event(&WorldState, &Event, &mut ActionBuf)  [pure &mut self]│
-  │  • Authoritative safety gates (shadow mode, epoch fence, EOA & seq alloc)   │
+  │  • Authoritative safety gates, exclusive pairs, per-tx cancel & reject hooks│
   └──────────────────┬───────────────────────────────────┬──────────────────────┘
                      │ Command::SubmitTx / SubmitBatch   │ Maintenance / Quotes
                      ▼                                   ▼
   ┌───────────────────────────┐         ┌───────────────────────────────────────┐
-  │  Parallel TxBroadcaster   │         │  Async Edge Workers (Tokio)           │
-  │  (N dedicated OS threads) │         │  • Background pinned getPoolData RPC  │
-  │  • Parallel secp256k1 sign│         │  • Moose /v1/quote + depth refresh    │
-  │  • send_at spin + epoch   │         │  • CapitalManager (Neverland/Euler)   │
-  │  • Pluggable TxTransport  │         │  • Durable gasRefiller / EffectHandler│
+  │ Work-Stealing Broadcaster │         │  Async Edge Workers (Tokio)           │
+  │ (N pinned OS threads)     │         │  • Gated read RPC + call_batch        │
+  │ • Thread-local RLP scratch│         │  • Moose /v1/quote + depth refresh    │
+  │ • Non-blocking async/sync │         │  • CapitalManager (Neverland/Euler)   │
+  │ • TxTransport + Journal   │         │  • Durable gasRefiller / EffectHandler│
   └───────────────────────────┘         └───────────────────────────────────────┘
 ```
 
@@ -61,11 +61,12 @@ Carlo is designed so operators can start immediately with battle-tested defaults
 | Adapter Trait | Built-in Default | What It Owns |
 | --- | --- | --- |
 | **`ChainFeed`** | `RpcPollingChainFeed` / `NatsExecEventsFeed` / `ChannelChainFeed` | Block heads, incremental Page 0 logs, `ProposalRejected`, `BlockFinalized`, instant `TxIncluded`, and `AccountUpdated` with automatic HTTP RPC failover. See [CHAIN_FEED.md](CHAIN_FEED.md). |
-| **`TxTransport`** | `RpcTxTransport` | Raw signed transaction dispatch from parallel `TxBroadcaster` threads (swap in private relays, multi-RPC sprayers, or custom TCP/IPC sockets without touching `SenderPool` or signing). |
+| **`TxTransport`** | `RpcTxTransport` (dedicated gate-free `submit_rpc`) | Raw signed transaction dispatch from work-stealing `TxBroadcaster` threads — non-blocking async (`send_raw_tx`) or zero-hop synchronous (`send_raw_tx_sync`) for raw TCP/IPC sockets. |
+| **`TxJournalSink`** | `NoopJournalSink` | Optional non-blocking post-send lifecycle sink (`on_tx_dispatched`, `on_tx_result` with `sent_at`/`returned_at`), paired with `RuntimeBuilder::with_initial_in_flight(...)` for crash recovery. |
 | **`CapitalManager`** | `DefaultLendingCapitalManager` / `NoopCapitalManager` | Periodic off-loop rebalancing, Neverland/Euler lending maintenance, or custom CEX hedgers. |
 | **`TelemetrySink`** | `PrometheusTelemetry` / `NoopTelemetry` | Lock-free Maker, Taker, Gas/MEV, EOA, ChainFeed, Capital, and Shadow-Mode telemetry + built-in Prometheus `/metrics` & `/healthz`. |
-| **`EffectHandler`** | None (optional) | Handles arbitrary `Action::CustomEffect` payloads off the hot thread and feeds results back into Core as `Event::Custom`. |
-| **`InlineEventProcessor`** | `MonteSignalProcessor` (in `carlo-inprocess`) | Preprocesses inbound `Event::Custom` packets directly on Core's OS thread before `Strategy::on_event`. |
+| **`EffectHandler`** | `NoopEffectHandler` (optional) | Receives shared [`RuntimeContext`] in `init(...)` and handles arbitrary `Action::CustomEffect` payloads off the hot thread, returning `Event::Custom`. |
+| **`InlineEventProcessor`** | `MonteSignalProcessor` (in `carlo-inprocess`) | Preprocesses inbound packets directly on Core's OS thread via a zero-allocation coalescing direct ring (`poll_direct`) with O(1) bitset dirty tracking and `&mut WorldState` observers. |
 
 ---
 

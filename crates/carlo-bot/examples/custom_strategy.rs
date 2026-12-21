@@ -219,6 +219,7 @@ impl Strategy for BespokePingStrategy {
         if head.block_number.is_multiple_of(2) {
             self.pings_emitted += 1;
             out.push(Action::RawTx(RawTxAction {
+                client_tag: 0,
                 label: "bespoke_ping",
                 to: self.target_contract,
                 calldata: vec![0xde, 0xad, 0xbe, 0xef],
@@ -232,6 +233,7 @@ impl Strategy for BespokePingStrategy {
                 target_block: head.block_number + 1,
                 send_at: None,
                 sender_tier: SenderTier::Any,
+                cancel: None,
             }));
         }
     }
@@ -283,6 +285,7 @@ fn main() -> Result<()> {
         parent_hash: Some([0u8; 32]),
         proposal_id: Some([1u8; 32]),
         base_fee_wei: 50_000_000_000,
+        timestamp: Some(1_700_000_000),
         round: None,
         proposer: None,
         proposal_epoch_ns: None,
@@ -345,6 +348,7 @@ mod tests {
             parent_hash: Some([0x10; 32]),
             proposal_id: Some([0x11; 32]),
             base_fee_wei: 1_000_000_000,
+            timestamp: Some(1_700_000_100),
             round: None,
             proposer: None,
             proposal_epoch_ns: None,
