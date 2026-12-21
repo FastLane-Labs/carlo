@@ -14,7 +14,7 @@ mod feed_guard;
 mod monte_processor;
 
 pub use monte_processor::{
-    BatchFlushObserver, DirectMarketPacket, DirectPacketSender, SignalObserver,
+    BatchFlushObserver, DirectMarketPacket, DirectPacketSender, SignalObserver, WatchedRole,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,8 +34,7 @@ use monte_core::{InstrumentId, SignalId};
 use monte_market_data::live_consume::market_data_subject_for_instrument;
 use monte_signals::{BuildError, SignalGraph, SignalRegistry};
 use monte_processor::{
-    MonteProcessorConfig, MonteSignalProcessor, WatchedAuxSpec, WatchedRateSpec,
-    WatchedValuationSpec, spawn_monte_nats_reader,
+    MonteProcessorConfig, MonteSignalProcessor, WatchedOutputSpec, spawn_monte_nats_reader,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -213,12 +212,24 @@ impl<S: Strategy> InProcessApp<S> {
         );
         drop(temp_graph);
 
-        let (watched_valuations, watched_rates, watched_aux) = build_watched_specs(
+        let watched_outputs = build_watched_specs(
             &cfg,
             &feed_deps_map,
             &feed_instruments,
             &self.extra_watched_signals,
         );
+        let n_val = watched_outputs
+            .iter()
+            .filter(|o| o.role == WatchedRole::Valuation)
+            .count();
+        let n_rate = watched_outputs
+            .iter()
+            .filter(|o| o.role == WatchedRole::MarketRate)
+            .count();
+        let n_aux = watched_outputs
+            .iter()
+            .filter(|o| o.role == WatchedRole::Aux)
+            .count();
 
         let channel = cli.channel.unwrap_or_else(|| match loaded.onchain_blocks {
             Some(OnchainBlocks::Proposed) => "proposed".to_owned(),
@@ -237,9 +248,9 @@ impl<S: Strategy> InProcessApp<S> {
         info!(
             source = loaded.source_kind,
             feeds = feed_instruments.len(),
-            valuations = watched_valuations.len(),
-            rates = watched_rates.len(),
-            aux = watched_aux.len(),
+            valuations = n_val,
+            rates = n_rate,
+            aux = n_aux,
             channel = %channel,
             nats_enabled = !self.disable_nats_market_data,
             "configured inline Monte SignalGraph"
@@ -253,9 +264,7 @@ impl<S: Strategy> InProcessApp<S> {
             strategy: loaded.strategy,
             registry: self.registry,
             feed_instruments: feed_instruments.clone(),
-            watched_valuations: watched_valuations.clone(),
-            watched_rates: watched_rates.clone(),
-            watched_aux: watched_aux.clone(),
+            watched_outputs,
             per_instrument_silence_secs: loaded.max_feed_silence_seconds,
             default_silence_secs: default_silence,
             gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
@@ -499,12 +508,8 @@ fn build_watched_specs(
     feed_deps_map: &HashMap<SignalId, Vec<InstrumentId>>,
     all_feeds: &[InstrumentId],
     extra_aux: &[SignalId],
-) -> (
-    Vec<WatchedValuationSpec>,
-    Vec<WatchedRateSpec>,
-    Vec<WatchedAuxSpec>,
-) {
-    let mut valuations = Vec::new();
+) -> Vec<WatchedOutputSpec> {
+    let mut outputs = Vec::new();
     for tok in &cfg.monte.tokens {
         if tok.fixed_price_usd.is_some() {
             continue;
@@ -515,16 +520,17 @@ fn build_watched_specs(
                 .get(&sid)
                 .cloned()
                 .unwrap_or_else(|| all_feeds.to_vec());
-            valuations.push(WatchedValuationSpec {
+            outputs.push(WatchedOutputSpec {
                 signal_id: sid,
                 store_key: scoped_key(tok.monte_strategy_id.as_deref(), key),
+                alias_keys: Vec::new(),
+                role: WatchedRole::Valuation,
                 feed_deps: deps,
             });
         }
     }
 
     let mut seen_rates = HashSet::new();
-    let mut rates = Vec::new();
     if cfg.taker.enabled {
         for pair in &cfg.taker.pairs {
             for maybe_key in [
@@ -540,9 +546,11 @@ fn build_watched_specs(
                         .get(&sid)
                         .cloned()
                         .unwrap_or_else(|| all_feeds.to_vec());
-                    rates.push(WatchedRateSpec {
+                    outputs.push(WatchedOutputSpec {
                         signal_id: sid,
                         store_key: k.to_owned(),
+                        alias_keys: Vec::new(),
+                        role: WatchedRole::MarketRate,
                         feed_deps: deps,
                     });
                 }
@@ -551,22 +559,23 @@ fn build_watched_specs(
     }
 
     let mut seen_aux = HashSet::new();
-    let mut aux = Vec::new();
     for sid in extra_aux {
         if seen_aux.insert(sid.as_str().to_owned()) {
             let deps = feed_deps_map
                 .get(sid)
                 .cloned()
                 .unwrap_or_else(|| all_feeds.to_vec());
-            aux.push(WatchedAuxSpec {
+            outputs.push(WatchedOutputSpec {
                 signal_id: sid.clone(),
                 store_key: sid.as_str().to_owned(),
+                alias_keys: Vec::new(),
+                role: WatchedRole::Aux,
                 feed_deps: deps,
             });
         }
     }
 
-    (valuations, rates, aux)
+    outputs
 }
 
 #[derive(Clone, Debug)]
@@ -962,24 +971,29 @@ mod tests {
             strategy: loaded.strategy,
             registry: SignalRegistry::with_builtins(),
             feed_instruments: vec![inst.clone()],
-            watched_valuations: vec![
-                WatchedValuationSpec {
+            watched_outputs: vec![
+                WatchedOutputSpec {
                     signal_id: SignalId::from("mon_mid"),
                     store_key: "mon_mid".to_owned(),
+                    alias_keys: vec![],
+                    role: WatchedRole::Valuation,
                     feed_deps: vec![inst.clone()],
                 },
-                WatchedValuationSpec {
+                WatchedOutputSpec {
                     signal_id: SignalId::from("const_val"),
                     store_key: "const_val".to_owned(),
+                    alias_keys: vec![],
+                    role: WatchedRole::Valuation,
+                    feed_deps: vec![],
+                },
+                WatchedOutputSpec {
+                    signal_id: SignalId::from("neg_aux"),
+                    store_key: "neg_aux".to_owned(),
+                    alias_keys: vec![],
+                    role: WatchedRole::Aux,
                     feed_deps: vec![],
                 },
             ],
-            watched_rates: vec![],
-            watched_aux: vec![WatchedAuxSpec {
-                signal_id: SignalId::from("neg_aux"),
-                store_key: "neg_aux".to_owned(),
-                feed_deps: vec![],
-            }],
             per_instrument_silence_secs: BTreeMap::new(),
             default_silence_secs: 10.0,
             gap_hold_ns: 10_000_000_000,
@@ -1076,13 +1090,13 @@ mod tests {
             strategy: loaded.strategy,
             registry: SignalRegistry::with_builtins(),
             feed_instruments: vec![inst.clone()],
-            watched_valuations: vec![WatchedValuationSpec {
+            watched_outputs: vec![WatchedOutputSpec {
                 signal_id: SignalId::from("mon_mid"),
                 store_key: "mon_mid".to_owned(),
+                alias_keys: vec![],
+                role: WatchedRole::Valuation,
                 feed_deps: vec![inst.clone()],
             }],
-            watched_rates: vec![],
-            watched_aux: vec![],
             per_instrument_silence_secs: BTreeMap::new(),
             default_silence_secs: 10.0,
             gap_hold_ns: 10_000_000_000,
@@ -1183,13 +1197,13 @@ mod tests {
             strategy: loaded.strategy,
             registry: SignalRegistry::with_builtins(),
             feed_instruments: vec![inst.clone()],
-            watched_valuations: vec![WatchedValuationSpec {
+            watched_outputs: vec![WatchedOutputSpec {
                 signal_id: SignalId::from("mon_mid"),
                 store_key: "mon_mid".to_owned(),
+                alias_keys: vec![],
+                role: WatchedRole::Valuation,
                 feed_deps: vec![inst.clone()],
             }],
-            watched_rates: vec![],
-            watched_aux: vec![],
             per_instrument_silence_secs: BTreeMap::new(),
             default_silence_secs: 10.0,
             gap_hold_ns: 10_000_000_000,

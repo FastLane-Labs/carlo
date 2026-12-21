@@ -4758,3 +4758,140 @@ async fn startup_hooks_compose_in_order_and_nonce_group_handles_multi_candidates
     assert_eq!(all_ids, vec![15, 20, 25]);
     assert!(tracker.is_empty());
 }
+
+// =============================================================================
+// 41. Pre-resolved SignalBindings parity, store_id isolation, scoped invalidation,
+//     and zero-alloc pair spread lookup
+// =============================================================================
+
+#[test]
+fn signal_bindings_match_scoped_lookups_and_guard_store_identity() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.monte
+        .pair_spreads_bps
+        .insert("USDC/WMON".to_owned(), 7.5);
+    cfg.taker.enabled = true;
+    cfg.taker.mon_valuation_key = Some("custom_mon_usd".to_owned());
+    cfg.taker.pairs = vec![TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        monte_strategy_id: Some("strat_alpha".to_owned()),
+        invert_rate: true,
+        taker_volume_buffer: None,
+        min_trade_usd: None,
+        max_trade_usd: None,
+        depth_probe_usd: None,
+    }];
+
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world
+        .signals
+        .set_valuation("usdc_fair_usd", 1.0, true, t0, Some(now_ns));
+    world
+        .signals
+        .set_valuation("mon_fair_usd", 0.055, true, t0, Some(now_ns));
+    world
+        .signals
+        .set_valuation("custom_mon_usd", 0.062, true, t0, Some(now_ns));
+    // Bare rate fallback must work when scoped rate has never been written.
+    world
+        .signals
+        .set_market_rate("usdc_wmon_rate", 0.05, true, t0, Some(now_ns));
+
+    let snap = two_token_snap(100, 1);
+    let prices = world.live_token_prices_usd(&snap);
+    assert_eq!(prices, vec![Some(1.0), Some(0.055)]);
+    assert_eq!(world.resolve_taker_mon_usd(&snap, &prices), Some(0.062));
+
+    let r_idx = world.resolve_pair_market_rate_idx(0).unwrap();
+    let r_ref = world
+        .resolve_pair_market_rate(&world.cfg.taker.pairs[0])
+        .unwrap();
+    assert!((r_idx - 20.0).abs() < 1e-9);
+    assert!((r_ref - 20.0).abs() < 1e-9);
+
+    // Explicit scoped invalidation MUST stay fail-closed (never fall back to bare rate!).
+    world
+        .signals
+        .set_market_rate("strat_alpha::usdc_wmon_rate", 0.0, false, t0, Some(now_ns));
+    assert!(
+        world.resolve_pair_market_rate_idx(0).is_none(),
+        "explicit scoped rate invalidation must not fall back to bare rate"
+    );
+    assert!(
+        world
+            .signals
+            .get_market_rate_scoped(Some("strat_alpha"), "usdc_wmon_rate", t0, Duration::from_secs(5))
+            .is_none()
+    );
+
+    // Bound vs unbound price plans (including configured pair_spreads_bps) must match bit-for-bit!
+    let c_bound = crate::planning::compute_compromised_categories_bound(
+        &world.cfg,
+        world.signal_bindings(),
+        &snap,
+        &world.signals,
+        t0,
+    );
+    let c_free = crate::planning::compute_compromised_categories(
+        &world.cfg,
+        &snap,
+        &world.signals,
+        t0,
+    );
+    assert_eq!(c_bound, c_free);
+    let p_bound = crate::planning::build_price_plan_bound(
+        &world.cfg,
+        world.signal_bindings(),
+        &snap,
+        &world.signals,
+        t0,
+        &c_bound,
+    )
+    .unwrap();
+    let p_free = crate::planning::build_price_plan_with_compromised(
+        &world.cfg,
+        &snap,
+        &world.signals,
+        t0,
+        &c_free,
+    )
+    .unwrap();
+    assert_eq!(p_bound.packed_prices, p_free.packed_prices);
+    assert_eq!(p_bound.sides_mask, p_free.sides_mask);
+    assert_eq!(p_bound.effective_spreads_bps, p_free.effective_spreads_bps);
+
+    // Replacing `world.signals` changes `store_id`: cached bindings must NOT read unrelated indices,
+    // and `WorldState` falls back safely until `rebind_signals()` is called!
+    let old_store_id = world.signal_bindings().store_id();
+    world.signals = crate::signals::SignalState::new();
+    world.signals.set_clock_unix_ns(now_ns);
+    assert_ne!(world.signals.store_id(), old_store_id);
+    assert!(!world.signal_bindings().matches_store(&world.signals));
+    // Register an unrelated valuation at slot 0 in the new store — must NOT alias to USDC/MON!
+    world
+        .signals
+        .set_valuation("unrelated_key", 999.0, true, t0, Some(now_ns));
+    assert_eq!(world.live_token_prices_usd(&snap), vec![Some(1.0), None]);
+    // Rebinding restores fast slot binding cleanly.
+    world.rebind_signals();
+    assert!(world.signal_bindings().matches_store(&world.signals));
+    world
+        .signals
+        .set_valuation("mon_fair_usd", 0.081, true, t0, Some(now_ns));
+    assert_eq!(world.live_token_prices_usd(&snap), vec![Some(1.0), Some(0.081)]);
+}

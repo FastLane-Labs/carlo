@@ -28,7 +28,7 @@ use monte_engine::{
 };
 use monte_market_data::live_consume::{NatsClient, ParsedEnvelope, parse_market_data_envelope};
 use monte_signals::{SignalNotification, SignalRegistry, SignalSnapshot};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -126,42 +126,39 @@ pub(crate) enum MonteInbound {
     Reconnected,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct WatchedValuationSpec {
-    pub signal_id: SignalId,
-    pub store_key: String,
-    pub feed_deps: Vec<InstrumentId>,
+/// Role determining validation & slot storage semantics for a watched Monte signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchedRole {
+    /// Positive finite USD valuation (`> 0.0`) written to a `ValSlot`.
+    Valuation,
+    /// Positive finite external market rate (`> 0.0`) written to a `RateSlot`.
+    MarketRate,
+    /// Arbitrary finite `f64` auxiliary signal (including `0.0` and negative) written to an `AuxSlot`.
+    Aux,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResolvedSlot {
+    Valuation(ValSlot),
+    MarketRate(RateSlot),
+    Aux(AuxSlot),
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct WatchedRateSpec {
+pub(crate) struct WatchedOutputSpec {
     pub signal_id: SignalId,
+    /// Primary store key registered in `WorldState.signals`.
     pub store_key: String,
+    /// Additional aliases bound to the exact same slot (e.g. raw `signal_id` alongside a stable
+    /// application alias, zero duplicate writes or storage!).
+    pub alias_keys: Vec<String>,
+    pub role: WatchedRole,
     pub feed_deps: Vec<InstrumentId>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct WatchedAuxSpec {
-    pub signal_id: SignalId,
-    pub store_key: String,
-    pub feed_deps: Vec<InstrumentId>,
-}
-
-struct ResolvedValuation {
+struct ResolvedOutput {
     signal_index: usize,
-    slot: ValSlot,
-    feed_deps: Vec<InstrumentId>,
-}
-
-struct ResolvedRate {
-    signal_index: usize,
-    slot: RateSlot,
-    feed_deps: Vec<InstrumentId>,
-}
-
-struct ResolvedAux {
-    signal_index: usize,
-    slot: AuxSlot,
+    slot: ResolvedSlot,
     feed_deps: Vec<InstrumentId>,
 }
 
@@ -170,9 +167,7 @@ pub(crate) struct MonteProcessorConfig {
     pub strategy: StrategyConfig,
     pub registry: SignalRegistry,
     pub feed_instruments: Vec<InstrumentId>,
-    pub watched_valuations: Vec<WatchedValuationSpec>,
-    pub watched_rates: Vec<WatchedRateSpec>,
-    pub watched_aux: Vec<WatchedAuxSpec>,
+    pub watched_outputs: Vec<WatchedOutputSpec>,
     pub per_instrument_silence_secs: BTreeMap<InstrumentId, f64>,
     pub default_silence_secs: f64,
     pub gap_hold_ns: u64,
@@ -284,13 +279,11 @@ pub(crate) struct MonteSignalProcessor {
     fresh_age_ns: u64,
     heartbeat_interval: Duration,
     last_full_refresh: Instant,
-    valuations: Vec<ResolvedValuation>,
-    rates: Vec<ResolvedRate>,
-    aux: Vec<ResolvedAux>,
-    /// Fast `signal_index -> positions` maps for O(1) dirty-only synchronization.
-    val_by_sig_idx: HashMap<usize, Vec<usize>>,
-    rate_by_sig_idx: HashMap<usize, Vec<usize>>,
-    aux_by_sig_idx: HashMap<usize, Vec<usize>>,
+    /// Unified table of all watched outputs (valuations, market rates, and auxiliary signals).
+    outputs: Vec<ResolvedOutput>,
+    /// Dense `signal_index -> output indices` table replacing 3 separate per-role HashMaps with
+    /// a single O(1) array lookup on every dirty signal notification.
+    outputs_by_sig_idx: Vec<Vec<usize>>,
     /// Index -> SignalId table for zero-allocation `SignalObserver` delivery across all signals.
     index_to_id: Vec<Option<SignalId>>,
     dirty: DirtyTracker,
@@ -324,68 +317,61 @@ impl MonteSignalProcessor {
             }
         }
 
-        let mut valuations = Vec::with_capacity(cfg.watched_valuations.len());
-        let mut val_by_sig_idx: HashMap<usize, Vec<usize>> = HashMap::new();
-        for spec in cfg.watched_valuations {
+        let mut outputs = Vec::with_capacity(cfg.watched_outputs.len());
+        let mut outputs_by_sig_idx: Vec<Vec<usize>> =
+            vec![Vec::new(); index_to_id.len().max(cfg.strategy.signals.len())];
+        for spec in cfg.watched_outputs {
+            let role_label = match spec.role {
+                WatchedRole::Valuation => "valuation",
+                WatchedRole::MarketRate => "market-rate",
+                WatchedRole::Aux => "auxiliary",
+            };
             let sig_idx = engine.signal_index(&spec.signal_id).ok_or_else(|| {
                 anyhow!(
-                    "configured valuation signal '{}' not found in Monte SignalGraph",
+                    "configured {role_label} signal '{}' not found in Monte SignalGraph",
                     spec.signal_id
                 )
             })?;
-            let slot = world.signals.register_valuation_slot(spec.store_key);
-            let pos = valuations.len();
-            valuations.push(ResolvedValuation {
+            let slot = match spec.role {
+                WatchedRole::Valuation => {
+                    let s = world.signals.register_valuation_slot(spec.store_key.clone());
+                    for alias in &spec.alias_keys {
+                        world.signals.register_valuation_alias(alias.clone(), s);
+                    }
+                    ResolvedSlot::Valuation(s)
+                }
+                WatchedRole::MarketRate => {
+                    let s = world.signals.register_rate_slot(spec.store_key.clone());
+                    for alias in &spec.alias_keys {
+                        world.signals.register_rate_alias(alias.clone(), s);
+                    }
+                    ResolvedSlot::MarketRate(s)
+                }
+                WatchedRole::Aux => {
+                    let s = world.signals.register_aux_slot(spec.store_key.clone());
+                    for alias in &spec.alias_keys {
+                        world.signals.register_aux_alias(alias.clone(), s);
+                    }
+                    ResolvedSlot::Aux(s)
+                }
+            };
+            let pos = outputs.len();
+            outputs.push(ResolvedOutput {
                 signal_index: sig_idx,
                 slot,
                 feed_deps: spec.feed_deps,
             });
-            val_by_sig_idx.entry(sig_idx).or_default().push(pos);
-        }
-
-        let mut rates = Vec::with_capacity(cfg.watched_rates.len());
-        let mut rate_by_sig_idx: HashMap<usize, Vec<usize>> = HashMap::new();
-        for spec in cfg.watched_rates {
-            let sig_idx = engine.signal_index(&spec.signal_id).ok_or_else(|| {
-                anyhow!(
-                    "configured market-rate signal '{}' not found in Monte SignalGraph",
-                    spec.signal_id
-                )
-            })?;
-            let slot = world.signals.register_rate_slot(spec.store_key);
-            let pos = rates.len();
-            rates.push(ResolvedRate {
-                signal_index: sig_idx,
-                slot,
-                feed_deps: spec.feed_deps,
-            });
-            rate_by_sig_idx.entry(sig_idx).or_default().push(pos);
-        }
-
-        let mut aux = Vec::with_capacity(cfg.watched_aux.len());
-        let mut aux_by_sig_idx: HashMap<usize, Vec<usize>> = HashMap::new();
-        for spec in cfg.watched_aux {
-            let sig_idx = engine.signal_index(&spec.signal_id).ok_or_else(|| {
-                anyhow!(
-                    "configured auxiliary signal '{}' not found in Monte SignalGraph",
-                    spec.signal_id
-                )
-            })?;
-            let slot = world.signals.register_aux_slot(spec.store_key);
-            let pos = aux.len();
-            aux.push(ResolvedAux {
-                signal_index: sig_idx,
-                slot,
-                feed_deps: spec.feed_deps,
-            });
-            aux_by_sig_idx.entry(sig_idx).or_default().push(pos);
+            if outputs_by_sig_idx.len() <= sig_idx {
+                outputs_by_sig_idx.resize_with(sig_idx + 1, Vec::new);
+            }
+            outputs_by_sig_idx[sig_idx].push(pos);
         }
 
         let stale_age_ns = (cfg.default_silence_secs.max(1.0) * 1e9) as u64;
         let silence = FeedSilence::new(stale_age_ns, &cfg.per_instrument_silence_secs);
         let sequences = FeedSequences::with_gap_hold_ns(cfg.gap_hold_ns);
 
-        let num_signals = index_to_id.len().max(cfg.strategy.signals.len());
+        let num_signals = outputs_by_sig_idx.len().max(index_to_id.len());
         let mut processor = Self {
             engine,
             event_loop,
@@ -396,12 +382,8 @@ impl MonteSignalProcessor {
             fresh_age_ns: cfg.fresh_feed_age_ns,
             heartbeat_interval: cfg.heartbeat_interval.max(Duration::from_millis(10)),
             last_full_refresh: world.now,
-            valuations,
-            rates,
-            aux,
-            val_by_sig_idx,
-            rate_by_sig_idx,
-            aux_by_sig_idx,
+            outputs,
+            outputs_by_sig_idx,
             index_to_id,
             dirty: DirtyTracker::new(num_signals),
             signal_observer: cfg.signal_observer,
@@ -551,6 +533,64 @@ impl MonteSignalProcessor {
         }
     }
 
+    /// Single unified value extraction & slot write shared by both dirty-only and full refresh.
+    /// Preserves positive-only semantics for valuations/rates vs arbitrary finite signed aux values.
+    #[inline]
+    fn sync_output(
+        &self,
+        out: &ResolvedOutput,
+        snap: Option<&SignalSnapshot>,
+        world: &mut WorldState,
+        now: Instant,
+        now_ns: u64,
+    ) -> bool {
+        let deps_ok = self.deps_valid(&out.feed_deps);
+        match out.slot {
+            ResolvedSlot::Valuation(slot) => {
+                let (val, ok) = match snap {
+                    Some(s) if deps_ok && s.is_valid => {
+                        match s.value.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
+                            Some(px) => (px, true),
+                            None => (0.0, false),
+                        }
+                    }
+                    _ => (0.0, false),
+                };
+                world
+                    .signals
+                    .set_valuation_slot(slot, val, ok, now, Some(now_ns))
+            }
+            ResolvedSlot::MarketRate(slot) => {
+                let (val, ok) = match snap {
+                    Some(s) if deps_ok && s.is_valid => {
+                        match s.value.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
+                            Some(px) => (px, true),
+                            None => (0.0, false),
+                        }
+                    }
+                    _ => (0.0, false),
+                };
+                world
+                    .signals
+                    .set_rate_slot(slot, val, ok, now, Some(now_ns))
+            }
+            ResolvedSlot::Aux(slot) => {
+                let (val, ok) = match snap {
+                    Some(s) if deps_ok && s.is_valid => {
+                        match s.value.as_f64().filter(|x| x.is_finite()) {
+                            Some(x) => (x, true),
+                            None => (0.0, false),
+                        }
+                    }
+                    _ => (0.0, false),
+                };
+                world
+                    .signals
+                    .set_aux_slot(slot, val, ok, now, Some(now_ns))
+            }
+        }
+    }
+
     fn sync_dirty(&mut self, world: &mut WorldState, now_ns: u64) -> usize {
         if self.dirty.is_empty() {
             return 0;
@@ -563,62 +603,9 @@ impl MonteSignalProcessor {
             let Some(snap) = self.engine.signal_snapshot_by_index(sig_idx) else {
                 continue;
             };
-            if let Some(positions) = self.val_by_sig_idx.get(&sig_idx) {
+            if let Some(positions) = self.outputs_by_sig_idx.get(sig_idx) {
                 for &p in positions {
-                    let v = &self.valuations[p];
-                    let deps_ok = self.deps_valid(&v.feed_deps);
-                    let (val, ok) = if deps_ok && snap.is_valid {
-                        match snap.value.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
-                            Some(px) => (px, true),
-                            None => (0.0, false),
-                        }
-                    } else {
-                        (0.0, false)
-                    };
-                    if world
-                        .signals
-                        .set_valuation_slot(v.slot, val, ok, now, Some(now_ns))
-                    {
-                        changed += 1;
-                    }
-                }
-            }
-            if let Some(positions) = self.rate_by_sig_idx.get(&sig_idx) {
-                for &p in positions {
-                    let r = &self.rates[p];
-                    let deps_ok = self.deps_valid(&r.feed_deps);
-                    let (val, ok) = if deps_ok && snap.is_valid {
-                        match snap.value.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
-                            Some(px) => (px, true),
-                            None => (0.0, false),
-                        }
-                    } else {
-                        (0.0, false)
-                    };
-                    if world
-                        .signals
-                        .set_rate_slot(r.slot, val, ok, now, Some(now_ns))
-                    {
-                        changed += 1;
-                    }
-                }
-            }
-            if let Some(positions) = self.aux_by_sig_idx.get(&sig_idx) {
-                for &p in positions {
-                    let a = &self.aux[p];
-                    let deps_ok = self.deps_valid(&a.feed_deps);
-                    let (val, ok) = if deps_ok && snap.is_valid {
-                        match snap.value.as_f64().filter(|x| x.is_finite()) {
-                            Some(x) => (x, true),
-                            None => (0.0, false),
-                        }
-                    } else {
-                        (0.0, false)
-                    };
-                    if world
-                        .signals
-                        .set_aux_slot(a.slot, val, ok, now, Some(now_ns))
-                    {
+                    if self.sync_output(&self.outputs[p], Some(snap), world, now, now_ns) {
                         changed += 1;
                     }
                 }
@@ -648,60 +635,9 @@ impl MonteSignalProcessor {
         let mut changed = 0usize;
         let mut obs_notified = 0usize;
 
-        for v in &self.valuations {
-            let deps_ok = self.deps_valid(&v.feed_deps);
-            let snap = self.engine.signal_snapshot_by_index(v.signal_index);
-            let (val, ok) = match snap {
-                Some(s) if deps_ok && s.is_valid => {
-                    match s.value.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
-                        Some(px) => (px, true),
-                        None => (0.0, false),
-                    }
-                }
-                _ => (0.0, false),
-            };
-            if world
-                .signals
-                .set_valuation_slot(v.slot, val, ok, now, Some(now_ns))
-            {
-                changed += 1;
-            }
-        }
-        for r in &self.rates {
-            let deps_ok = self.deps_valid(&r.feed_deps);
-            let snap = self.engine.signal_snapshot_by_index(r.signal_index);
-            let (val, ok) = match snap {
-                Some(s) if deps_ok && s.is_valid => {
-                    match s.value.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
-                        Some(px) => (px, true),
-                        None => (0.0, false),
-                    }
-                }
-                _ => (0.0, false),
-            };
-            if world
-                .signals
-                .set_rate_slot(r.slot, val, ok, now, Some(now_ns))
-            {
-                changed += 1;
-            }
-        }
-        for a in &self.aux {
-            let deps_ok = self.deps_valid(&a.feed_deps);
-            let snap = self.engine.signal_snapshot_by_index(a.signal_index);
-            let (val, ok) = match snap {
-                Some(s) if deps_ok && s.is_valid => {
-                    match s.value.as_f64().filter(|x| x.is_finite()) {
-                        Some(x) => (x, true),
-                        None => (0.0, false),
-                    }
-                }
-                _ => (0.0, false),
-            };
-            if world
-                .signals
-                .set_aux_slot(a.slot, val, ok, now, Some(now_ns))
-            {
+        for out in &self.outputs {
+            let snap = self.engine.signal_snapshot_by_index(out.signal_index);
+            if self.sync_output(out, snap, world, now, now_ns) {
                 changed += 1;
             }
         }

@@ -10,7 +10,10 @@
 //!   is 100% deterministic.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_SIGNAL_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Side bitmask constants matching `PropAMM.sol` Page 0 (`bid = bit 0`, `ask = bit 1`).
 pub const SIDE_BID: u64 = 1;
@@ -22,6 +25,32 @@ pub fn scoped_key(strategy_id: Option<&str>, key: &str) -> String {
     match strategy_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sid) => format!("{sid}::{key}"),
         None => key.to_owned(),
+    }
+}
+
+/// Zero-allocation helper borrowing a strategy-scoped key (`strategy_id::key` on a 128-byte stack
+/// buffer, or bare `key` when unscoped), falling back to a heap `String` only for keys > 128 bytes.
+#[inline]
+pub(crate) fn with_scoped_key<R>(
+    strategy_id: Option<&str>,
+    key: &str,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    let Some(sid) = strategy_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return f(key);
+    };
+    let needed = sid.len() + 2 + key.len();
+    if needed <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..sid.len()].copy_from_slice(sid.as_bytes());
+        buf[sid.len()..sid.len() + 2].copy_from_slice(b"::");
+        buf[sid.len() + 2..needed].copy_from_slice(key.as_bytes());
+        // SAFETY: `sid`, `"::"`, and `key` are all valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..needed]) };
+        f(s)
+    } else {
+        let owned = format!("{sid}::{key}");
+        f(&owned)
     }
 }
 
@@ -170,8 +199,12 @@ pub enum SignalDelta {
 }
 
 /// Single-owner, zero-lock signal repository owned by [`crate::world::WorldState`].
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct SignalState {
+    /// Monotonic identity assigned per `SignalState` instance so cached [`ValSlot`] / [`RateSlot`]
+    /// / [`AuxSlot`] bindings can never silently alias across store replacements.
+    store_id: u64,
+
     valuations: Vec<SignalEntry>,
     val_index: HashMap<String, ValSlot>,
 
@@ -194,9 +227,34 @@ pub struct SignalState {
     generation: u64,
 }
 
+impl Default for SignalState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SignalState {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            store_id: NEXT_SIGNAL_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            valuations: Vec::new(),
+            val_index: HashMap::new(),
+            aux: Vec::new(),
+            aux_index: HashMap::new(),
+            rates: Vec::new(),
+            rate_index: HashMap::new(),
+            shorts: HashMap::new(),
+            shorts_rev: 0,
+            side_controls: HashMap::new(),
+            clock_unix_ns: 0,
+            generation: 0,
+        }
+    }
+
+    /// Monotonic unique identity for this `SignalState` instance (guards cached slot bindings).
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
     }
 
     /// Updates the injected UNIX wall-clock timestamp (ns) used for source-age validation.
@@ -239,6 +297,25 @@ impl SignalState {
         slot
     }
 
+    pub fn register_valuation_slot_scoped(
+        &mut self,
+        strategy_id: Option<&str>,
+        key: &str,
+    ) -> ValSlot {
+        if let Some(slot) = with_scoped_key(strategy_id, key, |k| self.val_index.get(k).copied()) {
+            return slot;
+        }
+        self.register_valuation_slot(scoped_key(strategy_id, key))
+    }
+
+    /// Binds an additional alias name to an existing [`ValSlot`] so callers can look up the same
+    /// zero-copy slot by stable alias or generated signal ID.
+    pub fn register_valuation_alias(&mut self, alias: impl Into<String>, slot: ValSlot) {
+        if slot.0 < self.valuations.len() {
+            self.val_index.insert(alias.into(), slot);
+        }
+    }
+
     pub fn register_aux_slot(&mut self, key: impl Into<String>) -> AuxSlot {
         let key = key.into();
         if let Some(&slot) = self.aux_index.get(&key) {
@@ -248,6 +325,14 @@ impl SignalState {
         self.aux.push(SignalEntry::default());
         self.aux_index.insert(key, slot);
         slot
+    }
+
+    /// Binds an additional alias name to an existing [`AuxSlot`] so strategies can read by stable
+    /// alias (e.g. `"imbalance"`) without hardcoding generated signal IDs.
+    pub fn register_aux_alias(&mut self, alias: impl Into<String>, slot: AuxSlot) {
+        if slot.0 < self.aux.len() {
+            self.aux_index.insert(alias.into(), slot);
+        }
     }
 
     pub fn register_rate_slot(&mut self, key: impl Into<String>) -> RateSlot {
@@ -261,9 +346,32 @@ impl SignalState {
         slot
     }
 
+    pub fn register_rate_slot_scoped(
+        &mut self,
+        strategy_id: Option<&str>,
+        key: &str,
+    ) -> RateSlot {
+        if let Some(slot) = with_scoped_key(strategy_id, key, |k| self.rate_index.get(k).copied())
+        {
+            return slot;
+        }
+        self.register_rate_slot(scoped_key(strategy_id, key))
+    }
+
+    pub fn register_rate_alias(&mut self, alias: impl Into<String>, slot: RateSlot) {
+        if slot.0 < self.rates.len() {
+            self.rate_index.insert(alias.into(), slot);
+        }
+    }
+
     #[inline]
     pub fn valuation_slot(&self, key: &str) -> Option<ValSlot> {
         self.val_index.get(key).copied()
+    }
+
+    #[inline]
+    pub fn valuation_slot_scoped(&self, strategy_id: Option<&str>, key: &str) -> Option<ValSlot> {
+        with_scoped_key(strategy_id, key, |k| self.val_index.get(k).copied())
     }
 
     #[inline]
@@ -274,6 +382,52 @@ impl SignalState {
     #[inline]
     pub fn rate_slot(&self, key: &str) -> Option<RateSlot> {
         self.rate_index.get(key).copied()
+    }
+
+    #[inline]
+    pub fn rate_slot_scoped(&self, strategy_id: Option<&str>, key: &str) -> Option<RateSlot> {
+        with_scoped_key(strategy_id, key, |k| self.rate_index.get(k).copied())
+    }
+
+    #[inline]
+    pub fn get_valuation_entry(&self, slot: ValSlot) -> Option<SignalEntry> {
+        self.valuations.get(slot.0).copied()
+    }
+
+    #[inline]
+    pub fn get_aux_entry(&self, slot: AuxSlot) -> Option<SignalEntry> {
+        self.aux.get(slot.0).copied()
+    }
+
+    #[inline]
+    pub fn get_rate_entry(&self, slot: RateSlot) -> Option<SignalEntry> {
+        self.rates.get(slot.0).copied()
+    }
+
+    /// Reads a scoped [`RateSlot`] if it has ever been populated (`updated_at.is_some()`), else
+    /// falls back to an optional bare [`RateSlot`]. Preserves fail-closed scoped invalidation
+    /// while remaining O(1) with zero hashing and zero allocations.
+    #[inline]
+    pub fn get_rate_slot_with_fallback(
+        &self,
+        scoped_slot: RateSlot,
+        bare_slot: Option<RateSlot>,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        let entry = self.rates.get(scoped_slot.0)?;
+        if entry.updated_at.is_some() {
+            return entry.fresh_value_at(now, self.clock_unix_ns, max_age);
+        }
+        let bare = bare_slot?;
+        self.rates
+            .get(bare.0)?
+            .fresh_value_at(now, self.clock_unix_ns, max_age)
+    }
+
+    #[inline]
+    pub fn side_controls_is_empty(&self) -> bool {
+        self.side_controls.is_empty()
     }
 
     /// Writes a positive finite USD valuation into pre-resolved `slot` in ~1 ns (zero locks!).
@@ -470,6 +624,7 @@ impl SignalState {
         self.side_controls.remove(key);
     }
 
+    #[inline]
     pub fn get_valuation_scoped(
         &self,
         strategy_id: Option<&str>,
@@ -477,21 +632,23 @@ impl SignalState {
         now: Instant,
         max_age: Duration,
     ) -> Option<f64> {
-        let lookup = scoped_key(strategy_id, key);
-        let slot = self.val_index.get(&lookup)?;
+        let slot = with_scoped_key(strategy_id, key, |k| self.val_index.get(k).copied())?;
         self.valuations[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
+    #[inline]
     pub fn get_aux(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
         let slot = self.aux_index.get(key)?;
         self.aux[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
+    #[inline]
     pub fn get_market_rate(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
         let slot = self.rate_index.get(key)?;
         self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
     }
 
+    #[inline]
     pub fn get_market_rate_scoped(
         &self,
         strategy_id: Option<&str>,
@@ -499,11 +656,14 @@ impl SignalState {
         now: Instant,
         max_age: Duration,
     ) -> Option<f64> {
-        let lookup = scoped_key(strategy_id, key);
-        if let Some(slot) = self.rate_index.get(&lookup) {
-            return self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age);
+        let scoped_slot = with_scoped_key(strategy_id, key, |k| self.rate_index.get(k).copied());
+        if let Some(slot) = scoped_slot {
+            let entry = &self.rates[slot.0];
+            if entry.updated_at.is_some() || strategy_id.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                return entry.fresh_value_at(now, self.clock_unix_ns, max_age);
+            }
         }
-        if strategy_id.is_some()
+        if strategy_id.map(str::trim).filter(|s| !s.is_empty()).is_some()
             && let Some(slot) = self.rate_index.get(key)
         {
             return self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age);
@@ -511,6 +671,7 @@ impl SignalState {
         None
     }
 
+    #[inline]
     pub fn get_short_scoped(
         &self,
         strategy_id: Option<&str>,
@@ -518,15 +679,17 @@ impl SignalState {
         now: Instant,
         max_age: Duration,
     ) -> Option<f64> {
-        let lookup = scoped_key(strategy_id, instrument);
-        self.shorts
-            .get(&lookup)?
-            .fresh_value_at(now, self.clock_unix_ns, max_age)
+        with_scoped_key(strategy_id, instrument, |k| {
+            self.shorts
+                .get(k)?
+                .fresh_value_at(now, self.clock_unix_ns, max_age)
+        })
     }
 
     /// Returns allowed side bits (`SIDE_BID | SIDE_ASK`) for `(strategy_id, key)`.
     /// Unconfigured keys allow both sides; configured side controls fail closed (`0`) if invalid,
     /// older than `max_age` (monotonic OR source wall-clock), or excessively future-skewed.
+    #[inline]
     pub fn allowed_sides_scoped(
         &self,
         strategy_id: Option<&str>,
@@ -534,6 +697,9 @@ impl SignalState {
         now: Instant,
         max_age: Duration,
     ) -> u64 {
+        if self.side_controls.is_empty() {
+            return SIDES_BOTH;
+        }
         let check = |k: &str| -> Option<u64> {
             let entry = self.side_controls.get(k)?;
             if !entry.valid
@@ -545,11 +711,10 @@ impl SignalState {
                 Some(entry.sides_mask & SIDES_BOTH)
             }
         };
-        let scoped = scoped_key(strategy_id, key);
-        if let Some(bits) = check(&scoped) {
+        if let Some(bits) = with_scoped_key(strategy_id, key, check) {
             return bits;
         }
-        if strategy_id.is_some()
+        if strategy_id.map(str::trim).filter(|s| !s.is_empty()).is_some()
             && let Some(bits) = check(key)
         {
             return bits;
