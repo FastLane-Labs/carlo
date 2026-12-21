@@ -1,8 +1,8 @@
 [workspace]
 members = [
-    "crates/prop-amm-core",
-    "crates/prop-amm-bot",
-    "crates/monte-inprocess",
+    "crates/carlo-core",
+    "crates/carlo-bot",
+    "crates/carlo-inprocess",
 ]
 resolver = "3"
 

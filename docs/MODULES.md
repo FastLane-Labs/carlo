@@ -8,9 +8,9 @@ Carlo is designed so operators can start running immediately with simple, battle
 
 Hot-path decisions like policy/risk evaluation (`PolicyModule`), MEV bid sizing (`ExecutionPricingModule`), send-timing (`SendTimingModule`), and telemetry recording (`MetricsPublisherModule`) sit directly between Monte valuations and transaction submission. Putting them behind HTTP/gRPC/NATS sidecars would add milliseconds of serialization latency and DevOps overhead.
 
-Instead, `prop-amm-bot` is both a ready-to-run binary **and a Rust library crate**:
+Instead, `carlo-bot` is both a ready-to-run binary **and a Rust library crate**:
 
-1. Keep Carlo (`prop-amm-bot` / `prop-amm-core`) as a pinned git dependency in a tiny private wrapper crate (~30 lines of Rust).
+1. Keep Carlo (`carlo-bot` / `carlo-core`) as a pinned git dependency in a tiny private wrapper crate (~30 lines of Rust).
 2. Construct `BotModules::defaults(&cfg, shadow_mode)?` to inherit all 8 upstream defaults.
 3. Replace **only** the subsystem(s) you want with `.with_*_module(...)`.
 4. Call `run_bot_with_modules(cfg, shadow_mode, modules, shutdown)`.
@@ -45,7 +45,7 @@ Create a tiny private repo with two files — **no fork of `carlo` required**:
 
 ```toml
 [package]
-name = "my-prop-amm-runner"
+name = "my-carlo-runner"
 version = "0.1.0"
 edition = "2024"
 
@@ -53,20 +53,20 @@ edition = "2024"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-prop-amm-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
-prop-amm-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+carlo-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+carlo-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
 ```
 
 ### `src/main.rs`
 
 ```rust
 use anyhow::Result;
-use prop_amm_bot::modules::{
+use carlo_bot::modules::{
     BotModules, DefaultExecutionPricingModule, ExecutionPricingModule, MaintenancePricingContext,
     MakerExecutionPrice, MakerPricingContext, TakerPricingContext, TxFeeQuote,
 };
-use prop_amm_bot::{load_config_for_run, load_dotenv_file, run_bot_with_modules};
-use prop_amm_core::taker::TakerFireDecision;
+use carlo_bot::{load_config_for_run, load_dotenv_file, run_bot_with_modules};
+use carlo_core::taker::TakerFireDecision;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -122,10 +122,10 @@ fn main() -> Result<()> {
 }
 ```
 
-See the full step-by-step cookbook in **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** and the compile-verified example replacing all modules in [`crates/prop-amm-bot/examples/custom_modules.rs`](../crates/prop-amm-bot/examples/custom_modules.rs):
+See the full step-by-step cookbook in **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** and the compile-verified example replacing all modules in [`crates/carlo-bot/examples/custom_modules.rs`](../crates/carlo-bot/examples/custom_modules.rs):
 
 ```sh
-cargo run -p prop-amm-bot --example custom_modules -- config/quickstart.toml
+cargo run -p carlo-bot --example custom_modules -- config/quickstart.toml
 ```
 
 ---
@@ -138,14 +138,14 @@ types, call the in-process runner as a library instead of running the stock bina
 
 ```rust
 use monte_signals::SignalRegistry;
-use prop_amm_bot::BotModules;
+use carlo_bot::BotModules;
 
 fn main() -> anyhow::Result<()> {
     // Monte's built-in signals plus your own signal types.
     let mut registry = SignalRegistry::with_builtins();
     registry.register("MySignal", my_signals::build_my_signal);
 
-    monte_prop_amm_inprocess::run_cli_with_extension(
+    carlo_inprocess::run_cli_with_extension(
         std::env::args_os(),
         registry,
         // Chain `.with_*_module(...)` overrides here, exactly as above.
@@ -154,16 +154,16 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-The resulting binary takes the same flags as `monte-prop-amm-inprocess` (`--config`,
+The resulting binary takes the same flags as `carlo-inprocess` (`--config`,
 `--monte-strategy`, `--doctor`, `--shadow-mode`), and its Monte JSON may use `"type": "MySignal"`.
 This mirrors Monte's own `run_cli_with_extension` entrypoints, so one registry function can serve
 your `signal_sampling`, `strategy_simulation` and PropAMM binaries. Depend on
-`monte-prop-amm-inprocess` by path or git next to `prop-amm-bot`.
+`carlo-inprocess` by path or git next to `carlo-bot`.
 
-See the compile-verified example in [`crates/monte-inprocess/examples/custom_signal.rs`](../crates/monte-inprocess/examples/custom_signal.rs):
+See the compile-verified example in [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs):
 
 ```sh
-cargo run -p monte-prop-amm-inprocess --example custom_signal -- \
+cargo run -p carlo-inprocess --example custom_signal -- \
   --config config/quickstart.toml --shadow-mode local
 ```
 

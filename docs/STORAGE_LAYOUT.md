@@ -4,7 +4,7 @@ Every `PropAMM` instance deployed from `PropAMMFactory` keeps **100% of its hot 
 
 Because token addresses, rebasing flags, pair flags, and defense parameters live in storage rather than compiled bytecode, maximum active token capacity is `MAX_TOKENS = 20` (and `MAX_CATEGORIES = 20`), compared to ThogAMM Layout v8's bytecode-catalog capacity of 28.
 
-> **SDK / Decoder Versioning Note:** Layout v9 / Wire v9 / Model v4 (`getPoolData(0, 20)`) is intentionally versioned separately from ThogAMM Layout v8 (`getPoolData(0, 28)`). Existing v8 polling/event SDKs reject v9 pools fail-fast; use the v9 `PoolData` decoder in `crates/prop-amm-core/src/snapshot.rs` alongside v8 decoders when indexing both pool families.
+> **SDK / Decoder Versioning Note:** Layout v9 / Wire v9 / Model v4 (`getPoolData(0, 20)`) is intentionally versioned separately from ThogAMM Layout v8 (`getPoolData(0, 28)`). Existing v8 polling/event SDKs reject v9 pools fail-fast; use the v9 `PoolData` decoder in `crates/carlo-core/src/snapshot.rs` alongside v8 decoders when indexing both pool families.
 
 ## Zero-Encoding Sentinel & Lossless Packing
 

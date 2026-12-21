@@ -1,0 +1,1161 @@
+//! Resilient JSON-RPC client with endpoint failover and block-pinned atomic reads.
+//!
+//! Uses a SINGLE `eth_call` (`getPoolData(0, 20)`) pinned to an exact block tag/hash
+//! so registry metadata, token addresses, prices, inventory, and multipliers are ALWAYS
+//! read atomically from one consistent state (eliminating multi-call torn-read races
+//! and reducing 30 sequential round trips down to 1).
+
+use anyhow::{Context, Result, anyhow, bail};
+use carlo_core::sender_pool::SenderAccountSnapshot;
+use carlo_core::signer::AccessListEntry;
+use carlo_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
+use carlo_core::wire::{
+    MAX_TOKENS, SLOT_NATIVE, ShadowSwapResult, Word, decode_address_return, decode_bool_return,
+    decode_shadow_simulate_swap_result, encode_address_arg_call, encode_get_pool_data_call,
+    encode_shadow_simulate_swap_call, format_address, function_selector,
+};
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+static SEL_BALANCE_OF: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("balanceOf(address)"));
+static SEL_TOTAL_SUPPLY: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("totalSupply()"));
+static SEL_GET_CURRENT_MULTIPLIER: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getCurrentMultiplier()"));
+static SEL_GET_RESERVE_TOKENS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getReserveTokensAddresses(address)"));
+static SEL_GET_USER_RESERVE_DATA: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getUserReserveData(address,address)"));
+static SEL_GET_EULER_VAULTS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getEulerVaults()"));
+static SEL_DEBT_OF: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("debtOf(address)"));
+static SEL_ASSET: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("asset()"));
+static SEL_GET_NEVERLAND_ACCT: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getNeverlandAccountData()"));
+static SEL_GET_NEVERLAND_RESERVE_POS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getNeverlandReservePositionV2(address)"));
+static SEL_GET_NEVERLAND_PRICE: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getNeverlandAssetPrice(address)"));
+static SEL_GET_RESERVE_CONFIG: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getReserveConfigurationData(address)"));
+static SEL_GET_RESERVE_CAPS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getReserveCaps(address)"));
+static SEL_GET_EULER_VAULT_POS: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getEulerVaultPositionV2(address)"));
+static SEL_GET_EULER_VAULT_BALANCES: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("getEulerVaultBalances(address)"));
+static SEL_EULER_BORROW_PAUSED: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("eulerVaultBorrowPaused(address)"));
+
+#[inline]
+fn encode_sel_addr(sel: [u8; 4], addr: [u8; 20]) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..4].copy_from_slice(&sel);
+    out[16..36].copy_from_slice(&addr);
+    out
+}
+
+#[inline]
+fn encode_sel_addr2(sel: [u8; 4], a: [u8; 20], b: [u8; 20]) -> [u8; 68] {
+    let mut out = [0u8; 68];
+    out[0..4].copy_from_slice(&sel);
+    out[16..36].copy_from_slice(&a);
+    out[48..68].copy_from_slice(&b);
+    out
+}
+
+const ZERO_MARKER_TOP_BYTE: u8 = 0x80;
+
+#[derive(Clone, Debug)]
+pub struct BlockHead {
+    pub block_number: u64,
+    pub block_hash: [u8; 32],
+    pub base_fee_wei: u128,
+}
+
+impl BlockHead {
+    pub fn block_tag(&self) -> String {
+        format!("0x{:x}", self.block_number)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiptLog {
+    pub address: [u8; 20],
+    pub topics: Vec<[u8; 32]>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TxReceipt {
+    pub status: bool,
+    pub block_number: u64,
+    pub gas_used: u64,
+    pub effective_gas_price: u128,
+    pub logs: Vec<ReceiptLog>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EulerVaultBalances {
+    pub collateral_vault: [u8; 20],
+    pub collateral_asset: [u8; 20],
+    pub debt_asset: [u8; 20],
+    pub collateral_assets: u128,
+    pub debt_assets: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandAccountData {
+    pub total_collateral_base: u128,
+    pub total_debt_base: u128,
+    pub available_borrows_base: u128,
+    pub current_liquidation_threshold_bps: u64,
+    pub ltv_bps: u64,
+    /// 1e18-scaled health factor (or `u128::MAX` when total_debt_base == 0).
+    pub health_factor_wad: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandReservePosition {
+    pub current_a_token_balance: u128,
+    pub current_variable_debt: u128,
+    pub scaled_a_token_balance: u128,
+    pub scaled_variable_debt: u128,
+    pub usage_as_collateral_enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandReserveConfig {
+    pub decimals: u8,
+    pub ltv_bps: u64,
+    pub liquidation_threshold_bps: u64,
+    pub usage_as_collateral_enabled: bool,
+    pub borrowing_enabled: bool,
+    pub is_active: bool,
+    pub is_frozen: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NeverlandReserveCaps {
+    /// Whole-token borrow cap (0 means uncapped).
+    pub borrow_cap_whole: u128,
+    /// Whole-token supply cap (0 means uncapped).
+    pub supply_cap_whole: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct EulerVaultPosition {
+    pub collateral_vault: [u8; 20],
+    pub collateral_asset: [u8; 20],
+    pub debt_asset: [u8; 20],
+    pub unit_of_account: [u8; 20],
+    pub collateral_assets: u128,
+    pub debt_assets: u128,
+    pub collateral_value: u128,
+    pub liability_value: u128,
+    pub collateral_shares: u128,
+    pub debt_exact: u128,
+    pub debt_interest_accumulator: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactoryPoolStatus {
+    pub is_valid: bool,
+    pub has_used_unsupported_impl: bool,
+    pub beacon: [u8; 20],
+    pub deployed_impl: [u8; 20],
+    pub current_impl: [u8; 20],
+    pub current_impl_version: u64,
+    pub latest_impl: [u8; 20],
+    pub latest_impl_version: u64,
+    pub is_current_supported: bool,
+    pub is_current_latest: bool,
+}
+
+impl FactoryPoolStatus {
+    /// Returns true iff an untainted pool has a known, strictly newer official implementation
+    /// available on `PropAMMFactory`. Refuses unknown/zero versions and factory rollbacks so
+    /// CLI tools never recommend a downgrade that would permanently set `hasUsedUnsupportedImpl`.
+    pub fn has_valid_forward_upgrade(&self) -> bool {
+        !self.has_used_unsupported_impl
+            && !self.is_current_latest
+            && self.latest_impl != [0u8; 20]
+            && self.current_impl_version > 0
+            && self.latest_impl_version > self.current_impl_version
+    }
+}
+
+#[derive(Clone)]
+pub struct RpcClient {
+    urls: Vec<String>,
+    http: reqwest::Client,
+    next_id: std::sync::Arc<AtomicUsize>,
+}
+
+impl RpcClient {
+    pub fn new(urls: Vec<String>) -> Result<Self> {
+        if urls.is_empty() {
+            bail!("at least one RPC URL is required");
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        Ok(Self {
+            urls,
+            http,
+            next_id: std::sync::Arc::new(AtomicUsize::new(1)),
+        })
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        let mut last_err = None;
+        for url in &self.urls {
+            match self.http.post(url).json(&body).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let parsed: Value = match resp.json().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_err = Some(anyhow!("{url} HTTP {status} decode error: {e}"));
+                            continue;
+                        }
+                    };
+                    if let Some(err_obj) = parsed.get("error") {
+                        let code = err_obj.get("code").and_then(|v| v.as_i64());
+                        let msg = err_obj
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown rpc error");
+                        if is_failover_rpc_error(status, code, msg) {
+                            last_err = Some(anyhow!("{url} rpc {method} (HTTP {status}, code={code:?}): {msg}"));
+                            continue;
+                        }
+                        return Err(anyhow!("rpc {method}: {msg}"));
+                    }
+                    if status.as_u16() == 429 || status.is_server_error() {
+                        last_err = Some(anyhow!("{url} HTTP {status} for {method}"));
+                        continue;
+                    }
+                    if let Some(res) = parsed.get("result") {
+                        return Ok(res.clone());
+                    }
+                    last_err = Some(anyhow!("{url}: missing result field"));
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!("{url} transport error: {e}"));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("all RPC endpoints failed for {method}")))
+    }
+
+    pub async fn chain_id(&self) -> Result<u64> {
+        let res = self.call("eth_chainId", json!([])).await?;
+        parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad chainId result"))?)
+    }
+
+    pub async fn latest_block_head(&self) -> Result<BlockHead> {
+        let blk = self.call("eth_getBlockByNumber", json!(["latest", false])).await?;
+        let num_hex = blk
+            .get("number")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing block number"))?;
+        let hash_hex = blk.get("hash").and_then(|v| v.as_str()).unwrap_or("0x");
+        let base_hex = blk
+            .get("baseFeePerGas")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x0");
+        let block_hash = parse_hex_word(hash_hex).map(|w| w.0).unwrap_or([0u8; 32]);
+        Ok(BlockHead {
+            block_number: parse_hex_u64(num_hex)?,
+            block_hash,
+            base_fee_wei: parse_hex_u128(base_hex)?,
+        })
+    }
+
+    pub async fn get_balance(&self, address: [u8; 20]) -> Result<u128> {
+        self.get_balance_at(address, "latest").await
+    }
+
+    pub async fn get_balance_at(&self, address: [u8; 20], block_tag: &str) -> Result<u128> {
+        let hex_addr = format_address(&address);
+        let res = self.call("eth_getBalance", json!([hex_addr, block_tag])).await?;
+        parse_hex_u128(res.as_str().ok_or_else(|| anyhow!("bad balance result"))?)
+    }
+
+    pub async fn get_nonce(&self, address: [u8; 20], tag: &str) -> Result<u64> {
+        let hex_addr = format_address(&address);
+        let res = self.call("eth_getTransactionCount", json!([hex_addr, tag])).await?;
+        parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad nonce result"))?)
+    }
+
+    /// Reads canonical nonce and native MON balance pinned to `head_block` (falling back to
+    /// `"latest"` only if an RPC endpoint rejects historical block tags), plus `"pending"` nonce.
+    pub async fn get_account_snapshot(&self, address: [u8; 20], head_block: u64) -> Result<SenderAccountSnapshot> {
+        let block_tag = format!("0x{head_block:x}");
+        let (latest_res, pending_res, bal_res) = tokio::join!(
+            self.get_nonce(address, &block_tag),
+            self.get_nonce(address, "pending"),
+            self.get_balance_at(address, &block_tag),
+        );
+        let latest_nonce = match latest_res {
+            Ok(n) => n,
+            Err(_) => self.get_nonce(address, "latest").await?,
+        };
+        let pending_nonce = pending_res.unwrap_or(latest_nonce);
+        let balance_wei = match bal_res {
+            Ok(b) => b,
+            Err(_) => self.get_balance_at(address, "latest").await?,
+        };
+        Ok(SenderAccountSnapshot {
+            address,
+            latest_nonce,
+            pending_nonce,
+            balance_wei,
+            block_number: head_block,
+        })
+    }
+
+    pub async fn get_storage_word_at(&self, contract: [u8; 20], slot: u16, block_tag: &str) -> Result<Word> {
+        let hex_addr = format_address(&contract);
+        let slot_hex = format!("0x{slot:x}");
+        let res = self
+            .call("eth_getStorageAt", json!([hex_addr, slot_hex, block_tag]))
+            .await?;
+        let raw = parse_hex_word(res.as_str().ok_or_else(|| anyhow!("bad storage result"))?)?;
+        Ok(decode_logical_word(raw))
+    }
+
+    /// Reads `(allowRiskCredit, maxRiskCreditBps, defaultExtraSpreadUnits)` from a deployed
+    /// `PropAMMMooseTaker` contract for startup config cross-checking.
+    pub async fn read_moose_taker_risk_policy_at(
+        &self,
+        taker_contract: [u8; 20],
+        block_tag: &str,
+    ) -> Result<(bool, u16, u64)> {
+        let allow_sel = function_selector("allowRiskCredit()");
+        let cap_sel = function_selector("maxRiskCreditBps()");
+        let spread_sel = function_selector("defaultExtraSpreadUnits()");
+        let (allow_ret, cap_ret, spread_ret) = tokio::try_join!(
+            self.eth_call_at(taker_contract, &allow_sel, block_tag),
+            self.eth_call_at(taker_contract, &cap_sel, block_tag),
+            self.eth_call_at(taker_contract, &spread_sel, block_tag),
+        )?;
+        if allow_ret.len() < 32 || cap_ret.len() < 32 || spread_ret.len() < 32 {
+            bail!("short PropAMMMooseTaker risk policy response");
+        }
+        let allow = allow_ret[31] != 0;
+        let max_cap = u16::from_be_bytes([cap_ret[30], cap_ret[31]]);
+        let mut s_bytes = [0u8; 8];
+        s_bytes.copy_from_slice(&spread_ret[24..32]);
+        let default_spread = u64::from_be_bytes(s_bytes);
+        Ok((allow, max_cap, default_spread))
+    }
+
+    pub async fn eth_call_at(&self, to: [u8; 20], data: &[u8], block_tag: &str) -> Result<Vec<u8>> {
+        let res = self
+            .call(
+                "eth_call",
+                json!([{
+                    "to": format_address(&to),
+                    "data": format!("0x{}", hex::encode(data)),
+                    "gasPrice": "0x1",
+                }, block_tag]),
+            )
+            .await?;
+        parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
+    }
+
+    /// Runs `eth_call` with explicit `from`, `value`, and optional `gas` for transaction preflight
+    /// simulation before signing and broadcasting.
+    pub async fn eth_call_from_at(
+        &self,
+        from: [u8; 20],
+        to: [u8; 20],
+        data: &[u8],
+        value_wei: u128,
+        gas_limit: Option<u64>,
+        block_tag: &str,
+    ) -> Result<Vec<u8>> {
+        let mut obj = json!({
+            "from": format_address(&from),
+            "to": format_address(&to),
+            "data": format!("0x{}", hex::encode(data)),
+            "value": format!("0x{value_wei:x}"),
+        });
+        if let Some(gas) = gas_limit {
+            obj["gas"] = json!(format!("0x{gas:x}"));
+        }
+        let res = self.call("eth_call", json!([obj, block_tag])).await?;
+        parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
+    }
+
+    pub async fn estimate_gas(
+        &self,
+        from: [u8; 20],
+        to: [u8; 20],
+        data: &[u8],
+        value_wei: u128,
+        access_list: &[AccessListEntry],
+    ) -> Result<u64> {
+        let mut tx_obj = json!({
+            "from": format_address(&from),
+            "to": format_address(&to),
+            "data": format!("0x{}", hex::encode(data)),
+            "value": format!("0x{value_wei:x}"),
+        });
+        if !access_list.is_empty() {
+            let al_json: Vec<Value> = access_list
+                .iter()
+                .map(|e| {
+                    let keys: Vec<String> = e
+                        .storage_keys
+                        .iter()
+                        .map(|k| format!("0x{}", hex::encode(k)))
+                        .collect();
+                    json!({
+                        "address": format_address(&e.address),
+                        "storageKeys": keys,
+                    })
+                })
+                .collect();
+            tx_obj["accessList"] = Value::Array(al_json);
+        }
+        let res = self.call("eth_estimateGas", json!([tx_obj])).await?;
+        parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad estimateGas result"))?)
+    }
+
+    pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<[u8; 32]> {
+        let res = self
+            .call("eth_sendRawTransaction", json!([format!("0x{}", hex::encode(raw_tx))]))
+            .await?;
+        let bytes = parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad tx hash"))?)?;
+        if bytes.len() != 32 {
+            bail!("unexpected tx hash length {}", bytes.len());
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&bytes);
+        Ok(h)
+    }
+
+    pub async fn get_receipt(&self, tx_hash: [u8; 32]) -> Result<Option<TxReceipt>> {
+        let res = self
+            .call(
+                "eth_getTransactionReceipt",
+                json!([format!("0x{}", hex::encode(tx_hash))]),
+            )
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        let status = parse_hex_u64(res.get("status").and_then(|v| v.as_str()).unwrap_or("0x0"))? == 1;
+        let block_number = parse_hex_u64(res.get("blockNumber").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
+        let gas_used = parse_hex_u64(res.get("gasUsed").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
+        let effective_gas_price = parse_hex_u128(
+            res.get("effectiveGasPrice")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0x0"),
+        )?;
+        let mut logs = Vec::new();
+        if let Some(arr) = res.get("logs").and_then(|v| v.as_array()) {
+            for item in arr {
+                let addr_str = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                let Ok(addr) = carlo_core::wire::parse_address(addr_str) else {
+                    continue;
+                };
+                let mut topics = Vec::new();
+                if let Some(ts) = item.get("topics").and_then(|v| v.as_array()) {
+                    for t in ts {
+                        if let Some(ts_str) = t.as_str()
+                            && let Ok(w) = parse_hex_word(ts_str) {
+                                topics.push(w.0);
+                            }
+                    }
+                }
+                let data = item
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| parse_hex_bytes(s).ok())
+                    .unwrap_or_default();
+                logs.push(ReceiptLog {
+                    address: addr,
+                    topics,
+                    data,
+                });
+            }
+        }
+        Ok(Some(TxReceipt {
+            status,
+            block_number,
+            gas_used,
+            effective_gas_price,
+            logs,
+        }))
+    }
+
+    pub async fn read_erc20_balance_at(
+        &self,
+        token: [u8; 20],
+        holder: [u8; 20],
+        block_tag: &str,
+    ) -> Result<u128> {
+        let data = encode_sel_addr(*SEL_BALANCE_OF, holder);
+        let ret = self.eth_call_at(token, &data, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short balanceOf response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]))
+    }
+
+    pub async fn read_erc20_total_supply_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
+        let sel = *SEL_TOTAL_SUPPLY;
+        let ret = self.eth_call_at(token, &sel, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short totalSupply response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]))
+    }
+
+    /// Reads an xStock issuer's `getCurrentMultiplier()` (first return word) at `block_tag`.
+    pub async fn read_xstock_issuer_multiplier_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
+        let sel = *SEL_GET_CURRENT_MULTIPLIER;
+        let ret = self.eth_call_at(token, &sel, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short getCurrentMultiplier response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]))
+    }
+
+    /// Reads Neverland reserve token addresses `(aToken, stableDebtToken, variableDebtToken)` at `block_tag`.
+    /// Unlisted assets (e.g. xStocks like SPYx) return `(0, 0, 0)` on Neverland's PoolDataProvider.
+    pub async fn read_neverland_reserve_tokens_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<([u8; 20], [u8; 20], [u8; 20])> {
+        let data = encode_sel_addr(*SEL_GET_RESERVE_TOKENS, asset);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 96 {
+            bail!("short Neverland getReserveTokensAddresses response ({} bytes)", ret.len());
+        }
+        let mut a_tok = [0u8; 20];
+        let mut s_debt = [0u8; 20];
+        let mut v_debt = [0u8; 20];
+        a_tok.copy_from_slice(&ret[12..32]);
+        s_debt.copy_from_slice(&ret[44..64]);
+        v_debt.copy_from_slice(&ret[76..96]);
+        Ok((a_tok, s_debt, v_debt))
+    }
+
+    /// Reads Neverland variable debt for `(asset, prop_amm)` at `block_tag`, skipping assets that are
+    /// not listed on Neverland (`getReserveTokensAddresses(asset) == (0, 0, 0)`) so unlisted tokens
+    /// (such as xStocks) never revert `getUserReserveData` and halt risk publication.
+    /// Actual RPC/transport errors still fail closed.
+    pub async fn read_neverland_variable_debt_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        user: [u8; 20],
+        block_tag: &str,
+    ) -> Result<u128> {
+        let (a_tok, s_debt, v_debt) = self
+            .read_neverland_reserve_tokens_at(data_provider, asset, block_tag)
+            .await?;
+        if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
+            return Ok(0);
+        }
+        let data = encode_sel_addr2(*SEL_GET_USER_RESERVE_DATA, asset, user);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 96 {
+            bail!("short Neverland getUserReserveData response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[64..96]))
+    }
+
+    /// Reads active Euler liability vaults registered on `PropAMM.getEulerVaults()` at `block_tag`.
+    /// Rejects truncated/malformed ABI payloads so unavailable debt is never mistaken for zero.
+    pub async fn read_euler_vaults_at(&self, prop_amm: [u8; 20], block_tag: &str) -> Result<Vec<[u8; 20]>> {
+        let sel = *SEL_GET_EULER_VAULTS;
+        let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
+        if ret.len() < 64 {
+            bail!("truncated getEulerVaults() response ({} bytes)", ret.len());
+        }
+        let offset = u128_from_word(&ret[0..32]) as usize;
+        if offset + 32 > ret.len() {
+            bail!("invalid getEulerVaults() ABI offset {offset}");
+        }
+        let len = u128_from_word(&ret[offset..offset + 32]) as usize;
+        let needed = offset
+            .checked_add(32)
+            .and_then(|v| v.checked_add(len.saturating_mul(32)))
+            .ok_or_else(|| anyhow!("getEulerVaults() length overflow"))?;
+        if needed > ret.len() {
+            bail!(
+                "truncated getEulerVaults() array: declared {len} entries needing {needed} bytes, got {}",
+                ret.len()
+            );
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let start = offset + 32 + i * 32;
+            let mut addr = [0u8; 20];
+            addr.copy_from_slice(&ret[start + 12..start + 32]);
+            out.push(addr);
+        }
+        Ok(out)
+    }
+
+    /// Reads Euler liability vault `(asset, debtOf(prop_amm))` at `block_tag`.
+    pub async fn read_euler_vault_debt_at(
+        &self,
+        vault: [u8; 20],
+        account: [u8; 20],
+        block_tag: &str,
+    ) -> Result<([u8; 20], u128)> {
+        let debt_call = encode_sel_addr(*SEL_DEBT_OF, account);
+        let asset_sel = *SEL_ASSET;
+        let (asset_ret, debt_ret) = tokio::try_join!(
+            self.eth_call_at(vault, &asset_sel, block_tag),
+            self.eth_call_at(vault, &debt_call, block_tag),
+        )?;
+        if asset_ret.len() < 32 {
+            bail!("short Euler vault asset() response");
+        }
+        if debt_ret.len() < 32 {
+            bail!("short Euler vault debtOf() response");
+        }
+        let mut asset = [0u8; 20];
+        asset.copy_from_slice(&asset_ret[12..32]);
+        Ok((asset, u128_from_word(&debt_ret[0..32])))
+    }
+
+    /// Atomically reads the complete PropAMM MIP-8 Page 0 state at `block_tag` via a SINGLE
+    /// `getPoolData(0, 20)` `eth_call` (1 RPC call per block on the hot loop!).
+    pub async fn read_prop_amm_state_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<DecodedPoolSnapshot> {
+        let call_data = encode_get_pool_data_call(0, MAX_TOKENS as u8);
+        let pool_ret = self.eth_call_at(prop_amm, &call_data, block_tag).await?;
+        decode_pool_data_return(&pool_ret)
+    }
+
+    /// Reads `(nativeBidReserveFloor, nativeBidReserveTarget)` from `SLOT_NATIVE` at `block_tag`.
+    /// Called only on the slow refill timer and in `inspect` (never on the 300ms hot loop).
+    pub async fn read_native_reserve_config_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<(u128, u128)> {
+        let native_word = self.get_storage_word_at(prop_amm, SLOT_NATIVE, block_tag).await?;
+        Ok((native_word.get_u128(8, 120), native_word.get_u128(128, 120)))
+    }
+
+    /// Reads `PropAMM.getNeverlandAccountData()` at `block_tag`.
+    pub async fn read_neverland_account_data_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandAccountData> {
+        let sel = *SEL_GET_NEVERLAND_ACCT;
+        let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
+        if ret.len() < 6 * 32 {
+            bail!("short getNeverlandAccountData response ({} bytes)", ret.len());
+        }
+        // Saturate 256-bit health factor (type(uint256).max when debt == 0) to u128::MAX.
+        let hf = if ret[5 * 32..5 * 32 + 16].iter().any(|&b| b != 0) {
+            u128::MAX
+        } else {
+            u128_from_word(&ret[5 * 32..6 * 32])
+        };
+        Ok(NeverlandAccountData {
+            total_collateral_base: u128_from_word(&ret[0..32]),
+            total_debt_base: u128_from_word(&ret[32..64]),
+            available_borrows_base: u128_from_word(&ret[64..96]),
+            current_liquidation_threshold_bps: u128_from_word(&ret[96..128]) as u64,
+            ltv_bps: u128_from_word(&ret[128..160]) as u64,
+            health_factor_wad: hf,
+        })
+    }
+
+    /// Reads `PropAMM.getNeverlandReservePositionV2(asset)` at `block_tag`.
+    pub async fn read_neverland_reserve_position_at(
+        &self,
+        prop_amm: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandReservePosition> {
+        let data = encode_sel_addr(*SEL_GET_NEVERLAND_RESERVE_POS, asset);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 5 * 32 {
+            bail!("short getNeverlandReservePositionV2 response ({} bytes)", ret.len());
+        }
+        Ok(NeverlandReservePosition {
+            current_a_token_balance: u128_from_word(&ret[0..32]),
+            current_variable_debt: u128_from_word(&ret[32..64]),
+            scaled_a_token_balance: u128_from_word(&ret[64..96]),
+            scaled_variable_debt: u128_from_word(&ret[96..128]),
+            usage_as_collateral_enabled: u128_from_word(&ret[128..160]) != 0,
+        })
+    }
+
+    /// Reads `PropAMM.getNeverlandAssetPrice(asset)` (8-decimal base currency) at `block_tag`.
+    pub async fn read_neverland_asset_price_at(
+        &self,
+        prop_amm: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<u128> {
+        let data = encode_sel_addr(*SEL_GET_NEVERLAND_PRICE, asset);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short getNeverlandAssetPrice response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]))
+    }
+
+    /// Reads Neverland `PoolDataProvider.getReserveConfigurationData(asset)` at `block_tag`.
+    pub async fn read_neverland_reserve_config_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandReserveConfig> {
+        let data = encode_sel_addr(*SEL_GET_RESERVE_CONFIG, asset);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 10 * 32 {
+            bail!("short getReserveConfigurationData response ({} bytes)", ret.len());
+        }
+        Ok(NeverlandReserveConfig {
+            decimals: u128_from_word(&ret[0..32]) as u8,
+            ltv_bps: u128_from_word(&ret[32..64]) as u64,
+            liquidation_threshold_bps: u128_from_word(&ret[64..96]) as u64,
+            usage_as_collateral_enabled: u128_from_word(&ret[5 * 32..6 * 32]) != 0,
+            borrowing_enabled: u128_from_word(&ret[6 * 32..7 * 32]) != 0,
+            is_active: u128_from_word(&ret[8 * 32..9 * 32]) != 0,
+            is_frozen: u128_from_word(&ret[9 * 32..10 * 32]) != 0,
+        })
+    }
+
+    /// Reads Neverland `PoolDataProvider.getReserveCaps(asset)` at `block_tag`.
+    pub async fn read_neverland_reserve_caps_at(
+        &self,
+        data_provider: [u8; 20],
+        asset: [u8; 20],
+        block_tag: &str,
+    ) -> Result<NeverlandReserveCaps> {
+        let data = encode_sel_addr(*SEL_GET_RESERVE_CAPS, asset);
+        let ret = self.eth_call_at(data_provider, &data, block_tag).await?;
+        if ret.len() < 64 {
+            bail!("short getReserveCaps response ({} bytes)", ret.len());
+        }
+        Ok(NeverlandReserveCaps {
+            borrow_cap_whole: u128_from_word(&ret[0..32]),
+            supply_cap_whole: u128_from_word(&ret[32..64]),
+        })
+    }
+
+    /// Reads lightweight `PropAMM.getEulerVaultBalances(liabilityVault)` at `block_tag` without
+    /// invoking `accountLiquidity` or Euler oracles (safe for `publish_risk` even on un-enabled
+    /// controllers or multi-vault setups).
+    pub async fn read_euler_vault_balances_at(
+        &self,
+        prop_amm: [u8; 20],
+        liability_vault: [u8; 20],
+        block_tag: &str,
+    ) -> Result<EulerVaultBalances> {
+        let data = encode_sel_addr(*SEL_GET_EULER_VAULT_BALANCES, liability_vault);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 5 * 32 {
+            bail!("short getEulerVaultBalances response ({} bytes)", ret.len());
+        }
+        let addr_at = |idx: usize| -> [u8; 20] {
+            let mut a = [0u8; 20];
+            a.copy_from_slice(&ret[idx * 32 + 12..idx * 32 + 32]);
+            a
+        };
+        Ok(EulerVaultBalances {
+            collateral_vault: addr_at(0),
+            collateral_asset: addr_at(1),
+            debt_asset: addr_at(2),
+            collateral_assets: u128_from_word(&ret[3 * 32..4 * 32]),
+            debt_assets: u128_from_word(&ret[4 * 32..5 * 32]),
+        })
+    }
+
+    /// Reads `PropAMM.getEulerVaultPositionV2(liabilityVault)` at `block_tag`.
+    pub async fn read_euler_vault_position_at(
+        &self,
+        prop_amm: [u8; 20],
+        liability_vault: [u8; 20],
+        block_tag: &str,
+    ) -> Result<EulerVaultPosition> {
+        let data = encode_sel_addr(*SEL_GET_EULER_VAULT_POS, liability_vault);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 11 * 32 {
+            bail!("short getEulerVaultPositionV2 response ({} bytes)", ret.len());
+        }
+        let addr_at = |idx: usize| -> [u8; 20] {
+            let mut a = [0u8; 20];
+            a.copy_from_slice(&ret[idx * 32 + 12..idx * 32 + 32]);
+            a
+        };
+        Ok(EulerVaultPosition {
+            collateral_vault: addr_at(0),
+            collateral_asset: addr_at(1),
+            debt_asset: addr_at(2),
+            unit_of_account: addr_at(3),
+            collateral_assets: u128_from_word(&ret[4 * 32..5 * 32]),
+            debt_assets: u128_from_word(&ret[5 * 32..6 * 32]),
+            collateral_value: u128_from_word(&ret[6 * 32..7 * 32]),
+            liability_value: u128_from_word(&ret[7 * 32..8 * 32]),
+            collateral_shares: u128_from_word(&ret[8 * 32..9 * 32]),
+            debt_exact: u128_from_word(&ret[9 * 32..10 * 32]),
+            debt_interest_accumulator: u128_from_word(&ret[10 * 32..11 * 32]),
+        })
+    }
+
+    /// Reads `PropAMM.eulerVaultBorrowPaused(liabilityVault)` at `block_tag`.
+    pub async fn read_euler_vault_borrow_paused_at(
+        &self,
+        prop_amm: [u8; 20],
+        liability_vault: [u8; 20],
+        block_tag: &str,
+    ) -> Result<bool> {
+        let data = encode_sel_addr(*SEL_EULER_BORROW_PAUSED, liability_vault);
+        let ret = self.eth_call_at(prop_amm, &data, block_tag).await?;
+        if ret.len() < 32 {
+            bail!("short eulerVaultBorrowPaused response ({} bytes)", ret.len());
+        }
+        Ok(u128_from_word(&ret[0..32]) != 0)
+    }
+
+    /// Calls `PropAMM.shadowSimulateSwap(tokenIn, tokenOut, amountIn)` via read-only `eth_call`
+    /// pinned to `block_tag`. Works whether `shadowMode` is true or false.
+    pub async fn read_shadow_simulate_swap_at(
+        &self,
+        prop_amm: [u8; 20],
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in: u128,
+        block_tag: &str,
+    ) -> Result<ShadowSwapResult> {
+        let cd = encode_shadow_simulate_swap_call(token_in, token_out, amount_in);
+        let ret = self.eth_call_at(prop_amm, &cd, block_tag).await?;
+        decode_shadow_simulate_swap_result(&ret)
+    }
+
+    /// Reads `(gasRefiller, lendingManager)` from `PropAMM` at `block_tag`.
+    pub async fn read_prop_amm_roles_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<([u8; 20], [u8; 20])> {
+        let ref_sel = function_selector("gasRefiller()");
+        let lend_sel = function_selector("lendingManager()");
+        let (ref_ret, lend_ret) = tokio::try_join!(
+            self.eth_call_at(prop_amm, &ref_sel, block_tag),
+            self.eth_call_at(prop_amm, &lend_sel, block_tag),
+        )?;
+        Ok((decode_address_return(&ref_ret)?, decode_address_return(&lend_ret)?))
+    }
+
+    /// Reads `PropAMM.isApprovedUpdater(account)` at `block_tag`.
+    pub async fn read_is_approved_updater_at(
+        &self,
+        prop_amm: [u8; 20],
+        account: [u8; 20],
+        block_tag: &str,
+    ) -> Result<bool> {
+        let cd = encode_address_arg_call("isApprovedUpdater(address)", account);
+        let ret = self.eth_call_at(prop_amm, &cd, block_tag).await?;
+        decode_bool_return(&ret)
+    }
+
+    /// Reads canonical factory validation, permanent unsupported-upgrade flag, and beacon
+    /// implementation status for `prop_amm`.
+    pub async fn read_factory_pool_status_at(
+        &self,
+        factory: [u8; 20],
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<FactoryPoolStatus> {
+        let valid_cd = encode_address_arg_call("isValidPropAMM(address)", prop_amm);
+        let tainted_cd = encode_address_arg_call("hasUsedUnsupportedImpl(address)", prop_amm);
+        let beacon_cd = encode_address_arg_call("beaconOf(address)", prop_amm);
+        let deployed_cd = encode_address_arg_call("deployedImplementationOf(address)", prop_amm);
+        let latest_sel = function_selector("getLatestImpl()");
+        let (valid_ret, tainted_ret, beacon_ret, deployed_ret, latest_ret) = tokio::try_join!(
+            self.eth_call_at(factory, &valid_cd, block_tag),
+            self.eth_call_at(factory, &tainted_cd, block_tag),
+            self.eth_call_at(factory, &beacon_cd, block_tag),
+            self.eth_call_at(factory, &deployed_cd, block_tag),
+            self.eth_call_at(factory, &latest_sel, block_tag),
+        )?;
+        let is_valid = decode_bool_return(&valid_ret)?;
+        let has_used_unsupported_impl = decode_bool_return(&tainted_ret)?;
+        let beacon = decode_address_return(&beacon_ret)?;
+        let deployed_impl = decode_address_return(&deployed_ret)?;
+        let latest_impl = decode_address_return(&latest_ret)?;
+        let current_impl = if beacon != [0u8; 20] {
+            let impl_sel = function_selector("implementation()");
+            let impl_ret = self.eth_call_at(beacon, &impl_sel, block_tag).await?;
+            decode_address_return(&impl_ret)?
+        } else {
+            [0u8; 20]
+        };
+        let (is_current_supported, is_current_latest, current_impl_version, latest_impl_version) =
+            if current_impl != [0u8; 20] {
+                let sup_cd = encode_address_arg_call("isSupportedImpl(address)", current_impl);
+                let lat_cd = encode_address_arg_call("isLatestImpl(address)", current_impl);
+                let cur_ver_cd = encode_address_arg_call("implementationVersion(address)", current_impl);
+                let lat_ver_cd = encode_address_arg_call("implementationVersion(address)", latest_impl);
+                let (sup_ret, lat_ret, cur_ver_ret, lat_ver_ret) = tokio::try_join!(
+                    self.eth_call_at(factory, &sup_cd, block_tag),
+                    self.eth_call_at(factory, &lat_cd, block_tag),
+                    self.eth_call_at(factory, &cur_ver_cd, block_tag),
+                    self.eth_call_at(factory, &lat_ver_cd, block_tag),
+                )?;
+                let cur_ver = decode_u64_return(&cur_ver_ret)
+                    .context("malformed implementationVersion(currentImpl) response")?;
+                let lat_ver = decode_u64_return(&lat_ver_ret)
+                    .context("malformed implementationVersion(latestImpl) response")?;
+                (
+                    decode_bool_return(&sup_ret)?,
+                    decode_bool_return(&lat_ret)?,
+                    cur_ver,
+                    lat_ver,
+                )
+            } else {
+                (false, false, 0, 0)
+            };
+        Ok(FactoryPoolStatus {
+            is_valid,
+            has_used_unsupported_impl,
+            beacon,
+            deployed_impl,
+            current_impl,
+            current_impl_version,
+            latest_impl,
+            latest_impl_version,
+            is_current_supported,
+            is_current_latest,
+        })
+    }
+}
+
+/// Returns true if an HTTP/JSON-RPC error indicates rate-limiting, node overload, or a
+/// transient backend failure that should fail over to the next configured RPC endpoint
+/// rather than short-circuiting immediately.
+pub(crate) fn is_failover_rpc_error(status: reqwest::StatusCode, code: Option<i64>, msg: &str) -> bool {
+    if status.as_u16() == 429 || status.is_server_error() {
+        return true;
+    }
+    if matches!(
+        code,
+        Some(-32005 | -32016 | -32097 | -32098 | -32603 | 429 | 502 | 503 | 504)
+    ) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("limit exceeded")
+        || lower.contains("compute units")
+        || lower.contains("quota")
+        || lower.contains("throttl")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("overloaded")
+        || lower.contains("try again")
+        || lower.contains("bad gateway")
+        || lower.contains("header not found")
+        || lower.contains("block not found")
+        || lower.contains("missing trie node")
+        || lower.contains("internal error")
+}
+
+/// Decode PropAMMStorage's `ZERO = 1 << 255` sentinel to logical zero.
+fn decode_logical_word(w: Word) -> Word {
+    if w.0[0] == ZERO_MARKER_TOP_BYTE && w.0[1..].iter().all(|&b| b == 0) {
+        Word::zero()
+    } else {
+        w
+    }
+}
+
+fn decode_u64_return(ret: &[u8]) -> Result<u64> {
+    if ret.len() < 32 {
+        bail!("short uint256 return ({} bytes)", ret.len());
+    }
+    if ret[0..24].iter().any(|&b| b != 0) {
+        bail!("uint256 return overflows u64");
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&ret[24..32]);
+    Ok(u64::from_be_bytes(b))
+}
+
+fn u128_from_word(word: &[u8]) -> u128 {
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&word[16..32]);
+    u128::from_be_bytes(b)
+}
+
+fn parse_hex_u64(s: &str) -> Result<u64> {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u64: {s}"))
+}
+
+fn parse_hex_u128(s: &str) -> Result<u128> {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    u128::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u128: {s}"))
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if stripped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let normalized = if stripped.len() % 2 == 1 {
+        format!("0{stripped}")
+    } else {
+        stripped.to_owned()
+    };
+    hex::decode(normalized).with_context(|| format!("invalid hex bytes: {s}"))
+}
+
+fn parse_hex_word(s: &str) -> Result<Word> {
+    let raw = parse_hex_bytes(s)?;
+    if raw.len() > 32 {
+        bail!("storage word longer than 32 bytes");
+    }
+    let mut b = [0u8; 32];
+    b[32 - raw.len()..].copy_from_slice(&raw);
+    Ok(Word(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failover_classifies_rate_limits_and_preserves_deterministic_reverts() {
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some(-32005),
+            "request limit exceeded"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32005),
+            "daily request count exceeded"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "Too many requests, please slow down"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "header not found"
+        ));
+        assert!(is_failover_rpc_error(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            "backend busy"
+        ));
+
+        // Deterministic contract/mempool errors MUST NOT fail over blindly
+        assert!(!is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(3),
+            "execution reverted: propamm: not updater"
+        ));
+        assert!(!is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "nonce too low"
+        ));
+        assert!(!is_failover_rpc_error(
+            reqwest::StatusCode::OK,
+            Some(-32000),
+            "already known"
+        ));
+    }
+
+    #[test]
+    fn decode_u64_return_rejects_short_and_overflowing_words() {
+        assert!(decode_u64_return(&[]).is_err());
+        assert!(decode_u64_return(&[0u8; 31]).is_err());
+
+        let mut valid = [0u8; 32];
+        valid[31] = 3;
+        assert_eq!(decode_u64_return(&valid).unwrap(), 3);
+
+        let mut overflow = [0u8; 32];
+        overflow[23] = 1;
+        assert!(decode_u64_return(&overflow).is_err());
+    }
+
+    #[test]
+    fn factory_pool_status_only_recommends_strict_forward_upgrades() {
+        let base = FactoryPoolStatus {
+            is_valid: true,
+            has_used_unsupported_impl: false,
+            beacon: [0x11; 20],
+            deployed_impl: [0x01; 20],
+            current_impl: [0x02; 20],
+            current_impl_version: 2,
+            latest_impl: [0x03; 20],
+            latest_impl_version: 3,
+            is_current_supported: true,
+            is_current_latest: false,
+        };
+        assert!(base.has_valid_forward_upgrade());
+
+        // Factory rolled back latest to v1: must NOT recommend downgrade.
+        let mut rollback = base.clone();
+        rollback.latest_impl = [0x01; 20];
+        rollback.latest_impl_version = 1;
+        assert!(!rollback.has_valid_forward_upgrade());
+
+        // Unknown / unregistered current or latest version (0): must NOT recommend upgrade.
+        let mut unknown_cur = base.clone();
+        unknown_cur.current_impl_version = 0;
+        assert!(!unknown_cur.has_valid_forward_upgrade());
+
+        let mut unknown_latest = base.clone();
+        unknown_latest.latest_impl_version = 0;
+        assert!(!unknown_latest.has_valid_forward_upgrade());
+
+        // Already on latest or permanently tainted: must NOT recommend upgrade.
+        let mut already_latest = base.clone();
+        already_latest.is_current_latest = true;
+        assert!(!already_latest.has_valid_forward_upgrade());
+
+        let mut tainted = base;
+        tainted.has_used_unsupported_impl = true;
+        assert!(!tainted.has_valid_forward_upgrade());
+    }
+}

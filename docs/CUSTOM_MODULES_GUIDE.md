@@ -101,13 +101,13 @@ Every decision in `PublisherService` has a single authoritative owner. When you 
 
 ## 2. Zero-Fork Project Setup (NATS Mode vs. In-Process Signals)
 
-Create a small private repository (e.g., `my-carlo-runner`) that depends on `prop-amm-bot` and `prop-amm-core`. Because all 8 traits live in the library API, you keep your proprietary strategies private and pull upstream fixes with a single `cargo update`.
+Create a small private repository (e.g., `my-carlo-runner`) that depends on `carlo-bot` and `carlo-core`. Because all 8 traits live in the library API, you keep your proprietary strategies private and pull upstream fixes with a single `cargo update`.
 
 ### `Cargo.toml`
 
 ```toml
 [package]
-name = "my-prop-amm-runner"
+name = "my-carlo-runner"
 version = "0.1.0"
 edition = "2024"
 
@@ -118,8 +118,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Pin to a commit hash or tag in production; track `main` during development.
-prop-amm-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
-prop-amm-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+carlo-bot = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
+carlo-core = { git = "https://github.com/FastLane-Labs/carlo.git", branch = "main" }
 ```
 
 ### Pattern A: Minimal Runner (Using Monte NATS Feeds)
@@ -128,9 +128,9 @@ Start with `BotModules::defaults(&cfg, effective_shadow)?` — which activates a
 
 ```rust
 use anyhow::Result;
-use prop_amm_bot::modules::BotModules;
-use prop_amm_bot::{load_config_for_run, load_dotenv_file, run_bot_with_modules};
-use prop_amm_core::config::ShadowMode;
+use carlo_bot::modules::BotModules;
+use carlo_bot::{load_config_for_run, load_dotenv_file, run_bot_with_modules};
+use carlo_core::config::ShadowMode;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -176,12 +176,12 @@ fn main() -> Result<()> {
 
 ### Pattern B: Recommended In-Process Monte `SignalGraph` + Custom Signals + Custom `BotModules`
 
-If you want to keep `monte-prop-amm-inprocess`'s live in-process `SignalGraph`, CLI flags (`--config`, `--monte-strategy`, `--doctor`, `--shadow-mode`), and feed-validity rules — **while** replacing any `BotModules` subsystem and/or registering your own custom Rust Monte `Signal` types — depend on `monte-prop-amm-inprocess` alongside `prop-amm-bot` and call `run_cli_with_extension`:
+If you want to keep `carlo-inprocess`'s live in-process `SignalGraph`, CLI flags (`--config`, `--monte-strategy`, `--doctor`, `--shadow-mode`), and feed-validity rules — **while** replacing any `BotModules` subsystem and/or registering your own custom Rust Monte `Signal` types — depend on `carlo-inprocess` alongside `carlo-bot` and call `run_cli_with_extension`:
 
 ```rust
 use anyhow::Result;
 use monte_signals::SignalRegistry;
-use prop_amm_bot::BotModules;
+use carlo_bot::BotModules;
 use std::sync::Arc;
 
 fn main() -> Result<()> {
@@ -189,7 +189,7 @@ fn main() -> Result<()> {
     let mut registry = SignalRegistry::with_builtins();
     // registry.register("MySignal", my_signals::build_my_signal);
 
-    monte_prop_amm_inprocess::run_cli_with_extension(
+    carlo_inprocess::run_cli_with_extension(
         std::env::args_os(),
         registry,
         |cfg, shadow_mode| {
@@ -204,11 +204,11 @@ fn main() -> Result<()> {
 }
 ```
 
-See the full compile-verified example in [`crates/monte-inprocess/examples/custom_signal.rs`](../crates/monte-inprocess/examples/custom_signal.rs).
+See the full compile-verified example in [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs).
 
 ### Pattern C: Passing Custom Configuration to Your Modules
 
-Keep `BotConfig` unmodified (so `prop-amm-bot` CLI commands like `doctor`, `inspect`, and `plan-setup` continue reading the exact same `config/my_pool.toml`), and load your strategy-specific parameters from either:
+Keep `BotConfig` unmodified (so `carlo-bot` CLI commands like `doctor`, `inspect`, and `plan-setup` continue reading the exact same `config/my_pool.toml`), and load your strategy-specific parameters from either:
 - Environment variables (e.g. `MY_RELAY_URL`, `MY_CEX_API_KEY`), or
 - A small companion TOML file (e.g. `config/my_strategy.toml`) parsed into your own `#[derive(Deserialize)]` struct and passed into your module constructors.
 
@@ -221,7 +221,7 @@ By default, `BotModules::defaults(...)` installs `MooseTakerModule`, which execu
 - A different aggregator API, or
 - A hybrid module that quotes **both** Moose and your custom venue and dispatches whichever yields higher net surplus!
 
-### Trait Signature (`prop_amm_bot::modules::TakerModule`)
+### Trait Signature (`carlo_bot::modules::TakerModule`)
 
 ```rust
 pub trait TakerModule: Send + Sync + 'static {
@@ -246,7 +246,7 @@ pub trait TakerModule: Send + Sync + 'static {
 | --- | --- |
 | Venue discovery, offchain depth refresh, trade sizing, and encoding `taker_calldata` for your `PropAMM.takerContract` | **Your `TakerModule`** |
 | Calling `ctx.timing.decide_taker_send(...)` and `ctx.pricing.price_taker_execution(...)` | **Your `TakerModule`** |
-| Computing exact Maker reservation floor (`evaluate_taker_required_out`) and building coherent post-HTTP `bundled_price_plan` (`build_price_plan`) | **Your `TakerModule`** (using `prop_amm_core` / `prop_amm_bot` helpers) |
+| Computing exact Maker reservation floor (`evaluate_taker_required_out`) and building coherent post-HTTP `bundled_price_plan` (`build_price_plan`) | **Your `TakerModule`** (using `carlo_core` / `carlo_bot` helpers) |
 | Final authorization guard (`decision.should_fire`, non-empty `taker_calldata` & `tokens_touched`, `outer_gas_limit > 0`, `valid_until_block >= fresh_head.block_number`) | **`PublisherService`** (cannot be bypassed!) |
 | Dual shadow-mode gating (logs `[SHADOW-LOCAL]` / `[SHADOW-ONCHAIN]` and records metrics, **never broadcasts** in shadow modes) | **`PublisherService`** |
 | Re-checking live `paused`, `taker_contract != 0`, and `registry_generation` right before dispatch | **`PublisherService`** |
@@ -266,13 +266,13 @@ pub trait TakerModule: Send + Sync + 'static {
 
 ```rust
 use anyhow::Result;
-use prop_amm_bot::modules::{
+use carlo_bot::modules::{
     BoxFuture, DefaultExecutionPricingModule, TakerContext, TakerExecutionPlan, TakerModule,
     TakerPlanContext, TakerPricingContext, TakerTimingContext,
 };
-use prop_amm_bot::publisher::{build_price_plan, compute_compromised_categories};
-use prop_amm_core::config::ShadowMode;
-use prop_amm_core::taker::{TakerFireInputs, evaluate_taker_required_out};
+use carlo_bot::publisher::{build_price_plan, compute_compromised_categories};
+use carlo_core::config::ShadowMode;
+use carlo_core::taker::{TakerFireInputs, evaluate_taker_required_out};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -348,7 +348,7 @@ impl TakerModule for CustomDirectDexTaker {
                 .iter()
                 .map(|t| {
                     let tcfg = ctx.cfg.monte.tokens.iter().find(|c| {
-                        prop_amm_core::wire::parse_address(&c.address).ok() == Some(t.address)
+                        carlo_core::wire::parse_address(&c.address).ok() == Some(t.address)
                     })?;
                     if let Some(fixed) = tcfg.fixed_price_usd {
                         Some(fixed)
@@ -503,7 +503,7 @@ impl TakerModule for CustomDirectDexTaker {
                 access_list: Vec::new(),
                 send_at: None,
                 bid_funded_by_contract: false,
-                sender_tier: prop_amm_bot::modules::SenderTier::Any,
+                sender_tier: carlo_bot::modules::SenderTier::Any,
                 taker_calldata: venue_calldata,
                 used_onchain_sizing: false,
                 fresh_head,
@@ -634,7 +634,7 @@ contract MyCustomTaker is ReentrancyGuardTransient {
 
 Replace `ExecutionPricingModule` to plug in custom MEV bid curves, volatility-scaled FastLane bids, dynamic priority gas auctions, or bespoke taker profitability/bid-fraction formulas.
 
-### Trait Signature (`prop_amm_core::modules::ExecutionPricingModule`)
+### Trait Signature (`carlo_core::modules::ExecutionPricingModule`)
 
 ```rust
 pub trait ExecutionPricingModule: Send + Sync + 'static {
@@ -655,13 +655,13 @@ pub trait ExecutionPricingModule: Send + Sync + 'static {
 ### Concrete Example: Move-Scaled FastLane Bid + Surplus-Curved Taker Pricing
 
 ```rust
-use prop_amm_core::cadence::{TriggerReason, UpdateRoute};
-use prop_amm_core::modules::{
+use carlo_core::cadence::{TriggerReason, UpdateRoute};
+use carlo_core::modules::{
     DefaultExecutionPricingModule, ExecutionPricingModule, MaintenancePricingContext,
     MakerExecutionPrice, MakerPricingContext, TakerPricingContext, TxFeeQuote,
 };
-use prop_amm_core::refill::mon_to_wei;
-use prop_amm_core::taker::{TakerFireDecision, TakerPayment};
+use carlo_core::refill::mon_to_wei;
+use carlo_core::taker::{TakerFireDecision, TakerPayment};
 
 pub struct VolatilityScaledPricing {
     pub base: DefaultExecutionPricingModule,
@@ -729,7 +729,7 @@ The repo intentionally ships **zero validator-specific timing or latency trackin
 - Validator-specific lookahead offsets (`target_block = current_block + k`), or
 - Custom volatility / cooldown gating for Maker or Taker sends.
 
-### Trait Signature (`prop_amm_core::modules::SendTimingModule`)
+### Trait Signature (`carlo_core::modules::SendTimingModule`)
 
 ```rust
 pub trait SendTimingModule: Send + Sync + 'static {
@@ -751,8 +751,8 @@ pub trait SendTimingModule: Send + Sync + 'static {
 ### Concrete Example: Sub-Slot Delayed Heartbeats with Instant Urgent Pulls
 
 ```rust
-use prop_amm_core::cadence::{TriggerReason, UpdateRoute};
-use prop_amm_core::modules::{
+use carlo_core::cadence::{TriggerReason, UpdateRoute};
+use carlo_core::modules::{
     DefaultSendTimingModule, MakerSendDecision, MakerTimingContext, SendTimingModule,
     TakerSendDecision, TakerTimingContext,
 };
@@ -820,7 +820,7 @@ Replace — or **compose** on top of — `CapitalManagementModule` when you want
 - Rebalance inventory between hot wallets / vaults, or
 - Run **both** Neverland/Euler onchain lending AND an offchain CEX hedger in one cycle.
 
-### Trait Signature (`prop_amm_bot::modules::CapitalManagementModule`)
+### Trait Signature (`carlo_bot::modules::CapitalManagementModule`)
 
 ```rust
 pub trait CapitalManagementModule: Send + Sync + 'static {
@@ -845,7 +845,7 @@ pub trait CapitalManagementModule: Send + Sync + 'static {
 
 ```rust
 use anyhow::Result;
-use prop_amm_bot::modules::{
+use carlo_bot::modules::{
     BoxFuture, CapitalCycleContext, CapitalCycleOutcome, CapitalManagementModule,
     DefaultCapitalManagementModule,
 };
@@ -912,7 +912,7 @@ Replace `TxExecutionModule` when you want:
 - Future Monad private orderflow relays or block-builder bundle endpoints, or
 - Custom signing (e.g., KMS/HSM/remote enclave signer) or custom access-list policies.
 
-### Trait Signature (`prop_amm_bot::modules::TxExecutionModule`)
+### Trait Signature (`carlo_bot::modules::TxExecutionModule`)
 
 ```rust
 pub trait TxExecutionModule: Send + Sync + 'static {
@@ -937,7 +937,7 @@ If your custom `TxExecutionModule` acquires EOAs from `ctx.sender_pool` directly
 
 ```rust
 use anyhow::Result;
-use prop_amm_bot::modules::{
+use carlo_bot::modules::{
     BoxFuture, DefaultTxExecutionModule, TxExecutionContext, TxExecutionModule,
     TxExecutionRequest, TxKind, TxSubmissionReceipt,
 };
@@ -985,8 +985,8 @@ Every method on `MetricsPublisherModule` is **synchronous** and invoked directly
 ### Concrete Example: Teeing Prometheus `/metrics` + Non-Blocking Background Sink
 
 ```rust
-use prop_amm_bot::modules::{MetricsPublisherModule, PrometheusMetricsModule, SenderStatusMetric};
-use prop_amm_core::snapshot::DecodedPoolSnapshot;
+use carlo_bot::modules::{MetricsPublisherModule, PrometheusMetricsModule, SenderStatusMetric};
+use carlo_core::snapshot::DecodedPoolSnapshot;
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
@@ -1081,7 +1081,7 @@ See [`CHAIN_FEED.md`](./CHAIN_FEED.md) for full `ChainEvent` payloads, NATS JSON
 - **Zero-RPC xStock sync & lifecycle hooks:** Override `check_stale_xstock_multipliers`, `on_block_state`, `on_risk_confirmed`, and `on_wrappers_confirmed`.
 
 ```rust
-use prop_amm_bot::modules::{
+use carlo_bot::modules::{
     DefaultPolicyModule, PolicyModule, TakerPolicyContext, TakerPolicyOverlay,
 };
 
@@ -1103,18 +1103,18 @@ impl PolicyModule for CustomPolicy {
 }
 ```
 
-See the full compile-verified example in [`crates/prop-amm-bot/examples/custom_modules.rs`](../crates/prop-amm-bot/examples/custom_modules.rs).
+See the full compile-verified example in [`crates/carlo-bot/examples/custom_modules.rs`](../crates/carlo-bot/examples/custom_modules.rs).
 
 ---
 
 ## 11. Injecting Custom Valuations, Market Rates & Shorts Directly in Rust
 
-You are not limited to NATS for feeding signals into `PublisherService`. If you embed Monte's `SignalGraph` (like `crates/monte-inprocess`) **or** run your own proprietary valuation/alpha engine in the same Rust process, pass `accept_nats_valuations = false` to `PublisherService::new_with_modules(...)` and write directly into the shared lock-free/RwLock stores:
+You are not limited to NATS for feeding signals into `PublisherService`. If you embed Monte's `SignalGraph` (like `crates/carlo-inprocess`) **or** run your own proprietary valuation/alpha engine in the same Rust process, pass `accept_nats_valuations = false` to `PublisherService::new_with_modules(...)` and write directly into the shared lock-free/RwLock stores:
 
 ```rust
-use prop_amm_bot::modules::BotModules;
-use prop_amm_bot::publisher::PublisherService;
-use prop_amm_bot::state::{OffchainShortStore, ValuationStore, scoped_key};
+use carlo_bot::modules::BotModules;
+use carlo_bot::publisher::PublisherService;
+use carlo_bot::state::{OffchainShortStore, ValuationStore, scoped_key};
 
 let valuations = ValuationStore::new();
 let shorts = OffchainShortStore::new();
@@ -1168,7 +1168,7 @@ Follow this four-stage validation ladder before ever deploying custom modules ag
 
 ### Stage 2: In-Memory Integration Tests (Recording Executor + `ChannelChainFeed`)
 
-Follow the exact harness pattern in [`crates/prop-amm-bot/src/publisher/tests.rs`](../crates/prop-amm-bot/src/publisher/tests.rs):
+Follow the exact harness pattern in [`crates/carlo-bot/src/publisher/tests.rs`](../crates/carlo-bot/src/publisher/tests.rs):
 - Inject a mock `TxExecutionModule` that records every `TxExecutionRequest` into a `Mutex<Vec<TxExecutionRequest>>` without touching any network.
 - Drive synthetic blocks and receipts via `ChannelChainFeed`.
 - Assert exact sequence reservation, route selection (`FastLaneBid` vs `DirectPga`), gas limits, `max_effective_tip_cap`, metrics counters, and backoff behavior on simulated reverts.
@@ -1178,7 +1178,7 @@ Follow the exact harness pattern in [`crates/prop-amm-bot/src/publisher/tests.rs
 1. **Local Shadow Mode (`--shadow-mode local`):** Zero signing keys loaded, zero transactions broadcast. Verify your `SendTimingModule`, `ExecutionPricingModule`, `TakerModule`, and `MetricsPublisherModule` against live Monte signals, live FastLane leader API, and live venue quotes.
    - Try the bundled compile-verified example right now:
      ```sh
-     cargo run -p prop-amm-bot --example custom_modules -- config/quickstart.toml
+     cargo run -p carlo-bot --example custom_modules -- config/quickstart.toml
      ```
 2. **Onchain Shadow Mode (`--shadow-mode onchain` with `PropAMM.shadowMode() == true`):** Exercises your real `TxExecutionModule`, `SenderPool`, EOA refills, and onchain `PropAMM` valuation updates while **all external swaps, live taker trades, and `CapitalManagementModule` mutations remain blocked**.
 

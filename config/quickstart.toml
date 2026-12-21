@@ -10,11 +10,11 @@
 #   -> docs/RISK_MODEL.md
 #
 # 5-minute LOCAL shadow sandbox (zero keys, zero MON, zero onchain deploy!):
-#   cargo run --release -p monte-prop-amm-inprocess -- \
+#   cargo run --release -p carlo-inprocess -- \
 #     --config config/quickstart.toml --shadow-mode local
 #
 # Live pre-flight check (after deploying your PropAMM from PropAMMFactory):
-#   cargo run --release -p prop-amm-bot -- doctor --config config/quickstart.toml
+#   cargo run --release -p carlo-bot -- doctor --config config/quickstart.toml
 
 [chain]
 chain_id = 143
@@ -43,7 +43,7 @@ nats_addr = "127.0.0.1:4222"
 strategy_status_subjects = ["strategy.*.status"]
 valuation_subjects = ["prop_amm.valuation.*"]
 offchain_short_subjects = ["prop_amm.shorts.*"]
-# Points `monte-prop-amm-inprocess` at any Monte `runtime.json`, `strategy.json`, or `valuation.json`.
+# Points `carlo-inprocess` at any Monte `runtime.json`, `strategy.json`, or `valuation.json`.
 # NOTE: `monte_signals.example.json` is a zero-API-key local sandbox demo (50/50 Coinbase spot +
 # Hyperliquid perp). Replace with your own fitted Monte valuation signal before live trading.
 monte_strategy_json = "config/monte_signals.example.json"
