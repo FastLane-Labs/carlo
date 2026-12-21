@@ -5,8 +5,9 @@
 //! - `ShadowMode::Onchain`: executes live read-only `PropAMM.shadowSimulateSwap` `eth_call` probes
 //!   against the real updated onchain valuations, inventory, risk, wrappers, and caps.
 
-use super::planning::{build_price_plan, token_symbol_for_addr};
+use super::planning::token_symbol_for_addr;
 use super::SharedRuntime;
+use crate::modules::PolicyContext;
 use crate::rpc::BlockHead;
 use prop_amm_core::config::ShadowMode;
 use prop_amm_core::snapshot::DecodedPoolSnapshot;
@@ -29,7 +30,13 @@ pub(super) struct VirtualShadowState {
 impl SharedRuntime {
     /// Fully local Maker cadence & gas simulation (ZERO onchain transactions sent).
     pub(super) fn maybe_simulate_local_price_push(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
-        let Ok(plan) = build_price_plan(&self.cfg, snap, &self.valuations, &self.shorts) else {
+        let Ok(plan) = self.policy.evaluate_maker_prices(&PolicyContext {
+            cfg: &self.cfg,
+            head,
+            snap,
+            valuations: &self.valuations,
+            shorts: &self.shorts,
+        }) else {
             return;
         };
         let baseline = {

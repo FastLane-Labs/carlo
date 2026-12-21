@@ -2,25 +2,25 @@
 
 `monte-prop-amm` is designed so operators can start running immediately with simple, battle-tested defaults and later drop in proprietary strategies — custom MEV bidding, slot-aware send timing, non-Moose taker venues, CEX/DeFi capital hedgers, future Monad private relays, execution-events feeds, or custom Grafana/Datadog telemetry — **without forking the repository, without extra microservices, and without sacrificing latency**.
 
-> **Looking for the step-by-step cookbook?** See **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** for full trait signatures, end-to-end architecture call order, invariants, companion Solidity `takerContract` templates, direct in-process signal injection, and copy-paste replacement recipes for **all 7 modules**.
+> **Looking for the step-by-step cookbook?** See **[`CUSTOM_MODULES_GUIDE.md`](./CUSTOM_MODULES_GUIDE.md)** for full trait signatures, end-to-end architecture call order, invariants, companion Solidity `takerContract` templates, direct in-process signal injection, and copy-paste replacement recipes for the pluggable modules.
 
 ## Why Crate-Level `BotModules` (Zero Fork, Zero IPC Overhead)?
 
-Hot-path decisions like MEV bid sizing (`ExecutionPricingModule`), send-timing (`SendTimingModule`), and telemetry recording (`MetricsPublisherModule`) sit directly between Monte valuations and transaction submission. Putting them behind HTTP/gRPC/NATS sidecars would add milliseconds of serialization latency and DevOps overhead.
+Hot-path decisions like policy/risk evaluation (`PolicyModule`), MEV bid sizing (`ExecutionPricingModule`), send-timing (`SendTimingModule`), and telemetry recording (`MetricsPublisherModule`) sit directly between Monte valuations and transaction submission. Putting them behind HTTP/gRPC/NATS sidecars would add milliseconds of serialization latency and DevOps overhead.
 
 Instead, `prop-amm-bot` is both a ready-to-run binary **and a Rust library crate**:
 
 1. Keep `monte-prop-amm` as a pinned git dependency in a tiny private wrapper crate (~30 lines of Rust).
-2. Construct `BotModules::defaults(&cfg, shadow_mode)?` to inherit all 7 upstream defaults.
+2. Construct `BotModules::defaults(&cfg, shadow_mode)?` to inherit all 8 upstream defaults.
 3. Replace **only** the subsystem(s) you want with `.with_*_module(...)`.
 4. Call `run_bot_with_modules(cfg, shadow_mode, modules, shutdown)`.
 5. Pull upstream improvements anytime via `cargo update` — zero merge conflicts.
 
-Hot-path trait calls (`ExecutionPricingModule`, `SendTimingModule`, `MetricsPublisherModule`) are **synchronous direct calls (~nanoseconds, zero heap/async overhead)**.
+Hot-path trait calls (`PolicyModule` price/taker/wrapper checks, `ExecutionPricingModule`, `SendTimingModule`, `MetricsPublisherModule`) are **synchronous direct calls (~nanoseconds, zero heap/async overhead)**.
 
 ---
 
-## The 7 Pluggable Modules
+## The 8 Pluggable Modules
 
 | # | Module Trait | Built-in Default | Hot-Path? | What It Owns |
 | --- | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ Hot-path trait calls (`ExecutionPricingModule`, `SendTimingModule`, `MetricsPubl
 | 5 | `CapitalManagementModule` | `DefaultCapitalManagementModule` | Async (periodic) | Rebalancing, lending borrows/collateral, cross-venue reallocation, and liquidation protection (default runs Neverland & Euler automated maintenance; replace with CEX hedgers, Hyperliquid/Binance auto-rebalancers, or custom treasury managers). |
 | 6 | `TxExecutionModule` | `DefaultTxExecutionModule` | Async | Wrapping into FastLane `flashExecutionBid` vs. direct all-pay PGA, rotating updater EOA assignment via `SenderPool`, EIP-1559 signing, and broadcast. Placeholder for future Monad private relays, builder bundles, or multi-RPC spray. |
 | 7 | `MetricsPublisherModule` | `PrometheusMetricsModule` | **Sync (~ns)** | Lock-free Maker, Taker, Gas/MEV, EOA SenderPool, ChainFeed, Capital, and Shadow-Mode telemetry + built-in Prometheus `/metrics` & `/healthz` HTTP endpoint for Grafana (`[metrics]`). |
+| 8 | `PolicyModule` | `DefaultPolicyModule` | **Sync + Async** | Unified **Maker + Taker** policy, risk, and wrapper controls: dynamic Maker Lane 1 pricing/sides, dynamic Lane 2 (`pushRiskParams`) triggers & covariance/lambda/spread payloads (with zero-RPC option), dynamic Lane 4 (`pushWrapperParams`) refund slopes & targets (with lock-free atomic caching in default), Taker risk overlays (`halt_all_taking`, blocked categories, side overrides, dynamic `extra_edge_bps`, valuation overlays), and zero-RPC xStock multiplier sync hooks. |
 
 > Also includes built-in no-op implementations (`NoopTakerModule`, `NoopCapitalManagementModule`, `NoopMetricsModule`) if you want to disable any subsystem cleanly in code.
 

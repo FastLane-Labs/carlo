@@ -1,14 +1,16 @@
 //! Maker publication lanes (prices, risk, wrappers, xStock multipliers, gas calibration)
 //! and pluggable Taker execution dispatch off `SharedRuntime`.
 
-use super::planning::{build_price_plan, build_risk_input, build_wrapper_input, PricePlan};
+use super::planning::PricePlan;
 use super::tracker::{ConfirmedRiskMeta, LANE_PRICES, LANE_RISK, LANE_WRAPPERS, PendingLaneTx};
 use super::{SharedRuntime, TakerPairMeta};
-use crate::modules::TakerPlanContext;
+use crate::modules::{
+    PolicyContext, RiskBuildContext, TakerPlanContext, WrapperBuildContext, XStockCheckContext,
+};
 use crate::rpc::BlockHead;
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use prop_amm_core::cadence::{CadenceSnapshot, UpdateRoute};
-use prop_amm_core::config::{BorrowsMode, ShadowMode};
+use prop_amm_core::config::ShadowMode;
 use prop_amm_core::modules::{
     MaintenancePricingContext, MaintenanceTxKind, MakerExecutionPrice, MakerPricingContext,
     MakerTimingContext, TxExecutionRequest, TxKind, TxRouteIntent, TxSubmissionReceipt,
@@ -18,14 +20,12 @@ use prop_amm_core::snapshot::DecodedPoolSnapshot;
 use prop_amm_core::taker::TakerPayment;
 use prop_amm_core::wire::{
     encode_execute_taker_call, encode_execute_taker_with_prices_call, encode_price_usd,
-    encode_single_bytes_call, encode_sync_multipliers_call, format_address, next_price_sequence,
+    encode_single_bytes_call, encode_sync_multipliers_call, next_price_sequence,
     pack_prices_payload, pack_risk_params_payload, pack_wrapper_params_payload,
     price_push_access_list_keys,
 };
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 pub(super) struct EvaluatedMakerPriceRoute {
@@ -208,7 +208,13 @@ impl SharedRuntime {
     }
 
     pub(super) async fn maybe_publish_prices(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) {
-        let plan = match build_price_plan(&self.cfg, snap, &self.valuations, &self.shorts) {
+        let plan = match self.policy.evaluate_maker_prices(&PolicyContext {
+            cfg: &self.cfg,
+            head,
+            snap,
+            valuations: &self.valuations,
+            shorts: &self.shorts,
+        }) {
             Ok(p) => p,
             Err(err) => {
                 warn!(error = %err, "cannot build valid price plan; skipping price update");
@@ -375,6 +381,7 @@ impl SharedRuntime {
                 shadow_mode: self.shadow_mode,
                 pricing: self.pricing.as_ref(),
                 timing: self.timing.as_ref(),
+                policy: self.policy.as_ref(),
             })
             .await
         else {
@@ -695,148 +702,22 @@ impl SharedRuntime {
     }
 
     pub(super) async fn publish_risk(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
-        let block_tag = head.block_tag();
         let shorts_rev_snapshot = self.shorts.revision();
         let clears_capital_refresh = self.pending_capital_risk_refresh.load(Ordering::Acquire);
-
-        // Read all configured onchain lending liabilities AND posted collateral concurrently pinned
-        // to the EXACT same block_tag so net Kelly exposure (`wallet + collateral - debt`) is exact!
-        // Unlisted Neverland tokens (e.g. xStocks) return 0 cleanly; any actual RPC/ABI error fails closed!
-        let mut onchain_debt_by_addr: HashMap<[u8; 20], f64> = HashMap::new();
-        let mut onchain_collateral_by_addr: HashMap<[u8; 20], f64> = HashMap::new();
-        if matches!(self.cfg.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
-            if self.cfg.risk.neverland_enabled && snap.neverland_provider != [0u8; 20] {
-                let mut set: JoinSet<Result<([u8; 20], u8, u128)>> = JoinSet::new();
-                for tok in &snap.tokens {
-                    let rpc = self.rpc.clone();
-                    let provider = snap.neverland_provider;
-                    let asset = tok.address;
-                    let decimals = tok.decimals;
-                    let prop_amm = self.prop_amm;
-                    let tag = block_tag.clone();
-                    let blk = head.block_number;
-                    set.spawn(async move {
-                        let raw = rpc
-                            .read_neverland_variable_debt_at(provider, asset, prop_amm, &tag)
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "Neverland debt RPC failed for token {} at block {}",
-                                    format_address(&asset),
-                                    blk
-                                )
-                            })?;
-                        Ok((asset, decimals, raw))
-                    });
-                }
-                let col_task = if snap.neverland_collateral != [0u8; 20]
-                    && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == snap.neverland_collateral)
-                {
-                    let rpc = self.rpc.clone();
-                    let prop_amm = self.prop_amm;
-                    let col_asset = col_tok.address;
-                    let col_dec = col_tok.decimals;
-                    let tag = block_tag.clone();
-                    Some(tokio::spawn(async move {
-                        let pos = rpc
-                            .read_neverland_reserve_position_at(prop_amm, col_asset, &tag)
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "Neverland collateral RPC failed for {}",
-                                    format_address(&col_asset)
-                                )
-                            })?;
-                        Ok::<([u8; 20], u8, u128), anyhow::Error>((
-                            col_asset,
-                            col_dec,
-                            pos.current_a_token_balance,
-                        ))
-                    }))
-                } else {
-                    None
-                };
-
-                while let Some(joined) = set.join_next().await {
-                    let (asset, decimals, raw_debt) =
-                        joined.context("Neverland debt task panicked")??;
-                    if raw_debt > 0 {
-                        let units = (raw_debt as f64) / 10f64.powi(i32::from(decimals));
-                        *onchain_debt_by_addr.entry(asset).or_default() += units;
-                    }
-                }
-                if let Some(ct) = col_task {
-                    let (col_asset, col_dec, raw_col) =
-                        ct.await.context("Neverland collateral task panicked")??;
-                    if raw_col > 0 {
-                        let units = (raw_col as f64) / 10f64.powi(i32::from(col_dec));
-                        *onchain_collateral_by_addr.entry(col_asset).or_default() += units;
-                    }
-                }
-            }
-            if self.cfg.risk.euler_enabled && snap.euler_evc != [0u8; 20] {
-                let vaults = self
-                    .rpc
-                    .read_euler_vaults_at(self.prop_amm, &block_tag)
-                    .await
-                    .context("Euler getEulerVaults() RPC failed")?;
-                // Use lightweight `getEulerVaultBalances()` (no `accountLiquidity` / Euler oracle call!)
-                // so unregistered controllers, multi-vault setups, or oracle hiccups never block `pushRiskParams`.
-                type EulerBalTask = Result<([u8; 20], crate::rpc::EulerVaultBalances)>;
-                let mut set: JoinSet<EulerBalTask> = JoinSet::new();
-                for vault in vaults {
-                    let rpc = self.rpc.clone();
-                    let prop_amm = self.prop_amm;
-                    let tag = block_tag.clone();
-                    set.spawn(async move {
-                        let bal = rpc
-                            .read_euler_vault_balances_at(prop_amm, vault, &tag)
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "Euler balances RPC failed for vault {}",
-                                    format_address(&vault)
-                                )
-                            })?;
-                        Ok((vault, bal))
-                    });
-                }
-                let mut seen_euler_col_vaults: HashSet<[u8; 20]> = HashSet::new();
-                while let Some(joined) = set.join_next().await {
-                    let (vault, bal) = joined.context("Euler balances task panicked")??;
-                    let debt_tok = snap.tokens.iter().find(|t| t.address == bal.debt_asset).ok_or_else(|| {
-                        anyhow!(
-                            "Euler vault {} debt asset {} is not in active registry",
-                            format_address(&vault),
-                            format_address(&bal.debt_asset)
-                        )
-                    })?;
-                    if bal.debt_assets > 0 {
-                        let units = (bal.debt_assets as f64) / 10f64.powi(i32::from(debt_tok.decimals));
-                        *onchain_debt_by_addr.entry(bal.debt_asset).or_default() += units;
-                    }
-                    // Deduplicate by `collateral_vault` in case multiple liability vaults share one collateral vault!
-                    if bal.collateral_assets > 0
-                        && seen_euler_col_vaults.insert(bal.collateral_vault)
-                        && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == bal.collateral_asset)
-                    {
-                        let units = (bal.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
-                        *onchain_collateral_by_addr.entry(bal.collateral_asset).or_default() += units;
-                    }
-                }
-            }
-        }
-
         let risk_seq = snap.risk_sequence.saturating_add(1);
-        let risk_input = build_risk_input(
-            &self.cfg,
-            snap,
-            &self.valuations,
-            &self.shorts,
-            &onchain_debt_by_addr,
-            &onchain_collateral_by_addr,
-            risk_seq,
-        )?;
+        let risk_input = self
+            .policy
+            .build_risk_params(&RiskBuildContext {
+                cfg: &self.cfg,
+                rpc: &self.rpc,
+                head,
+                snap,
+                prop_amm: self.prop_amm,
+                valuations: &self.valuations,
+                shorts: &self.shorts,
+                risk_sequence: risk_seq,
+            })
+            .await?;
         let payload = pack_risk_params_payload(&risk_input)?;
         let calldata = encode_single_bytes_call("pushRiskParams(bytes)", &payload);
 
@@ -884,6 +765,7 @@ impl SharedRuntime {
             });
         }
         info!(
+            policy = self.policy.name(),
             tokens = snap.token_count,
             categories = snap.category_count,
             risk_seq,
@@ -897,15 +779,29 @@ impl SharedRuntime {
 
     pub(super) async fn publish_wrappers(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
         let wrapper_seq = snap.wrapper_sequence.saturating_add(1);
-        let wrapper_input = build_wrapper_input(&self.cfg, snap, wrapper_seq)?;
+        let wrapper_input = self.policy.build_wrapper_params(&WrapperBuildContext {
+            cfg: &self.cfg,
+            head,
+            snap,
+            valuations: &self.valuations,
+            shorts: &self.shorts,
+            wrapper_sequence: wrapper_seq,
+        })?;
         let payload = pack_wrapper_params_payload(&wrapper_input)?;
         let calldata = encode_single_bytes_call("pushWrapperParams(bytes)", &payload);
 
-        if let Some(from) = self.first_updater_address()
+        // Calibrate wrapper gas ONCE per registry_generation so dynamic wrapper updates avoid
+        // repeating an extra `eth_estimateGas` round-trip on every adjustment.
+        if self.last_wrapper_calibrated_gen.load(Ordering::Acquire) != snap.registry_generation
+            && let Some(from) = self.first_updater_address()
             && let Ok(est) = self.rpc.estimate_gas(from, self.prop_amm, &calldata, 0, &[]).await
         {
-            let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
-            scaler.observe_wrapper_gas(snap.registry_generation, est);
+            {
+                let mut scaler = self.gas_scaler.lock().expect("gas scaler lock");
+                scaler.observe_wrapper_gas(snap.registry_generation, est);
+            }
+            self.last_wrapper_calibrated_gen
+                .store(snap.registry_generation, Ordering::Release);
         }
         let gas_limit = {
             let scaler = self.gas_scaler.lock().expect("gas scaler lock");
@@ -935,6 +831,7 @@ impl SharedRuntime {
             });
         }
         info!(
+            policy = self.policy.name(),
             tokens = snap.token_count,
             wrapper_seq,
             gas_limit,
@@ -945,28 +842,15 @@ impl SharedRuntime {
     }
 
     pub(super) async fn maybe_sync_xstock_multipliers(&self, head: &BlockHead, snap: &DecodedPoolSnapshot) -> Result<()> {
-        let block_tag = head.block_tag();
-        let mut stale = Vec::new();
-        for tok in &snap.tokens {
-            if !tok.is_rebasing {
-                continue;
-            }
-            // Isolate per-issuer read failures so one failing issuer never blocks syncing other xStocks!
-            match self.rpc.read_xstock_issuer_multiplier_at(tok.address, &block_tag).await {
-                Ok(issuer) => {
-                    if issuer != 0 && issuer != tok.stored_multiplier {
-                        stale.push(tok.address);
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        token = %format_address(&tok.address),
-                        error = %err,
-                        "failed reading xStock issuer multiplier; skipping this token"
-                    );
-                }
-            }
-        }
+        let stale = self
+            .policy
+            .check_stale_xstock_multipliers(&XStockCheckContext {
+                cfg: &self.cfg,
+                rpc: &self.rpc,
+                head,
+                snap,
+            })
+            .await?;
         if stale.is_empty() {
             return Ok(());
         }
@@ -1002,6 +886,7 @@ impl SharedRuntime {
             )
             .await?;
         info!(
+            policy = self.policy.name(),
             count = stale.len(),
             gas_limit,
             tx = %format!("0x{}", hex::encode(rcpt.tx_hash)),

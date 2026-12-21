@@ -155,6 +155,20 @@ pub fn build_price_plan(
     valuations: &ValuationStore,
     shorts: &OffchainShortStore,
 ) -> Result<PricePlan> {
+    let compromised_cats = compute_compromised_categories(cfg, snap, valuations, shorts);
+    build_price_plan_with_compromised(cfg, snap, valuations, shorts, &compromised_cats)
+}
+
+/// Same as [`build_price_plan`], taking a pre-computed `compromised_cats` mask (e.g. from a
+/// custom [`crate::modules::PolicyModule::compute_compromised_categories`] override) so shared
+/// Maker + Taker category halts are strictly authoritative on Maker quotes as well.
+pub fn build_price_plan_with_compromised(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    valuations: &ValuationStore,
+    shorts: &OffchainShortStore,
+    compromised_cats: &[bool],
+) -> Result<PricePlan> {
     let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
     let n = snap.token_count;
     let cats = snap.category_count;
@@ -162,7 +176,7 @@ pub fn build_price_plan(
         bail!("no active tokens in registry");
     }
 
-    let compromised_cats = compute_compromised_categories(cfg, snap, valuations, shorts);
+    let _ = shorts;
     let mut packed_prices = Vec::with_capacity(n);
     let mut prices_usd = Vec::with_capacity(n);
     let mut is_fresh = vec![false; n];
