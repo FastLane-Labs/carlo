@@ -646,9 +646,10 @@ impl RpcClient {
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
-    /// Executes `eth_call` pinned to an exact EIP-1898 `blockHash` object (`{"blockHash": "0x..."}`)
-    /// when `block_hash` is non-zero, falling back to `fallback_block_tag` only if the RPC endpoint
-    /// rejects EIP-1898 parameter encoding (never falling back on missing/reorged block errors).
+    /// Executes `eth_call` pinned strictly to an EIP-1898 `blockHash` object (`{"blockHash": "0x..."}`)
+    /// when `block_hash` is non-zero. Never silently falls back to an unverified numeric height tag
+    /// when a hash was requested, preventing data from a competing block at the same height from
+    /// being attributed to the pinned proposal.
     pub async fn eth_call_at_block_hash(
         &self,
         to: [u8; 20],
@@ -667,13 +668,8 @@ impl RpcClient {
         let hash_param = json!({
             "blockHash": format!("0x{}", hex::encode(block_hash)),
         });
-        match self.call("eth_call", json!([call_obj, hash_param])).await {
-            Ok(res) => parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?),
-            Err(err) if is_eip1898_unsupported_error(&err) => {
-                self.eth_call_at(to, data, fallback_block_tag).await
-            }
-            Err(err) => Err(err),
-        }
+        let res = self.call("eth_call", json!([call_obj, hash_param])).await?;
+        parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
     /// Runs `eth_call` with explicit `from`, `value`, and optional `gas` for transaction preflight
@@ -1530,16 +1526,6 @@ fn parse_hex_u128(s: &str) -> Result<u128> {
         return Ok(0);
     }
     u128::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u128: {s}"))
-}
-
-fn is_eip1898_unsupported_error(err: &anyhow::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("invalid params")
-        || msg.contains("invalid argument")
-        || msg.contains("cannot unmarshal")
-        || msg.contains("expected string")
-        || msg.contains("invalid type: map")
-        || msg.contains("-32602")
 }
 
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {

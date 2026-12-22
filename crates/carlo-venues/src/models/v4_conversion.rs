@@ -353,4 +353,17 @@ impl VenuePool for V4ConversionPool {
         self.set_multiplier(multiplier, block.block_number);
         Ok(changed)
     }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        self.is_ready()
+            && responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_V4_CONV_MULTIPLIER)
+            && responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_V4_CONV_FEE_PER_PERIOD)
+            && responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_V4_CONV_PREVIEW_REDEEM)
+    }
 }

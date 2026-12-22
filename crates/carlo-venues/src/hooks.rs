@@ -44,6 +44,7 @@ pub struct PoolTransition<'a> {
     pub pool_idx: PoolIdx,
     pub pool_key: PoolKey,
     pub block_number: u64,
+    pub block_timestamp: u64,
     pub proposal_key: Option<ProposalKey>,
     pub cause: TriggerCause,
     pub prev: Option<&'a dyn VenuePool>,
@@ -362,12 +363,15 @@ impl HookRegistry {
     }
 }
 
-fn resolve_hook_ctx(ctx: &QuoteContext, block_number: u64) -> QuoteContext {
-    if ctx.block_number == 0 && block_number > 0 {
-        ctx.with_block_number(block_number)
-    } else {
-        *ctx
+fn resolve_hook_ctx(ctx: &QuoteContext, block_number: u64, timestamp: u64) -> QuoteContext {
+    let mut out = *ctx;
+    if out.block_number == 0 && block_number > 0 {
+        out.block_number = block_number;
     }
+    if out.timestamp == 0 && timestamp > 0 {
+        out.timestamp = timestamp;
+    }
+    out
 }
 
 fn eval_effective_rate(
@@ -411,11 +415,11 @@ fn check_condition(
             threshold,
             context,
         } => {
-            let cur_ctx = resolve_hook_ctx(context, t.block_number);
+            let cur_ctx = resolve_hook_ctx(context, t.block_number, t.block_timestamp);
             let cur = eval_effective_rate(t.current, t.overrides, *token_in, *token_out, &cur_ctx)?;
             current_rate = Some(cur);
             prev_rate = t.prev.and_then(|p| {
-                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block());
+                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block(), 0);
                 eval_effective_rate(p, t.overrides, *token_in, *token_out, &prev_ctx)
             });
             cur > *threshold
@@ -426,11 +430,11 @@ fn check_condition(
             threshold,
             context,
         } => {
-            let cur_ctx = resolve_hook_ctx(context, t.block_number);
+            let cur_ctx = resolve_hook_ctx(context, t.block_number, t.block_timestamp);
             let cur = eval_effective_rate(t.current, t.overrides, *token_in, *token_out, &cur_ctx)?;
             current_rate = Some(cur);
             prev_rate = t.prev.and_then(|p| {
-                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block());
+                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block(), 0);
                 eval_effective_rate(p, t.overrides, *token_in, *token_out, &prev_ctx)
             });
             cur < *threshold
@@ -442,9 +446,9 @@ fn check_condition(
             direction,
             context,
         } => {
-            let cur_ctx = resolve_hook_ctx(context, t.block_number);
+            let cur_ctx = resolve_hook_ctx(context, t.block_number, t.block_timestamp);
             let prev = t.prev.and_then(|p| {
-                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block());
+                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block(), 0);
                 eval_effective_rate(p, t.overrides, *token_in, *token_out, &prev_ctx)
             })?;
             let cur = eval_effective_rate(t.current, t.overrides, *token_in, *token_out, &cur_ctx)?;
@@ -465,9 +469,9 @@ fn check_condition(
             min_delta_bps,
             context,
         } => {
-            let cur_ctx = resolve_hook_ctx(context, t.block_number);
+            let cur_ctx = resolve_hook_ctx(context, t.block_number, t.block_timestamp);
             let prev = t.prev.and_then(|p| {
-                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block());
+                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block(), 0);
                 eval_effective_rate(p, t.overrides, *token_in, *token_out, &prev_ctx)
             })?;
             let cur = eval_effective_rate(t.current, t.overrides, *token_in, *token_out, &cur_ctx)?;
@@ -485,9 +489,9 @@ fn check_condition(
             min_delta,
             context,
         } => {
-            let cur_ctx = resolve_hook_ctx(context, t.block_number);
+            let cur_ctx = resolve_hook_ctx(context, t.block_number, t.block_timestamp);
             let prev = t.prev.and_then(|p| {
-                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block());
+                let prev_ctx = resolve_hook_ctx(context, p.last_updated_block(), 0);
                 eval_effective_rate(p, t.overrides, *token_in, *token_out, &prev_ctx)
             })?;
             let cur = eval_effective_rate(t.current, t.overrides, *token_in, *token_out, &cur_ctx)?;
@@ -509,7 +513,7 @@ fn check_condition(
             if !t.current.is_ready() {
                 return None;
             }
-            let cur_ctx = resolve_hook_ctx(context, t.block_number);
+            let cur_ctx = resolve_hook_ctx(context, t.block_number, t.block_timestamp);
             let mut cap = t.current.capacity(*token_in, *token_out, &cur_ctx).ok()?;
             t.overrides.apply_to_capacity(
                 t.current.metadata(),

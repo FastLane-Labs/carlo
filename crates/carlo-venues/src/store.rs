@@ -99,6 +99,7 @@ pub struct RankedVenueQuote {
 pub struct VenueBranchSnapshot {
     pub proposal_key: Option<ProposalKey>,
     pub block_number: u64,
+    pub block_timestamp: u64,
     pub generation: u64,
     pools: Arc<Vec<Arc<dyn VenuePool>>>,
     stale_flags: Arc<Vec<bool>>,
@@ -158,7 +159,7 @@ impl VenueBranchSnapshot {
         eval_quote_on(
             pool,
             self.is_pool_stale(idx),
-            self.block_number,
+            (self.block_number, self.block_timestamp),
             &self.overrides,
             req,
         )
@@ -184,7 +185,7 @@ impl VenueBranchSnapshot {
         eval_curve_on(
             pool,
             self.is_pool_stale(idx),
-            self.block_number,
+            (self.block_number, self.block_timestamp),
             &self.overrides,
             token_in,
             token_out,
@@ -218,7 +219,7 @@ impl VenueBranchSnapshot {
         eval_capacity_on(
             pool,
             self.is_pool_stale(idx),
-            self.block_number,
+            (self.block_number, self.block_timestamp),
             &self.overrides,
             token_in,
             token_out,
@@ -384,6 +385,8 @@ struct VenueProposalNode {
     parent: Option<ProposalKey>,
     block_number: u64,
     block_hash: [u8; 32],
+    block_timestamp: u64,
+    logs_applied: bool,
     pools: Arc<Vec<Arc<dyn VenuePool>>>,
     stale_flags: Arc<Vec<bool>>,
     seq: u64,
@@ -436,6 +439,7 @@ pub struct VenueStore {
     /// resnapshot resets, or orphaned branches until refreshed via RPC or authoritative full-state logs).
     active_stale: Arc<Vec<bool>>,
     active_block_number: u64,
+    active_timestamp: u64,
     node_seq: u64,
     generation: u64,
 
@@ -471,6 +475,7 @@ impl VenueStore {
             active_pools: Arc::new(Vec::new()),
             active_stale: Arc::new(Vec::new()),
             active_block_number: 0,
+            active_timestamp: 0,
             node_seq: 0,
             generation: 0,
             buffered_storage: BTreeMap::new(),
@@ -503,6 +508,11 @@ impl VenueStore {
     #[inline]
     pub fn active_block_number(&self) -> u64 {
         self.active_block_number
+    }
+
+    #[inline]
+    pub fn active_block_timestamp(&self) -> u64 {
+        self.active_timestamp
     }
 
     #[inline]
@@ -662,6 +672,7 @@ impl VenueStore {
         VenueBranchSnapshot {
             proposal_key: self.active_key,
             block_number: self.active_block_number,
+            block_timestamp: self.active_timestamp,
             generation: self.generation,
             pools: Arc::clone(&self.active_pools),
             stale_flags: Arc::clone(&self.active_stale),
@@ -718,7 +729,7 @@ impl VenueStore {
         eval_quote_on(
             pool,
             self.is_pool_stale(idx),
-            self.active_block_number,
+            (self.active_block_number, self.active_timestamp),
             &self.overrides,
             req,
         )
@@ -744,7 +755,7 @@ impl VenueStore {
         eval_curve_on(
             pool,
             self.is_pool_stale(idx),
-            self.active_block_number,
+            (self.active_block_number, self.active_timestamp),
             &self.overrides,
             token_in,
             token_out,
@@ -778,7 +789,7 @@ impl VenueStore {
         eval_capacity_on(
             pool,
             self.is_pool_stale(idx),
-            self.active_block_number,
+            (self.active_block_number, self.active_timestamp),
             &self.overrides,
             token_in,
             token_out,
@@ -852,6 +863,7 @@ impl VenueStore {
                 ps.last_polled_ms = 0;
             }
         }
+        let ts = head.timestamp.unwrap_or(0);
         self.node_seq = self.node_seq.saturating_add(1);
         self.nodes.insert(
             key,
@@ -860,6 +872,8 @@ impl VenueStore {
                 parent: None,
                 block_number: head.block_number,
                 block_hash: head.block_hash,
+                block_timestamp: ts,
+                logs_applied: false,
                 pools: Arc::clone(&self.active_pools),
                 stale_flags: Arc::clone(&self.active_stale),
                 seq: self.node_seq,
@@ -867,6 +881,7 @@ impl VenueStore {
         );
         self.active_key = Some(key);
         self.active_block_number = head.block_number;
+        self.active_timestamp = ts;
         self.bump_and_publish();
     }
 
@@ -943,6 +958,7 @@ impl VenueStore {
         let prev_active = Arc::clone(&self.active_pools);
         self.active_key = Some(node.key);
         self.active_block_number = node.block_number;
+        self.active_timestamp = node.block_timestamp;
         self.active_pools = Arc::clone(&node.pools);
         self.active_stale = Arc::clone(&node.stale_flags);
         self.sync_metadata_and_pair_index();
@@ -974,12 +990,48 @@ impl VenueStore {
         if self.rejected_keys.contains(&key) {
             return VenueBlockApplyOutcome::default();
         }
-        // Resolve contiguous parent and detect block gaps / unlinked forks.
-        let (parent_key, gap_detected) = self.resolve_contiguous_parent_key(head);
-        let (base_pools, base_stale) = parent_key
-            .and_then(|pk| self.nodes.get(&pk))
-            .map(|n| (Arc::clone(&n.pools), Arc::clone(&n.stale_flags)))
-            .unwrap_or_else(|| (Arc::clone(&self.active_pools), Arc::clone(&self.active_stale)));
+        // Distinguish completing/redelivering a known proposal node (e.g. `BlockStart` ->
+        // `StorageUpdated` -> `BlockEnd` or `seed_canonical` -> `apply_block`) from branching a
+        // new child node off its parent. Known proposals preserve accumulated storage/RPC updates
+        // and skip duplicate log replay once completed.
+        let (
+            parent_key,
+            gap_detected,
+            base_pools,
+            base_stale,
+            skip_logs,
+            next_block_hash,
+            next_timestamp,
+            next_logs_applied,
+        ) = if let Some(existing) = self.nodes.get(&key).cloned() {
+            let hash = if head.block_hash != [0u8; 32] {
+                head.block_hash
+            } else {
+                existing.block_hash
+            };
+            let ts = head.timestamp.unwrap_or(existing.block_timestamp);
+            let applied =
+                existing.logs_applied || !logs.is_empty() || head.block_hash != [0u8; 32];
+            (
+                existing.parent,
+                false,
+                existing.pools,
+                existing.stale_flags,
+                existing.logs_applied,
+                hash,
+                ts,
+                applied,
+            )
+        } else {
+            let (pk, gap) = self.resolve_contiguous_parent_key(head);
+            let (bp, bs) = pk
+                .and_then(|p| self.nodes.get(&p))
+                .map(|n| (Arc::clone(&n.pools), Arc::clone(&n.stale_flags)))
+                .unwrap_or_else(|| (Arc::clone(&self.active_pools), Arc::clone(&self.active_stale)));
+            let ts = head.timestamp.unwrap_or(0);
+            let applied = !logs.is_empty() || head.block_hash != [0u8; 32];
+            (pk, gap, bp, bs, false, head.block_hash, ts, applied)
+        };
 
         let prev_active = Arc::clone(&self.active_pools);
         let prev_active_key = self.active_key;
@@ -992,7 +1044,7 @@ impl VenueStore {
         let block_ctx = BlockContext {
             block_number: head.block_number,
             proposal_key: Some(key),
-            timestamp: head.timestamp.unwrap_or(0),
+            timestamp: next_timestamp,
             base_fee_wei: head.base_fee_wei,
         };
 
@@ -1003,6 +1055,7 @@ impl VenueStore {
         };
         // Clone each touched pool AT MOST ONCE per block (even across many logs/storage writes).
         let mut working: HashMap<PoolIdx, Box<dyn VenuePool>> = HashMap::new();
+        let mut commit_indices: Vec<PoolIdx> = Vec::new();
         let mut hook_events: Vec<(PoolIdx, TriggerCause)> = Vec::new();
         let check_hooks = !self.hooks.is_empty();
 
@@ -1020,6 +1073,9 @@ impl VenueStore {
                                 if !outcome.updated_pools.contains(&idx) {
                                     outcome.updated_pools.push(idx);
                                 }
+                                if !commit_indices.contains(&idx) {
+                                    commit_indices.push(idx);
+                                }
                                 if check_hooks && self.hooks.has_hooks_for(idx) {
                                     hook_events.push((
                                         idx,
@@ -1028,6 +1084,12 @@ impl VenueStore {
                                 }
                             }
                             VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                                if !next_stale[idx.0 as usize] {
+                                    Arc::make_mut(&mut next_stale)[idx.0 as usize] = true;
+                                }
+                                if !commit_indices.contains(&idx) {
+                                    commit_indices.push(idx);
+                                }
                                 if activate
                                     && let Some(ps) = self.poll_states.get_mut(idx.0 as usize)
                                 {
@@ -1045,81 +1107,94 @@ impl VenueStore {
         // 2. Apply matching block logs via single-clone Copy-on-Write (untouched pools share Arc!).
         //    For logs carrying `topics[1]`, dispatch singleton pools by `(manager, topics[1])` in
         //    O(1) BEFORE cloning so multi-pool managers only clone the single matching pool.
-        for log in logs {
-            let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
-            let (slice_a, slice_b): (&[PoolIdx], &[PoolIdx]) = if log.topics.len() >= 2 {
-                let standalone = self
-                    .standalone_addr_to_pools
-                    .get(&log.address)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let singletons = self
-                    .singleton_to_pools
-                    .get(&(log.address, log.topics[1]))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                (standalone, singletons)
-            } else {
-                let all = self
-                    .addr_to_pools
-                    .get(&log.address)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                (all, &[])
-            };
-            if slice_a.is_empty() && slice_b.is_empty() {
-                continue;
-            }
-            for &idx in slice_a.iter().chain(slice_b.iter()) {
-                let meta = &self.metas[idx.0 as usize];
-                if !meta.subscribed_topics.is_empty()
-                    && !meta.subscribed_topics.contains(&topic0)
-                {
+        if !skip_logs {
+            for log in logs {
+                let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+                let (slice_a, slice_b): (&[PoolIdx], &[PoolIdx]) = if log.topics.len() >= 2 {
+                    let standalone = self
+                        .standalone_addr_to_pools
+                        .get(&log.address)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let singletons = self
+                        .singleton_to_pools
+                        .get(&(log.address, log.topics[1]))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    (standalone, singletons)
+                } else {
+                    let all = self
+                        .addr_to_pools
+                        .get(&log.address)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    (all, &[])
+                };
+                if slice_a.is_empty() && slice_b.is_empty() {
                     continue;
                 }
-                let pool = working
-                    .entry(idx)
-                    .or_insert_with(|| next_pools[idx.0 as usize].clone_box());
-                match pool.apply_log(log, &block_ctx) {
-                    VenueDeltaOutcome::Ignored => {}
-                    VenueDeltaOutcome::Updated { event_tag } => {
-                        if !outcome.updated_pools.contains(&idx) {
-                            outcome.updated_pools.push(idx);
+                for &idx in slice_a.iter().chain(slice_b.iter()) {
+                    let meta = &self.metas[idx.0 as usize];
+                    if !meta.subscribed_topics.is_empty()
+                        && !meta.subscribed_topics.contains(&topic0)
+                    {
+                        continue;
+                    }
+                    let pool = working
+                        .entry(idx)
+                        .or_insert_with(|| next_pools[idx.0 as usize].clone_box());
+                    match pool.apply_log(log, &block_ctx) {
+                        VenueDeltaOutcome::Ignored => {}
+                        VenueDeltaOutcome::Updated { event_tag } => {
+                            if !outcome.updated_pools.contains(&idx) {
+                                outcome.updated_pools.push(idx);
+                            }
+                            if !commit_indices.contains(&idx) {
+                                commit_indices.push(idx);
+                            }
+                            if pool.is_authoritative_log_event(event_tag) && pool.is_ready() {
+                                if next_stale[idx.0 as usize] {
+                                    Arc::make_mut(&mut next_stale)[idx.0 as usize] = false;
+                                }
+                                if activate
+                                    && let Some(ps) = self.poll_states.get_mut(idx.0 as usize)
+                                {
+                                    ps.needs_refresh = false;
+                                }
+                            }
+                            if check_hooks && self.hooks.has_hooks_for(idx) {
+                                hook_events.push((
+                                    idx,
+                                    TriggerCause::Log { topic0, event_tag },
+                                ));
+                            }
                         }
-                        if pool.is_authoritative_log_event(event_tag) && pool.is_ready() {
-                            if next_stale[idx.0 as usize] {
-                                Arc::make_mut(&mut next_stale)[idx.0 as usize] = false;
+                        VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                            // Fail closed immediately and retain any structural invalidation (e.g.
+                            // graduation or pause) applied by the model before returning.
+                            if !next_stale[idx.0 as usize] {
+                                Arc::make_mut(&mut next_stale)[idx.0 as usize] = true;
+                            }
+                            if !commit_indices.contains(&idx) {
+                                commit_indices.push(idx);
                             }
                             if activate
                                 && let Some(ps) = self.poll_states.get_mut(idx.0 as usize)
                             {
-                                ps.needs_refresh = false;
+                                ps.needs_refresh = true;
+                                ps.last_polled_ms = 0;
                             }
+                            outcome.rpc_refresh_needed.push((idx, reason));
                         }
-                        if check_hooks && self.hooks.has_hooks_for(idx) {
-                            hook_events.push((
-                                idx,
-                                TriggerCause::Log { topic0, event_tag },
-                            ));
-                        }
-                    }
-                    VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
-                        if activate
-                            && let Some(ps) = self.poll_states.get_mut(idx.0 as usize)
-                        {
-                            ps.needs_refresh = true;
-                            ps.last_polled_ms = 0;
-                        }
-                        outcome.rpc_refresh_needed.push((idx, reason));
                     }
                 }
             }
         }
 
-        // Commit only pools that actually mutated back into `next_pools`.
-        if !outcome.updated_pools.is_empty() {
+        // Commit pools that mutated (including structural invalidations returning NeedsRpcRefresh).
+        if !commit_indices.is_empty() {
             let slice = Arc::make_mut(&mut next_pools);
-            for &idx in &outcome.updated_pools {
+            for &idx in &commit_indices {
                 if let Some(boxed) = working.remove(&idx) {
                     slice[idx.0 as usize] = Arc::from(boxed);
                 }
@@ -1134,16 +1209,21 @@ impl VenueStore {
                 key,
                 parent: parent_key,
                 block_number: head.block_number,
-                block_hash: head.block_hash,
+                block_hash: next_block_hash,
+                block_timestamp: next_timestamp,
+                logs_applied: next_logs_applied,
                 pools: Arc::clone(&next_pools),
                 stale_flags: Arc::clone(&next_stale),
                 seq: self.node_seq,
             },
         );
         if activate {
-            let switched_branch = prev_active_key.is_some() && parent_key != prev_active_key;
+            let switched_branch = prev_active_key.is_some()
+                && prev_active_key != Some(key)
+                && parent_key != prev_active_key;
             self.active_key = Some(key);
             self.active_block_number = head.block_number;
+            self.active_timestamp = next_timestamp;
             self.active_pools = next_pools;
             self.active_stale = next_stale;
             if gap_detected {
@@ -1154,7 +1234,7 @@ impl VenueStore {
                     }
                 }
             }
-            if !outcome.updated_pools.is_empty() || switched_branch {
+            if !commit_indices.is_empty() || switched_branch {
                 self.sync_metadata_and_pair_index();
             }
             self.bump_and_publish();
@@ -1170,6 +1250,7 @@ impl VenueStore {
                         pool_idx: idx,
                         pool_key: self.metas[idx.0 as usize].key,
                         block_number: head.block_number,
+                        block_timestamp: next_timestamp,
                         proposal_key: Some(key),
                         cause,
                         prev: prev_ref,
@@ -1189,6 +1270,7 @@ impl VenueStore {
                         pool_idx: idx,
                         pool_key: self.metas[idx.0 as usize].key,
                         block_number: head.block_number,
+                        block_timestamp: next_timestamp,
                         proposal_key: Some(key),
                         cause,
                         prev: prev_ref,
@@ -1256,17 +1338,25 @@ impl VenueStore {
 
         let is_active = target_key.is_none() || target_key == self.active_key;
         let prev_active = Arc::clone(&self.active_pools);
-        let mut pools = if let Some(pk) = target_key
+        let (mut pools, mut stale_flags, ts) = if let Some(pk) = target_key
             && let Some(node) = self.nodes.get(&pk)
         {
-            Arc::clone(&node.pools)
+            (
+                Arc::clone(&node.pools),
+                Arc::clone(&node.stale_flags),
+                node.block_timestamp,
+            )
         } else {
-            Arc::clone(&self.active_pools)
+            (
+                Arc::clone(&self.active_pools),
+                Arc::clone(&self.active_stale),
+                self.active_timestamp,
+            )
         };
         let block_ctx = BlockContext {
             block_number,
             proposal_key: target_key.or(self.active_key),
-            timestamp: 0,
+            timestamp: ts,
             base_fee_wei: 0,
         };
         let mut outcome = VenueBlockApplyOutcome {
@@ -1280,6 +1370,7 @@ impl VenueStore {
 
         self.apply_storage_to_vec(
             &mut pools,
+            &mut stale_flags,
             &update,
             &block_ctx,
             &mut mutated_set,
@@ -1287,24 +1378,27 @@ impl VenueStore {
             check_hooks.then_some(&mut hook_events),
         );
 
-        if outcome.updated_pools.is_empty() {
+        if outcome.updated_pools.is_empty() && outcome.rpc_refresh_needed.is_empty() {
             return outcome;
         }
-        // Persist storage writes onto the target (or active) proposal node so subsequent child
-        // blocks inherit them across CoW extensions.
+        // Persist storage writes & invalidations onto the target (or active) proposal node so
+        // subsequent child blocks inherit them across CoW extensions.
         if let Some(pk) = target_key.or(self.active_key)
             && let Some(node) = self.nodes.get_mut(&pk)
         {
             node.pools = Arc::clone(&pools);
+            node.stale_flags = Arc::clone(&stale_flags);
         }
         if is_active {
             self.active_pools = pools;
+            self.active_stale = stale_flags;
             self.bump_and_publish();
             for (idx, cause) in hook_events {
                 let transition = PoolTransition {
                     pool_idx: idx,
                     pool_key: self.metas[idx.0 as usize].key,
                     block_number,
+                    block_timestamp: ts,
                     proposal_key: block_ctx.proposal_key,
                     cause,
                     prev: prev_active.get(idx.0 as usize).map(|p| p.as_ref()),
@@ -1320,12 +1414,17 @@ impl VenueStore {
 
     /// Applies an `eth_call` RPC polling response batch to a pool.
     ///
-    /// Enforces fork provenance and monotonic height guarantees:
+    /// Enforces fork provenance, monotonic height, and authoritative-refresh guarantees:
     /// - Responses tagged with a `proposal_key` MUST lie on the active proposal lineage (either
-    ///   matching `active_key` or an active ancestor; inactive siblings, pruned descendants, and
-    ///   rejected proposals are discarded).
-    /// - Responses older than the pool's `last_updated_block()` on a non-stale pool are discarded,
-    ///   preventing late bootstrap polls from overwriting newer log state.
+    ///   matching `active_key` or an active ancestor whose pool state has not since been mutated
+    ///   by a newer descendant delta; inactive siblings, pruned descendants, and rejected
+    ///   proposals are discarded).
+    /// - Responses older than the pool's `last_updated_block()` are discarded even while stale so
+    ///   late ancestor polls can never erase newer swap/storage deltas.
+    /// - Post-gap staleness clears ONLY when [`VenuePool::is_authoritative_rpc_refresh`] confirms
+    ///   the response refreshed complete pricing/liquidity state (never on static metadata reads).
+    /// - Definite validation/decoding errors from `apply_rpc_responses` fail closed immediately,
+    ///   marking the pool stale and publishing to concurrent readers before returning `Err`.
     pub fn apply_rpc_responses(
         &mut self,
         pool_key: PoolKey,
@@ -1349,8 +1448,24 @@ impl VenueStore {
             .ok_or_else(|| anyhow!("unknown pool key {pool_key:?}"))?;
         let prev_pool = Arc::clone(&self.active_pools[idx.0 as usize]);
         let was_stale = self.is_pool_stale(idx);
-        if !was_stale && prev_pool.is_ready() && block.block_number < prev_pool.last_updated_block()
+        let prev_updated = prev_pool.last_updated_block();
+        if prev_updated > 0 && block.block_number < prev_updated {
+            if was_stale {
+                let ps = &mut self.poll_states[idx.0 as usize];
+                ps.needs_refresh = true;
+                ps.last_polled_ms = 0;
+            }
+            return Ok(false);
+        }
+        if let Some(pk) = block.proposal_key
+            && let Some(origin) = self.nodes.get(&pk)
+            && !Arc::ptr_eq(&origin.pools[idx.0 as usize], &prev_pool)
         {
+            if was_stale {
+                let ps = &mut self.poll_states[idx.0 as usize];
+                ps.needs_refresh = true;
+                ps.last_polled_ms = 0;
+            }
             return Ok(false);
         }
         if was_stale
@@ -1361,27 +1476,184 @@ impl VenueStore {
             return Ok(false);
         }
 
-        let mut cloned = prev_pool.clone_box();
-        let changed = cloned.apply_rpc_responses(responses, block)?;
-        let now_ready = cloned.is_ready();
-        let ps = &mut self.poll_states[idx.0 as usize];
-        ps.last_polled_block = block.block_number;
-        ps.last_polled_ms = now_ms;
-        ps.needs_refresh = !now_ready;
+        let effective_block = if block.timestamp == 0 {
+            let ts = block
+                .proposal_key
+                .and_then(|pk| self.nodes.get(&pk))
+                .map(|n| n.block_timestamp)
+                .unwrap_or(self.active_timestamp);
+            BlockContext {
+                timestamp: ts,
+                ..*block
+            }
+        } else {
+            *block
+        };
 
-        let cleared_stale = was_stale && now_ready;
-        if !changed && !cleared_stale {
+        let mut cloned = prev_pool.clone_box();
+        let changed = match cloned.apply_rpc_responses(responses, &effective_block) {
+            Ok(c) => c,
+            Err(err) => {
+                let ps = &mut self.poll_states[idx.0 as usize];
+                ps.last_polled_block = effective_block.block_number;
+                ps.last_polled_ms = now_ms;
+                ps.needs_refresh = true;
+                let updated: Arc<dyn VenuePool> = if !cloned.is_ready() {
+                    Arc::from(cloned)
+                } else {
+                    Arc::clone(&prev_pool)
+                };
+                self.commit_pool_update_on_lineage(
+                    idx,
+                    &prev_pool,
+                    &updated,
+                    true,
+                    effective_block.proposal_key,
+                );
+                self.bump_and_publish();
+                return Err(err);
+            }
+        };
+        let now_ready = cloned.is_ready();
+        let authoritative = cloned.is_authoritative_rpc_refresh(responses);
+        let new_stale = if was_stale {
+            !(now_ready && authoritative)
+        } else {
+            !now_ready
+        };
+        let ps = &mut self.poll_states[idx.0 as usize];
+        ps.last_polled_block = effective_block.block_number;
+        ps.last_polled_ms = now_ms;
+        ps.needs_refresh = new_stale || !now_ready;
+
+        let stale_changed = was_stale != new_stale;
+        if !changed && !stale_changed {
             return Ok(false);
         }
         let updated: Arc<dyn VenuePool> = Arc::from(cloned);
+        self.commit_pool_update_on_lineage(
+            idx,
+            &prev_pool,
+            &updated,
+            new_stale,
+            effective_block.proposal_key,
+        );
+        if updated.metadata().tokens != self.metas[idx.0 as usize].tokens {
+            self.sync_metadata_and_pair_index();
+        }
+        self.bump_and_publish();
+
+        if changed && self.hooks.has_hooks_for(idx) {
+            let transition = PoolTransition {
+                pool_idx: idx,
+                pool_key,
+                block_number: effective_block.block_number,
+                block_timestamp: effective_block.timestamp,
+                proposal_key: effective_block.proposal_key.or(self.active_key),
+                cause: TriggerCause::RpcSnapshot,
+                prev: Some(prev_pool.as_ref()),
+                current: updated.as_ref(),
+                overrides: &self.overrides,
+            };
+            self.hooks.evaluate_state(&transition);
+        }
+        Ok(true)
+    }
+
+    /// Replaces a registered pool with an externally bootstrapped authoritative snapshot (e.g.,
+    /// after an out-of-band storage traversal or tick-lens batch), clearing post-gap staleness iff
+    /// `pool.is_ready()` while enforcing the same active-lineage and monotonic-height guarantees
+    /// as [`Self::apply_rpc_responses`].
+    pub fn update_pool_snapshot(
+        &mut self,
+        pool_key: PoolKey,
+        pool: Box<dyn VenuePool>,
+        block: &BlockContext,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if pool.metadata().key != pool_key {
+            bail!(
+                "replacement pool key {:?} does not match target {:?}",
+                pool.metadata().key,
+                pool_key
+            );
+        }
+        if let Some(pk) = block.proposal_key {
+            if self.rejected_keys.contains(&pk) {
+                return Ok(false);
+            }
+            let Some(active_k) = self.active_key else {
+                return Ok(false);
+            };
+            if !self.nodes.contains_key(&pk) || !self.is_descendant(active_k, pk) {
+                return Ok(false);
+            }
+        }
+        let idx = self
+            .index_of(pool_key)
+            .ok_or_else(|| anyhow!("unknown pool key {pool_key:?}"))?;
+        let prev_pool = Arc::clone(&self.active_pools[idx.0 as usize]);
+        let prev_updated = prev_pool.last_updated_block();
+        if prev_updated > 0 && block.block_number < prev_updated {
+            return Ok(false);
+        }
+        if let Some(pk) = block.proposal_key
+            && let Some(origin) = self.nodes.get(&pk)
+            && !Arc::ptr_eq(&origin.pools[idx.0 as usize], &prev_pool)
+        {
+            return Ok(false);
+        }
+        let now_ready = pool.is_ready();
         let new_stale = !now_ready;
-        Arc::make_mut(&mut self.active_pools)[idx.0 as usize] = Arc::clone(&updated);
+        let ps = &mut self.poll_states[idx.0 as usize];
+        ps.last_polled_block = block.block_number;
+        ps.last_polled_ms = now_ms;
+        ps.needs_refresh = new_stale;
+
+        let updated: Arc<dyn VenuePool> = Arc::from(pool);
+        self.commit_pool_update_on_lineage(idx, &prev_pool, &updated, new_stale, block.proposal_key);
+        if updated.metadata().tokens != self.metas[idx.0 as usize].tokens {
+            self.sync_metadata_and_pair_index();
+        }
+        self.bump_and_publish();
+
+        if self.hooks.has_hooks_for(idx) {
+            let ts = if block.timestamp > 0 {
+                block.timestamp
+            } else {
+                self.active_timestamp
+            };
+            let transition = PoolTransition {
+                pool_idx: idx,
+                pool_key,
+                block_number: block.block_number,
+                block_timestamp: ts,
+                proposal_key: block.proposal_key.or(self.active_key),
+                cause: TriggerCause::RpcSnapshot,
+                prev: Some(prev_pool.as_ref()),
+                current: updated.as_ref(),
+                overrides: &self.overrides,
+            };
+            self.hooks.evaluate_state(&transition);
+        }
+        Ok(true)
+    }
+
+    fn commit_pool_update_on_lineage(
+        &mut self,
+        idx: PoolIdx,
+        prev_pool: &Arc<dyn VenuePool>,
+        updated: &Arc<dyn VenuePool>,
+        new_stale: bool,
+        stop_key: Option<ProposalKey>,
+    ) {
+        if !Arc::ptr_eq(&self.active_pools[idx.0 as usize], updated) {
+            Arc::make_mut(&mut self.active_pools)[idx.0 as usize] = Arc::clone(updated);
+        }
         if self.active_stale[idx.0 as usize] != new_stale {
             Arc::make_mut(&mut self.active_stale)[idx.0 as usize] = new_stale;
         }
-        // Propagate the refreshed pool along the active lineage from `active_key` back to
-        // `block.proposal_key` (only on nodes still pointing to `prev_pool`).
-        let stop_at = block.proposal_key.or(self.active_key);
+        let stop_at = stop_key.or(self.active_key);
         let mut cursor = self.active_key;
         let mut hops = 0usize;
         while let Some(k) = cursor {
@@ -1389,8 +1661,10 @@ impl VenueStore {
                 break;
             }
             let parent = if let Some(node) = self.nodes.get_mut(&k) {
-                if Arc::ptr_eq(&node.pools[idx.0 as usize], &prev_pool) {
-                    Arc::make_mut(&mut node.pools)[idx.0 as usize] = Arc::clone(&updated);
+                if Arc::ptr_eq(&node.pools[idx.0 as usize], prev_pool) {
+                    if !Arc::ptr_eq(&node.pools[idx.0 as usize], updated) {
+                        Arc::make_mut(&mut node.pools)[idx.0 as usize] = Arc::clone(updated);
+                    }
                     if node.stale_flags[idx.0 as usize] != new_stale {
                         Arc::make_mut(&mut node.stale_flags)[idx.0 as usize] = new_stale;
                     }
@@ -1405,25 +1679,6 @@ impl VenueStore {
             cursor = parent;
             hops += 1;
         }
-        if updated.metadata().tokens != self.metas[idx.0 as usize].tokens {
-            self.sync_metadata_and_pair_index();
-        }
-        self.bump_and_publish();
-
-        if changed && self.hooks.has_hooks_for(idx) {
-            let transition = PoolTransition {
-                pool_idx: idx,
-                pool_key,
-                block_number: block.block_number,
-                proposal_key: block.proposal_key.or(self.active_key),
-                cause: TriggerCause::RpcSnapshot,
-                prev: Some(prev_pool.as_ref()),
-                current: updated.as_ref(),
-                overrides: &self.overrides,
-            };
-            self.hooks.evaluate_state(&transition);
-        }
-        Ok(true)
     }
 
     /// Rejects a proposal identified by `(block_number, block_hash, proposal_id)`, resolving
@@ -1508,6 +1763,7 @@ impl VenueStore {
         {
             self.active_key = Some(parent_node.key);
             self.active_block_number = parent_node.block_number;
+            self.active_timestamp = parent_node.block_timestamp;
             self.active_pools = Arc::clone(&parent_node.pools);
             self.active_stale = Arc::clone(&parent_node.stale_flags);
             self.sync_metadata_and_pair_index();
@@ -1524,6 +1780,7 @@ impl VenueStore {
         // publish immediately so concurrent snapshot readers never serve the rejected fork.
         self.active_key = None;
         self.active_block_number = 0;
+        self.active_timestamp = 0;
         Arc::make_mut(&mut self.active_stale).fill(true);
         for ps in &mut self.poll_states {
             ps.needs_refresh = true;
@@ -1577,6 +1834,7 @@ impl VenueStore {
             let prev_active = Arc::clone(&self.active_pools);
             self.active_key = Some(fin_node.key);
             self.active_block_number = fin_node.block_number;
+            self.active_timestamp = fin_node.block_timestamp;
             self.active_pools = Arc::clone(&fin_node.pools);
             self.active_stale = Arc::clone(&fin_node.stale_flags);
             self.sync_metadata_and_pair_index();
@@ -1672,9 +1930,11 @@ impl VenueStore {
 
     // ── Internal Helpers ─────────────────────────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_storage_to_vec(
         &mut self,
         pools: &mut Arc<Vec<Arc<dyn VenuePool>>>,
+        stale_flags: &mut Arc<Vec<bool>>,
         update: &StorageUpdate,
         block: &BlockContext,
         mutated_set: &mut HashSet<PoolIdx>,
@@ -1700,8 +1960,15 @@ impl VenueStore {
                     }
                 }
                 VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                    if !stale_flags[idx.0 as usize] {
+                        Arc::make_mut(stale_flags)[idx.0 as usize] = true;
+                    }
+                    if !cloned.is_ready() {
+                        Arc::make_mut(pools)[idx.0 as usize] = Arc::from(cloned);
+                    }
                     if let Some(ps) = self.poll_states.get_mut(idx.0 as usize) {
                         ps.needs_refresh = true;
+                        ps.last_polled_ms = 0;
                     }
                     outcome.rpc_refresh_needed.push((idx, reason));
                 }
@@ -1873,6 +2140,7 @@ impl VenueStore {
                 pool_idx: idx,
                 pool_key: self.metas[i].key,
                 block_number: self.active_block_number,
+                block_timestamp: self.active_timestamp,
                 proposal_key: self.active_key,
                 cause,
                 prev: Some(prev.as_ref()),
@@ -1897,10 +2165,25 @@ impl VenueStore {
     }
 }
 
+fn resolve_effective_ctx(
+    ctx: &QuoteContext,
+    active_block: u64,
+    active_timestamp: u64,
+) -> QuoteContext {
+    let mut out = *ctx;
+    if out.block_number == 0 && active_block > 0 {
+        out.block_number = active_block;
+    }
+    if out.timestamp == 0 && active_timestamp > 0 {
+        out.timestamp = active_timestamp;
+    }
+    out
+}
+
 fn eval_quote_on(
     pool: &dyn VenuePool,
     is_stale: bool,
-    active_block: u64,
+    active_clock: (u64, u64),
     overrides: &OverridePipeline,
     req: &QuoteRequest,
 ) -> Result<VenueQuote> {
@@ -1910,13 +2193,9 @@ fn eval_quote_on(
             pool.metadata().label
         );
     }
-    let effective_req = if req.context.block_number == 0 && active_block > 0 {
-        QuoteRequest {
-            context: req.context.with_block_number(active_block),
-            ..*req
-        }
-    } else {
-        *req
+    let effective_req = QuoteRequest {
+        context: resolve_effective_ctx(&req.context, active_clock.0, active_clock.1),
+        ..*req
     };
     let cap_opt = overrides.resolve_pre_quote(pool.metadata(), &effective_req)?;
     let mut q = match cap_opt {
@@ -1950,7 +2229,7 @@ fn eval_quote_on(
 fn eval_curve_on(
     pool: &dyn VenuePool,
     is_stale: bool,
-    active_block: u64,
+    active_clock: (u64, u64),
     overrides: &OverridePipeline,
     token_in: [u8; 20],
     token_out: [u8; 20],
@@ -1962,11 +2241,7 @@ fn eval_curve_on(
             pool.metadata().label
         );
     }
-    let effective_ctx = if ctx.block_number == 0 && active_block > 0 {
-        ctx.with_block_number(active_block)
-    } else {
-        *ctx
-    };
+    let effective_ctx = resolve_effective_ctx(ctx, active_clock.0, active_clock.1);
     let mut c = pool.curve(token_in, token_out, &effective_ctx)?;
     overrides.apply_to_curve(pool.metadata(), token_in, token_out, &effective_ctx, &mut c)?;
     Ok(c)
@@ -1975,7 +2250,7 @@ fn eval_curve_on(
 fn eval_capacity_on(
     pool: &dyn VenuePool,
     is_stale: bool,
-    active_block: u64,
+    active_clock: (u64, u64),
     overrides: &OverridePipeline,
     token_in: [u8; 20],
     token_out: [u8; 20],
@@ -1987,11 +2262,7 @@ fn eval_capacity_on(
             pool.metadata().label
         );
     }
-    let effective_ctx = if ctx.block_number == 0 && active_block > 0 {
-        ctx.with_block_number(active_block)
-    } else {
-        *ctx
-    };
+    let effective_ctx = resolve_effective_ctx(ctx, active_clock.0, active_clock.1);
     let mut cap = pool.capacity(token_in, token_out, &effective_ctx)?;
     overrides.apply_to_capacity(
         pool.metadata(),

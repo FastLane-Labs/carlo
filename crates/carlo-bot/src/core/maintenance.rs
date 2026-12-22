@@ -218,6 +218,7 @@ impl<S: Strategy> EngineCore<S> {
             self.venue_poll_in_flight = true;
             cmds.push(Command::PollVenues {
                 block_number: head.block_number,
+                block_timestamp: head.timestamp.unwrap_or(0),
                 block_hash: head.block_hash,
                 block_tag: head.block_tag(),
                 proposal_key: self.world.chain.active_key(),

@@ -211,6 +211,8 @@ pub struct QuoteContext {
     pub route: ExecutionRoute,
     pub caller: Option<[u8; 20]>,
     pub block_number: u64,
+    /// Block timestamp in Unix seconds (`0` = inherit the active branch timestamp inside `VenueStore`).
+    pub timestamp: u64,
     /// User-defined bitflags inspected by quote overrides or custom pool implementations.
     pub flags: u64,
 }
@@ -222,6 +224,7 @@ impl QuoteContext {
             route: ExecutionRoute::Direct,
             caller: None,
             block_number: 0,
+            timestamp: 0,
             flags: 0,
         }
     }
@@ -241,6 +244,12 @@ impl QuoteContext {
     #[inline]
     pub const fn with_block_number(mut self, block_number: u64) -> Self {
         self.block_number = block_number;
+        self
+    }
+
+    #[inline]
+    pub const fn with_timestamp(mut self, timestamp: u64) -> Self {
+        self.timestamp = timestamp;
         self
     }
 
@@ -524,6 +533,14 @@ pub trait VenuePool: Send + Sync + 'static {
     /// `Burn`) return `false` so stale pools remain non-quotable until refreshed.
     fn is_authoritative_log_event(&self, event_tag: Option<PoolEventTag>) -> bool {
         matches!(event_tag, Some(PoolEventTag::Sync))
+    }
+
+    /// Returns `true` if the `responses` batch just applied via [`Self::apply_rpc_responses`]
+    /// refreshed complete, authoritative pricing/liquidity state sufficient to clear post-gap
+    /// staleness (e.g., full reserves or complete orderbook depth — NOT static metadata or partial
+    /// reads that leave unobserved liquidity/tick state behind).
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        self.is_ready() && !responses.is_empty()
     }
 }
 

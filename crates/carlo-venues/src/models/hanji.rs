@@ -645,6 +645,14 @@ impl VenuePool for HanjiPool {
         }
         Ok(changed)
     }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        // `getConfig()` alone never certifies orderbook depth after a block gap; require both
+        // bid and ask depth responses from `FastQuoterHelper`.
+        self.is_ready()
+            && responses.iter().any(|(t, _)| *t == RPC_TAG_HANJI_BIDS)
+            && responses.iter().any(|(t, _)| *t == RPC_TAG_HANJI_ASKS)
+    }
 }
 
 fn decode_hanji_levels(raw: &[u8]) -> Result<Vec<HanjiLevel>> {

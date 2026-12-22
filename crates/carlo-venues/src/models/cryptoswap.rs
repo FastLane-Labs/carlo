@@ -29,8 +29,14 @@ pub const RPC_TAG_CRYPTO_PRICE_SCALE_BASE: u32 = 200;
 const FEE_DENOM_1E10: f64 = 1e10;
 const A_MULTIPLIER: f64 = 10_000.0;
 
+/// Legacy Curve V2 CryptoSwap `TokenExchange` signature (4 non-indexed uint256 args).
 pub static TOPIC_CRYPTO_TOKEN_EXCHANGE: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("TokenExchange(address,uint256,uint256,uint256,uint256)")
+});
+/// Curve TwoCrypto-NG & TriCrypto-NG `TokenExchange` signature (6 non-indexed uint256 args,
+/// including `fee` and `packed_price_scale`).
+pub static TOPIC_CRYPTO_TOKEN_EXCHANGE_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("TokenExchange(address,uint256,uint256,uint256,uint256,uint256,uint256)")
 });
 pub static SEL_CRYPTO_A: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("A()"));
 pub static SEL_CRYPTO_GAMMA: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("gamma()"));
@@ -93,7 +99,10 @@ impl CryptoSwapPool {
             label,
             tokens.clone(),
         )
-        .with_subscribed_topics(vec![*TOPIC_CRYPTO_TOKEN_EXCHANGE])
+        .with_subscribed_topics(vec![
+            *TOPIC_CRYPTO_TOKEN_EXCHANGE_NG,
+            *TOPIC_CRYPTO_TOKEN_EXCHANGE,
+        ])
         .with_update_mode(update_mode);
         Ok(Self {
             meta,
@@ -502,7 +511,8 @@ impl VenuePool for CryptoSwapPool {
         let Some(&topic0) = log.topics.first() else {
             return VenueDeltaOutcome::Ignored;
         };
-        if topic0 != *TOPIC_CRYPTO_TOKEN_EXCHANGE {
+        let is_ng = topic0 == *TOPIC_CRYPTO_TOKEN_EXCHANGE_NG;
+        if !is_ng && topic0 != *TOPIC_CRYPTO_TOKEN_EXCHANGE {
             return VenueDeltaOutcome::Ignored;
         }
         let (Some(si), Some(tokens_sold), Some(bi), Some(tokens_bought)) = (
@@ -519,6 +529,41 @@ impl VenuePool for CryptoSwapPool {
         };
         if si >= self.balances.len() || bi >= self.balances.len() || si == bi {
             return VenueDeltaOutcome::NeedsRpcRefresh("out-of-range CryptoSwap coin index");
+        }
+        if is_ng {
+            // NG layout: sold_id (0), tokens_sold (32), bought_id (64), tokens_bought (96),
+            //            fee (128), packed_price_scale (160).
+            let Some(packed_ps) = read_abi_u256(&log.data, 160) else {
+                return VenueDeltaOutcome::NeedsRpcRefresh(
+                    "malformed CryptoSwap-NG packed_price_scale",
+                );
+            };
+            if self.tokens.len() == 2 {
+                let Some(ps) = packed_ps.to_u128_checked().filter(|&v| v > 0) else {
+                    return VenueDeltaOutcome::NeedsRpcRefresh(
+                        "invalid TwoCrypto-NG price_scale",
+                    );
+                };
+                self.price_scales_wad[0] = ps;
+            } else if self.tokens.len() == 3 {
+                // TriCrypto-NG packs 2 x 128-bit prices:
+                //   unpacked[0] = packed & ((1 << 128) - 1)  (low 128 bits)
+                //   unpacked[1] = packed >> 128              (high 128 bits)
+                let be = packed_ps.to_be_bytes();
+                let ps1 = u128::from_be_bytes(be[0..16].try_into().unwrap());
+                let ps0 = u128::from_be_bytes(be[16..32].try_into().unwrap());
+                if ps0 == 0 || ps1 == 0 {
+                    return VenueDeltaOutcome::NeedsRpcRefresh(
+                        "invalid TriCrypto-NG packed_price_scale",
+                    );
+                }
+                self.price_scales_wad[0] = ps0;
+                self.price_scales_wad[1] = ps1;
+            } else {
+                return VenueDeltaOutcome::NeedsRpcRefresh(
+                    "unsupported CryptoSwap-NG coin count for packed_price_scale",
+                );
+            }
         }
         self.balances[si] = self.balances[si].saturating_add(tokens_sold);
         self.balances[bi] = self.balances[bi].saturating_sub(tokens_bought);
@@ -660,5 +705,22 @@ impl VenuePool for CryptoSwapPool {
             self.set_state(next_bal, next_ps, block.block_number)?;
         }
         Ok(changed)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let all_bals = (0..self.tokens.len()).all(|i| {
+            responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_CRYPTO_BALANCE_BASE + i as u32)
+        });
+        let all_ps = (0..self.price_scales_wad.len()).all(|k| {
+            responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_CRYPTO_PRICE_SCALE_BASE + k as u32)
+        });
+        all_bals && all_ps
     }
 }

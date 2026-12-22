@@ -410,4 +410,8 @@ impl VenuePool for OrderBookPool {
             spot_rate,
         })
     }
+
+    fn is_authoritative_rpc_refresh(&self, _responses: &[(u32, Vec<u8>)]) -> bool {
+        false
+    }
 }

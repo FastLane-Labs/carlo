@@ -393,4 +393,11 @@ impl VenuePool for WeightedPool {
         self.set_balances(next, block.block_number)?;
         Ok(changed)
     }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        self.is_ready()
+            && responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_GET_POOL_TOKENS)
+    }
 }

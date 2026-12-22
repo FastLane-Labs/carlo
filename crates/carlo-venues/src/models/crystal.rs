@@ -253,16 +253,20 @@ impl VenuePool for CrystalPool {
 
         let base_scale = pow10_f64(self.base.decimals);
         let quote_scale = pow10_f64(self.quote.decimals);
-        let gamma = 1.0 - self.taker_fee_bps / 10_000.0;
+        // Crystal charges taker fees in quote tokens (`fee_ppm` in 1e6 scale; 10 bps = 1_000 ppm).
+        let fee_ppm = (self.taker_fee_bps * 100.0)
+            .round()
+            .clamp(0.0, 999_999.0) as u128;
+        let net_ppm = 1_000_000u128 - fee_ppm;
+        let gamma = (net_ppm as f64) / 1_000_000.0;
 
-        let mut remaining_in_h =
-            (req.amount_in_raw as f64) / if sell_base { base_scale } else { quote_scale };
-        let mut consumed_in_h = 0.0f64;
-        let mut gross_out_h = 0.0f64;
         let mut last_rate = 0.0f64;
         let mut crossed = 0u32;
 
-        if sell_base {
+        let (consumed_in_raw, amount_out_raw, consumed_in_h, net_out_h) = if sell_base {
+            let mut remaining_in_h = (req.amount_in_raw as f64) / base_scale;
+            let mut consumed_h = 0.0f64;
+            let mut gross_quote_h = 0.0f64;
             for (&price_wad, &size_base_raw) in self.bids.iter().rev() {
                 if remaining_in_h <= 0.0 {
                     break;
@@ -270,15 +274,33 @@ impl VenuePool for CrystalPool {
                 let price = (price_wad as f64) / WAD_F64;
                 let avail_base = (size_base_raw as f64) / base_scale;
                 let take = remaining_in_h.min(avail_base);
-                consumed_in_h += take;
-                gross_out_h += take * price;
+                consumed_h += take;
+                gross_quote_h += take * price;
                 remaining_in_h -= take;
                 last_rate = price * gamma;
                 crossed = crossed.saturating_add(1);
             }
+            let net_quote_h = gross_quote_h * gamma;
+            let consumed_raw = (consumed_h * base_scale)
+                .round()
+                .clamp(0.0, req.amount_in_raw as f64) as u128;
+            let out_raw = (net_quote_h * quote_scale)
+                .floor()
+                .clamp(0.0, u128::MAX as f64) as u128;
+            (consumed_raw, out_raw, consumed_h, net_quote_h)
         } else {
+            // Buying base with quote: deduct taker fee from quote input upfront, walk asks for
+            // full base output, and gross up consumed quote on partial fills.
+            let spendable_quote_raw = U256::from_u128(req.amount_in_raw)
+                .mul_div(U256::from_u128(net_ppm), U256::from_u128(1_000_000))
+                .and_then(U256::to_u128_checked)
+                .unwrap_or(0);
+            let spendable_quote_h = (spendable_quote_raw as f64) / quote_scale;
+            let mut remaining_net_quote_h = spendable_quote_h;
+            let mut spent_net_quote_h = 0.0f64;
+            let mut base_bought_h = 0.0f64;
             for (&price_wad, &size_base_raw) in &self.asks {
-                if remaining_in_h <= 0.0 {
+                if remaining_net_quote_h <= 0.0 {
                     break;
                 }
                 let price = (price_wad as f64) / WAD_F64;
@@ -286,24 +308,41 @@ impl VenuePool for CrystalPool {
                     continue;
                 }
                 let avail_base = (size_base_raw as f64) / base_scale;
-                let take_quote = remaining_in_h.min(avail_base * price);
-                consumed_in_h += take_quote;
-                gross_out_h += take_quote / price;
-                remaining_in_h -= take_quote;
+                let level_net_quote = avail_base * price;
+                if remaining_net_quote_h >= level_net_quote {
+                    spent_net_quote_h += level_net_quote;
+                    base_bought_h += avail_base;
+                    remaining_net_quote_h -= level_net_quote;
+                } else {
+                    spent_net_quote_h += remaining_net_quote_h;
+                    base_bought_h += remaining_net_quote_h / price;
+                    remaining_net_quote_h = 0.0;
+                }
                 last_rate = (1.0 / price) * gamma;
                 crossed = crossed.saturating_add(1);
             }
-        }
+            let out_raw = (base_bought_h * base_scale)
+                .floor()
+                .clamp(0.0, u128::MAX as f64) as u128;
+            let consumed_raw = if remaining_net_quote_h <= 1e-12 * spendable_quote_h.max(1.0) {
+                req.amount_in_raw
+            } else {
+                let spent_net_raw = (spent_net_quote_h * quote_scale)
+                    .round()
+                    .clamp(0.0, spendable_quote_raw as f64) as u128;
+                // ceil(spent_net_raw * 1_000_000 / net_ppm)
+                let gross_raw = U256::from_u128(spent_net_raw)
+                    .checked_mul(U256::from_u128(1_000_000))
+                    .and_then(|num| num.checked_add(U256::from_u128(net_ppm - 1)))
+                    .and_then(|num| num.checked_div(U256::from_u128(net_ppm)))
+                    .and_then(U256::to_u128_checked)
+                    .unwrap_or(req.amount_in_raw);
+                gross_raw.min(req.amount_in_raw)
+            };
+            let consumed_h = (consumed_raw as f64) / quote_scale;
+            (consumed_raw, out_raw, consumed_h, (out_raw as f64) / base_scale)
+        };
 
-        let in_scale = if sell_base { base_scale } else { quote_scale };
-        let out_scale = if sell_base { quote_scale } else { base_scale };
-        let net_out_h = gross_out_h * gamma;
-        let consumed_in_raw = (consumed_in_h * in_scale)
-            .round()
-            .clamp(0.0, req.amount_in_raw as f64) as u128;
-        let amount_out_raw = (net_out_h * out_scale)
-            .floor()
-            .clamp(0.0, u128::MAX as f64) as u128;
         if consumed_in_raw == 0 || amount_out_raw == 0 {
             bail!("Crystal orderbook has no fillable liquidity");
         }
@@ -384,44 +423,71 @@ impl VenuePool for CrystalPool {
         }
         let base_scale = pow10_f64(self.base.decimals);
         let quote_scale = pow10_f64(self.quote.decimals);
-        let gamma = 1.0 - self.taker_fee_bps / 10_000.0;
+        let fee_ppm = (self.taker_fee_bps * 100.0)
+            .round()
+            .clamp(0.0, 999_999.0) as u128;
+        let net_ppm = 1_000_000u128 - fee_ppm;
+        let gamma = (net_ppm as f64) / 1_000_000.0;
         let mut total_in_h = 0.0f64;
         let mut total_out_h = 0.0f64;
-        let spot_rate = if sell_base {
+        let (max_in_raw, max_out_raw, spot_rate) = if sell_base {
             for (&p_wad, &s_raw) in self.bids.iter().rev() {
                 let p = (p_wad as f64) / WAD_F64;
                 let s = (s_raw as f64) / base_scale;
                 total_in_h += s;
                 total_out_h += s * p * gamma;
             }
-            self.bids
+            let sr = self
+                .bids
                 .iter()
                 .next_back()
                 .map(|(&p, _)| ((p as f64) / WAD_F64) * gamma)
-                .unwrap_or(0.0)
+                .unwrap_or(0.0);
+            (
+                (total_in_h * base_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
+                (total_out_h * quote_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
+                sr,
+            )
         } else {
+            let mut total_net_quote_h = 0.0f64;
+            let mut total_base_raw = 0u128;
             for (&p_wad, &s_raw) in &self.asks {
                 let p = (p_wad as f64) / WAD_F64;
                 if p <= 0.0 {
                     continue;
                 }
                 let s = (s_raw as f64) / base_scale;
-                total_in_h += s * p;
-                total_out_h += s * gamma;
+                total_net_quote_h += s * p;
+                total_out_h += s;
+                total_base_raw = total_base_raw.saturating_add(s_raw);
             }
-            self.asks
+            let total_net_quote_raw = (total_net_quote_h * quote_scale)
+                .round()
+                .clamp(0.0, u128::MAX as f64) as u128;
+            let gross_quote_raw = if total_net_quote_raw == 0 {
+                0
+            } else {
+                U256::from_u128(total_net_quote_raw)
+                    .checked_mul(U256::from_u128(1_000_000))
+                    .and_then(|num| num.checked_add(U256::from_u128(net_ppm - 1)))
+                    .and_then(|num| num.checked_div(U256::from_u128(net_ppm)))
+                    .and_then(U256::to_u128_checked)
+                    .unwrap_or(u128::MAX)
+            };
+            total_in_h = (gross_quote_raw as f64) / quote_scale;
+            let sr = self
+                .asks
                 .iter()
                 .next()
                 .filter(|&(&p, _)| p > 0)
                 .map(|(&p, _)| (WAD_F64 / (p as f64)) * gamma)
-                .unwrap_or(0.0)
+                .unwrap_or(0.0);
+            (gross_quote_raw, total_base_raw, sr)
         };
-        let in_scale = if sell_base { base_scale } else { quote_scale };
-        let out_scale = if sell_base { quote_scale } else { base_scale };
         Ok(PoolCapacity {
-            max_input_raw: (total_in_h * in_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
+            max_input_raw: max_in_raw,
             max_input_human: total_in_h,
-            max_output_raw: (total_out_h * out_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
+            max_output_raw: max_out_raw,
             max_output_human: total_out_h,
             virtual_reserve_in: total_in_h,
             virtual_reserve_out: total_out_h,
@@ -523,5 +589,25 @@ impl VenuePool for CrystalPool {
             || !self.buy_ladder.is_empty();
         self.last_block = block.block_number;
         Ok(changed || self.ready != was_ready)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let need_sell = !self.sell_probe_amounts.is_empty();
+        let need_buy = !self.buy_probe_amounts.is_empty();
+        if !need_sell && !need_buy {
+            return false;
+        }
+        let has_sell = responses.iter().any(|(tag, _)| {
+            *tag >= RPC_TAG_CRYSTAL_SELL_BASE
+                && (*tag - RPC_TAG_CRYSTAL_SELL_BASE) < self.sell_probe_amounts.len() as u32
+        });
+        let has_buy = responses.iter().any(|(tag, _)| {
+            *tag >= RPC_TAG_CRYSTAL_BUY_BASE
+                && (*tag - RPC_TAG_CRYSTAL_BUY_BASE) < self.buy_probe_amounts.len() as u32
+        });
+        (!need_sell || has_sell) && (!need_buy || has_buy)
     }
 }

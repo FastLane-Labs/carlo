@@ -829,6 +829,13 @@ impl VenuePool for ConcentratedLiquidityPool {
         self.set_state(sqrt_p, tick, liq, block.block_number);
         Ok(changed)
     }
+
+    fn is_authoritative_rpc_refresh(&self, _responses: &[(u32, Vec<u8>)]) -> bool {
+        // `slot0()` and `liquidity()` alone cannot prove initialized tick ranges did not move
+        // during missed blocks; recover stale CL pools via tick-lens snapshot replacement
+        // (`VenueStore::update_pool_snapshot`).
+        false
+    }
 }
 
 #[inline]

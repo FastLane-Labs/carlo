@@ -15,7 +15,9 @@
 //! - Incremental byte-packed log reducers for `BookUpdatesPacked` (39-byte records),
 //!   `TradesPacked` (64-byte records), `PassiveBandUpdated`, `MarketStateUpdated`, and
 //!   `AccountCore` fee/pause/freeze events.
-//! - Declarative RPC polling via `getMarketParams()`, `marketState()`, and `getL2Book(uint256)`.
+//! - Declarative RPC polling via `getMarketParams()`, `marketState()`, and `getL2Book(uint256)`
+//!   (where `getL2Book` verifies an initialized full FIFO + passive snapshot and fails closed on
+//!   divergence rather than fabricating synthetic order IDs).
 
 use crate::math::{
     U256, add_u512, div_ceil_u512_by_u256, div_rem_u512_by_u256, event_topic, fn_selector, mul_wide,
@@ -1001,9 +1003,10 @@ impl VenuePool for KuruV2Pool {
         }
         let is_buy = self.resolve_dir(req.token_in, req.token_out)?;
         let eval_block = req.context.block_number.max(self.last_block);
+        let eval_ts = req.context.timestamp.max(self.current_timestamp);
         let fee_pps = self
             .fee_state
-            .effective_taker_fee_pps(self.params.taker_fee_cap_pps, self.current_timestamp);
+            .effective_taker_fee_pps(self.params.taker_fee_cap_pps, eval_ts);
         let (used, output, visits, last_price) =
             self.match_exact(is_buy, req.amount_in_raw, eval_block, fee_pps)?;
         if used == 0 || output == 0 {
@@ -1095,9 +1098,10 @@ impl VenuePool for KuruV2Pool {
             });
         }
         let eval_block = ctx.block_number.max(self.last_block);
+        let eval_ts = ctx.timestamp.max(self.current_timestamp);
         let fee_pps = self
             .fee_state
-            .effective_taker_fee_pps(self.params.taker_fee_cap_pps, self.current_timestamp);
+            .effective_taker_fee_pps(self.params.taker_fee_cap_pps, eval_ts);
         // Walk levels stopping before any self-trade order so resting own orders on deeper ticks
         // do not zero out fillable liquidity ahead of them.
         let (max_in_raw, max_out_raw) = self.compute_capacity_raw(is_buy, eval_block, fee_pps);
@@ -1451,51 +1455,71 @@ impl VenuePool for KuruV2Pool {
                 changed = true;
             }
         }
+        if block.timestamp > self.current_timestamp {
+            self.current_timestamp = block.timestamp;
+        }
         if let Some((_, data)) = responses
             .iter()
             .find(|(t, _)| *t == RPC_TAG_KURU_L2_BOOK)
         {
+            // Aggregate L2 depth verifies an existing full FIFO + passive snapshot and never seeds
+            // synthetic order identities (which would lose maker self-trade protection, FIFO order,
+            // RAB deadlines, and passive band separation).
+            if !self.ready {
+                bail!(
+                    "Kuru V2 getL2Book verifies an initialized snapshot and cannot seed order identities"
+                );
+            }
             let (bids_l2, asks_l2) = decode_kuru_l2_book(data)?;
-            let mut synthetic_orders = Vec::with_capacity(bids_l2.len() + asks_l2.len());
-            let mut seq = 0u64;
+            let limit = self.l2_depth_limit as usize;
+            let mut local_bids_all: BTreeMap<u32, u128> = BTreeMap::new();
+            for e in &self.compiled.bids {
+                if e.size > 0 {
+                    let s = local_bids_all.entry(e.price).or_insert(0);
+                    *s = s.saturating_add(e.size);
+                }
+            }
+            let local_bids: BTreeMap<u32, u128> =
+                local_bids_all.into_iter().rev().take(limit).collect();
+
+            let mut local_asks_all: BTreeMap<u32, u128> = BTreeMap::new();
+            for e in &self.compiled.asks {
+                if e.size > 0 {
+                    let s = local_asks_all.entry(e.price).or_insert(0);
+                    *s = s.saturating_add(e.size);
+                }
+            }
+            let local_asks: BTreeMap<u32, u128> =
+                local_asks_all.into_iter().take(limit).collect();
+
+            let mut remote_bids: BTreeMap<u32, u128> = BTreeMap::new();
             for (p, sz) in bids_l2 {
-                seq += 1;
-                synthetic_orders.push(KuruOrder {
-                    user_id: u64::MAX - seq,
-                    slot: 0,
-                    order_id: seq,
-                    price: p,
-                    size: sz,
-                    is_buy: true,
-                    min_size_after_block: 0,
-                    maker_fee_pps: self.params.maker_fee_cap_pps,
-                    sequence: seq,
-                });
+                if remote_bids.insert(p, sz).is_some() {
+                    self.ready = false;
+                    bail!("duplicate Kuru V2 L2 bid price {p}");
+                }
             }
+            let mut remote_asks: BTreeMap<u32, u128> = BTreeMap::new();
             for (p, sz) in asks_l2 {
-                seq += 1;
-                synthetic_orders.push(KuruOrder {
-                    user_id: u64::MAX - seq,
-                    slot: 0,
-                    order_id: seq,
-                    price: p,
-                    size: sz,
-                    is_buy: false,
-                    min_size_after_block: 0,
-                    maker_fee_pps: self.params.maker_fee_cap_pps,
-                    sequence: seq,
-                });
+                if remote_asks.insert(p, sz).is_some() {
+                    self.ready = false;
+                    bail!("duplicate Kuru V2 L2 ask price {p}");
+                }
             }
-            self.set_snapshot(
-                synthetic_orders,
-                Vec::new(),
-                self.market_state,
-                self.last_trade_id,
-                block.block_number,
-            )?;
-            changed = true;
+            if local_bids != remote_bids || local_asks != remote_asks {
+                self.ready = false;
+                bail!(
+                    "Kuru V2 L2 depth disagrees with local FIFO/passive snapshot; full snapshot resync required"
+                );
+            }
         }
         Ok(changed)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, _responses: &[(u32, Vec<u8>)]) -> bool {
+        // Aggregate L2 + market params cannot reconstruct missing FIFO order identities or passive
+        // bands after a block gap; restore via `set_snapshot` / `VenueStore::update_pool_snapshot`.
+        false
     }
 }
 
@@ -1559,9 +1583,15 @@ fn decode_kuru_l2_book(data: &[u8]) -> Result<(KuruL2Side, KuruL2Side)> {
                 .and_then(U256::to_u128_checked)
                 .ok_or_else(|| anyhow::anyhow!("invalid Kuru L2 size"))?;
             if p == 0 {
+                if s != 0 {
+                    bail!("nonzero Kuru L2 padding size");
+                }
                 break;
             }
-            if s > 0 && s <= MAX_UINT96 {
+            if s > MAX_UINT96 {
+                bail!("Kuru L2 size overflow");
+            }
+            if s > 0 {
                 out.push((p, s));
             }
         }

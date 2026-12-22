@@ -552,7 +552,7 @@ fn kuru_v2_fifo_passive_rab_packed_logs_and_l2_rpc() {
     ));
     assert!(!pool.is_ready());
 
-    // MarketStateUpdated log + RPC L2 decode
+    // MarketStateUpdated log + RPC L2 verification (verifies existing full snapshot without seeding)
     let mut pool_rpc = KuruV2Pool::new(market, "kuru-rpc", base, quote, params, UpdateMode::rpc_every_blocks(1))
         .unwrap();
     let mstate_log = make_log(
@@ -585,6 +585,53 @@ fn kuru_v2_fifo_passive_rab_packed_logs_and_l2_rpc() {
         l2.extend_from_slice(&u256_word(len));
         l2.extend_from_slice(&u256_word(val));
     }
+    // Uninitialized Kuru book refuses to fabricate synthetic orders from aggregate L2.
+    assert!(
+        pool_rpc
+            .apply_rpc_responses(
+                &[
+                    (RPC_TAG_KURU_MARKET_PARAMS, mp.clone()),
+                    (RPC_TAG_KURU_MARKET_STATE, u256_word(0).to_vec()),
+                    (RPC_TAG_KURU_L2_BOOK, l2.clone()),
+                ],
+                &blk102,
+            )
+            .is_err()
+    );
+
+    // Once bootstrapped with real FIFO orders, matching L2 verifies cleanly and preserves identities.
+    pool_rpc
+        .set_snapshot(
+            vec![
+                KuruOrder {
+                    user_id: 11,
+                    slot: 0,
+                    order_id: 1,
+                    price: 1_990_000,
+                    size: 50 * 100_000_000,
+                    is_buy: true,
+                    min_size_after_block: 0,
+                    maker_fee_pps: 0,
+                    sequence: 1,
+                },
+                KuruOrder {
+                    user_id: 12,
+                    slot: 0,
+                    order_id: 2,
+                    price: 2_010_000,
+                    size: 60 * 100_000_000,
+                    is_buy: false,
+                    min_size_after_block: 0,
+                    maker_fee_pps: 0,
+                    sequence: 2,
+                },
+            ],
+            vec![],
+            1,
+            0,
+            102,
+        )
+        .unwrap();
     let changed = pool_rpc
         .apply_rpc_responses(
             &[
@@ -595,7 +642,7 @@ fn kuru_v2_fifo_passive_rab_packed_logs_and_l2_rpc() {
             &blk102,
         )
         .unwrap();
-    assert!(changed);
+    assert!(changed); // market_state transitioned 1 -> 0
     assert!(pool_rpc.is_ready());
     let q_l2 = pool_rpc
         .quote(&QuoteRequest::new(TOK_WMON, TOK_A, 10 * WAD_U128, QuoteContext::direct()))
@@ -895,7 +942,7 @@ fn woofi_spmm_analytical_curves_base_to_base_logs_and_rpc() {
         5e-2,
     );
 
-    // WooSwap incremental log updates reserves
+    // WooSwap incremental log updates reserves (and requests RPC refresh when coeff > 0 mutates oracle).
     let swap_log = make_log(
         pool_addr,
         vec![
@@ -904,19 +951,30 @@ fn woofi_spmm_analytical_curves_base_to_base_logs_and_rpc() {
             encode_address_word(TOK_A),
             encode_address_word([0xaa; 20]),
         ],
-        [u256_word(1_000 * WAD_U128), u256_word(1_998_000_000)].concat(),
+        [
+            u256_word(1_000 * WAD_U128),
+            u256_word(1_998_000_000),
+            encode_address_word([0xbb; 20]),
+            encode_address_word([0xcc; 20]),
+            u256_word(2_000_000_000),
+            u256_word(500_000), // swapFee = 0.5 USDC
+        ]
+        .concat(),
     );
     let blk = BlockContext {
         block_number: 11,
         ..Default::default()
     };
+    // Because WMON has coeff_wad > 0, WooPPV2 posts a new oracle price onchain -> NeedsRpcRefresh,
+    // while still accurately debiting both toAmount and quote-denominated swapFee from reserve[0].
     assert!(matches!(
         pool.apply_log(&swap_log, &blk),
-        VenueDeltaOutcome::Updated {
-            event_tag: Some(PoolEventTag::Swap)
-        }
+        VenueDeltaOutcome::NeedsRpcRefresh(_)
     ));
-    assert_eq!(pool.token_states()[0].reserve, 500_000_000_000 - 1_998_000_000);
+    assert_eq!(
+        pool.token_states()[0].reserve,
+        500_000_000_000 - 1_998_000_000 - 500_000
+    );
     assert_eq!(pool.token_states()[1].reserve, 201_000 * WAD_U128);
 
     // RPC tokenInfos + woState update
@@ -1104,18 +1162,25 @@ fn balancer_v3_weighted_stable_gyro_eclp_and_erc4626_boosted() {
     assert_eq!(weighted.balances()[0], 801_000 * WAD_U128);
     assert!((weighted.swap_fee() - 0.002).abs() < 1e-12);
 
-    // LiquidityAdded log
+    // LiquidityAdded log (`kind` is indexed in topics[3]; data is totalSupply, amountsOff=96, feeOff=192)
     let liq_log = make_log(
         vault,
-        vec![*TOPIC_BALV3_LIQUIDITY_ADDED, encode_address_word([0x53; 20])],
+        vec![
+            *TOPIC_BALV3_LIQUIDITY_ADDED,
+            encode_address_word([0x53; 20]),
+            encode_address_word([0x77; 20]),
+            u256_word(1),
+        ],
         [
-            u256_word(0),
-            u256_word(100),
-            u256_word(128), // offset of amountsAdded
-            u256_word(224),
+            u256_word(100), // totalSupply
+            u256_word(96),  // offset of amountsAddedRaw
+            u256_word(192), // offset of swapFeeAmountsRaw
             u256_word(2),
             u256_word(10_000 * WAD_U128),
             u256_word(5_000 * WAD_U128),
+            u256_word(2),
+            u256_word(0),
+            u256_word(0),
         ]
         .concat(),
     );
@@ -1822,7 +1887,7 @@ fn multi_venue_store_fork_rollback_across_all_moose_pool_types() {
         .unwrap();
     assert_eq!(best100.pool_idx, idx_woofi);
 
-    // Speculative proposal 101A drains WOOFi USDC reserve via WooSwap log
+    // Speculative proposal 101A drains WOOFi USDC reserve via WooSwap log (full 6-word layout)
     let drain_log = make_log(
         [0xa2; 20],
         vec![
@@ -1831,7 +1896,15 @@ fn multi_venue_store_fork_rollback_across_all_moose_pool_types() {
             encode_address_word(TOK_A),
             encode_address_word([0xee; 20]),
         ],
-        [u256_word(250_000 * WAD_U128), u256_word(499_999_999_999)].concat(),
+        [
+            u256_word(250_000 * WAD_U128),
+            u256_word(499_999_999_999),
+            encode_address_word([0xdd; 20]),
+            encode_address_word([0xcc; 20]),
+            u256_word(500_000_000_000),
+            u256_word(0),
+        ]
+        .concat(),
     );
     let h101a = head_at(101, 0x11, Some(0x10));
     store.apply_block(&h101a, &[drain_log]);
@@ -2090,4 +2163,826 @@ fn edge_cases_self_trade_truncation_imbalance_and_caps() {
         nad.quote(&QuoteRequest::new(TOK_WMON, TOK_C, 100_000 * WAD_U128, QuoteContext::direct()))
             .is_err()
     );
+}
+
+// ── Protocol-Derived Regression Tests (VenueStore Staleness, Invalidation, Timing & ABIs) ────────
+
+fn words_u128(values: &[u128]) -> Vec<u8> {
+    values.iter().copied().flat_map(u256_word).collect()
+}
+
+fn blk_keyed(n: u8) -> BlockContext {
+    BlockContext {
+        block_number: u64::from(n),
+        proposal_key: Some(ProposalKey([n; 32])),
+        ..Default::default()
+    }
+}
+
+fn seeded_store(pool: impl VenuePool + 'static) -> (VenueStore, PoolKey) {
+    let key = pool.metadata().key;
+    let mut store = VenueStore::default();
+    store.register_pool(Box::new(pool)).unwrap();
+    store.seed_canonical(&head_at(10, 10, None));
+    (store, key)
+}
+
+#[test]
+fn ancestor_rpc_poll_cannot_erase_newer_descendant_delta_after_gap() {
+    let bal = BalancerV3Pool::new_weighted(
+        [0xc1; 20],
+        [0xc2; 20],
+        "bal-ancestor-guard",
+        vec![TokenInfo::new(TOK_A, 6), TokenInfo::new(TOK_B, 18)],
+        vec![0.5, 0.5],
+        0.0,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_balances(vec![1_000 * 1_000_000, 1_000 * WAD_U128], 10)
+    .unwrap();
+    let (mut store, key) = seeded_store(bal);
+    let req = QuoteRequest::new(TOK_A, TOK_B, 1_000_000, QuoteContext::direct());
+
+    // Block gap at 13 marks pool stale.
+    store.apply_block(&head_at(13, 13, Some(12)), &[]);
+    assert!(store.quote(key, &req).is_err());
+
+    // Block 14 receives a Swap reducing token B reserve to 910.
+    let swap = make_log(
+        [0xc1; 20],
+        vec![
+            *TOPIC_BALV3_SWAP,
+            encode_address_word([0xc2; 20]),
+            encode_address_word(TOK_A),
+            encode_address_word(TOK_B),
+        ],
+        words_u128(&[100 * 1_000_000, 90 * WAD_U128, 0, 0]),
+    );
+    assert_eq!(
+        store
+            .apply_block(&head_at(14, 14, Some(13)), &[swap])
+            .updated_pools
+            .len(),
+        1
+    );
+
+    // Late RPC poll pinned to block 13 must NOT overwrite block 14's swap or clear staleness.
+    let stale_poll = words_u128(&[32, 2, 1_000 * WAD_U128, 1_000 * WAD_U128]);
+    let applied = store
+        .apply_rpc_responses(
+            key,
+            &blk_keyed(13),
+            &[(RPC_TAG_BALV3_LIVE_BALANCES, stale_poll)],
+            2_000,
+        )
+        .unwrap();
+    assert!(!applied, "older ancestor poll over newer swap must be ignored");
+    assert!(store.quote(key, &req).is_err(), "pool must stay stale until block 14 poll");
+    assert_eq!(
+        store.get_as::<BalancerV3Pool>(key).unwrap().balances()[1],
+        910 * WAD_U128
+    );
+
+    // An authoritative poll at active block 14 restores the pool cleanly.
+    let fresh_poll = words_u128(&[32, 2, 1_100 * WAD_U128, 910 * WAD_U128]);
+    assert!(
+        store
+            .apply_rpc_responses(
+                key,
+                &blk_keyed(14),
+                &[(RPC_TAG_BALV3_LIVE_BALANCES, fresh_poll)],
+                2_100,
+            )
+            .unwrap()
+    );
+    assert!(store.quote(key, &req).is_ok());
+    assert_eq!(
+        store.get_as::<BalancerV3Pool>(key).unwrap().balances()[1],
+        910 * WAD_U128
+    );
+}
+
+#[test]
+fn partial_or_metadata_only_rpc_cannot_clear_post_gap_staleness() {
+    // 1. MetricPool getImmutables() never refreshes bins or oracle price.
+    let mut metric = MetricPool::new_legacy(
+        [0xc3; 20],
+        "metric-stale",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        10.0,
+        UpdateMode::default(),
+    )
+    .unwrap();
+    metric.set_bin_state(
+        1 << 64,
+        BTreeMap::from([(
+            0,
+            MetricBin {
+                reserve0: 100_000_000,
+                reserve1: 100_000_000,
+                fee_bps: 1.0,
+            },
+        )]),
+        10,
+    );
+    let (mut ms, mkey) = seeded_store(metric);
+    let mq = QuoteRequest::new(TOK_A, TOK_B, 1_000_000, QuoteContext::direct());
+    assert!(ms.quote(mkey, &mq).is_ok());
+    ms.apply_block(&head_at(15, 15, Some(14)), &[]);
+    assert!(ms.quote(mkey, &mq).is_err());
+    let mut imm = words_u128(&[1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 0, 10, 1, 1]);
+    imm[64..96].copy_from_slice(&encode_address_word(TOK_A));
+    imm[96..128].copy_from_slice(&encode_address_word(TOK_B));
+    imm[320..352].copy_from_slice(&i256_word(-10));
+    ms.apply_rpc_responses(mkey, &blk_keyed(15), &[(RPC_TAG_METRIC_IMMUTABLES, imm)], 1_000)
+        .unwrap();
+    assert!(ms.quote(mkey, &mq).is_err(), "immutables alone must not clear Metric staleness");
+
+    // 2. HanjiPool getConfig() alone never certifies orderbook depth; full helper bids+asks does.
+    let mut hanji = HanjiPool::new(
+        [0xc4; 20],
+        "hanji-stale",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        1,
+        1,
+        0,
+        UpdateMode::default(),
+    )
+    .unwrap();
+    hanji
+        .set_book(
+            vec![HanjiLevel {
+                price: 2,
+                shares: 100,
+            }],
+            vec![],
+            false,
+            10,
+        )
+        .unwrap();
+    let (mut hs, hkey) = seeded_store(hanji);
+    let hq = QuoteRequest::new(TOK_A, TOK_B, 10, QuoteContext::direct());
+    assert!(hs.quote(hkey, &hq).is_ok());
+    hs.apply_block(&head_at(15, 15, Some(14)), &[]);
+    assert!(hs.quote(hkey, &hq).is_err());
+    let mut config = words_u128(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    config[64..96].copy_from_slice(&encode_address_word(TOK_A));
+    config[96..128].copy_from_slice(&encode_address_word(TOK_B));
+    hs.apply_rpc_responses(hkey, &blk_keyed(15), &[(RPC_TAG_HANJI_CONFIG, config)], 1_000)
+        .unwrap();
+    assert!(hs.quote(hkey, &hq).is_err(), "config alone must not clear Hanji staleness");
+
+    // 3. ConcentratedLiquidityPool slot0()+liquidity() alone cannot certify unobserved tick ranges,
+    //    while VenueStore::update_pool_snapshot restores a full tick-lens snapshot cleanly.
+    use carlo_venues::models::concentrated::{RPC_TAG_LIQUIDITY, RPC_TAG_SLOT0};
+    let make_v3 = || {
+        ConcentratedLiquidityPool::new_v3(
+            [0xc5; 20],
+            "v3-stale",
+            TokenInfo::new(TOK_A, 6),
+            TokenInfo::new(TOK_B, 6),
+            3000,
+            1,
+            UpdateMode::default(),
+        )
+        .with_state(U256::Q96, 0, 1_000_000_000, 10)
+    };
+    let (mut vs, vkey) = seeded_store(make_v3().with_ticks([(-600, 1_000_000_000), (600, -1_000_000_000)]));
+    let vq = QuoteRequest::new(TOK_B, TOK_A, 10_000_000, QuoteContext::direct());
+    assert_eq!(vs.quote(vkey, &vq).unwrap().consumed_in_raw, 10_000_000);
+    vs.apply_block(&head_at(15, 15, Some(14)), &[]);
+    assert!(vs.quote(vkey, &vq).is_err());
+    let mut slot0 = words_u128(&[0, 0, 0, 1, 1, 0, 1]);
+    slot0[..32].copy_from_slice(&U256::Q96.to_be_bytes());
+    vs.apply_rpc_responses(
+        vkey,
+        &blk_keyed(15),
+        &[
+            (RPC_TAG_SLOT0, slot0),
+            (RPC_TAG_LIQUIDITY, words_u128(&[1_000_000_000])),
+        ],
+        1_000,
+    )
+    .unwrap();
+    assert!(
+        vs.quote(vkey, &vq).is_err(),
+        "slot0+liquidity alone must not certify unobserved post-gap tick ranges"
+    );
+
+    // Replacing via authoritative tick-lens snapshot clears staleness with the narrower bounds.
+    let refreshed = make_v3()
+        .with_ticks([(-60, 1_000_000_000), (60, -1_000_000_000)]);
+    let expected_cap = refreshed.quote(&vq).unwrap().consumed_in_raw;
+    assert!(expected_cap < 10_000_000);
+    assert!(
+        vs.update_pool_snapshot(vkey, Box::new(refreshed), &blk_keyed(15), 1_500)
+            .unwrap()
+    );
+    assert_eq!(vs.quote(vkey, &vq).unwrap().consumed_in_raw, expected_cap);
+}
+
+#[test]
+fn definite_rpc_and_log_invalidations_withdraw_published_quotes_immediately() {
+    // 1. V4Conversion nonzero feePerPeriod invalidates both VenueStore and VenueSnapshotReader.
+    let conv = V4ConversionPool::new(
+        [0xc6; 20],
+        [0xc7; 32],
+        "v4-conv-inv",
+        TokenInfo::new(TOK_A, 18),
+        TokenInfo::new(TOK_B, 18),
+        UpdateMode::rpc_every_blocks(1),
+    )
+    .unwrap()
+    .with_multiplier(WAD_U128, 10);
+    let (mut cs, ckey) = seeded_store(conv);
+    let cr = cs.snapshot_reader();
+    let creq = QuoteRequest::new(TOK_A, TOK_B, 1_000, QuoteContext::direct());
+    assert_eq!(cs.quote(ckey, &creq).unwrap().amount_out_raw, 1_000);
+    cs.apply_block(&head_at(11, 11, Some(10)), &[]);
+    assert!(
+        cs.apply_rpc_responses(
+            ckey,
+            &blk_keyed(11),
+            &[
+                (RPC_TAG_V4_CONV_MULTIPLIER, words_u128(&[WAD_U128, 0, 0])),
+                (RPC_TAG_V4_CONV_FEE_PER_PERIOD, words_u128(&[1])),
+                (RPC_TAG_V4_CONV_PREVIEW_REDEEM, words_u128(&[WAD_U128])),
+            ],
+            1_000,
+        )
+        .is_err()
+    );
+    assert!(cs.quote(ckey, &creq).is_err());
+    assert!(cr.load().quote(ckey, &creq).is_err());
+
+    // 2. NadFun CurveGraduate log withdraws bonding curve immediately across store & reader.
+    let nad = NadFunV2Pool::new(
+        [0xc8; 20],
+        [0xc9; 20],
+        "nad-grad-inv",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        100,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_curve_state(
+        NadFunCurveState {
+            virtual_quote_reserve: 1_000_000_000,
+            virtual_token_reserve: 1_000_000_000,
+            k: U256::from_u128(WAD_U128),
+            min_token_reserve: 100_000_000,
+            initial_quote_reserve: 500_000_000,
+            initial_token_reserve: 2_000_000_000,
+            graduated: false,
+            creator_fee_bps: 0,
+            pair: [0xc8; 20],
+        },
+        10,
+    );
+    let (mut ns, nkey) = seeded_store(nad);
+    let nr = ns.snapshot_reader();
+    let nreq = QuoteRequest::new(TOK_B, TOK_A, 1_000_000, QuoteContext::direct());
+    assert!(ns.quote(nkey, &nreq).is_ok());
+    let grad_log = make_log(
+        [0xc9; 20],
+        vec![
+            *TOPIC_NADFUN_GRADUATE,
+            encode_address_word(TOK_A),
+            encode_address_word([0xc8; 20]),
+        ],
+        vec![],
+    );
+    let out = ns.apply_block(&head_at(11, 11, Some(10)), &[grad_log]);
+    assert!(!out.rpc_refresh_needed.is_empty());
+    assert!(ns.quote(nkey, &nreq).is_err());
+    assert!(nr.load().quote(nkey, &nreq).is_err());
+}
+
+#[test]
+fn kuru_l2_rpc_verifies_without_losing_self_trade_or_doubling_passive_bands() {
+    let params = KuruMarketParams {
+        price_precision: 1_000_000,
+        size_precision: 1_000_000,
+        base_size_multiplier: 1,
+        tick_size: 1_000,
+        passive_spread_ticks: 10,
+        min_quote_notional: 1_000_000,
+        max_quote_notional: 1_000_000_000_000,
+        taker_fee_cap_pps: 5_000,
+        maker_fee_cap_pps: 0,
+    };
+    let l2_single_ask = words_u128(&[128, 160, 192, 256, 0, 0, 1, 2_000_000, 1, 100_000_000]);
+
+    // 1. Matching L2 poll preserves own-order self-trade protection.
+    let mut own = KuruV2Pool::new(
+        [0xca; 20],
+        "kuru-st",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        params,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_fee_state(KuruFeeState {
+        account_id: 41,
+        ..Default::default()
+    });
+    own.set_snapshot(
+        vec![KuruOrder {
+            user_id: 41,
+            slot: 1,
+            order_id: 80,
+            price: 2_000_000,
+            size: 100_000_000,
+            is_buy: false,
+            min_size_after_block: 0,
+            maker_fee_pps: 0,
+            sequence: 1,
+        }],
+        vec![],
+        0,
+        0,
+        10,
+    )
+    .unwrap();
+    let buy = QuoteRequest::new(TOK_B, TOK_A, 50_000_000, QuoteContext::direct());
+    assert!(own.quote(&buy).is_err());
+    assert!(
+        !own.apply_rpc_responses(&[(RPC_TAG_KURU_L2_BOOK, l2_single_ask.clone())], &blk_keyed(11))
+            .unwrap()
+    );
+    assert!(own.quote(&buy).is_err(), "matching L2 poll must preserve self-trade guard");
+
+    // 2. Passive band is never duplicated when PassiveBandUpdated follows an L2 poll.
+    let mut passive = KuruV2Pool::new(
+        [0xcb; 20],
+        "kuru-passive",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        params,
+        UpdateMode::default(),
+    )
+    .unwrap();
+    passive
+        .set_snapshot(
+            vec![],
+            vec![KuruPassiveBand {
+                low_price: 1_990_000,
+                base_at_high: 100_000_000,
+                quote_at_low: 0,
+                total_shares: 100_000_000,
+            }],
+            0,
+            0,
+            10,
+        )
+        .unwrap();
+    let (mut store, key) = seeded_store(passive);
+    let reader = store.snapshot_reader();
+    store.apply_block(&head_at(11, 11, Some(10)), &[]);
+    store
+        .apply_rpc_responses(key, &blk_keyed(11), &[(RPC_TAG_KURU_L2_BOOK, l2_single_ask)], 1_000)
+        .unwrap();
+    let band_ev = make_log(
+        [0xcb; 20],
+        vec![*TOPIC_KURU_PASSIVE_BAND_UPDATED, u256_word(1_990_000)],
+        words_u128(&[100_000_000, 50_000_000, 125_000_000]),
+    );
+    store.apply_block(&head_at(12, 12, Some(11)), &[band_ev]);
+    assert_eq!(
+        store
+            .capacity(key, TOK_B, TOK_A, &QuoteContext::direct())
+            .unwrap()
+            .max_output_raw,
+        100_000_000
+    );
+
+    // 3. Divergent L2 response fails closed across both store and snapshot reader.
+    let l2_divergent = words_u128(&[128, 160, 192, 256, 0, 0, 1, 2_000_000, 1, 50_000_000]);
+    assert!(
+        store
+            .apply_rpc_responses(key, &blk_keyed(12), &[(RPC_TAG_KURU_L2_BOOK, l2_divergent)], 1_500)
+            .is_err()
+    );
+    assert!(store.quote(key, &buy).is_err());
+    assert!(reader.load().quote(key, &buy).is_err());
+}
+
+#[test]
+fn pendle_and_kuru_evaluate_expiry_against_active_branch_timestamp() {
+    // 1. Pendle disables PT buys on an idle empty block reaching maturity across store & reader.
+    let now = 1_700_000_000u64;
+    let expiry = now + 86_400;
+    let pendle = PendleMarketPool::new(
+        [0xcc; 20],
+        [0xcd; 20],
+        [0xce; 20],
+        "pendle-ts",
+        TokenInfo::new(TOK_C, 18),
+        TokenInfo::new(TOK_A, 18),
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_state(
+        PendleMarketState {
+            total_pt: 1_000_000 * WAD_U128,
+            total_sy: 1_000_000 * WAD_U128,
+            total_lp: 1_000_000 * WAD_U128,
+            scalar_root_wad: 50 * WAD_U128,
+            initial_anchor_wad: 1_050_000_000_000_000_000,
+            ln_fee_rate_root_wad: 2_000_000_000_000_000,
+            last_ln_implied_rate_wad: WAD_U128 / 10,
+            expiry,
+            sy_index_wad: WAD_U128,
+            expired: false,
+        },
+        now,
+        10,
+    );
+    let (mut ps, pkey) = seeded_store(pendle);
+    let pr = ps.snapshot_reader();
+    let buy_pt = QuoteRequest::new(TOK_A, TOK_C, 100 * WAD_U128, QuoteContext::direct());
+    assert!(ps.quote(pkey, &buy_pt).is_ok());
+    let mut h11 = head_at(11, 11, Some(10));
+    h11.timestamp = Some(expiry);
+    ps.apply_block(&h11, &[]);
+    assert!(ps.quote(pkey, &buy_pt).is_err());
+    assert!(pr.load().quote(pkey, &buy_pt).is_err());
+
+    // 2. Kuru referral fee discount expires on an idle block passing referral_expiry.
+    let params = KuruMarketParams {
+        price_precision: 1_000_000,
+        size_precision: 1_000_000,
+        base_size_multiplier: 1,
+        tick_size: 1_000,
+        passive_spread_ticks: 10,
+        min_quote_notional: 1_000_000,
+        max_quote_notional: 1_000_000_000_000,
+        taker_fee_cap_pps: 5_000, // 5 bps
+        maker_fee_cap_pps: 0,
+    };
+    let mut kuru = KuruV2Pool::new(
+        [0xcf; 20],
+        "kuru-ref-ts",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        params,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_fee_state(KuruFeeState {
+        account_id: 99,
+        referral_active: true,
+        referral_taker_pps: 0,
+        referral_expiry: 1_000,
+        ..Default::default()
+    });
+    kuru.set_snapshot(
+        vec![KuruOrder {
+            user_id: 41,
+            slot: 1,
+            order_id: 80,
+            price: 2_000_000,
+            size: 100_000_000,
+            is_buy: false,
+            min_size_after_block: 0,
+            maker_fee_pps: 0,
+            sequence: 1,
+        }],
+        vec![],
+        0,
+        0,
+        10,
+    )
+    .unwrap();
+    let (mut ks, kkey) = seeded_store(kuru);
+    let kr = ks.snapshot_reader();
+    let q = QuoteRequest::new(TOK_B, TOK_A, 50_000_000, QuoteContext::direct());
+    let mut k11 = head_at(11, 11, Some(10));
+    k11.timestamp = Some(999);
+    ks.apply_block(&k11, &[]);
+    assert_eq!(ks.quote(kkey, &q).unwrap().fee_bps, 0.0);
+    assert_eq!(kr.load().quote(kkey, &q).unwrap().fee_bps, 0.0);
+    let mut k12 = head_at(12, 12, Some(11));
+    k12.timestamp = Some(1_001);
+    ks.apply_block(&k12, &[]);
+    assert_eq!(ks.quote(kkey, &q).unwrap().fee_bps, 5.0);
+    assert_eq!(kr.load().quote(kkey, &q).unwrap().fee_bps, 5.0);
+}
+
+#[test]
+fn balancer_v3_live_balances_unscale_and_indexed_liquidity_events_ignore_fees() {
+    use carlo_venues::math::event_topic;
+    let mut pool = BalancerV3Pool::new_weighted(
+        [0xd1; 20],
+        [0xd2; 20],
+        "bal-mixed",
+        vec![TokenInfo::new(TOK_A, 6), TokenInfo::new(TOK_B, 18)],
+        vec![0.5, 0.5],
+        0.0,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_balances(vec![1_000 * 1_000_000, 1_000 * WAD_U128], 10)
+    .unwrap();
+
+    let req = QuoteRequest::new(TOK_A, TOK_B, 100 * 1_000_000, QuoteContext::direct());
+    let before = pool.quote(&req).unwrap().amount_out_raw;
+    assert!(before > 90 * WAD_U128);
+
+    // getCurrentLiveBalances returns 18-decimal rate-scaled balances for both 6-dec and 18-dec tokens.
+    pool.apply_rpc_responses(
+        &[(
+            RPC_TAG_BALV3_LIVE_BALANCES,
+            words_u128(&[32, 2, 1_000 * WAD_U128, 1_000 * WAD_U128]),
+        )],
+        &blk_keyed(11),
+    )
+    .unwrap();
+    assert_eq!(pool.balances(), &[1_000 * 1_000_000, 1_000 * WAD_U128]);
+    assert_eq!(pool.quote(&req).unwrap().amount_out_raw, before);
+
+    // Independently derived IVaultEvents LiquidityAdded/Removed topics with indexed `kind` and
+    // distinct nonzero swapFeeAmountsRaw arrays.
+    let add_topic =
+        event_topic("LiquidityAdded(address,address,uint8,uint256,uint256[],uint256[])");
+    let rem_topic =
+        event_topic("LiquidityRemoved(address,address,uint8,uint256,uint256[],uint256[])");
+    let add_ev = make_log(
+        [0xd1; 20],
+        vec![
+            add_topic,
+            encode_address_word([0xd2; 20]),
+            encode_address_word([0xd3; 20]),
+            u256_word(1), // indexed kind
+        ],
+        words_u128(&[
+            1_100 * WAD_U128,
+            96,
+            192,
+            2,
+            100 * 1_000_000,
+            100 * WAD_U128,
+            2,
+            7 * 1_000_000,
+            7 * WAD_U128,
+        ]),
+    );
+    assert!(matches!(
+        pool.apply_log(&add_ev, &blk_keyed(12)),
+        VenueDeltaOutcome::Updated { .. }
+    ));
+    assert_eq!(pool.balances(), &[1_100 * 1_000_000, 1_100 * WAD_U128]);
+
+    let rem_ev = make_log(
+        [0xd1; 20],
+        vec![
+            rem_topic,
+            encode_address_word([0xd2; 20]),
+            encode_address_word([0xd3; 20]),
+            u256_word(2), // indexed kind
+        ],
+        words_u128(&[
+            1_050 * WAD_U128,
+            96,
+            192,
+            2,
+            50 * 1_000_000,
+            50 * WAD_U128,
+            2,
+            3 * 1_000_000,
+            3 * WAD_U128,
+        ]),
+    );
+    assert!(matches!(
+        pool.apply_log(&rem_ev, &blk_keyed(13)),
+        VenueDeltaOutcome::Updated { .. }
+    ));
+    assert_eq!(pool.balances(), &[1_050 * 1_000_000, 1_050 * WAD_U128]);
+}
+
+#[test]
+fn cryptoswap_ng_twocrypto_and_tricrypto_events_update_balances_and_price_scales() {
+    use carlo_venues::math::event_topic;
+    let ng_topic =
+        event_topic("TokenExchange(address,uint256,uint256,uint256,uint256,uint256,uint256)");
+
+    // 1. TwoCrypto-NG 7-arg TokenExchange updates balances + price_scale through VenueStore filter.
+    let two = CryptoSwapPool::new(
+        [0xd4; 20],
+        "twocrypto-ng",
+        vec![TokenInfo::new(TOK_A, 18), TokenInfo::new(TOK_B, 18)],
+        400_000,
+        145_000_000_000_000,
+        3_000_000,
+        30_000_000,
+        230_000_000_000_000,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_state(
+        vec![1_000_000 * WAD_U128, 1_000_000 * WAD_U128],
+        vec![WAD_U128],
+        10,
+    )
+    .unwrap();
+    let (mut store, key) = seeded_store(two);
+    let two_ev = make_log(
+        [0xd4; 20],
+        vec![ng_topic, encode_address_word([0xd5; 20])],
+        words_u128(&[
+            0,
+            100 * WAD_U128,
+            1,
+            99 * WAD_U128,
+            3 * WAD_U128 / 100,
+            1_050_000_000_000_000_000,
+        ]),
+    );
+    let out = store.apply_block(&head_at(11, 11, Some(10)), &[two_ev]);
+    assert_eq!(out.updated_pools.len(), 1);
+    let two_after = store.get_as::<CryptoSwapPool>(key).unwrap();
+    assert_eq!(two_after.balances()[0], 1_000_100 * WAD_U128);
+    assert_eq!(two_after.balances()[1], 999_901 * WAD_U128);
+    assert_eq!(two_after.price_scales_wad(), &[1_050_000_000_000_000_000]);
+
+    // 2. TriCrypto-NG unpacks 2 x 128-bit prices (`ps0` in low 128 bits, `ps1` in high 128 bits).
+    let mut tri = CryptoSwapPool::new(
+        [0xd6; 20],
+        "tricrypto-ng",
+        vec![
+            TokenInfo::new(TOK_A, 18),
+            TokenInfo::new(TOK_B, 18),
+            TokenInfo::new(TOK_C, 18),
+        ],
+        2_000_000,
+        145_000_000_000_000,
+        3_000_000,
+        30_000_000,
+        230_000_000_000_000,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_state(
+        vec![1_000_000 * WAD_U128, 500_000 * WAD_U128, 250_000 * WAD_U128],
+        vec![2 * WAD_U128, 4 * WAD_U128],
+        10,
+    )
+    .unwrap();
+    let ps0 = 2_100_000_000_000_000_000u128;
+    let ps1 = 4_200_000_000_000_000_000u128;
+    let mut packed_word = [0u8; 32];
+    packed_word[0..16].copy_from_slice(&ps1.to_be_bytes());
+    packed_word[16..32].copy_from_slice(&ps0.to_be_bytes());
+    let mut tri_data = words_u128(&[0, 50 * WAD_U128, 2, 12 * WAD_U128, WAD_U128 / 100]);
+    tri_data.extend_from_slice(&packed_word);
+    let tri_ev = make_log([0xd6; 20], vec![ng_topic, encode_address_word([0xd7; 20])], tri_data);
+    assert!(matches!(
+        tri.apply_log(&tri_ev, &blk_keyed(11)),
+        VenueDeltaOutcome::Updated { .. }
+    ));
+    assert_eq!(tri.price_scales_wad(), &[ps0, ps1]);
+}
+
+#[test]
+fn woofi_oracle_state_selector_swap_fee_accounting_and_cross_base_spread() {
+    use carlo_venues::math::fn_selector;
+    let q = TokenInfo::new(TOK_A, 6);
+    let mut pool = WoofiPool::new(
+        [0xd8; 20],
+        "woo-protocol",
+        q,
+        vec![TokenInfo::new(TOK_B, 6), TokenInfo::new(TOK_C, 6)],
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_oracle([0xd9; 20]);
+    pool.set_token_state(WoofiTokenState::quote_token(q, 100_000_000_000), 10)
+        .unwrap();
+    for tok in [TOK_B, TOK_C] {
+        pool.set_token_state(
+            WoofiTokenState {
+                token: TokenInfo::new(tok, 6),
+                reserve: 100_000_000_000,
+                fee_rate_1e5: 0,
+                max_gamma_wad: WAD_U128 / 2,
+                max_notional_swap_raw: 90_000_000_000,
+                oracle_price_1e8: 100_000_000,
+                spread_wad: 10_000_000_000_000_000, // 1%
+                coeff_wad: 0,
+                feasible: true,
+            },
+            10,
+        )
+        .unwrap();
+    }
+
+    // 1. Oracle poll uses `state(address)`, matching WooPPV2 execution path.
+    let specs = pool.rpc_poll_specs();
+    let oracle_spec = specs
+        .iter()
+        .find(|s| s.tag == RPC_TAG_WOOFI_ORACLE_STATE_BASE + 1)
+        .unwrap();
+    assert_eq!(oracle_spec.calldata[..4], fn_selector("state(address)"));
+
+    // 2. Cross-base splits `max(s1, s2) / 2` across each leg: 100 * 0.995 * 0.995 = 99.0025.
+    let cross_q = pool
+        .quote(&QuoteRequest::new(TOK_B, TOK_C, 100_000_000, QuoteContext::direct()))
+        .unwrap();
+    assert_eq!(cross_q.amount_out_raw, 99_002_500);
+    let cross_c = pool.curve(TOK_B, TOK_C, &QuoteContext::direct()).unwrap();
+    assert!((cross_c.r0 - 0.990025).abs() < 1e-9);
+
+    // 3. WooSwap debits quote-denominated swapFee from quote reserve cleanly (coeff == 0).
+    let ev = make_log(
+        [0xd8; 20],
+        vec![
+            *TOPIC_WOO_SWAP,
+            encode_address_word(TOK_A),
+            encode_address_word(TOK_B),
+            encode_address_word([2; 20]),
+        ],
+        words_u128(&[100_000_000, 98_010_000, 1, 1, 100_000_000, 1_000_000]),
+    );
+    assert!(matches!(
+        pool.apply_log(&ev, &blk_keyed(11)),
+        VenueDeltaOutcome::Updated { .. }
+    ));
+    assert_eq!(pool.token_states()[0].reserve, 100_099_000_000);
+}
+
+#[test]
+fn crystal_native_lst_and_lfj_capacity_and_partial_fill_precision() {
+    // 1. Crystal partial buy deducts taker fee from quote input and grosses up consumed quote.
+    let mut crystal = CrystalPool::new(
+        [0xda; 20],
+        [0xdb; 20],
+        "crystal-partial-buy",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        10.0, // 10 bps = 1_000 ppm
+        UpdateMode::default(),
+    );
+    crystal.replace_book([], [(WAD_U128, 999_000_000)], 10);
+    let cq = crystal
+        .quote(&QuoteRequest::new(TOK_B, TOK_A, 2_000_000_000, QuoteContext::direct()))
+        .unwrap();
+    assert!(cq.partial_fill);
+    assert_eq!((cq.consumed_in_raw, cq.amount_out_raw), (1_000_000_000, 999_000_000));
+    let ccap = crystal
+        .capacity(TOK_B, TOK_A, &QuoteContext::direct())
+        .unwrap();
+    assert_eq!((ccap.max_input_raw, ccap.max_output_raw), (1_000_000_000, 999_000_000));
+
+    // 2. NativeLstMintPool capacity includes mint_fee_ppm and matches exact quote at max_deposit.
+    let lst = NativeLstMintPool::new(
+        [0xdc; 20],
+        "lst-fee-cap",
+        TokenInfo::new(TOK_A, 18),
+        TokenInfo::new(TOK_B, 18),
+        NativeLstCallKind::Receive,
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_shares_per_wad(WAD_U128, 10)
+    .with_mint_fee_ppm(10_000) // 1%
+    .with_max_deposit_raw(100 * WAD_U128);
+    let lcap = lst.capacity(TOK_A, TOK_B, &QuoteContext::direct()).unwrap();
+    let lq = lst
+        .quote(&QuoteRequest::new(TOK_A, TOK_B, lcap.max_input_raw, QuoteContext::direct()))
+        .unwrap();
+    assert_eq!(lcap.max_output_raw, lq.amount_out_raw);
+    assert_eq!(lcap.max_output_raw, 99 * WAD_U128);
+
+    // 3. LfjPoePool partial fill output never exceeds actually consumed input * rate.
+    let mut lfj = LfjPoePool::new(
+        [0xdd; 20],
+        "lfj-partial",
+        TokenInfo::new(TOK_A, 6),
+        TokenInfo::new(TOK_B, 6),
+        UpdateMode::default(),
+    )
+    .unwrap()
+    .with_reject_partial_fills(false);
+    lfj.set_oracle_state(
+        250 * WAD_U128,
+        1_000_000,
+        375,
+        vec![LfjPoeTranche {
+            spread_bps: 0.0,
+            max_input_raw: 1_000_000,
+        }],
+        vec![],
+        10,
+    );
+    let lfj_q = lfj
+        .quote(&QuoteRequest::new(TOK_A, TOK_B, 10, QuoteContext::direct()))
+        .unwrap();
+    assert_eq!((lfj_q.consumed_in_raw, lfj_q.amount_out_raw), (1, 250));
+    let lfj_cap = lfj.capacity(TOK_A, TOK_B, &QuoteContext::direct()).unwrap();
+    assert_eq!((lfj_cap.max_input_raw, lfj_cap.max_output_raw), (1, 250));
 }

@@ -188,8 +188,13 @@ impl PendleMarketPool {
 
     #[inline]
     pub fn is_expired_now(&self) -> bool {
-        self.state.expired
-            || (self.state.expiry > 0 && self.current_timestamp >= self.state.expiry)
+        self.is_expired_at(self.current_timestamp)
+    }
+
+    #[inline]
+    pub fn is_expired_at(&self, timestamp: u64) -> bool {
+        let effective_ts = timestamp.max(self.current_timestamp);
+        self.state.expired || (self.state.expiry > 0 && effective_ts >= self.state.expiry)
     }
 
     /// Returns `true` when selling `PT -> underlying`, `false` when buying `PT` with `underlying`.
@@ -204,11 +209,12 @@ impl PendleMarketPool {
     }
 
     /// Computes `(rate_scalar, rate_anchor, fee_rate, total_pt_h, total_asset_h)` for pre-expiry AMM.
-    fn pre_expiry_params(&self) -> Result<(f64, f64, f64, f64, f64)> {
-        if self.is_expired_now() {
+    fn pre_expiry_params_at(&self, timestamp: u64) -> Result<(f64, f64, f64, f64, f64)> {
+        let effective_ts = timestamp.max(self.current_timestamp);
+        if self.is_expired_at(effective_ts) {
             bail!("Pendle market is expired");
         }
-        let t_sec = self.state.expiry.saturating_sub(self.current_timestamp);
+        let t_sec = self.state.expiry.saturating_sub(effective_ts);
         if t_sec == 0 {
             bail!("Pendle market has zero time to expiry");
         }
@@ -265,9 +271,9 @@ impl PendleMarketPool {
     }
 
     /// Computes exact human `underlying_out` for selling `pt_in_h` human PT pre-expiry.
-    fn sell_pt_human(&self, pt_in_h: f64) -> Result<(f64, f64, f64)> {
+    fn sell_pt_human(&self, pt_in_h: f64, timestamp: u64) -> Result<(f64, f64, f64)> {
         let (rate_scalar, rate_anchor, fee_rate, total_pt_h, total_asset_h) =
-            self.pre_expiry_params()?;
+            self.pre_expiry_params_at(timestamp)?;
         let rate = Self::trade_exchange_rate(
             -pt_in_h,
             total_pt_h,
@@ -301,9 +307,9 @@ impl PendleMarketPool {
     }
 
     /// Computes exact human `pt_out` for buying PT with `token_in_h` human underlying pre-expiry.
-    fn buy_pt_human(&self, token_in_h: f64) -> Result<(f64, f64, f64)> {
+    fn buy_pt_human(&self, token_in_h: f64, timestamp: u64) -> Result<(f64, f64, f64)> {
         let (rate_scalar, rate_anchor, fee_rate, total_pt_h, total_asset_h) =
-            self.pre_expiry_params()?;
+            self.pre_expiry_params_at(timestamp)?;
         let sy_index = (self.state.sy_index_wad as f64) / WAD_F64;
         let asset_in_h = token_in_h * self.token_to_sy_rate * sy_index;
         let fee_bps = (1.0 - 1.0 / fee_rate) * 10_000.0;
@@ -409,7 +415,8 @@ impl VenuePool for PendleMarketPool {
         let out_scale = pow10_f64(out_dec);
         let x_h = (req.amount_in_raw as f64) / in_scale;
 
-        if self.is_expired_now() {
+        let eval_ts = req.context.timestamp.max(self.current_timestamp);
+        if self.is_expired_at(eval_ts) {
             if !sell_pt {
                 bail!("Pendle market '{}' is expired; PT buys are disabled", self.meta.label);
             }
@@ -435,9 +442,9 @@ impl VenuePool for PendleMarketPool {
         }
 
         let (out_h, marginal_rate, fee_bps) = if sell_pt {
-            self.sell_pt_human(x_h)?
+            self.sell_pt_human(x_h, eval_ts)?
         } else {
-            self.buy_pt_human(x_h)?
+            self.buy_pt_human(x_h, eval_ts)?
         };
         let out_raw = (out_h * out_scale).floor().clamp(0.0, u128::MAX as f64) as u128;
         if out_raw == 0 {
@@ -466,7 +473,8 @@ impl VenuePool for PendleMarketPool {
             bail!("PendleMarketPool '{}' is not initialized", self.meta.label);
         }
         let sell_pt = self.resolve_dir(token_in, token_out)?;
-        if self.is_expired_now() {
+        let eval_ts = ctx.timestamp.max(self.current_timestamp);
+        if self.is_expired_at(eval_ts) {
             if !sell_pt {
                 return Ok(PoolCurve {
                     r0: 0.0,
@@ -506,7 +514,7 @@ impl VenuePool for PendleMarketPool {
         &self,
         token_in: [u8; 20],
         token_out: [u8; 20],
-        _ctx: &QuoteContext,
+        ctx: &QuoteContext,
     ) -> Result<PoolCapacity> {
         if !self.is_ready() {
             bail!("PendleMarketPool '{}' is not initialized", self.meta.label);
@@ -515,8 +523,9 @@ impl VenuePool for PendleMarketPool {
         let pt_scale = pow10_f64(self.pt.decimals);
         let und_scale = pow10_f64(self.underlying.decimals);
         let sy_index = (self.state.sy_index_wad as f64) / WAD_F64;
+        let eval_ts = ctx.timestamp.max(self.current_timestamp);
 
-        if self.is_expired_now() {
+        if self.is_expired_at(eval_ts) {
             if !sell_pt {
                 return Ok(PoolCapacity {
                     max_input_raw: 0,
@@ -544,7 +553,7 @@ impl VenuePool for PendleMarketPool {
         }
 
         let (rate_scalar, rate_anchor, fee_rate, total_pt_h, total_asset_h) =
-            self.pre_expiry_params()?;
+            self.pre_expiry_params_at(eval_ts)?;
         let total = total_pt_h + total_asset_h;
         let spot_base = Self::trade_exchange_rate(0.0, total_pt_h, total_asset_h, rate_scalar, rate_anchor)
             .unwrap_or(1.0);
@@ -552,7 +561,7 @@ impl VenuePool for PendleMarketPool {
             let max_pt_h = (MAX_MARKET_PROPORTION * total - total_pt_h).max(0.0) * 0.99;
             let spot_rate = (1.0 / (spot_base * fee_rate)) / sy_index * self.sy_to_token_rate;
             let max_out_h = self
-                .sell_pt_human(max_pt_h)
+                .sell_pt_human(max_pt_h, eval_ts)
                 .map(|(y, _, _)| y)
                 .unwrap_or(0.0);
             Ok(PoolCapacity {
@@ -603,7 +612,7 @@ impl VenuePool for PendleMarketPool {
             };
             // Preserve the pre-swap logit anchor while advancing `last_ln_implied_rate_wad` to
             // the post-swap proportion so spot price moves monotonically with the swap.
-            let pre_params = self.pre_expiry_params().ok();
+            let pre_params = self.pre_expiry_params_at(self.current_timestamp).ok();
             self.state.total_pt = apply_signed_out(self.state.total_pt, net_pt_out);
             self.state.total_sy =
                 apply_signed_out(self.state.total_sy, net_sy_out).saturating_sub(net_sy_to_res);
@@ -755,7 +764,9 @@ impl VenuePool for PendleMarketPool {
         if !touched {
             return Ok(false);
         }
+        let ts_changed = block.timestamp > 0 && block.timestamp != self.current_timestamp;
         let changed = !self.ready
+            || ts_changed
             || next.total_pt != self.state.total_pt
             || next.total_sy != self.state.total_sy
             || next.expired != self.state.expired
@@ -763,6 +774,13 @@ impl VenuePool for PendleMarketPool {
             || next.last_ln_implied_rate_wad != self.state.last_ln_implied_rate_wad;
         self.set_state(next, block.timestamp, block.block_number);
         Ok(changed)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        self.is_ready()
+            && responses.iter().any(|(t, _)| *t == RPC_TAG_PENDLE_STATE)
+            && responses.iter().any(|(t, _)| *t == RPC_TAG_PENDLE_EXPIRED)
+            && responses.iter().any(|(t, _)| *t == RPC_TAG_PENDLE_SY_RATE)
     }
 }
 

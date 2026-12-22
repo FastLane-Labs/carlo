@@ -243,11 +243,18 @@ impl VenuePool for LfjPoePool {
             let step_out_h = take_h * rate;
             if total_out_h + step_out_h > max_out_h {
                 let avail_out_h = (max_out_h - total_out_h).max(0.0);
-                let avail_in_raw = ((avail_out_h / rate) * in_scale).floor() as u128;
-                remaining = remaining.saturating_sub(avail_in_raw.min(remaining));
-                total_out_h = max_out_h;
-                last_rate = rate;
-                crossed = crossed.saturating_add(1);
+                let avail_in_raw = ((avail_out_h / rate) * in_scale)
+                    .floor()
+                    .clamp(0.0, u128::MAX as f64) as u128;
+                let actual_take = avail_in_raw.min(take);
+                if actual_take > 0 {
+                    let actual_out_h = ((actual_take as f64) / in_scale) * rate;
+                    remaining = remaining.saturating_sub(actual_take);
+                    total_out_h = (total_out_h + actual_out_h).min(max_out_h);
+                    last_rate = rate;
+                    first_spread_bps = tr.spread_bps;
+                    crossed = crossed.saturating_add(1);
+                }
                 break;
             }
             total_out_h += step_out_h;
@@ -364,9 +371,12 @@ impl VenuePool for LfjPoePool {
             let step_out = ((tr.max_input_raw as f64) / in_scale) * rate;
             if total_out_h + step_out >= max_out_h {
                 let rem_out = (max_out_h - total_out_h).max(0.0);
-                let add_in = ((rem_out / rate) * in_scale).floor().clamp(0.0, u128::MAX as f64) as u128;
-                total_in_raw = total_in_raw.saturating_add(add_in.min(tr.max_input_raw));
-                total_out_h = max_out_h;
+                let add_in = ((rem_out / rate) * in_scale)
+                    .floor()
+                    .clamp(0.0, u128::MAX as f64) as u128;
+                let actual_in = add_in.min(tr.max_input_raw);
+                total_in_raw = total_in_raw.saturating_add(actual_in);
+                total_out_h = (total_out_h + ((actual_in as f64) / in_scale) * rate).min(max_out_h);
                 break;
             }
             total_in_raw = total_in_raw.saturating_add(tr.max_input_raw);
@@ -480,5 +490,25 @@ impl VenuePool for LfjPoePool {
             || !self.ladder_y_to_x.is_empty();
         self.last_block = block.block_number;
         Ok(changed || self.ready != was_ready)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let need_xy = !self.probe_x_to_y.is_empty();
+        let need_yx = !self.probe_y_to_x.is_empty();
+        if !need_xy && !need_yx {
+            return false;
+        }
+        let has_xy = responses.iter().any(|(tag, _)| {
+            *tag >= RPC_TAG_LFJ_X_TO_Y_BASE
+                && (*tag - RPC_TAG_LFJ_X_TO_Y_BASE) < self.probe_x_to_y.len() as u32
+        });
+        let has_yx = responses.iter().any(|(tag, _)| {
+            *tag >= RPC_TAG_LFJ_Y_TO_X_BASE
+                && (*tag - RPC_TAG_LFJ_Y_TO_X_BASE) < self.probe_y_to_x.len() as u32
+        });
+        (!need_xy || has_xy) && (!need_yx || has_yx)
     }
 }

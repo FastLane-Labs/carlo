@@ -7,8 +7,9 @@
 //!   `max_notional_swap`, and strict output-reserve caps (`out <= reserve[token_out]`).
 //! - Exact closed-form analytical `(r0, r1, r2)` derivatives (quadratic for direct pairs,
 //!   cubic-composed for `baseA -> baseB`).
-//! - Incremental `WooSwap` log reserve deltas and `tokenInfos(address)` / `woState(address)`
-//!   RPC polling.
+//! - Incremental `WooSwap` log reserve deltas (accounting for quote-denominated `swapFee` and
+//!   requesting RPC refresh when `coeff > 0` mutates oracle state) and `tokenInfos(address)` /
+//!   `state(address)` RPC polling.
 
 use crate::math::{
     U256, WAD_F64, encode_address_word, event_topic, fn_selector, pow10_f64, read_abi_u256,
@@ -34,6 +35,9 @@ pub static TOPIC_WOO_SWAP: LazyLock<[u8; 32]> = LazyLock::new(|| {
 });
 pub static SEL_WOOFI_TOKEN_INFOS: LazyLock<[u8; 4]> =
     LazyLock::new(|| fn_selector("tokenInfos(address)"));
+/// `IWooracleV2.state(address)` — the exact bound-checked oracle view used by `WooPPV2` swaps.
+pub static SEL_WOOFI_ORACLE_STATE: LazyLock<[u8; 4]> =
+    LazyLock::new(|| fn_selector("state(address)"));
 pub static SEL_WOOFI_WO_STATE: LazyLock<[u8; 4]> =
     LazyLock::new(|| fn_selector("woState(address)"));
 
@@ -201,13 +205,14 @@ impl WoofiPool {
         &self,
         base_idx: usize,
         base_h: f64,
+        spread_override: Option<f64>,
     ) -> Result<(f64, f64, f64, f64)> {
         let st = &self.tokens[base_idx];
         if !st.feasible || st.oracle_price_1e8 == 0 {
             bail!("WOOFi base token is not feasible");
         }
         let p = (st.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
-        let s = (st.spread_wad as f64) / WAD_F64;
+        let s = spread_override.unwrap_or_else(|| (st.spread_wad as f64) / WAD_F64);
         let k = (st.coeff_wad as f64) / WAD_F64;
         let max_g = (st.max_gamma_wad as f64) / WAD_F64;
         let max_notional_h = (st.max_notional_swap_raw as f64) / self.quote_scale();
@@ -230,13 +235,14 @@ impl WoofiPool {
         &self,
         base_idx: usize,
         quote_h: f64,
+        spread_override: Option<f64>,
     ) -> Result<(f64, f64, f64, f64)> {
         let st = &self.tokens[base_idx];
         if !st.feasible || st.oracle_price_1e8 == 0 {
             bail!("WOOFi base token is not feasible");
         }
         let p = (st.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
-        let s = (st.spread_wad as f64) / WAD_F64;
+        let s = spread_override.unwrap_or_else(|| (st.spread_wad as f64) / WAD_F64);
         let k = (st.coeff_wad as f64) / WAD_F64;
         let max_g = (st.max_gamma_wad as f64) / WAD_F64;
         let max_notional_h = (st.max_notional_swap_raw as f64) / self.quote_scale();
@@ -251,6 +257,12 @@ impl WoofiPool {
         let r0 = (1.0 - s) / p;
         let r1 = -2.0 * k / p;
         Ok((base_out.max(0.0), d1.max(0.0), r0, r1))
+    }
+
+    #[inline]
+    fn cross_base_leg_spread(&self, a: usize, b: usize) -> f64 {
+        // WooPPV2._swapBaseToBase applies half the larger spread (`max(s1, s2) / 2`) on each leg.
+        0.5 * ((self.tokens[a].spread_wad.max(self.tokens[b].spread_wad) as f64) / WAD_F64)
     }
 
     fn effective_fee_frac(&self, i: usize, j: usize) -> f64 {
@@ -299,18 +311,19 @@ impl VenuePool for WoofiPool {
 
         let (out_h, post_marginal) = match (i, j) {
             (b, 0) => {
-                let (gross_q, d1, _, _) = self.sell_base_leg(b, x_h)?;
+                let (gross_q, d1, _, _) = self.sell_base_leg(b, x_h, None)?;
                 (gross_q * fee_mult, d1 * fee_mult)
             }
             (0, b) => {
                 let net_q = x_h * fee_mult;
-                let (out_b, d1, _, _) = self.buy_base_leg(b, net_q)?;
+                let (out_b, d1, _, _) = self.buy_base_leg(b, net_q, None)?;
                 (out_b, d1 * fee_mult)
             }
             (a, b) => {
-                let (gross_q, d1_a, _, _) = self.sell_base_leg(a, x_h)?;
+                let leg_spread = self.cross_base_leg_spread(a, b);
+                let (gross_q, d1_a, _, _) = self.sell_base_leg(a, x_h, Some(leg_spread))?;
                 let net_q = gross_q * fee_mult;
-                let (out_b, d1_b, _, _) = self.buy_base_leg(b, net_q)?;
+                let (out_b, d1_b, _, _) = self.buy_base_leg(b, net_q, Some(leg_spread))?;
                 (out_b, d1_b * d1_a * fee_mult)
             }
         };
@@ -390,14 +403,13 @@ impl VenuePool for WoofiPool {
                     // out(x) = (b1*a1)*x + (b1*a2 + b2*a1^2)*x^2 + (2*b2*a1*a2)*x^3 + O(x^4)
                     // => r0 = b1*a1, r1 = 2*(b1*a2 + b2*a1^2), r2 = 6*(2*b2*a1*a2)
                     let pa = (sa.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
-                    let spread_a = (sa.spread_wad as f64) / WAD_F64;
                     let ka = (sa.coeff_wad as f64) / WAD_F64;
                     let pb = (sb.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
-                    let spread_b = (sb.spread_wad as f64) / WAD_F64;
                     let kb = (sb.coeff_wad as f64) / WAD_F64;
-                    let a1 = fee_mult * pa * (1.0 - spread_a).max(0.0);
+                    let leg_spread = self.cross_base_leg_spread(a, b);
+                    let a1 = fee_mult * pa * (1.0 - leg_spread).max(0.0);
                     let a2 = -fee_mult * ka * pa * pa;
-                    let b1 = (1.0 - spread_b).max(0.0) / pb;
+                    let b1 = (1.0 - leg_spread).max(0.0) / pb;
                     let b2 = -kb / pb;
                     let r0 = b1 * a1;
                     let r1 = 2.0 * (b1 * a2 + b2 * a1 * a1);
@@ -437,13 +449,13 @@ impl VenuePool for WoofiPool {
         let max_out_h = (max_out_raw as f64) / out_scale;
         let fee_mult = 1.0 - self.effective_fee_frac(i, j);
 
-        let cap_leg_notional = |idx: usize| -> f64 {
+        let cap_leg_notional = |idx: usize, spread_override: Option<f64>| -> f64 {
             let st = &self.tokens[idx];
             if !st.feasible || st.oracle_price_1e8 == 0 {
                 return 0.0;
             }
             let k = (st.coeff_wad as f64) / WAD_F64;
-            let s = (st.spread_wad as f64) / WAD_F64;
+            let s = spread_override.unwrap_or_else(|| (st.spread_wad as f64) / WAD_F64);
             let max_g = ((st.max_gamma_wad as f64) / WAD_F64).min((1.0 - s).max(0.0) * 0.5);
             let by_gamma = if k > 0.0 { max_g / k } else { f64::MAX };
             let by_notional = (st.max_notional_swap_raw as f64) / self.quote_scale();
@@ -459,7 +471,7 @@ impl VenuePool for WoofiPool {
                     let p = (st.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
                     let s = (st.spread_wad as f64) / WAD_F64;
                     let r0 = fee_mult * p * (1.0 - s).max(0.0);
-                    let max_n = cap_leg_notional(b);
+                    let max_n = cap_leg_notional(b, None);
                     let by_reserve = if r0 > 0.0 { max_out_h / r0 } else { 0.0 };
                     (r0, (max_n / p).min(by_reserve))
                 }
@@ -473,7 +485,7 @@ impl VenuePool for WoofiPool {
                     let s = (st.spread_wad as f64) / WAD_F64;
                     let r0 = fee_mult * (1.0 - s).max(0.0) / p;
                     let max_n = if fee_mult > 0.0 {
-                        cap_leg_notional(b) / fee_mult
+                        cap_leg_notional(b, None) / fee_mult
                     } else {
                         0.0
                     };
@@ -490,11 +502,11 @@ impl VenuePool for WoofiPool {
                 } else {
                     let pa = (sa.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
                     let pb = (sb.oracle_price_1e8 as f64) / ORACLE_PRICE_SCALE;
-                    let spread_a = (sa.spread_wad as f64) / WAD_F64;
-                    let spread_b = (sb.spread_wad as f64) / WAD_F64;
-                    let r0 = fee_mult * (pa / pb) * (1.0 - spread_a).max(0.0) * (1.0 - spread_b).max(0.0);
-                    let max_n = cap_leg_notional(a).min(if fee_mult > 0.0 {
-                        cap_leg_notional(b) / fee_mult
+                    let leg_spread = self.cross_base_leg_spread(a, b);
+                    let mult = (1.0 - leg_spread).max(0.0);
+                    let r0 = fee_mult * (pa / pb) * mult * mult;
+                    let max_n = cap_leg_notional(a, Some(leg_spread)).min(if fee_mult > 0.0 {
+                        cap_leg_notional(b, Some(leg_spread)) / fee_mult
                     } else {
                         0.0
                     });
@@ -537,26 +549,52 @@ impl VenuePool for WoofiPool {
         let mut tt = [0u8; 20];
         ft.copy_from_slice(&ft_t[12..32]);
         tt.copy_from_slice(&tt_t[12..32]);
-        let (Some(from_amt), Some(to_amt)) = (
+        let (Some(from_amt), Some(to_amt), Some(swap_fee)) = (
             read_abi_u256(&log.data, 0).and_then(U256::to_u128_checked),
             read_abi_u256(&log.data, 32).and_then(U256::to_u128_checked),
+            read_abi_u256(&log.data, 160).and_then(U256::to_u128_checked),
         ) else {
             return VenueDeltaOutcome::NeedsRpcRefresh("malformed WooSwap data");
         };
-        let mut touched = false;
-        if let Some(st) = self.tokens.iter_mut().find(|t| t.token.address == ft) {
-            st.reserve = st.reserve.saturating_add(from_amt);
-            touched = true;
-        }
-        if let Some(st) = self.tokens.iter_mut().find(|t| t.token.address == tt) {
-            st.reserve = st.reserve.saturating_sub(to_amt);
-            touched = true;
-        }
-        if !touched {
+        let from_idx = self.tokens.iter().position(|t| t.token.address == ft);
+        let to_idx = self.tokens.iter().position(|t| t.token.address == tt);
+        if from_idx.is_none() && to_idx.is_none() {
             return VenueDeltaOutcome::Ignored;
+        }
+        // In WooPPV2, `swapFee` is always denominated in `quoteToken` and routed to `unclaimedFee`,
+        // so quote reserve changes by `fromAmount - swapFee` (sell quote), `-(toAmount + swapFee)`
+        // (sell base), or `-swapFee` (base-to-base).
+        if let Some(i) = from_idx {
+            if i == 0 {
+                self.tokens[0].reserve = self.tokens[0]
+                    .reserve
+                    .saturating_add(from_amt)
+                    .saturating_sub(swap_fee);
+            } else {
+                self.tokens[i].reserve = self.tokens[i].reserve.saturating_add(from_amt);
+            }
+        }
+        if let Some(j) = to_idx {
+            self.tokens[j].reserve = self.tokens[j].reserve.saturating_sub(to_amt);
+        }
+        if from_idx != Some(0) && swap_fee > 0 {
+            self.tokens[0].reserve = self.tokens[0].reserve.saturating_sub(swap_fee);
+        }
+        // WooPPV2 calls `wooracle.postPrice(baseToken, newPrice)` on every swap; when `coeff > 0`
+        // that mutates oracle pricing/feasibility bounds onchain, so invalidate affected bases and
+        // request an RPC refresh rather than quoting stale oracle state.
+        let mut oracle_mutated = false;
+        for idx in [from_idx, to_idx].into_iter().flatten() {
+            if idx > 0 && self.tokens[idx].coeff_wad > 0 {
+                self.tokens[idx].feasible = false;
+                oracle_mutated = true;
+            }
         }
         self.refresh_ready();
         self.last_block = block.block_number;
+        if oracle_mutated {
+            return VenueDeltaOutcome::NeedsRpcRefresh("WooSwap mutated oracle price state");
+        }
         VenueDeltaOutcome::Updated {
             event_tag: Some(PoolEventTag::Swap),
         }
@@ -578,7 +616,7 @@ impl VenuePool for WoofiPool {
                 && let Some(oracle) = self.oracle
             {
                 let mut ocd = Vec::with_capacity(36);
-                ocd.extend_from_slice(&*SEL_WOOFI_WO_STATE);
+                ocd.extend_from_slice(&*SEL_WOOFI_ORACLE_STATE);
                 ocd.extend_from_slice(&encode_address_word(st.token.address));
                 specs.push(RpcCallSpec {
                     tag: RPC_TAG_WOOFI_ORACLE_STATE_BASE + i as u32,
@@ -671,5 +709,26 @@ impl VenuePool for WoofiPool {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let has_quote = responses
+            .iter()
+            .any(|(t, _)| *t == RPC_TAG_WOOFI_TOKEN_INFO_BASE);
+        if !has_quote {
+            return false;
+        }
+        (1..self.tokens.len()).all(|i| {
+            let info_ok = responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_WOOFI_TOKEN_INFO_BASE + i as u32);
+            let oracle_ok = responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_WOOFI_ORACLE_STATE_BASE + i as u32);
+            info_ok && oracle_ok
+        })
     }
 }

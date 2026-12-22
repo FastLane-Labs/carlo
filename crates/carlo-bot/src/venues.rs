@@ -50,9 +50,9 @@ impl VenueRpcPoller {
             .await
     }
 
-    /// Executes all `requests` concurrently pinned to EIP-1898 `block_hash` when non-zero (falling
-    /// back to `fallback_block_tag` only if the endpoint does not support EIP-1898), preventing
-    /// fork ambiguity when a numeric height maps to a different block on the RPC node.
+    /// Executes all `requests` concurrently pinned strictly to EIP-1898 `block_hash` when non-zero
+    /// (falling back to `fallback_block_tag` only when `block_hash == [0; 32]`), preventing fork
+    /// ambiguity when a numeric height maps to a different block on the RPC node.
     pub async fn poll_batch_at_hash(
         &self,
         rpc: &RpcClient,

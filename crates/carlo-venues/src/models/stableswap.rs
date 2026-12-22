@@ -568,4 +568,13 @@ impl VenuePool for StableSwapPool {
         }
         Ok(changed)
     }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        self.is_ready()
+            && (0..self.tokens.len()).all(|i| {
+                responses
+                    .iter()
+                    .any(|(t, _)| *t == RPC_TAG_BALANCE_BASE + i as u32)
+            })
+    }
 }

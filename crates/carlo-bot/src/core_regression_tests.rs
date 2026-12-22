@@ -7689,6 +7689,7 @@ fn engine_core_syncs_venue_store_across_blocks_rollbacks_rpc_and_same_turn_trigg
         Event::VenueRpcUpdated(Box::new(crate::protocol::VenueRpcUpdate {
             pool_key,
             block_number: 102,
+            block_timestamp: 0,
             proposal_key: None,
             responses: vec![(RPC_TAG_GET_RESERVES, rpc_bytes)],
         })),
@@ -8131,5 +8132,81 @@ fn eth_call_at_block_hash_pins_eip1898_and_refuses_fallback_on_missing_block() {
             "missing blockHash must fail rather than falling back to ambiguous numeric height"
         );
         let _ = server.await;
+    });
+}
+
+#[test]
+fn eth_call_at_block_hash_refuses_unverified_numeric_fallback_on_eip1898_rejection() {
+    use carlo_venues::{PoolIdx, PoolKey, PoolPollRequest, RpcCallSpec};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wrong_block_hash = format!("0x{}", "bb".repeat(32));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = [0u8; 4096];
+                let n = socket.read(&mut raw).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&raw[..n]);
+                // Provider rejects EIP-1898 blockHash (-32602) and maps numeric height 0x65 to block B.
+                let body = if text.contains("blockHash") {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32602, "message": "invalid params, expected string"}
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": wrong_block_hash
+                    })
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = crate::rpc::RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        // Direct hash-pinned call must fail rather than returning unverified bytes from block B.
+        let direct = client
+            .eth_call_at_block_hash([6; 20], &[1, 2, 3, 4], [0xaa; 32], "0x65")
+            .await;
+        assert!(
+            direct.is_err(),
+            "EIP-1898 rejection must fail closed rather than substituting numeric height"
+        );
+
+        // VenueRpcPoller::poll_batch_at_hash must return empty rather than attributing block B to A.
+        let requests = vec![PoolPollRequest {
+            pool_idx: PoolIdx(0),
+            pool_key: PoolKey::Address([6; 20]),
+            calls: vec![RpcCallSpec {
+                tag: 1,
+                to: [6; 20],
+                calldata: vec![1, 2, 3, 4],
+            }],
+        }];
+        let poller = crate::venues::VenueRpcPoller::default();
+        let out = poller
+            .poll_batch_at_hash(&client, [0xaa; 32], "0x65", requests)
+            .await;
+        assert!(
+            out.is_empty(),
+            "unverified numeric fallback data must never be accepted for a hash-pinned poll"
+        );
+        server.abort();
     });
 }

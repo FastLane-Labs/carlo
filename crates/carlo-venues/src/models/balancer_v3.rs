@@ -899,9 +899,15 @@ impl VenuePool for BalancerV3Pool {
             };
         }
         if topic0 == *TOPIC_BALV3_LIQUIDITY_ADDED || topic0 == *TOPIC_BALV3_LIQUIDITY_REMOVED {
-            // LiquidityAdded/Removed(address indexed pool, address indexed provider, uint8 kind,
-            //                        uint256 totalSupply, uint256[] amountsAdded/Removed, uint256[] swapFeeAmounts)
-            let Some(arr_off) = read_abi_u256(&log.data, 64)
+            // IVaultEvents:
+            // LiquidityAdded/Removed(address indexed pool, address indexed liquidityProvider,
+            //                        Add/RemoveLiquidityKind indexed kind, uint256 totalSupply,
+            //                        uint256[] amountsAdded/RemovedRaw, uint256[] swapFeeAmountsRaw)
+            // `kind` is indexed (`topics[3]`), so `log.data` layout is:
+            //   word 0 (offset 0):  totalSupply
+            //   word 1 (offset 32): byte offset of `amountsAddedRaw` / `amountsRemovedRaw`
+            //   word 2 (offset 64): byte offset of `swapFeeAmountsRaw`
+            let Some(arr_off) = read_abi_u256(&log.data, 32)
                 .and_then(U256::to_u128_checked)
                 .and_then(|v| usize::try_from(v).ok())
             else {
@@ -1030,17 +1036,63 @@ impl VenuePool for BalancerV3Pool {
             if len != self.pool_tokens.len() {
                 bail!("BalancerV3 getCurrentLiveBalances length mismatch");
             }
+            // `IVaultExtension.getCurrentLiveBalances` returns 18-decimal, rate-adjusted live
+            // balances (`raw * 10^(18 - decimals) * token_rate`). Convert back to raw token atoms
+            // so `self.balances` stays consistent with raw `Swap`/`LiquidityAdded` event deltas
+            // and `scaled_balances_human()` does not double-scale.
             let mut next = Vec::with_capacity(len);
             for k in 0..len {
-                let b = read_abi_u256(data, off + 32 + k * 32)
-                    .and_then(U256::to_u128_checked)
+                let live_scaled18 = read_abi_u256(data, off + 32 + k * 32)
                     .ok_or_else(|| anyhow::anyhow!("invalid BalancerV3 live balance[{k}]"))?;
-                next.push(b);
+                let rate = self.token_rates[k];
+                let unrated18 = if (rate - 1.0).abs() <= 1e-12 {
+                    live_scaled18
+                } else {
+                    let rate_wad = (rate * WAD_F64).round().clamp(1.0, u128::MAX as f64) as u128;
+                    live_scaled18
+                        .mul_div(U256::from_u128(WAD_U128), U256::from_u128(rate_wad))
+                        .ok_or_else(|| anyhow::anyhow!("BalancerV3 live balance rate unscale overflow"))?
+                };
+                let dec = self.pool_tokens[k].decimals;
+                let raw = if dec <= 18 {
+                    let scale = 10u128.pow(u32::from(18 - dec));
+                    unrated18
+                        .checked_div(U256::from_u128(scale))
+                        .and_then(U256::to_u128_checked)
+                        .ok_or_else(|| anyhow::anyhow!("BalancerV3 live balance[{k}] overflow"))?
+                } else {
+                    let scale = 10u128.pow(u32::from(dec - 18));
+                    unrated18
+                        .checked_mul(U256::from_u128(scale))
+                        .and_then(U256::to_u128_checked)
+                        .ok_or_else(|| anyhow::anyhow!("BalancerV3 live balance[{k}] overflow"))?
+                };
+                next.push(raw);
             }
             let bal_changed = !self.ready || next != self.balances;
             self.set_balances(next, block.block_number)?;
             changed |= bal_changed;
         }
         Ok(changed)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        if !self.is_ready()
+            || !responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_BALV3_LIVE_BALANCES)
+        {
+            return false;
+        }
+        for (i, w) in self.wrappers.iter().enumerate() {
+            if w.is_some()
+                && !responses
+                    .iter()
+                    .any(|(t, _)| *t == RPC_TAG_BALV3_WRAP_RATE_BASE + i as u32)
+            {
+                return false;
+            }
+        }
+        true
     }
 }

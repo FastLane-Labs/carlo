@@ -267,7 +267,17 @@ impl VenuePool for NativeLstMintPool {
         let gamma = 1.0 - f64::from(self.mint_fee_ppm) / 1_000_000.0;
         let r0 = gamma * ((self.rate_num as f64) / (self.rate_den as f64)) * (in_scale / out_scale);
         let max_in_raw = self.max_deposit_raw;
-        let max_out_raw = U256::from_u128(max_in_raw)
+        let eff_max_in = if self.mint_fee_ppm == 0 {
+            U256::from_u128(max_in_raw)
+        } else {
+            U256::from_u128(max_in_raw)
+                .mul_div(
+                    U256::from_u64(1_000_000 - u64::from(self.mint_fee_ppm)),
+                    U256::from_u64(1_000_000),
+                )
+                .unwrap_or(U256::ZERO)
+        };
+        let max_out_raw = eff_max_in
             .mul_div(U256::from_u128(self.rate_num), U256::from_u128(self.rate_den))
             .map(U256::to_u128_saturating)
             .unwrap_or(u128::MAX);
@@ -395,5 +405,21 @@ impl VenuePool for NativeLstMintPool {
         }
         let _ = WAD_F64;
         Ok(changed)
+    }
+
+    fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let has_preview = responses
+            .iter()
+            .any(|(t, _)| *t == RPC_TAG_LST_PREVIEW_DEPOSIT);
+        let has_ratio = responses
+            .iter()
+            .any(|(t, _)| *t == RPC_TAG_LST_TOTAL_ASSETS)
+            && responses
+                .iter()
+                .any(|(t, _)| *t == RPC_TAG_LST_TOTAL_SUPPLY);
+        has_preview || has_ratio
     }
 }

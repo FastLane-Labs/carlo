@@ -1768,3 +1768,88 @@ fn singleton_log_routing_clones_only_matching_pool() {
     assert_eq!(out.updated_pools.len(), 1);
     assert_eq!(clones.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn block_end_preserves_same_proposal_storage_and_skips_duplicate_log_replay() {
+    let custom_key = PoolKey::Address([0x91; 20]);
+    let v3_addr = [0x92; 20];
+    let mut store = VenueStore::default();
+    store
+        .register_pool(Box::new(CustomLinearFeePool {
+            meta: PoolMetadata::new(
+                custom_key,
+                VenueKind::Custom("linear".into()),
+                "linear",
+                vec![TokenInfo::new(TOK_USDC, 6), TokenInfo::new(TOK_USDT, 6)],
+            ),
+            rate: 1.0,
+            slippage_per_unit: 0.0,
+            max_in_raw: 1_000,
+            last_block: 100,
+        }))
+        .unwrap();
+    let v3 = ConcentratedLiquidityPool::new_v3(
+        v3_addr,
+        "v3-dedup",
+        TokenInfo::new(TOK_USDC, 6),
+        TokenInfo::new(TOK_USDT, 6),
+        3000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 1_000_000, 100)
+    .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    store.register_pool(Box::new(v3)).unwrap();
+    store.seed_canonical(&head_at(100, 1, None));
+
+    // Provisional BlockStart (zero block_hash, no logs).
+    let end = head_at(101, 2, Some(1));
+    let mut start = end.clone();
+    start.block_hash = [0; 32];
+    store.apply_block(&start, &[]);
+
+    // Mid-block storage write updates custom pool rate from 1.0 -> 2.0 on proposal 101.
+    store.apply_storage_update(
+        101,
+        end.proposal_id,
+        StorageUpdate {
+            address: [0x91; 20],
+            slot: u256_word(1),
+            value: u256_word(20_000),
+            tx_index: Some(0),
+        },
+    );
+    assert_eq!(store.get_as::<CustomLinearFeePool>(custom_key).unwrap().rate, 2.0);
+
+    // BlockEnd completes proposal 101 with final block_hash and a V3 Mint log (+500_000 liquidity).
+    let mint_log = ChainLog {
+        address: v3_addr,
+        topics: vec![*TOPIC_V3_MINT, addr_word([1; 20]), i256_word(-60), i256_word(60)],
+        data: [addr_word([1; 20]), u256_word(500_000), u256_word(0), u256_word(0)].concat(),
+    };
+    store.apply_block(&end, std::slice::from_ref(&mint_log));
+    assert_eq!(
+        store.get_as::<CustomLinearFeePool>(custom_key).unwrap().rate,
+        2.0,
+        "BlockEnd must preserve same-proposal storage writes"
+    );
+    assert_eq!(
+        store
+            .get_as::<ConcentratedLiquidityPool>(PoolKey::Address(v3_addr))
+            .unwrap()
+            .liquidity(),
+        1_500_000
+    );
+
+    // Re-delivering the same completed BlockEnd must neither erase storage writes nor double-apply logs.
+    store.apply_block(&end, &[mint_log]);
+    assert_eq!(store.get_as::<CustomLinearFeePool>(custom_key).unwrap().rate, 2.0);
+    assert_eq!(
+        store
+            .get_as::<ConcentratedLiquidityPool>(PoolKey::Address(v3_addr))
+            .unwrap()
+            .liquidity(),
+        1_500_000,
+        "duplicate BlockEnd redelivery must not double-apply incremental Mint logs"
+    );
+}

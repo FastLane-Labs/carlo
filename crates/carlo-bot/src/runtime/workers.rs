@@ -571,6 +571,7 @@ impl AsyncWorkers {
 
             Command::PollVenues {
                 block_number,
+                block_timestamp,
                 block_hash,
                 block_tag,
                 proposal_key,
@@ -586,6 +587,7 @@ impl AsyncWorkers {
                             VenueRpcUpdate {
                                 pool_key: item.pool_key,
                                 block_number,
+                                block_timestamp,
                                 proposal_key,
                                 responses: item.responses,
                             },

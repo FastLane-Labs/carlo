@@ -376,7 +376,7 @@ impl<S: Strategy> EngineCore<S> {
                     let block_ctx = carlo_venues::BlockContext {
                         block_number: update.block_number,
                         proposal_key: update.proposal_key,
-                        timestamp: 0,
+                        timestamp: update.block_timestamp,
                         base_fee_wei,
                     };
                     match venues.apply_rpc_responses(

@@ -32,6 +32,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct VenueRpcUpdate {
     pub pool_key: PoolKey,
     pub block_number: u64,
+    pub block_timestamp: u64,
     pub proposal_key: Option<ProposalKey>,
     pub responses: Vec<(u32, Vec<u8>)>,
 }
@@ -541,6 +542,7 @@ pub enum Command {
     /// Poll declarative `eth_call` specifications for pools inside `WorldState.venues`.
     PollVenues {
         block_number: u64,
+        block_timestamp: u64,
         block_hash: [u8; 32],
         block_tag: String,
         proposal_key: Option<ProposalKey>,

@@ -581,4 +581,10 @@ impl VenuePool for MetricPool {
         self.last_block = block.block_number;
         Ok(changed)
     }
+
+    fn is_authoritative_rpc_refresh(&self, _responses: &[(u32, Vec<u8>)]) -> bool {
+        // `getImmutables()` reads only static deployment parameters, never oracle price or bin
+        // reserves, so it cannot certify stale liquidity after a block gap.
+        false
+    }
 }
