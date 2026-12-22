@@ -13,6 +13,7 @@ use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerFireDecision;
 use std::any::Any;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -106,6 +107,21 @@ pub enum Event {
     },
     /// Background Lane 2 build failed.
     RiskBuildFailed { epoch: u64, error: String },
+    /// Pinned Neverland/Euler lending exposures loaded off-loop for custom risk encoders.
+    ///
+    /// Note: The default RPC reader skips disabled or unconfigured providers (`neverland_enabled` /
+    /// `euler_enabled` / unset onchain registries), so empty maps reflect only the providers
+    /// enabled and configured on the active snapshot. Strategies requiring specific provider
+    /// coverage should enforce that check directly.
+    LendingExposuresLoaded {
+        epoch: u64,
+        registry_generation: u32,
+        block_number: u64,
+        debts: HashMap<[u8; 20], f64>,
+        collaterals: HashMap<[u8; 20], f64>,
+    },
+    /// Pinned Neverland/Euler lending exposure refresh failed off-loop.
+    LendingExposuresFailed { epoch: u64, error: String },
     /// Background rebasing xStock issuer multiplier check completed.
     StaleXStocksFound { tokens: Vec<[u8; 20]> },
     /// Background capital management (Neverland/Euler lending or custom CEX hedger) cycle finished.
@@ -183,6 +199,9 @@ pub enum Action {
         shorts_rev: u64,
         clears_capital_refresh: bool,
     },
+    /// Ask the async worker to read pinned Neverland/Euler lending exposures and return them via
+    /// [`Event::LendingExposuresLoaded`] without encoding a static Lane 2 payload.
+    RefreshLendingExposures,
     /// Arbitrary downstream custom async effect routed to an optional custom `EffectHandler`.
     CustomEffect(Box<dyn Any + Send>),
 }
@@ -465,6 +484,12 @@ pub enum Command {
         clears_capital_refresh: bool,
         token_prices_usd: Vec<Option<f64>>,
         offchain_shorts: Vec<(usize, f64)>,
+    },
+    /// Read pinned Neverland/Euler lending exposures off-loop for custom risk strategies.
+    RefreshLendingExposures {
+        epoch: u64,
+        head: ChainBlockHead,
+        snap: Arc<DecodedPoolSnapshot>,
     },
     /// Query rebasing xStock issuer multipliers off-loop.
     CheckStaleXStocks {

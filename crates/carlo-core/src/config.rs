@@ -516,6 +516,10 @@ pub struct RiskConfig {
     /// Interval in seconds to check xStock issuer multipliers and call syncMultipliers if changed.
     #[serde(default = "default_xstock_sync_interval_secs")]
     pub xstock_sync_interval_secs: u64,
+    /// When `true`, Lane 2 `pushRiskParams` quantizes `lambda`, `widen_per_block_bps`, and spreads
+    /// conservatively upward (`ceil`) instead of nearest-tick rounding (default: `false`).
+    #[serde(default)]
+    pub round_up_spreads: bool,
 }
 
 impl Default for RiskConfig {
@@ -531,6 +535,7 @@ impl Default for RiskConfig {
             stale_valuation_ms: default_stale_valuation_ms(),
             stale_position_ms: default_stale_position_ms(),
             xstock_sync_interval_secs: default_xstock_sync_interval_secs(),
+            round_up_spreads: false,
         }
     }
 }
@@ -748,6 +753,10 @@ impl Default for SendersConfig {
 pub struct LendingConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Schedule the plugged-in `CapitalManager` cycle independently of
+    /// Neverland/Euler lending validation (for custom capital/hedging managers).
+    #[serde(default)]
+    pub capital_manager_enabled: bool,
     /// Environment variable containing the least-privilege `lendingManager` EOA private key (hex).
     #[serde(default = "default_lending_manager_key_env")]
     pub lending_manager_key_env: String,
@@ -782,6 +791,7 @@ impl Default for LendingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            capital_manager_enabled: false,
             lending_manager_key_env: default_lending_manager_key_env(),
             check_interval_secs: default_lending_check_interval_secs(),
             min_debt_delta_usd: default_min_debt_delta_usd(),

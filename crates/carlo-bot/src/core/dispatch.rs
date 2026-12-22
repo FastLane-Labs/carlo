@@ -8,7 +8,7 @@ use crate::protocol::{
 use crate::strategy::Strategy;
 use crate::tracker::{LANE_PRICES, PendingPriceTx};
 use crate::world::InFlightTx;
-use carlo_core::config::ShadowMode;
+use carlo_core::config::{BorrowsMode, ShadowMode};
 use carlo_core::execution::{ActionRejectReason, TxKind, TxRouteIntent};
 use carlo_core::sender_pool::{ExclusivePairLegReq, SenderAcquireError};
 use carlo_core::taker::TakerPayment;
@@ -80,6 +80,33 @@ impl<S: Strategy> EngineCore<S> {
                         token_prices_usd: prices,
                         offchain_shorts,
                     });
+                }
+            }
+            Action::RefreshLendingExposures => {
+                let epoch = self.world.chain.chain_epoch();
+                let immediate_err = if !matches!(
+                    self.world.cfg.risk.borrows_mode,
+                    BorrowsMode::Onchain | BorrowsMode::Both
+                ) {
+                    Some("onchain borrows disabled (risk.borrows_mode is not onchain/both)")
+                } else if self.world.head().is_none() || self.world.pool().is_none() {
+                    Some("pool snapshot not loaded yet")
+                } else {
+                    None
+                };
+                if let Some(reason) = immediate_err {
+                    let fail_ev = Event::LendingExposuresFailed {
+                        epoch,
+                        error: reason.to_owned(),
+                    };
+                    self.strategy
+                        .on_event(&self.world, &fail_ev, &mut self.followup_buf);
+                    return;
+                }
+                if let (Some(head), Some(snap)) =
+                    (self.world.head().cloned(), self.world.pool().cloned())
+                {
+                    cmds.push(Command::RefreshLendingExposures { epoch, head, snap });
                 }
             }
             Action::CustomEffect(payload) => cmds.push(Command::Custom(payload)),
