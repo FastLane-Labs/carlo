@@ -392,17 +392,19 @@ pub fn parse_and_verify_quote_json(
         .unwrap_or(0);
 
     let mut routes = Vec::with_capacity(parsed.trade.routes.len());
-    for r in parsed.trade.routes {
+    'route_loop: for r in parsed.trade.routes {
         let r_curve = parse_curve(&r.curve)?;
         let mut hops = Vec::with_capacity(r.hops.len());
         for h in r.hops {
             let mut pools = Vec::with_capacity(h.pools.len());
             for p in h.pools {
-                if let Ok(addr) = parse_address(&p.pool)
-                    && let Ok(c) = parse_curve(&p.curve)
-                {
-                    pools.push(MooseRoutePool { pool: addr, curve: c });
-                }
+                // Skip the entire route if any hop pool fails address/curve decoding so an
+                // undecodable pool (such as the operator's own PropAMM) can never be silently
+                // dropped and cause a multi-hop route to masquerade as external liquidity.
+                let (Ok(addr), Ok(c)) = (parse_address(&p.pool), parse_curve(&p.curve)) else {
+                    continue 'route_loop;
+                };
+                pools.push(MooseRoutePool { pool: addr, curve: c });
             }
             hops.push(MooseRouteHop { pools });
         }
@@ -847,5 +849,52 @@ mod tests {
         assert_eq!(q.min_amount_out_raw, 9_000_000_000);
         let baseline = estimate_signed_baseline_human(&q.routes, 6, 5_000_000_000_000_000_000).unwrap();
         assert!((baseline - 9_970.0).abs() < 1e-6, "got {baseline}");
+    }
+
+    #[test]
+    fn skipped_pool_curve_drops_entire_route_instead_of_bypassing_own_pool_exclusion() {
+        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
+        let own_pool = "0x1111111111111111111111111111111111111111";
+        let raw = format!(
+            r#"{{
+                "spender": "0xd1b844a2443704bcb2f737a7434513437438b65e",
+                "trade": {{
+                    "tokenIn": "0x0202020202020202020202020202020202020202",
+                    "tokenOut": "0x0101010101010101010101010101010101010101",
+                    "amountIn": "5000000000000000000",
+                    "minAmountOut": "9000000000",
+                    "executionGas": 10000000,
+                    "routes": [{{
+                        "curve": {{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}},
+                        "hops": [
+                            {{"pools": [{{"pool":"0x2222222222222222222222222222222222222222","curve":{{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}}}}]}},
+                            {{"pools": [{{"pool":"{own_pool}","curve":{{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"99999999999999999999999999999999999999999999"}}}}]}}
+                        ]
+                    }}]
+                }},
+                "transaction": {{
+                    "chainId": 143,
+                    "to": "0xd1b844a2443704bcb2f737a7434513437438b65e",
+                    "data": "{fake_data}",
+                    "value": "0x0",
+                    "gas": "0xb00000"
+                }}
+            }}"#
+        );
+        let agg = parse_address("0xd1b844a2443704bcb2f737a7434513437438b65e").unwrap();
+        let q = parse_and_verify_quote_json(
+            &raw,
+            143,
+            agg,
+            [0x02; 20],
+            [0x01; 20],
+            5_000_000_000_000_000_000,
+        )
+        .unwrap();
+        assert!(
+            q.routes.is_empty(),
+            "route with an undecodable hop pool must be dropped completely"
+        );
+        assert!(extract_depth_lanes(&q.routes, 18, [0x11; 20]).is_empty());
     }
 }

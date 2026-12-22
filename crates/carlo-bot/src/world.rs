@@ -127,6 +127,31 @@ pub struct VirtualShadowState {
 
 pub type PairKey = ([u8; 20], [u8; 20]);
 
+/// Early gas/nonce booking created when a header-only execution-event receipt releases an EOA
+/// nonce before full RPC log evidence arrives.
+///
+/// Bound to its originating consensus proposal so branch switches invalidate bookings from
+/// abandoned proposals while retaining bookings on the active lineage, and final RPC telemetry
+/// always matches the exact sender balance deduction (even if RPC omits `effectiveGasPrice`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyReceiptBooking {
+    pub block_number: u64,
+    pub proposal_id: Option<[u8; 32]>,
+    pub billed_gas: u64,
+    pub effective_gas_price: u128,
+}
+
+/// Result of a single-probe lookup of a chain inclusion against [`InFlightTracker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InclusionLookup {
+    /// Exact `tx_hash` match or an unhashed early entry on `(sender, nonce)`.
+    Matched(u64),
+    /// Occupied `(sender, nonce)` group holding only different known `tx_hash`es.
+    SameNonceConflict,
+    /// Neither `tx_hash` nor `(sender, nonce)` is currently tracked.
+    NotFound,
+}
+
 /// Metadata for a single transaction assigned and dispatched synchronously by `EngineCore`.
 ///
 /// Indexed by BOTH `dispatch_id`, `(sender, nonce)`, and `tx_hash` (once signed/broadcast) so an
@@ -162,12 +187,9 @@ pub struct InFlightTx {
     pub risk_meta: Option<ConfirmedRiskMeta>,
     pub taker_pair: Option<(PairKey, String)>,
     pub receipt_poll_in_flight: bool,
-    /// True after a header-only `TxIncluded` released the EOA nonce early while retaining this
-    /// entry to fetch full log evidence via `Command::CheckReceipt` (prevents double-releasing).
-    pub mined_nonce_recorded: bool,
-    /// Billed gas captured when a header-only `TxIncluded` released the EOA nonce early so the
-    /// final RPC receipt telemetry matches the exact sender balance deduction.
-    pub booked_billed_gas: Option<u64>,
+    /// Populated after a header-only `TxIncluded` released the EOA nonce early while retaining
+    /// this entry to fetch full log evidence via `Command::CheckReceipt`.
+    pub early_booking: Option<EarlyReceiptBooking>,
     /// Optional per-dispatch cancellation flag shared with `TxBroadcaster`.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -340,6 +362,35 @@ impl InFlightTracker {
         self.remove_by_id(id)
     }
 
+    /// Single-probe lookup classifying an incoming execution-event inclusion as an exact/unhashed
+    /// match, a same-nonce conflict (e.g. rotated-out sender replaced by another hash), or
+    /// completely untracked.
+    pub fn lookup_inclusion(
+        &self,
+        tx_hash: [u8; 32],
+        sender: [u8; 20],
+        nonce: u64,
+    ) -> InclusionLookup {
+        if let Some(&id) = self.by_hash.get(&tx_hash) {
+            return InclusionLookup::Matched(id);
+        }
+        let Some(group) = self.by_sender_nonce.get(&(sender, nonce)) else {
+            return InclusionLookup::NotFound;
+        };
+        let matches = |id: u64| -> bool {
+            self.by_id
+                .get(&id)
+                .is_some_and(|e| e.tx_hash.is_none() || e.tx_hash == Some(tx_hash))
+        };
+        if matches(group.preferred) {
+            return InclusionLookup::Matched(group.preferred);
+        }
+        if let Some(id) = group.others.iter().copied().find(|&id| matches(id)) {
+            return InclusionLookup::Matched(id);
+        }
+        InclusionLookup::SameNonceConflict
+    }
+
     /// Resolves a pending tx by exact `tx_hash` first, falling back to `(sender, nonce)` ONLY
     /// when a tracked entry in the nonce group has no known `tx_hash` yet (genuinely early
     /// `TxnEnd` arriving before `Event::TxBroadcast`) or matches `tx_hash`.
@@ -349,19 +400,10 @@ impl InFlightTracker {
         sender: [u8; 20],
         nonce: u64,
     ) -> Option<u64> {
-        if let Some(&id) = self.by_hash.get(&tx_hash) {
-            return Some(id);
+        match self.lookup_inclusion(tx_hash, sender, nonce) {
+            InclusionLookup::Matched(id) => Some(id),
+            InclusionLookup::SameNonceConflict | InclusionLookup::NotFound => None,
         }
-        let group = self.by_sender_nonce.get(&(sender, nonce))?;
-        let matches = |id: u64| -> bool {
-            self.by_id
-                .get(&id)
-                .is_some_and(|e| e.tx_hash.is_none() || e.tx_hash == Some(tx_hash))
-        };
-        if matches(group.preferred) {
-            return Some(group.preferred);
-        }
-        group.others.iter().copied().find(|&id| matches(id))
     }
 
     /// Resolves and removes a pending tx by `tx_hash` or unhashed `(sender, nonce)` tuple.
@@ -373,6 +415,12 @@ impl InFlightTracker {
     ) -> Option<InFlightTx> {
         let id = self.find_id_by_hash_or_unhashed_sender_nonce(tx_hash, sender, nonce)?;
         self.remove_by_id(id)
+    }
+
+    #[inline]
+    pub fn get_by_hash(&self, tx_hash: [u8; 32]) -> Option<&InFlightTx> {
+        let id = self.by_hash.get(&tx_hash).copied()?;
+        self.by_id.get(&id)
     }
 
     #[inline]
@@ -987,10 +1035,13 @@ impl WorldState {
             .filter(|p| p.is_finite() && *p > 0.0)
     }
 
-    /// Returns fresh cached Moose depth profile for `pair_key`, if within `depth_refresh_secs * 3`.
+    /// Returns fresh cached Moose depth profile for `pair_key` matching the current chain epoch
+    /// and within `depth_refresh_secs * 3`.
     pub fn fresh_moose_depth(&self, pair_key: ([u8; 20], [u8; 20])) -> Option<&CachedPairDepth> {
         let max_age = Duration::from_secs(self.cfg.taker.depth_refresh_secs.saturating_mul(3).max(15));
         let entry = self.moose_depths.get(&pair_key)?;
-        (self.now.saturating_duration_since(entry.updated_at) <= max_age).then_some(entry)
+        (entry.epoch == self.chain.chain_epoch()
+            && self.now.saturating_duration_since(entry.updated_at) <= max_age)
+            .then_some(entry)
     }
 }

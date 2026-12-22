@@ -1411,15 +1411,15 @@ mod tests {
                         r#"{"chainId":143,"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","aggregator":{"address":"0xd1b844a2443704bcb2f737a7434513437438b65e"},"surplusFeeBps":0,"surplusFeeCapBps":0}"#.to_owned()
                     } else if first_line.starts_with("POST /v1/quote") {
                         let call_num = hits_srv.fetch_add(1, Ordering::SeqCst);
-                        let pool = if call_num == 0 {
-                            "0x9999999999999999999999999999999999999999"
+                        let (pool, amount_in) = if call_num == 0 {
+                            ("0x9999999999999999999999999999999999999999", "100000000")
                         } else {
-                            own_pool
+                            (own_pool, "50000000")
                         };
                         let sim_blk = 42_000 + call_num;
                         let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
                         format!(
-                            r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","simulationBlock":{{"blockNumber":{sim_blk}}},"trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"100000000","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"pools":[{{"pool":"{pool}","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
+                            r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","simulationBlock":{{"blockNumber":{sim_blk}}},"trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"{amount_in}","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"pools":[{{"pool":"{pool}","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
                         )
                     } else {
                         format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{rpc_result_hex}"}}"#)
@@ -1479,9 +1479,12 @@ mod tests {
                 live_prices: vec![Some(1.0), Some(0.05)],
             };
             let resp = execute_moose_quote_request(&workers, req).await;
+            let err = resp
+                .result
+                .expect_err("resized quote containing only PropAMM must error rather than mixing q1 lanes with q2 routes");
             assert!(
-                resp.result.is_err(),
-                "resized quote containing only PropAMM must error rather than mixing q1 lanes with q2 routes"
+                err.contains("no external liquidity"),
+                "expected no-external-liquidity error, got: {err}"
             );
             assert_eq!(quote_hits.load(Ordering::SeqCst), 2);
             srv.abort();
