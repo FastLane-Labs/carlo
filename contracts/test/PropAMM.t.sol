@@ -48,6 +48,34 @@ contract WarmAuctionSwapHelper {
     }
 }
 
+contract MultiSwapXStockHelper {
+    function runMultiSwapAndQuoteTx(PropAMM amm, address usdc, address spyx) external returns (uint256 outTotal) {
+        MockERC20(usdc).approve(address(amm), type(uint256).max);
+        MockXStock(spyx).approve(address(amm), type(uint256).max);
+
+        // Preheat, quote cached, execute 3 maker swaps + 1 ERC-7815 swap + view takerPricingContext
+        // all within a single transaction to verify `getCurrentMultiplier()` is called only once!
+        amm.preheatMakerQuote(usdc, spyx);
+        amm.makerQuoteExactInputCached(usdc, spyx, 500e6);
+        uint256 bought1 = amm.makerSwapExactInput(usdc, spyx, 500e6, 1, address(this), block.number);
+        uint256 sold1 = amm.makerSwapExactInput(spyx, usdc, bought1 / 2, 1, address(this), block.number);
+        uint256 bought2 = amm.makerSwapExactInput(usdc, spyx, 250e6, 1, address(this), block.number);
+        IERC_LiquidityInterface.Trade memory t = amm.swap(
+            amm.PROP_AMM_POOL_ID(), spyx, usdc, IERC_LiquidityInterface.OrderSide.Sell, bought2 / 2
+        );
+        amm.takerPricingContext(usdc, spyx);
+        return bought1 + sold1 + bought2 + t.calculatedAmount;
+    }
+
+    function swapPushPricesAndSwap(PropAMM amm, address usdc, address spyx, bytes calldata packedPrices) external {
+        MockERC20(usdc).approve(address(amm), type(uint256).max);
+        MockXStock(spyx).approve(address(amm), type(uint256).max);
+        uint256 bought = amm.makerSwapExactInput(usdc, spyx, 500e6, 1, address(this), block.number);
+        amm.pushPrices(packedPrices);
+        amm.makerSwapExactInput(spyx, usdc, bought / 2, 1, address(this), block.number);
+    }
+}
+
 contract PropAMMTest is Test {
     address internal factoryOwner = makeAddr("factoryOwner");
     address internal admin = makeAddr("admin");
@@ -853,21 +881,327 @@ contract PropAMMTest is Test {
         _bootstrapTwoTokenPool();
         _addSpyxAndPublish3Tokens(0);
         assertEq(amm.storedMultiplier(address(spyx)), 1.05e18);
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
 
-        // Issuer changes multiplier -> swap MUST revert until permissionless syncMultipliers runs!
+        // Issuer changes multiplier -> swaps, quotes, takerPricingContext, and isPairReady fail closed!
         spyx.setMultiplier(1.2e18);
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+        assertFalse(amm.isPairReady(address(spyx), address(usdc)));
+
+        vm.expectRevert("xstock: multiplier stale");
+        amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
+
+        vm.expectRevert("xstock: multiplier stale");
+        amm.takerPricingContext(address(usdc), address(spyx));
+
         vm.prank(trader);
         vm.expectRevert("xstock: multiplier stale");
         amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
 
+        bytes32 poolId = amm.PROP_AMM_POOL_ID();
+        vm.prank(trader);
+        vm.expectRevert("xstock: multiplier stale");
+        amm.swap(poolId, address(usdc), address(spyx), IERC_LiquidityInterface.OrderSide.Sell, 500e6);
+
+        // Stranger CANNOT call syncMultipliers!
         address[] memory syncList = new address[](1);
         syncList[0] = address(spyx);
-        amm.syncMultipliers(syncList); // permissionless
+        vm.prank(attacker);
+        vm.expectRevert("propamm: not updater");
+        amm.syncMultipliers(syncList);
+
+        // Updater calls syncMultipliers -> updates stored multiplier AND clears spyx's side bits!
+        vm.prank(updater1);
+        amm.syncMultipliers(syncList);
         assertEq(amm.storedMultiplier(address(spyx)), 1.2e18);
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+        assertTrue(amm.isPairReady(address(usdc), address(weth)), "unrelated pair sides must remain on");
+
+        // Swapping spyx right after syncMultipliers (before fresh pushPrices) MUST revert with side off!
+        vm.prank(trader);
+        vm.expectRevert("maker: side off");
+        amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
+
+        // Unrelated pair continues trading normally without interruption.
+        vm.prank(trader);
+        assertGt(amm.makerSwapExactInput(address(usdc), address(weth), 500e6, 1, trader, block.number), 0);
+
+        // Fresh pushPrices with post-rebase price re-enables spyx sides cleanly!
+        uint64[] memory newPrices = new uint64[](3);
+        newPrices[0] = P.encodePrice(1e18);
+        newPrices[1] = P.encodePrice(2000e18);
+        newPrices[2] = P.encodePrice(437.5e18); // $500 * 1.05 / 1.20
+        bytes memory freshPayload = _packPrices(++priceSeq, true, 0x3f, newPrices);
+        vm.prank(updater1);
+        amm.pushPrices(freshPayload);
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
+
+        // Calling syncMultipliers again when multiplier is UNCHANGED must NOT clear spyx's sides!
+        vm.prank(updater1);
+        amm.syncMultipliers(syncList);
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
 
         vm.prank(trader);
         uint256 out = amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
         assertGt(out, 0);
+    }
+
+    function _setupTwoXStocksWithRisk() internal returns (MockXStock qqqx, uint64[] memory prices) {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(50_000); // non-zero lambda so risk scans read all tokens!
+
+        // Add a second rebasing xStock QQQx (index 3, category 3) that is held in inventory.
+        qqqx = new MockXStock("QQQx", "QQQx", 1.1e18);
+        int16[] memory cov3 = new int16[](4);
+        cov3[1] = 200;
+        cov3[2] = 300;
+        cov3[3] = 600;
+        uint16[] memory ps3 = new uint16[](3);
+        vm.startPrank(admin);
+        amm.addNewTokenWithRebasing(
+            IPropAMMRegistry.NewToken({
+                token: address(qqqx),
+                decimals: 18,
+                category: 3,
+                price: P.encodePrice(400e18),
+                tokenBidSpread: 100,
+                tokenAskSpread: 100,
+                volumeRate: 0,
+                categorySpread: 0,
+                inventory: 0,
+                covariance: cov3,
+                pairSpreads: ps3
+            }),
+            true
+        );
+        address[] memory toks = new address[](1);
+        toks[0] = address(qqqx);
+        uint256[] memory caps = new uint256[](1);
+        caps[0] = 10_000e18;
+        uint8[] memory cats = new uint8[](1);
+        cats[0] = 3;
+        uint256[] memory catCaps = new uint256[](1);
+        catCaps[0] = 10_000_000e18;
+        amm.setInventoryCaps(toks, caps, cats, catCaps);
+        amm.setTokenEnabled(address(qqqx), true);
+        amm.setPairEnabled(address(usdc), address(qqqx), true);
+        vm.stopPrank();
+
+        qqqx.mintShares(address(amm), 500e18);
+        vm.prank(updater1);
+        amm.syncInventory(toks);
+
+        // Publish 4-token risk/wrapper/prices with non-zero lambda & cross-covariance.
+        RiskPackInput memory r;
+        r.lambda = 50_000;
+        r.maxAge = 20;
+        r.widenPerBlock = 50;
+        r.offsets = new int64[](4);
+        r.catSpreads = new uint16[](4);
+        r.anchors = new uint8[](4);
+        r.anchors[0] = 0;
+        r.anchors[1] = 1;
+        r.anchors[2] = 2;
+        r.anchors[3] = 3;
+        r.covTriangle = new int16[](10);
+        r.covTriangle[2] = 1000; // (1,1)
+        r.covTriangle[4] = 200; // (2,1)
+        r.covTriangle[5] = 500; // (2,2)
+        r.covTriangle[7] = 200; // (3,1)
+        r.covTriangle[8] = 300; // (3,2)
+        r.covTriangle[9] = 600; // (3,3)
+        r.bidSpreads = new uint16[](4);
+        r.askSpreads = new uint16[](4);
+        r.volumeRates = new uint16[](4);
+        r.pairSpreads = new uint16[](6);
+        prices = new uint64[](4);
+        prices[0] = P.encodePrice(1e18);
+        prices[1] = P.encodePrice(2000e18);
+        prices[2] = P.encodePrice(500e18);
+        prices[3] = P.encodePrice(400e18);
+
+        bytes memory riskPayload = _packRisk(r);
+        bytes memory wrapPayload = _packWrappers(new uint64[](4), new uint8[](4), new uint16[](4), new uint64[](4));
+        bytes memory pricePayload = _packPrices(++priceSeq, true, 0xff, prices);
+        vm.startPrank(updater1);
+        amm.pushRiskParams(riskPayload);
+        amm.pushWrapperParams(wrapPayload);
+        amm.pushPrices(pricePayload);
+        vm.stopPrank();
+    }
+
+    function testXStockNonTradedSkipsMultiplierCall() public {
+        (MockXStock qqqx,) = _setupTwoXStocksWithRisk();
+
+        // Swapping USDC -> WETH (non-xStock pair) MUST make ZERO getCurrentMultiplier() calls
+        // on held non-traded xStocks (SPYx and QQQx), trusting Page 0 storage!
+        bytes memory getMultCall = abi.encodeWithSignature("getCurrentMultiplier()");
+        vm.expectCall(address(spyx), getMultCall, uint64(0));
+        vm.expectCall(address(qqqx), getMultCall, uint64(0));
+        vm.prank(trader);
+        assertGt(amm.makerSwapExactInput(address(usdc), address(weth), 1_000e6, 1, trader, block.number), 0);
+    }
+
+    function testXStockTransientMultiplierCacheChecksOncePerTx() public {
+        (MockXStock qqqx,) = _setupTwoXStocksWithRisk();
+
+        // Multi-swap tx touching SPYx (preheat + cached quote + 3 maker swaps + ERC-7815 swap +
+        // takerPricingContext) MUST call SPYx.getCurrentMultiplier() EXACTLY ONCE, and QQQx ZERO times!
+        MultiSwapXStockHelper helper = new MultiSwapXStockHelper();
+        usdc.mint(address(helper), 10_000e6);
+        spyx.mintShares(address(helper), 10e18);
+
+        bytes memory getMultCall = abi.encodeWithSignature("getCurrentMultiplier()");
+        vm.expectCall(address(spyx), getMultCall, uint64(1));
+        vm.expectCall(address(qqqx), getMultCall, uint64(0));
+        assertGt(helper.runMultiSwapAndQuoteTx(amm, address(usdc), address(spyx)), 0);
+    }
+
+    function testXStockGlobalInvalidationClearsTransientMultiplierCache() public {
+        (MockXStock qqqx, uint64[] memory prices) = _setupTwoXStocksWithRisk();
+
+        // Global invalidation (pushPrices mid-tx) clears transient verification so the next swap re-checks.
+        MultiSwapXStockHelper helper = new MultiSwapXStockHelper();
+        usdc.mint(address(helper), 10_000e6);
+        spyx.mintShares(address(helper), 10e18);
+        vm.prank(admin);
+        amm.setUpdater(address(helper), true);
+
+        bytes memory nextPrices = _packPrices(++priceSeq, true, 0xff, prices);
+        bytes memory getMultCall = abi.encodeWithSignature("getCurrentMultiplier()");
+        vm.expectCall(address(spyx), getMultCall, uint64(2));
+        vm.expectCall(address(qqqx), getMultCall, uint64(0));
+        helper.swapPushPricesAndSwap(amm, address(usdc), address(spyx), nextPrices);
+    }
+
+    function testXStockForwardSplitCannotDrainMaker() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+
+        // 4-for-1 forward split (1.05 -> 4.20): nominal balance 4x, fair price drops to $125.
+        spyx.setMultiplier(4.2e18);
+
+        // Direct swap reverts fail-closed before touching balances.
+        vm.prank(trader);
+        vm.expectRevert("xstock: multiplier stale");
+        amm.makerSwapExactInput(address(spyx), address(usdc), 400e18, 1, trader, block.number);
+
+        // Pausing + updater sync + unpausing STILL keeps spyx sides off until a fresh pushPrices!
+        vm.prank(admin);
+        amm.setPaused(true);
+        address[] memory syncList = new address[](1);
+        syncList[0] = address(spyx);
+        vm.prank(updater1);
+        amm.syncMultipliers(syncList);
+        vm.prank(admin);
+        amm.setPaused(false);
+
+        vm.prank(trader);
+        vm.expectRevert("maker: side off");
+        amm.makerSwapExactInput(address(spyx), address(usdc), 400e18, 1, trader, block.number);
+
+        // Re-enable with post-split $125 price -> succeeds and pays ~$125/token, not $500!
+        uint64[] memory postSplitPrices = new uint64[](3);
+        postSplitPrices[0] = P.encodePrice(1e18);
+        postSplitPrices[1] = P.encodePrice(2000e18);
+        postSplitPrices[2] = P.encodePrice(125e18);
+        bytes memory postSplitPayload = _packPrices(++priceSeq, true, 0x3f, postSplitPrices);
+        vm.prank(updater1);
+        amm.pushPrices(postSplitPayload);
+
+        vm.prank(trader);
+        uint256 usdcOut = amm.makerSwapExactInput(address(spyx), address(usdc), 10e18, 1, trader, block.number);
+        assertLt(usdcOut, 1_300e6, "post-split fill must price at ~$125, never pre-split $500");
+    }
+
+    function testXStockReverseSplitCannotDrainMakerOrTaker() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+
+        // 1-for-10 reverse split (1.05 -> 0.105): nominal balance 0.1x, fair price jumps to $5,000.
+        spyx.setMultiplier(0.105e18);
+
+        // Both takerPricingContext directions MUST fail closed so PropAMMMooseTaker cannot use a 10x-low floor!
+        vm.expectRevert("xstock: multiplier stale");
+        amm.takerPricingContext(address(spyx), address(usdc));
+        vm.expectRevert("xstock: multiplier stale");
+        amm.takerPricingContext(address(usdc), address(spyx));
+
+        // Maker buy also fails closed.
+        vm.prank(trader);
+        vm.expectRevert("xstock: multiplier stale");
+        amm.makerSwapExactInput(address(usdc), address(spyx), 1_000e6, 1, trader, block.number);
+
+        // Updater sync clears spyx sides so stale $500 price still cannot be traded.
+        address[] memory syncList = new address[](1);
+        syncList[0] = address(spyx);
+        vm.prank(updater1);
+        amm.syncMultipliers(syncList);
+
+        vm.prank(trader);
+        vm.expectRevert("maker: side off");
+        amm.makerSwapExactInput(address(usdc), address(spyx), 1_000e6, 1, trader, block.number);
+    }
+
+    function testXStockTransferDustToleranceExtraAndMissingSharesKeepsExactLedger() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+
+        // Test extra (+1, +2) and missing (-1, -2) share rounding dust on both buy (push) and sell (pull)!
+        int256[4] memory biases = [int256(1), int256(-1), int256(2), int256(-2)];
+        for (uint256 b; b < biases.length; ++b) {
+            spyx.setShareBias(biases[b]);
+
+            vm.prank(trader);
+            assertGt(amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number), 0);
+            _assertSpyxLedgerMatchesPhysical();
+
+            vm.prank(trader);
+            assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number), 0);
+            _assertSpyxLedgerMatchesPhysical();
+        }
+
+        // Large unexpected discrepancy (+10 / -10 shares at 1.05x, where shareDust == 2) MUST still revert!
+        spyx.setShareBias(10);
+        vm.prank(trader);
+        vm.expectRevert("xstock: multiplier stale");
+        amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
+
+        spyx.setShareBias(-10);
+        vm.prank(trader);
+        vm.expectRevert("xstock: multiplier stale");
+        amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number);
+
+        // At reverse-split multiplier 0.105e18 (shareDust == 20 shares = 2 nominal wei), ±10 shares succeeds!
+        spyx.setShareBias(0);
+        spyx.setMultiplier(0.105e18);
+        address[] memory syncList = new address[](1);
+        syncList[0] = address(spyx);
+        uint64[] memory revPrices = new uint64[](3);
+        revPrices[0] = P.encodePrice(1e18);
+        revPrices[1] = P.encodePrice(2000e18);
+        revPrices[2] = P.encodePrice(5000e18);
+        vm.startPrank(updater1);
+        amm.syncMultipliers(syncList);
+        amm.pushPrices(_packPrices(++priceSeq, true, 0x3f, revPrices));
+        vm.stopPrank();
+
+        spyx.setShareBias(10);
+        vm.prank(trader);
+        assertGt(amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number), 0);
+        _assertSpyxLedgerMatchesPhysical();
+
+        spyx.setShareBias(-10);
+        vm.prank(trader);
+        assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), 0.1e18, 1, trader, block.number), 0);
+        _assertSpyxLedgerMatchesPhysical();
+    }
+
+    function _assertSpyxLedgerMatchesPhysical() internal view {
+        IPropAMMRegistry.PoolData memory data = amm.getPoolData(0, 20);
+        uint256 invWord = data.words[(S.INVENTORY + 1) - 2].value;
+        uint256 accountedShares = uint128(invWord);
+        assertEq(accountedShares, spyx.sharesOf(address(amm)), "Page 0 shares must match physical sharesOf");
     }
 
     // -------------------------------------------------------------------------

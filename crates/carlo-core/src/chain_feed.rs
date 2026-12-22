@@ -384,6 +384,11 @@ pub fn apply_prop_amm_log(
             }
             let mult_slot = usize::from(SLOT_MULTIPLIER) + (idx >> 1);
             snap.page_words[mult_slot].set_u128_half(idx & 1, mult);
+            // Onchain `syncMultiplierByIndex` clears this token's bid/ask side bits in CONTROL
+            // whenever the stored multiplier changes so trading only reopens on a fresh `pushPrices`.
+            let side_clear_mask = 3u64 << (idx * 2);
+            snap.sides_mask &= !side_clear_mask;
+            snap.page_words[usize::from(SLOT_CONTROL)].set_bits(68 + idx * 2, 2, 0);
             return PoolDeltaOutcome::Applied;
         }
         return PoolDeltaOutcome::NeedsResnapshot("MakerMultiplierUpdated unknown token");
@@ -1215,5 +1220,39 @@ mod tests {
             snap.page_words[usize::from(SLOT_EULER_EVC)].get_u64(160, 32),
             5
         );
+    }
+
+    #[test]
+    fn incremental_log_applier_multiplier_update_clears_only_target_token_sides() {
+        let prop_amm = [0xaa; 20];
+        let mut snap = sample_snap();
+        snap.tokens[1].is_rebasing = true;
+        snap.tokens[1].accounted_units = 1_000_000_000_000_000_000; // 1.0 share
+        snap.tokens[1].stored_multiplier = 1_000_000_000_000_000_000; // 1.0
+        snap.tokens[1].physical_balance = 1_000_000_000_000_000_000;
+        snap.sides_mask = 0x0f; // both token 0 (bits 0..1) and token 1 (bits 2..3) enabled
+        snap.page_words[usize::from(SLOT_CONTROL)].set_bits(68, 4, 0x0f);
+
+        let mut tok_topic = [0u8; 32];
+        tok_topic[12..32].copy_from_slice(&snap.tokens[1].address);
+        let new_mult: u128 = 4_000_000_000_000_000_000; // 4-for-1 split
+        let mult_log = ChainLog {
+            address: prop_amm,
+            topics: vec![
+                event_topic("MakerMultiplierUpdated(address,uint256)"),
+                tok_topic,
+            ],
+            data: Word::from_u128(new_mult).0.to_vec(),
+        };
+
+        assert_eq!(
+            apply_prop_amm_log(&mut snap, prop_amm, &mult_log),
+            PoolDeltaOutcome::Applied
+        );
+        assert_eq!(snap.tokens[1].stored_multiplier, new_mult);
+        assert_eq!(snap.tokens[1].physical_balance, 4_000_000_000_000_000_000);
+        // Token 1's sides (bits 2..3) cleared; token 0's sides (bits 0..1) preserved!
+        assert_eq!(snap.sides_mask, 0x03);
+        assert_eq!(snap.page_words[usize::from(SLOT_CONTROL)].get_u64(68, 4), 0x03);
     }
 }

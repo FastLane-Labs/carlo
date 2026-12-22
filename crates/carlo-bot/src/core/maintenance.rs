@@ -91,8 +91,9 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 5. Rebasing xStock multiplier check (non-local shadow).
+        // 5. Rebasing xStock multiplier check (non-local shadow; set interval to 0 to disable auto-sync).
         if self.world.shadow_mode != ShadowMode::Local
+            && self.world.cfg.risk.xstock_sync_interval_secs > 0
             && !self.xstock_check_in_flight
             && snap.tokens.iter().any(|t| t.is_rebasing)
         {

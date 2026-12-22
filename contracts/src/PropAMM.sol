@@ -529,6 +529,10 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
             return false;
         }
         if (P.price(inInfo.index, false) == 0 || P.price(outInfo.index, true) == 0) return false;
+        if (
+            !I.isLiveMultiplierSyncedView(inInfo.index, tokenIn, inInfo.isRebasing)
+                || !I.isLiveMultiplierSyncedView(outInfo.index, tokenOut, outInfo.isRebasing)
+        ) return false;
         return I.physicalUnits(tokenOut, outInfo.isRebasing) > 0;
     }
 
@@ -1289,11 +1293,20 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         if (pull) SafeTransferLib.safeTransferFrom(ERC20(token), party, address(this), amount);
         else SafeTransferLib.safeTransfer(ERC20(token), party, amount);
         if (party == address(this)) return 0;
-        units = I.unitsAtMultiplier(amount, m);
-        if (m != 0) {
-            uint256 next = I.physicalUnits(token, rebasing);
-            require((next > held ? next - held : held - next) == units, "xstock: multiplier stale");
+        uint256 expected = I.unitsAtMultiplier(amount, m);
+        if (m == 0) return expected;
+
+        uint256 next = I.physicalUnits(token, rebasing);
+        if (pull) {
+            require(next >= held, "xstock: transfer shortfall");
+            units = next - held;
+            if (expected != 0) require(units != 0, "xstock: zero shares");
+        } else {
+            require(held >= next, "xstock: transfer direction");
+            units = held - next;
         }
+        uint256 diff = units > expected ? units - expected : expected - units;
+        require(diff <= I.shareDust(m), "xstock: multiplier stale");
     }
 
     function _makerCheckSetFeeToken(address recipient, address token) private {
@@ -1351,8 +1364,11 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         Caps.setInventoryCaps(tokens, tokenLimits, categories, categoryLimits);
     }
 
-    /// @notice Permissionless: syncs stored xStock multipliers from the issuer contract(s).
-    function syncMultipliers(address[] calldata tokens) external nonReentrant {
+    /// @notice Syncs stored xStock multipliers from the issuer contract(s).
+    /// @dev Restricted to updaters/admin so third parties cannot advance a stored multiplier ahead
+    ///      of fresh post-split valuations. Whenever a token's multiplier actually changes, both of
+    ///      its bid/ask side bits in `CONTROL` are cleared so trading only reopens on a fresh `pushPrices`.
+    function syncMultipliers(address[] calldata tokens) external onlyUpdater nonReentrant {
         S.requireInitialized();
         for (uint256 j; j < tokens.length; ++j) {
             (P.TokenInfo memory info, bool known) = P.resolve(tokens[j]);

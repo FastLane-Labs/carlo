@@ -802,14 +802,16 @@ stale_position_ms = 30000
 
 # xstock_sync_interval_secs — Interval (seconds) to poll onchain issuer multipliers for any token
 #   with `is_rebasing = true` and submit `PropAMM.syncMultipliers` whenever a multiplier changed.
-#   (No-op if no rebasing tokens are listed.)
+#   (No-op if no rebasing tokens are listed, or if set to `0` to require manual syncing.)
 #   Depends on: `[[monte.tokens]].is_rebasing = true` and RPC availability.
-#   Depended on by: xStock swap liveness (after an issuer rebase, swaps on that xStock revert with
-#   `"xstock: multiplier stale"` until `syncMultipliers` lands).
-#   Default: 5 (restores xStock quoting within ~5 seconds of an issuer rebase with tiny RPC cost).
-#   Range: min 2 (hard runtime clamp `.max(2)`) | max u64::MAX (practical: 2-15s).
+#   Depended on by: xStock swap liveness (after an issuer rebase, swaps/quotes on that xStock fail
+#   closed with `"xstock: multiplier stale"` until an updater calls `syncMultipliers` — which also
+#   clears that token's bid/ask sides — followed by a fresh `pushPrices` with updated valuations).
+#   Default: 5 (restores xStock multiplier sync within ~5 seconds; set to `0` to disable auto-sync
+#   when your price feeds may lag stock splits or corporate actions).
+#   Range: 0 (disabled) or min 5 (hard runtime clamp `.max(5)` when > 0) | max u64::MAX.
 #   Increase (e.g. 60s): slightly fewer RPC calls, but xStock swaps stay reverted longer after rebases.
-#   Decrease (e.g. 2s): minimal downtime across issuer rebases; slightly more `eth_call` reads.
+#   Set to 0: disables automatic syncing so operators sync explicitly once valuation feeds catch up.
 xstock_sync_interval_secs = 5
 
 # =============================================================================

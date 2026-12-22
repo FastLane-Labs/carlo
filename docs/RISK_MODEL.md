@@ -30,7 +30,7 @@ All hot quoting and swapping state lives inside `PropAMM`'s single Monad MIP-8 s
 | **Lane 2: Risk Policy** | `updater` | `pushRiskParams(bytes)` | `lambda`, `maxAge`, `widenPerBlock`, spreads, `volumeRate`, external offsets, anchor token, PSD covariance, pair spreads |
 | **Lane 4: Wrappers** | `updater` | `pushWrapperParams(bytes)` | Per-token `wrapperKind` (`0/1/2`), `wrapperCoeff`, `wrapperRefundPermille`, per-category `wrapperTargetUsd` |
 | **Admin Policy** | `admin` (cold / multisig) | `setInventoryCaps`, `setDefenseConfig`, `setTokenEnabled`, `setPairEnabled`, `setTakerContract`, `depositToken` | Hard caps, defenses, token/pair enablement, MON reserve targets, taker contract |
-| **Maintenance** | `gasRefiller` / `lendingManager` / anyone | `refillUpdaters`, Neverland/Euler calls, `syncMultipliers` (permissionless), `syncInventory` | EOA gas funding, lending health, xStock multipliers, balance sync |
+| **Maintenance** | `updater` / `gasRefiller` / `lendingManager` | `refillUpdaters`, Neverland/Euler calls, `syncMultipliers` (`onlyUpdater`, clears token sides), `syncInventory` | EOA gas funding, lending health, xStock multipliers, balance sync |
 
 ---
 
@@ -127,7 +127,7 @@ Tune related parameters together so you don't accidentally over-defend (zero fil
 - **90% quote / 100% settle:** Quotes cap at 90% of the limit to prevent reverts from minor drift before settlement.
 - **Native MON + WMON:** Native MON counts toward WMON's `CATEGORY_CAP` and Kelly exposure, not WMON's ERC-20 `TOKEN_CAP`.
 - **Always fund with `depositToken` (or call `syncInventory`):** Non-endpoint category members read Page 0's `INVENTORY` ledger; raw transfers without `syncInventory` are invisible to shared-category caps and Kelly math.
-- **Rebasing xStocks (`is_rebasing = true`):** Tracked in shares × `S.MULTIPLIER`. Swaps revert with `"xstock: multiplier stale"` if an issuer rebase lands before `syncMultipliers` runs (polled automatically every `risk.xstock_sync_interval_secs`).
+- **Rebasing xStocks (`is_rebasing = true`):** Tracked in immutable shares (`S.INVENTORY`) × `S.MULTIPLIER` in MIP-8 Page 0. Swaps, quotes, and `takerPricingContext` verify the live `getCurrentMultiplier()` for any traded xStock (cached once per token per transaction in EIP-1153 transient storage; non-traded xStocks trust Page 0 storage with zero external calls) and fail closed with `"xstock: multiplier stale"` if the issuer rebased. `syncMultipliers` is restricted to `onlyUpdater` and clears each changed token's bid/ask side bits in `CONTROL` so trading only reopens after a fresh `pushPrices`. Share settlement records exact physical `sharesOf` deltas with `±shareDust(m)` rounding tolerance.
 
 ---
 

@@ -104,7 +104,11 @@ library PropAMMQuoteCache {
     function preheatPair(address tokenIn, address tokenOut) internal {
         LoadedContext memory ctx;
         EndpointState memory ep;
-        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) return;
+        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+            I.requireLiveMultiplierCached(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierCached(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
+            return;
+        }
         _buildContext(tokenIn, tokenOut, false, true, ctx, ep);
     }
 
@@ -116,7 +120,10 @@ library PropAMMQuoteCache {
         require(amountIn > 0, "maker: zero fill");
         LoadedContext memory ctx;
         EndpointState memory ep;
-        if (!_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+            I.requireLiveMultiplierView(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierView(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
+        } else {
             _buildContextView(tokenIn, tokenOut, false, true, ctx, ep);
         }
         return _evaluateQuote(ctx, amountIn);
@@ -129,7 +136,10 @@ library PropAMMQuoteCache {
         require(amountIn > 0, "maker: zero fill");
         LoadedContext memory ctx;
         EndpointState memory ep;
-        if (!_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+            I.requireLiveMultiplierCached(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierCached(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
+        } else {
             _buildContext(tokenIn, tokenOut, false, true, ctx, ep);
         }
         return _evaluateQuote(ctx, amountIn);
@@ -142,7 +152,10 @@ library PropAMMQuoteCache {
     {
         LoadedContext memory ctx;
         EndpointState memory ep;
-        if (!_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+            I.requireLiveMultiplierView(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierView(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
+        } else {
             _buildContextView(tokenIn, tokenOut, true, true, ctx, ep);
         }
         for (uint256 i; i < amounts.length; ++i) {
@@ -161,6 +174,8 @@ library PropAMMQuoteCache {
         EndpointState memory ep;
         uint256 tokenLimit;
         if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+            I.requireLiveMultiplierView(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierView(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
             tokenLimit = ctx.quoteCaps.tokenLimit;
         } else {
             _buildContextView(tokenIn, tokenOut, true, false, ctx, ep);
@@ -182,13 +197,21 @@ library PropAMMQuoteCache {
         returns (LoadedContext memory ctx)
     {
         EndpointState memory ep;
-        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) return ctx;
+        if (_tryLoadPair(tokenIn, tokenOut, false, ctx, ep)) {
+            I.requireLiveMultiplierView(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierView(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
+            return ctx;
+        }
         _buildContextView(tokenIn, tokenOut, routing, false, ctx, ep);
     }
 
     function loadContext(address tokenIn, address tokenOut, bool routing) internal returns (LoadedContext memory ctx) {
         EndpointState memory ep;
-        if (_tryLoadPair(tokenIn, tokenOut, true, ctx, ep)) return ctx;
+        if (_tryLoadPair(tokenIn, tokenOut, true, ctx, ep)) {
+            I.requireLiveMultiplierCached(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+            I.requireLiveMultiplierCached(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
+            return ctx;
+        }
         _buildContext(tokenIn, tokenOut, routing, false, ctx, ep);
     }
 
@@ -244,6 +267,8 @@ library PropAMMQuoteCache {
             ctx.outputUnits = I.physicalUnits(takerTokenIn, ctx.tokenOut.isRebasing);
             ctx.inputMultiplier = I.multiplierByIndex(ctx.tokenIn.index);
             ctx.outputMultiplier = I.multiplierByIndex(ctx.tokenOut.index);
+            I.requireLiveMultiplierView(ctx.tokenIn.index, takerTokenOut, ctx.inputMultiplier);
+            I.requireLiveMultiplierView(ctx.tokenOut.index, takerTokenIn, ctx.outputMultiplier);
             ctx.inputBalance = I.amountAtMultiplier(ctx.inputUnits, ctx.inputMultiplier);
             ctx.outputBalance = I.amountAtMultiplier(ctx.outputUnits, ctx.outputMultiplier);
             require(
@@ -302,6 +327,8 @@ library PropAMMQuoteCache {
         EndpointState memory ep;
         (uint256 control, uint256 inWord, uint256 outWord) =
             _loadBaseFieldsInternal(tokenIn, tokenOut, false, true, ctx, ep);
+        I.requireLiveMultiplierView(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+        I.requireLiveMultiplierView(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
 
         uint8 tokens = uint8(control >> S.TOKEN_COUNT_SHIFT) & 63;
         uint8 categories = uint8(control >> S.CATEGORY_COUNT_SHIFT) & 63;
@@ -580,6 +607,8 @@ library PropAMMQuoteCache {
         EndpointState memory ep
     ) private view {
         (uint256 control, uint256 inWord, uint256 outWord) = _loadBaseFields(tokenIn, tokenOut, routing, ctx, ep);
+        I.requireLiveMultiplierView(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+        I.requireLiveMultiplierView(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
         uint8 tokens = uint8(control >> S.TOKEN_COUNT_SHIFT) & 63;
         uint8 categories = uint8(control >> S.CATEGORY_COUNT_SHIFT) & 63;
 
@@ -606,6 +635,8 @@ library PropAMMQuoteCache {
         EndpointState memory ep
     ) private {
         (uint256 control, uint256 inWord, uint256 outWord) = _loadBaseFields(tokenIn, tokenOut, routing, ctx, ep);
+        I.requireLiveMultiplierCached(ctx.tokenIn.index, tokenIn, ctx.inputMultiplier);
+        I.requireLiveMultiplierCached(ctx.tokenOut.index, tokenOut, ctx.outputMultiplier);
         uint8 tokens = uint8(control >> S.TOKEN_COUNT_SHIFT) & 63;
         uint8 categories = uint8(control >> S.CATEGORY_COUNT_SHIFT) & 63;
 

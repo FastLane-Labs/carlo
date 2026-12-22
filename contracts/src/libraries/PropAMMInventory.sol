@@ -48,12 +48,65 @@ library PropAMMInventory {
         require(value != 0 && value <= MAX_MULTIPLIER, "xstock: multiplier range");
         if (S.field(S.MULTIPLIER, index, 128, 2) == value) return;
         S.setField(S.MULTIPLIER, index, 128, 2, value);
+        // Clear this token's bid/ask side bits in CONTROL so trading cannot reopen on stale
+        // pre-rebase prices; a fresh `pushPrices` is required to re-enable either side.
+        uint256 sideMask = uint256(3) << (S.SIDES_SHIFT + uint256(index) * 2);
+        uint256 control = S.read(S.CONTROL);
+        if ((control & sideMask) != 0) {
+            S.write(S.CONTROL, control & ~sideMask);
+        }
         emit MakerMultiplierUpdated(token, value);
+    }
+
+    /// @notice Verifies that a rebasing token's live issuer multiplier matches `stored`, caching
+    ///         the verified token index in EIP-1153 transient storage so subsequent swaps/quotes
+    ///         touching the same token in the same transaction make zero extra external calls.
+    function requireLiveMultiplierCached(uint8 index, address token, uint256 stored) internal {
+        if (stored == 0) return;
+        uint256 bit = uint256(1) << index;
+        uint256 mask = S.readTransient(S.T_XSTOCK_MULT_VERIFIED);
+        if ((mask & bit) != 0) return;
+        (uint256 live,,) = IXStockMultiplier(token).getCurrentMultiplier();
+        require(live == stored, "xstock: multiplier stale");
+        S.writeTransient(S.T_XSTOCK_MULT_VERIFIED, mask | bit);
+    }
+
+    /// @notice View-compatible live multiplier check. Reuses the per-tx transient cache if a prior
+    ///         mutating call already verified `index` in this transaction, otherwise queries the issuer.
+    function requireLiveMultiplierView(uint8 index, address token, uint256 stored) internal view {
+        if (stored == 0) return;
+        uint256 bit = uint256(1) << index;
+        if ((S.readTransient(S.T_XSTOCK_MULT_VERIFIED) & bit) != 0) return;
+        (uint256 live,,) = IXStockMultiplier(token).getCurrentMultiplier();
+        require(live == stored, "xstock: multiplier stale");
+    }
+
+    /// @notice Non-reverting view check for `isPairReady`: returns true for non-rebasing tokens and
+    ///         for rebasing tokens whose stored multiplier is non-zero and equals the issuer's live value.
+    function isLiveMultiplierSyncedView(uint8 index, address token, bool rebasing) internal view returns (bool) {
+        if (!rebasing) return true;
+        uint256 stored = S.field(S.MULTIPLIER, index, 128, 2);
+        if (stored == 0) return false;
+        uint256 bit = uint256(1) << index;
+        if ((S.readTransient(S.T_XSTOCK_MULT_VERIFIED) & bit) != 0) return true;
+        try IXStockMultiplier(token).getCurrentMultiplier() returns (uint256 live, uint256, uint256) {
+            return live == stored;
+        } catch {
+            return false;
+        }
     }
 
     function transferDust(uint256 m) internal pure returns (uint256) {
         if (m == 0) return 0;
         uint256 dust = (m - 1) / 1e18 + 1;
+        return dust < 2 ? 2 : dust;
+    }
+
+    /// @notice Maximum share-level rounding tolerance (in shares) around a single xStock transfer:
+    ///         equivalent to `transferDust(m)` nominal wei converted to shares, with a 2-share floor.
+    function shareDust(uint256 m) internal pure returns (uint256) {
+        if (m == 0) return 0;
+        uint256 dust = Math.mulDiv(transferDust(m), 1e18, m, Math.Rounding.Ceil);
         return dust < 2 ? 2 : dust;
     }
 

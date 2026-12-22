@@ -148,7 +148,7 @@ pub enum Action {
     PushRisk(RiskAction),
     /// Submit a Maker Lane 4 (`pushWrapperParams`) update with an already-encoded wire payload.
     PushWrappers(WrapperAction),
-    /// Submit a permissionless `syncMultipliers(tokens)` transaction for stale rebasing xStocks.
+    /// Submit an updater-authenticated `syncMultipliers(tokens)` transaction for stale rebasing xStocks.
     SyncXStocks {
         tokens: Vec<[u8; 20]>,
         fee: TxFeeQuote,

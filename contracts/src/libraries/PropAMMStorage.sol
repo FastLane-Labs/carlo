@@ -97,6 +97,9 @@ library PropAMMStorage {
     // -------------------------------------------------------------------------
     uint256 internal constant T_QUOTE_GLOBAL_VER = uint256(keccak256("montePropAMM.quoteCache.v1.globalVer"));
     uint256 internal constant T_QUOTE_CAT_VERSIONS = T_QUOTE_GLOBAL_VER + 1;
+    /// @notice Per-tx transient bitmask of rebasing token indices whose live issuer multiplier
+    ///         has already been verified equal to `S.MULTIPLIER` in the current transaction.
+    uint256 internal constant T_XSTOCK_MULT_VERIFIED = uint256(keccak256("montePropAMM.xstockMultVerified.v1"));
 
     /// @notice Configurable onchain execution defense parameters stored in slot 3 (`DEFENSE_CONFIG`).
     struct DefenseConfig {
@@ -307,14 +310,30 @@ library PropAMMStorage {
         }
     }
 
+    function readTransient(uint256 slot) internal view returns (uint256 value) {
+        assembly ("memory-safe") {
+            value := tload(slot)
+        }
+    }
+
+    function writeTransient(uint256 slot, uint256 value) internal {
+        assembly ("memory-safe") {
+            tstore(slot, value)
+        }
+    }
+
     function invalidateQuoteGlobal() internal {
         uint256 globalSlot = T_QUOTE_GLOBAL_VER;
         uint256 catSlot = T_QUOTE_CAT_VERSIONS;
+        uint256 multSlot = T_XSTOCK_MULT_VERIFIED;
         assembly ("memory-safe") {
             let g := tload(globalSlot)
             if g {
                 tstore(globalSlot, add(g, 1))
                 tstore(catSlot, 0)
+            }
+            if tload(multSlot) {
+                tstore(multSlot, 0)
             }
         }
     }
