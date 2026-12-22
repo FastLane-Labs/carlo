@@ -3850,6 +3850,7 @@ async fn failed_startup_hook_stops_core_watchdog_requires_block_and_leader_expir
             chain_id: 143,
             prop_amm: [0u8; 20],
             tracked_senders: vec![],
+            tracked_xstocks: vec![],
             initial_head: head_id(100, 0x10, 0x09, t0),
             synthetic_local: true,
             offline_clock: true,

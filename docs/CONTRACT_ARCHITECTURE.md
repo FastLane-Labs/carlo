@@ -55,11 +55,11 @@ Never place your root `admin` / beacon-owner key on a hot bot server:
 | **`factoryOwner`** | `PropAMMFactory` | 2-step | Add/deprecate official impls, set default addresses, UUPS factory upgrades | Touching any deployed `PropAMM` or `PropAMMBeacon` |
 | **`beacon owner`** | `PropAMMBeacon` | 2-step (no renounce) | `upgradeTo`, `emergencyUpgradeWithoutFactory` | Moving pool funds or roles unless also `PropAMM.admin` |
 | **`admin`** | `PropAMM` | 2-step | List/retire tokens, enable tokens/pairs, caps, defenses, shadow/pause, set roles & `takerContract`, lending config, deposit/withdraw | N/A — keep cold / multisig |
-| **`updater`** | `PropAMM` | Admin-managed | `pushPrices`, `pushRiskParams`, `pushWrapperParams`, `syncInventory`, `executeTaker*`, `fastLaneCall` | Withdrawing funds, changing caps/defenses/taker/roles, borrowing |
+| **`updater`** | `PropAMM` | Admin-managed | `pushPrices`, `pushRiskParams`, `pushWrapperParams`, `syncMultipliers`, `syncMultipliersAndPushPrices`, `syncInventory`, `executeTaker*`, `fastLaneCall` | Withdrawing funds, changing caps/defenses/taker/roles, borrowing |
 | **`gasRefiller`** | `PropAMM` | Admin-managed | `refillUpdaters` (approved updaters only, capped by `maxUpdaterRefillBalance`), `maintainNativeReserve` | Arbitrary transfers, over-unwrapping WMON, withdrawing ERC-20s |
 | **`lendingManager`** | `PropAMM` | Admin-managed | Neverland & Euler borrow/repay/collateral moves (new borrows blocked while paused or in shadow mode; repays & collateral protection stay open) | Whitelisting vaults or withdrawing tokens externally |
 | **`takerContract`** | `PropAMM` | Admin-managed (default `0x0`) | `takerBorrowInventory`, `takerBorrowNative`, wrap/unwrap, `takerReconcileInventory`, `takerPushPrices` (all blocked in shadow mode) | **Full custody risk if buggy — read [`TAKER_SECURITY.md`](./TAKER_SECURITY.md)** |
-| **Permissionless** | `PropAMM` | Anyone | `syncMultipliers`, read quotes, `shadowSimulateSwap`, live swaps | Any state/policy mutation |
+| **Permissionless** | `PropAMM` | Anyone | Read quotes, `shadowSimulateSwap`, live swaps | Any state/policy mutation |
 
 ---
 

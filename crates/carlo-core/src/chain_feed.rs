@@ -18,7 +18,8 @@ use crate::wire::{
     SLOT_CONTROL, SLOT_COVARIANCE, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC, SLOT_INVENTORY,
     SLOT_INVENTORY_ZERO, SLOT_METADATA, SLOT_MULTIPLIER, SLOT_PAIR_ENABLED, SLOT_PAIR_SPREAD,
     SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TARGET, SLOT_TOKEN, SLOT_TOKEN_CAP, SLOT_WRAPPER,
-    WIRE_VERSION, Word, decode_price_usd, mul_div_u128, topics,
+    WIRE_VERSION, Word, advance_price_sequence_epoch, decode_price_usd, mul_div_u128,
+    rescale_packed_price_for_multiplier, topics,
 };
 use std::time::Instant;
 
@@ -377,6 +378,7 @@ pub fn apply_prop_amm_log(
             .enumerate()
             .find(|(_, t)| t.address == token)
         {
+            let old_mult = tok.stored_multiplier;
             tok.stored_multiplier = mult;
             if tok.is_rebasing && mult > 0 {
                 tok.physical_balance =
@@ -384,6 +386,25 @@ pub fn apply_prop_amm_log(
             }
             let mult_slot = usize::from(SLOT_MULTIPLIER) + (idx >> 1);
             snap.page_words[mult_slot].set_u128_half(idx & 1, mult);
+            if mult != old_mult {
+                // Mirror `PropAMM.syncMultipliers`: proportionally rescale stored price, clear
+                // this token's bid/ask side bits, and jump `CONTROL.sequence` by +16 (if this
+                // log came from `syncMultipliersAndPushPrices`, the immediately following
+                // `MakerPageUpdated(1, ...)` overwrites prices, sides, and control atomically).
+                let rescaled = rescale_packed_price_for_multiplier(tok.packed_price, old_mult, mult);
+                tok.packed_price = rescaled;
+                tok.price_usd = decode_price_usd(rescaled).ok();
+                let price_slot = usize::from(SLOT_PRICE) + (idx >> 2);
+                snap.page_words[price_slot].set_bits((idx & 3) * 64, 64, rescaled);
+
+                let side_clear_mask = 3u64 << (idx * 2);
+                snap.sides_mask &= !side_clear_mask;
+                snap.page_words[usize::from(SLOT_CONTROL)].set_bits(68 + idx * 2, 2, 0);
+
+                let jumped_seq = advance_price_sequence_epoch(snap.price_sequence);
+                snap.price_sequence = jumped_seq;
+                snap.page_words[usize::from(SLOT_CONTROL)].set_bits(20, 16, u64::from(jumped_seq));
+            }
             return PoolDeltaOutcome::Applied;
         }
         return PoolDeltaOutcome::NeedsResnapshot("MakerMultiplierUpdated unknown token");
@@ -1215,5 +1236,39 @@ mod tests {
             snap.page_words[usize::from(SLOT_EULER_EVC)].get_u64(160, 32),
             5
         );
+    }
+
+    #[test]
+    fn incremental_log_applier_multiplier_update_clears_only_target_token_sides() {
+        let prop_amm = [0xaa; 20];
+        let mut snap = sample_snap();
+        snap.tokens[1].is_rebasing = true;
+        snap.tokens[1].accounted_units = 1_000_000_000_000_000_000; // 1.0 share
+        snap.tokens[1].stored_multiplier = 1_000_000_000_000_000_000; // 1.0
+        snap.tokens[1].physical_balance = 1_000_000_000_000_000_000;
+        snap.sides_mask = 0x0f; // both token 0 (bits 0..1) and token 1 (bits 2..3) enabled
+        snap.page_words[usize::from(SLOT_CONTROL)].set_bits(68, 4, 0x0f);
+
+        let mut tok_topic = [0u8; 32];
+        tok_topic[12..32].copy_from_slice(&snap.tokens[1].address);
+        let new_mult: u128 = 4_000_000_000_000_000_000; // 4-for-1 split
+        let mult_log = ChainLog {
+            address: prop_amm,
+            topics: vec![
+                event_topic("MakerMultiplierUpdated(address,uint256)"),
+                tok_topic,
+            ],
+            data: Word::from_u128(new_mult).0.to_vec(),
+        };
+
+        assert_eq!(
+            apply_prop_amm_log(&mut snap, prop_amm, &mult_log),
+            PoolDeltaOutcome::Applied
+        );
+        assert_eq!(snap.tokens[1].stored_multiplier, new_mult);
+        assert_eq!(snap.tokens[1].physical_balance, 4_000_000_000_000_000_000);
+        // Token 1's sides (bits 2..3) cleared; token 0's sides (bits 0..1) preserved!
+        assert_eq!(snap.sides_mask, 0x03);
+        assert_eq!(snap.page_words[usize::from(SLOT_CONTROL)].get_u64(68, 4), 0x03);
     }
 }

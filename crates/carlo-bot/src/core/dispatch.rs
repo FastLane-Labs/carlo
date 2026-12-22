@@ -27,10 +27,10 @@ impl<S: Strategy> EngineCore<S> {
             Action::PushRisk(act) => self.handle_push_risk(act, cmds),
             Action::PushWrappers(act) => self.handle_push_wrappers(act, cmds),
             Action::SyncXStocks {
-                tokens,
+                updates,
                 fee,
                 gas_limit,
-            } => self.handle_sync_xstocks(tokens, fee, gas_limit, cmds),
+            } => self.handle_sync_xstocks(updates, fee, gas_limit, cmds),
             Action::ExecuteTaker(act) => self.handle_taker_batch(vec![*act], cmds),
             Action::ExecuteTakerBatch(batch) => self.handle_taker_batch(batch, cmds),
             Action::RawTx(act) => self.handle_raw_tx(act, cmds),

@@ -1014,12 +1014,24 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
 }
 
 /// Exact mirror of `PropAMMInventory.transferDust`: returns `0` for non-rebasing tokens, and
-/// `max(2, ceil(multiplier / 1e18))` for any rebasing xStock (including `multiplier == 1e18`).
+/// `ceil((shareDust(m) + 1) * m / 1e18)` for any rebasing xStock so transfer dust covers `floor`
+/// rounding plus the full tolerated `-shareDust(m)` share shortfall.
 fn transfer_dust(is_rebasing: bool, stored_multiplier: u128) -> u128 {
+    const WAD: u128 = 1_000_000_000_000_000_000;
     if !is_rebasing || stored_multiplier == 0 {
         0
     } else {
-        stored_multiplier.div_ceil(1_000_000_000_000_000_000).max(2)
+        let share_dust = if stored_multiplier >= 2 * WAD {
+            2
+        } else {
+            (2 * WAD).div_ceil(stored_multiplier).max(2)
+        };
+        let factor = share_dust.saturating_add(1);
+        let q = stored_multiplier / WAD;
+        let r = stored_multiplier % WAD;
+        factor
+            .saturating_mul(q)
+            .saturating_add(factor.saturating_mul(r).div_ceil(WAD))
     }
 }
 
@@ -1344,10 +1356,12 @@ mod tests {
         let g_huge = compute_taker_outer_gas_limit(40_000_000, 29_000_000, 1_000_000, true, true);
         assert_eq!(g_huge, MONAD_MAX_TX_GAS);
 
-        // Rebasing dust rule matches PropAMMInventory.transferDust: 2 wei even at multiplier == 1e18!
+        // Rebasing dust rule matches PropAMMInventory.transferDust: ceil((shareDust(m) + 1) * m / 1e18)
         assert_eq!(transfer_dust(false, 1_000_000_000_000_000_000), 0);
-        assert_eq!(transfer_dust(true, 1_000_000_000_000_000_000), 2);
-        assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 3);
+        assert_eq!(transfer_dust(true, 1_000_000_000_000_000_000), 3);
+        assert_eq!(transfer_dust(true, 1_050_000_000_000_000_000), 4);
+        assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 8);
+        assert_eq!(transfer_dust(true, 105_000_000_000_000_000), 3);
     }
 
     #[test]

@@ -166,7 +166,7 @@ See [`crates/carlo-bot/examples/custom_strategy.rs`](../crates/carlo-bot/example
 | `Event::SignalsUpdated` / `SignalDelta` / `MooseDepthUpdated` / `TimerTick` | Evaluates Taker + Maker | Full access |
 | `Event::MooseQuoteReady` | Handled by `TakerPlanner::on_moose_quote_ready` | Full access |
 | `Event::RiskPayloadReady` / `RiskBuildFailed` | Emits `PushRisk` / clears in-flight flag | Full access |
-| `Event::StaleXStocksFound` / `CapitalCycleDone` | Emits `SyncXStocks` / refreshes Lane 2 risk | Full access |
+| `Event::XStockSchedulesSeeded` / `CapitalCycleDone` | Syncs xStock multipliers via `world.xstock_multipliers` / refreshes Lane 2 risk | Full access |
 | `Event::Custom(_)` | Ignored | Full access |
 | `on_tx_broadcast` / `on_tx_observed` / `on_tx_included` / `on_proposal_rejected` | Forwarded to `SendScheduler` | Full access |
 | `on_taker_dispatched` / `on_taker_dispatch_error` / `on_taker_confirmed` | Forwarded to `TakerPlanner` | Full access |

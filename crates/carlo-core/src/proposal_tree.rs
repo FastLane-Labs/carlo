@@ -434,7 +434,7 @@ impl ProposalTree {
             let mut updated = existing;
             updated.head = head;
             updated.highest_applied_price_seq =
-                advance_seq(updated.highest_applied_price_seq, pool_arc.price_sequence);
+                merge_canonical_seq(updated.highest_applied_price_seq, pool_arc.price_sequence);
             updated.pool = pool_arc;
             updated.block_ended = true;
             updated.seq = seq;
@@ -518,7 +518,7 @@ impl ProposalTree {
         if reorg_detected {
             self.bump_epoch();
         }
-        let highest_seq = advance_seq(parent.highest_applied_price_seq, pool_arc.price_sequence);
+        let highest_seq = merge_canonical_seq(parent.highest_applied_price_seq, pool_arc.price_sequence);
         let seq = self.alloc_seq();
         let mut node = ProposalNode {
             key,
@@ -1225,6 +1225,20 @@ fn apply_receipt_to_node(
 fn advance_seq(prev: u16, candidate: u16) -> u16 {
     if candidate != 0 && (prev == 0 || sequence_advances(prev, candidate)) {
         candidate
+    } else {
+        prev
+    }
+}
+
+/// Merges an authoritative block snapshot's `canon_seq` with `prev` (which may be ahead by
+/// `1..15` from an early `TxIncluded` receipt). Handles normal increments, wraparound, AND
+/// `+16` epoch jumps from `syncMultipliers` / `syncMultipliersAndPushPrices`.
+#[inline]
+fn merge_canonical_seq(prev: u16, canon_seq: u16) -> u16 {
+    if canon_seq == 0 {
+        prev
+    } else if prev == 0 || !sequence_advances(canon_seq, prev) {
+        canon_seq
     } else {
         prev
     }

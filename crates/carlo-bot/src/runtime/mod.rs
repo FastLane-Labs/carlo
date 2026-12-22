@@ -9,11 +9,12 @@ pub use broadcaster::{NoopJournalSink, RpcTxTransport, TxBroadcaster, TxJournalS
 pub use workers::{
     AsyncWorkers, CapitalCycleInput, CapitalCycleOutcome, CapitalManager,
     DefaultLendingCapitalManager, EffectHandler, NoopCapitalManager, NoopEffectHandler,
-    read_onchain_lending_exposures_rpc, read_stale_xstock_multipliers_rpc,
-    rpc_receipt_to_inclusion,
+    read_onchain_lending_exposures_rpc, rpc_receipt_to_inclusion,
 };
 
-use crate::chain_feed::{ChainFeed, ChainFeedContext, NatsExecEventsFeed, RpcPollingChainFeed};
+use crate::chain_feed::{
+    ChainFeed, ChainFeedContext, NatsExecEventsFeed, RpcPollingChainFeed, XStockRpcLogFilter,
+};
 use crate::core::EngineCore;
 use crate::leader::FastLaneLeaderClient;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
@@ -1135,7 +1136,33 @@ impl<S: Strategy> RuntimeBuilder<S> {
             ));
         }
 
-        // 7. Spawn primary ChainFeed (using zero-hop `spawn_direct`) + automatic HTTP RPC fallback watchdog.
+        // 7. Collect actively tracked rebasing xStocks, seed any pre-existing issuer schedules
+        //    ONCE at startup (zero periodic polling), and spawn primary ChainFeed + RPC fallback.
+        let mut tracked_xstocks: Vec<[u8; 20]> = Vec::new();
+        for tok in &initial_snap.tokens {
+            if tok.is_rebasing && !tracked_xstocks.contains(&tok.address) {
+                tracked_xstocks.push(tok.address);
+            }
+        }
+        for ct in &cfg.monte.tokens {
+            if ct.is_rebasing
+                && let Ok(addr) = parse_address(&ct.address)
+                && !tracked_xstocks.contains(&addr)
+            {
+                tracked_xstocks.push(addr);
+            }
+        }
+        let initial_xstock_schedules = if !synthetic_local && !tracked_xstocks.is_empty() {
+            rpc.read_xstock_schedules_at(
+                &tracked_xstocks,
+                &initial_head.block_tag(),
+                initial_head.timestamp,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
         let last_block_ms = Arc::new(AtomicU64::new(0));
         let primary_disconnected = Arc::new(AtomicBool::new(false));
         let is_rpc_primary = feed_name == "rpc-polling";
@@ -1144,6 +1171,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 chain_id: cfg.chain.chain_id,
                 prop_amm,
                 tracked_senders: updater_addrs.clone(),
+                tracked_xstocks: tracked_xstocks.clone(),
                 initial_head: initial_head.clone(),
                 synthetic_local,
                 offline_clock,
@@ -1163,6 +1191,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             let origin = Instant::now();
             tokio::spawn(async move {
                 let mut last_fallback_block = initial_head.block_number;
+                let mut xstock_filter = XStockRpcLogFilter::new(tracked_xstocks);
                 let mut ticker = tokio::time::interval(poll_interval);
                 loop {
                     tokio::select! {
@@ -1177,11 +1206,16 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 && let Ok(snap) =
                                     rpc_c.read_prop_amm_state_at(prop_amm, &h.block_tag()).await
                             {
+                                let from_block = last_fallback_block.saturating_add(1);
+                                xstock_filter.sync_addresses_from_snapshot(&snap);
+                                let logs = xstock_filter
+                                    .poll_range(&rpc_c, from_block, h.block_number)
+                                    .await;
                                 last_fallback_block = h.block_number;
                                 let _ = tx_c.send_high(Event::Chain {
                                     event: ChainEvent::Block {
                                         head: ChainBlockHead::from(h),
-                                        logs: Vec::new(),
+                                        logs,
                                         snapshot: Some(Box::new(snap)),
                                     },
                                     from_fallback: true,
@@ -1249,6 +1283,11 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     }
                     core.seed_initial_state(initial_head, initial_snap)
                         .map_err(|e| anyhow!(e))?;
+                    if !initial_xstock_schedules.is_empty() {
+                        core.world
+                            .xstock_multipliers
+                            .seed_rpc_schedules(&initial_xstock_schedules);
+                    }
                     quiet_core.store(core.is_quiet_window(), Ordering::Release);
                     Ok((core, inline_proc))
                 })();

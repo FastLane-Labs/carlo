@@ -74,7 +74,15 @@ async fn run_with_exec_events(shutdown_rx: watch::Receiver<bool>) -> Result<()> 
 }
 ```
 
-Pass `None` instead of `Some(ShadowMode::Local)` to use `cfg.shadow.mode`. Implement the 3-method `ChainFeed` trait directly if you want automatic startup context (`ctx.prop_amm`, `ctx.tracked_senders`).
+Pass `None` instead of `Some(ShadowMode::Local)` to use `cfg.shadow.mode`. Implement the 3-method `ChainFeed` trait directly if you want automatic startup context (`ctx.prop_amm`, `ctx.tracked_senders`, `ctx.tracked_xstocks`).
+
+### Event-Driven Rebasing xStock Tracking (Zero Periodic Polling)
+
+Whenever rebasing xStock tokens (`is_rebasing = true`) are listed on `PropAMM` or configured in TOML, Carlo populates `ctx.tracked_xstocks` and tracks multiplier changes strictly via events (seeded once at startup and explicit recovery resnapshot, with zero periodic polling):
+
+- **Execution-events feeds:** Forward `ChainEvent::StorageUpdated` for Backed storage slots `0x106` (`lastMultiplier`), `0x10b` (`newMultiplier`), and `0x10c` (`newMultiplierActivationTime`) on `ctx.tracked_xstocks` (covering both event-emitting and silent Backed implementations) and/or include `MultiplierScheduled(uint256,uint256)` / `MultiplierUpdated(uint256)` logs in `ChainEvent::Block { logs }`.
+- **RPC polling / RPC fallback:** Automatically installs an EVM log filter (`eth_newFilter` + `eth_getFilterChanges`, falling back to ranged `eth_getLogs`) for `MultiplierScheduled` / `MultiplierUpdated` across all tracked rebasing xStocks.
+- **Fail-closed hold & verified sync:** Carlo pulls Maker sides and halts Taker routes ahead of activation and submits `PropAMM.syncMultipliers(tokens, expectedMultipliers)`, which verifies `expectedMultiplier == getCurrentMultiplier()` onchain before syncing and allowing the token to re-enable.
 
 ---
 

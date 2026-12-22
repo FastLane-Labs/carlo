@@ -56,10 +56,8 @@ pub struct EngineCore<S: Strategy> {
     resnap_failures: u32,
     capital_in_flight: bool,
     refill_in_flight: bool,
-    xstock_check_in_flight: bool,
     moose_depth_in_flight: bool,
     shadow_probe_in_flight: bool,
-    last_xstock_check: Option<Instant>,
     last_capital_cycle: Option<Instant>,
     last_refill_cycle: Option<Instant>,
     last_shadow_probe: Option<Instant>,
@@ -107,10 +105,8 @@ impl<S: Strategy> EngineCore<S> {
             resnap_failures: 0,
             capital_in_flight: false,
             refill_in_flight: false,
-            xstock_check_in_flight: false,
             moose_depth_in_flight: false,
             shadow_probe_in_flight: false,
-            last_xstock_check: None,
             last_capital_cycle: None,
             last_refill_cycle: None,
             last_shadow_probe: None,
@@ -320,9 +316,13 @@ impl<S: Strategy> EngineCore<S> {
             | Event::LendingExposuresLoaded { .. }
             | Event::LendingExposuresFailed { .. } => true,
 
-            Event::StaleXStocksFound { .. } => {
-                self.xstock_check_in_flight = false;
-                true
+            Event::XStockSchedulesSeeded { epoch, schedules } => {
+                if *epoch == self.world.chain.chain_epoch() {
+                    self.world.xstock_multipliers.seed_rpc_schedules(schedules);
+                    true
+                } else {
+                    false
+                }
             }
 
             Event::CapitalCycleDone {

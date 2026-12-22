@@ -43,6 +43,7 @@ contract MockXStock {
     string public symbol;
     uint8 public immutable decimals = 18;
     uint256 public multiplier = 1e18;
+    int256 public shareBias;
     mapping(address => uint256) public sharesOf;
     mapping(address => mapping(address => uint256)) public allowance;
 
@@ -54,6 +55,10 @@ contract MockXStock {
 
     function setMultiplier(uint256 m) external {
         multiplier = m;
+    }
+
+    function setShareBias(int256 bias) external {
+        shareBias = bias;
     }
 
     function getCurrentMultiplier() external view returns (uint256, uint256, uint256) {
@@ -91,6 +96,12 @@ contract MockXStock {
 
     function _move(address from, address to, uint256 amount) private returns (bool) {
         uint256 shares = Math.mulDiv(amount, 1e18, multiplier);
+        if (shareBias > 0) {
+            shares += uint256(shareBias);
+        } else if (shareBias < 0) {
+            uint256 sub = uint256(-shareBias);
+            shares = shares > sub ? shares - sub : 0;
+        }
         sharesOf[from] -= shares;
         sharesOf[to] += shares;
         return true;
