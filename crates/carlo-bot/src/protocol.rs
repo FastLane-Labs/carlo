@@ -107,6 +107,11 @@ pub enum Event {
     /// Background Lane 2 build failed.
     RiskBuildFailed { epoch: u64, error: String },
     /// Pinned Neverland/Euler lending exposures loaded off-loop for custom risk encoders.
+    ///
+    /// Note: The default RPC reader skips disabled or unconfigured providers (`neverland_enabled` /
+    /// `euler_enabled` / unset onchain registries), so empty maps reflect only the providers
+    /// enabled and configured on the active snapshot. Strategies requiring specific provider
+    /// coverage should enforce that check directly.
     LendingExposuresLoaded {
         epoch: u64,
         registry_generation: u32,

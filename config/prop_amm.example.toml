@@ -750,6 +750,11 @@ max_age_blocks = 20
 #   tight during a bot crash or RPC freeze until hard expiry!
 widen_per_block_bps = 0.50
 
+# round_up_spreads — When true, Lane 2 `pushRiskParams` quantizes `lambda`, `widen_per_block_bps`,
+#   and spreads conservatively upward (`ceil`) instead of nearest-tick rounding.
+#   Default: false (nearest 0.01 bp wire tick).
+round_up_spreads = false
+
 # risk_push_interval_secs — Periodic background interval (seconds) for refreshing Lane 2
 #   `pushRiskParams` (which publishes `externalOffset` from latest offchain positions / onchain
 #   debts, plus spreads, `lambda`, `max_age_blocks`, `widen_per_block_bps`, and covariance).
@@ -1332,6 +1337,13 @@ check_interval_secs = 15
 #   to `"onchain"` or `"both"` AND enable matching `risk.neverland_enabled` / `risk.euler_enabled`
 #   flags so `pushRiskParams` never overwrites live onchain debt or posted collateral with zero!
 enabled = false
+
+# capital_manager_enabled — Independently schedule periodic `CapitalManager::run_cycle` ticks even
+#   when `lending.enabled = false` (so custom capital adapters installed via
+#   `RuntimeBuilder::with_capital_manager(...)` can run without enabling Neverland/Euler lending).
+#   Note: installing an adapter and enabling periodic scheduling are separate steps.
+#   Default: false (automatic when `lending.enabled = true`).
+capital_manager_enabled = false
 
 # lending_manager_key_env — Environment variable name containing the dedicated least-privilege
 #   `lendingManager` EOA hex private key. Keep funded with MON for gas (bot warns below 0.5 MON).

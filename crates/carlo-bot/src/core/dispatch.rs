@@ -83,30 +83,34 @@ impl<S: Strategy> EngineCore<S> {
             }
             Action::RefreshLendingExposures => {
                 let epoch = self.world.chain.chain_epoch();
-                if !matches!(
+                let immediate_err = if !matches!(
                     self.world.cfg.risk.borrows_mode,
                     BorrowsMode::Onchain | BorrowsMode::Both
                 ) {
+                    Some("onchain borrows disabled (risk.borrows_mode is not onchain/both)")
+                } else if self.world.head().is_none() || self.world.pool().is_none() {
+                    Some("pool snapshot not loaded yet")
+                } else {
+                    None
+                };
+                if let Some(reason) = immediate_err {
                     let fail_ev = Event::LendingExposuresFailed {
                         epoch,
-                        error: "onchain borrows disabled (risk.borrows_mode is not onchain/both)"
-                            .to_owned(),
+                        error: reason.to_owned(),
                     };
-                    let mut ignored = ActionBuf::default();
-                    self.strategy.on_event(&self.world, &fail_ev, &mut ignored);
+                    let mut followup = ActionBuf::default();
+                    self.strategy.on_event(&self.world, &fail_ev, &mut followup);
+                    for act in followup.drain() {
+                        if !matches!(act, Action::RefreshLendingExposures) {
+                            self.translate_action(act, cmds);
+                        }
+                    }
                     return;
                 }
                 if let (Some(head), Some(snap)) =
                     (self.world.head().cloned(), self.world.pool().cloned())
                 {
                     cmds.push(Command::RefreshLendingExposures { epoch, head, snap });
-                } else {
-                    let fail_ev = Event::LendingExposuresFailed {
-                        epoch,
-                        error: "pool snapshot not loaded yet".to_owned(),
-                    };
-                    let mut ignored = ActionBuf::default();
-                    self.strategy.on_event(&self.world, &fail_ev, &mut ignored);
                 }
             }
             Action::CustomEffect(payload) => cmds.push(Command::Custom(payload)),

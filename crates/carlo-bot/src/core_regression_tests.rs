@@ -6306,6 +6306,7 @@ fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
                 }
                 Event::LendingExposuresFailed { error, .. } => {
                     self.failed_errors.lock().unwrap().push(error.clone());
+                    out.push(Action::CustomEffect(Box::new(123u32)));
                 }
                 _ => {}
             }
@@ -6350,6 +6351,10 @@ fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
     );
     assert_eq!(errs_off.lock().unwrap().len(), 1);
     assert!(errs_off.lock().unwrap()[0].contains("borrows_mode"));
+    assert!(
+        cmds_off.iter().any(|c| matches!(c, Command::Custom(_))),
+        "actions emitted on immediate LendingExposuresFailed must be preserved"
+    );
 
     // 2. Enabled borrows_mode BEFORE initial pool snapshot -> LendingExposuresFailed.
     let mut cfg_unseeded = base_config();
@@ -6380,6 +6385,10 @@ fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
     );
     assert_eq!(errs_unseeded.lock().unwrap().len(), 1);
     assert!(errs_unseeded.lock().unwrap()[0].contains("snapshot"));
+    assert!(
+        cmds_unseeded.iter().any(|c| matches!(c, Command::Custom(_))),
+        "actions emitted on pre-snapshot LendingExposuresFailed must be preserved"
+    );
 
     // 3. Standalone capital_manager_enabled without Neverland/Euler passes validation; enabled
     //    borrows_mode + seeded snapshot dispatches RefreshLendingExposures and RunCapitalCycle.
