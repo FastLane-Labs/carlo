@@ -281,6 +281,62 @@ pub fn mul_wide(a: U256, b: U256) -> [u64; 8] {
     out
 }
 
+/// Checked 512-bit addition `a + b` in little-endian 64-bit limbs.
+#[inline]
+pub fn add_u512(a: [u64; 8], b: [u64; 8]) -> Option<[u64; 8]> {
+    let mut out = [0u64; 8];
+    let mut carry = 0u128;
+    for i in 0..8 {
+        let sum = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    if carry != 0 { None } else { Some(out) }
+}
+
+/// Checked 512-bit subtraction `a - b` in little-endian 64-bit limbs.
+#[inline]
+pub fn sub_u512(a: [u64; 8], b: [u64; 8]) -> Option<[u64; 8]> {
+    let mut out = [0u64; 8];
+    let mut borrow = 0i128;
+    for i in 0..8 {
+        let diff = (a[i] as i128) - (b[i] as i128) - borrow;
+        if diff < 0 {
+            out[i] = (diff + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = diff as u64;
+            borrow = 0;
+        }
+    }
+    if borrow != 0 { None } else { Some(out) }
+}
+
+/// Computes `ceil(num / denom)` for a 512-bit dividend and 256-bit divisor.
+#[inline]
+pub fn div_ceil_u512_by_u256(num: [u64; 8], denom: U256) -> Option<U256> {
+    let (q, rem) = div_rem_u512_by_u256(num, denom)?;
+    if rem.is_zero() {
+        Some(q)
+    } else {
+        q.checked_add(U256::ONE)
+    }
+}
+
+/// Exact integer `10^exp` as `U256` (valid for `exp <= 77`).
+#[inline]
+pub fn pow10_u256(exp: u8) -> Option<U256> {
+    if exp > 77 {
+        return None;
+    }
+    let mut acc = U256::ONE;
+    let ten = U256::from_u64(10);
+    for _ in 0..exp {
+        acc = acc.checked_mul(ten)?;
+    }
+    Some(acc)
+}
+
 #[inline]
 fn bit_len_u512(v: &[u64; 8]) -> u32 {
     for i in (0..8).rev() {
@@ -408,6 +464,36 @@ pub fn read_abi_i128(data: &[u8], offset: usize) -> Option<i128> {
 pub fn read_abi_i32(data: &[u8], offset: usize) -> Option<i32> {
     let v = read_abi_i128(data, offset)?;
     i32::try_from(v).ok()
+}
+
+/// Reads a canonical ABI-encoded Ethereum address word at `offset` (verifies top 12 bytes are zero).
+#[inline]
+pub fn read_abi_address(data: &[u8], offset: usize) -> Option<[u8; 20]> {
+    let slice = data.get(offset..offset.checked_add(32)?)?;
+    if slice[..12].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&slice[12..32]);
+    Some(out)
+}
+
+/// Reads a canonical ABI-encoded `bool` word at `offset` (verifies value is `0` or `1`).
+#[inline]
+pub fn read_abi_bool(data: &[u8], offset: usize) -> Option<bool> {
+    let slice = data.get(offset..offset.checked_add(32)?)?;
+    if slice[..31].iter().any(|&b| b != 0) || slice[31] > 1 {
+        return None;
+    }
+    Some(slice[31] == 1)
+}
+
+/// Encodes a 20-byte address as a left-padded 32-byte ABI word.
+#[inline]
+pub fn encode_address_word(addr: [u8; 20]) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[12..32].copy_from_slice(&addr);
+    word
 }
 
 /// Exact Uniswap V3/V4 `TickMath.getSqrtRatioAtTick(tick)` returning `sqrt(1.0001^tick) * 2^96`.

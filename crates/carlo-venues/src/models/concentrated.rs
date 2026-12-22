@@ -27,14 +27,22 @@ const FEE_DENOM: u128 = 1_000_000;
 const DEFAULT_MAX_TICKS_WALKED: usize = 64;
 const GAS_PER_TICK_CROSS: u64 = 30_000;
 
+pub static TOPIC_V3_INITIALIZE: LazyLock<[u8; 32]> =
+    LazyLock::new(|| event_topic("Initialize(uint160,int24)"));
 pub static TOPIC_V3_SWAP: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("Swap(address,address,int256,int256,uint160,uint128,int24)")
+});
+pub static TOPIC_PANCAKE_V3_SWAP: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)")
 });
 pub static TOPIC_V3_MINT: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("Mint(address,address,int24,int24,uint128,uint256,uint256)")
 });
 pub static TOPIC_V3_BURN: LazyLock<[u8; 32]> =
     LazyLock::new(|| event_topic("Burn(address,int24,int24,uint128,uint256,uint256)"));
+pub static TOPIC_V4_INITIALIZE: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")
+});
 pub static TOPIC_V4_SWAP: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)")
 });
@@ -82,7 +90,13 @@ impl ConcentratedLiquidityPool {
             label,
             vec![token0, token1],
         )
-        .with_subscribed_topics(vec![*TOPIC_V3_SWAP, *TOPIC_V3_MINT, *TOPIC_V3_BURN])
+        .with_subscribed_topics(vec![
+            *TOPIC_V3_INITIALIZE,
+            *TOPIC_V3_SWAP,
+            *TOPIC_PANCAKE_V3_SWAP,
+            *TOPIC_V3_MINT,
+            *TOPIC_V3_BURN,
+        ])
         .with_update_mode(update_mode);
         Self {
             meta,
@@ -123,7 +137,11 @@ impl ConcentratedLiquidityPool {
             label,
             vec![token0, token1],
         )
-        .with_subscribed_topics(vec![*TOPIC_V4_SWAP, *TOPIC_V4_MODIFY_LIQUIDITY])
+        .with_subscribed_topics(vec![
+            *TOPIC_V4_INITIALIZE,
+            *TOPIC_V4_SWAP,
+            *TOPIC_V4_MODIFY_LIQUIDITY,
+        ])
         .with_update_mode(update_mode);
         Self {
             meta,
@@ -630,6 +648,27 @@ impl VenuePool for ConcentratedLiquidityPool {
             if log.topics.get(1) != Some(&pool_id) {
                 return VenueDeltaOutcome::Ignored;
             }
+            if topic0 == *TOPIC_V4_INITIALIZE {
+                // Initialize(bytes32 indexed id, Currency indexed currency0, Currency indexed currency1,
+                //            uint24 fee, int24 tickSpacing, IHooks hooks, uint160 sqrtPriceX96, int24 tick)
+                let (Some(fee), Some(spacing), Some(sqrt_p), Some(tick)) = (
+                    read_abi_u256(&log.data, 0).and_then(U256::to_u128_checked),
+                    read_abi_i32(&log.data, 32),
+                    read_abi_u256(&log.data, 96),
+                    read_abi_i32(&log.data, 128),
+                ) else {
+                    return VenueDeltaOutcome::NeedsRpcRefresh("malformed V4 Initialize log");
+                };
+                if fee >= FEE_DENOM || spacing <= 0 || sqrt_p.is_zero() {
+                    return VenueDeltaOutcome::NeedsRpcRefresh("invalid V4 Initialize values");
+                }
+                self.fee_pips = fee as u32;
+                self.tick_spacing = spacing;
+                self.set_state(sqrt_p, tick, self.liquidity, block.block_number);
+                return VenueDeltaOutcome::Updated {
+                    event_tag: Some(PoolEventTag::PriceUpdate),
+                };
+            }
             if topic0 == *TOPIC_V4_SWAP {
                 // Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1,
                 //      uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)
@@ -668,10 +707,24 @@ impl VenuePool for ConcentratedLiquidityPool {
             return VenueDeltaOutcome::Ignored;
         }
 
-        // Standalone V3 events.
-        if topic0 == *TOPIC_V3_SWAP {
+        // Standalone V3 / Pancake V3 events.
+        if topic0 == *TOPIC_V3_INITIALIZE {
+            let (Some(sqrt_p), Some(tick)) =
+                (read_abi_u256(&log.data, 0), read_abi_i32(&log.data, 32))
+            else {
+                return VenueDeltaOutcome::NeedsRpcRefresh("malformed V3 Initialize log");
+            };
+            if sqrt_p.is_zero() {
+                return VenueDeltaOutcome::NeedsRpcRefresh("zero V3 Initialize sqrtPriceX96");
+            }
+            self.set_state(sqrt_p, tick, self.liquidity, block.block_number);
+            return VenueDeltaOutcome::Updated {
+                event_tag: Some(PoolEventTag::PriceUpdate),
+            };
+        }
+        if topic0 == *TOPIC_V3_SWAP || topic0 == *TOPIC_PANCAKE_V3_SWAP {
             // Swap(address indexed sender, address indexed recipient,
-            //      int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)
+            //      int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick[, ...])
             let (Some(sqrt_p), Some(liq), Some(tick)) = (
                 read_abi_u256(&log.data, 64),
                 read_abi_u256(&log.data, 96).and_then(U256::to_u128_checked),

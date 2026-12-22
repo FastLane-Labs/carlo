@@ -34,8 +34,14 @@ pub use hooks::{
 };
 pub use math::U256;
 pub use models::{
-    ConcentratedLiquidityPool, ConstantProductV2Pool, OrderBookPool, PoolStateDecoder,
-    PropAmmVenuePool, StableSwapPool, WeightedPool,
+    BalancerV3Kind, BalancerV3Pool, ConcentratedLiquidityPool, ConstantProductV2Pool,
+    CryptoSwapPool, CrystalPool, Erc4626EndpointWrapper, GyroEclpParams, HANJI_FEE_SCALE,
+    HANJI_MAX_BUY_PRICE, HanjiLevel, HanjiPool, KURU_FEE_DENOM, KuruFeeState, KuruMarketParams,
+    KuruOrder, KuruPassiveBand, KuruV2Pool, LfjPoePool, LfjPoeTranche, MAX_SIGNED_DELTA_RAW,
+    MAX_UINT96_RAW, MetricBin, MetricImmutables, MetricPool, MetricVersion, NadFunCurveState,
+    NadFunV2Pool, NativeLstCallKind, NativeLstMintPool, OrderBookPool, PendleMarketPool,
+    PendleMarketState, PoolStateDecoder, PropAmmVenuePool, SampledCurveLadder, StableSwapPool,
+    V4ConversionPool, WeightedPool, WoofiPool, WoofiTokenState,
 };
 pub use overrides::{
     ContextMatcher, OverridePipeline, PoolMatcher, QuoteAdjustment, QuoteModifier,

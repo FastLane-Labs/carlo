@@ -168,8 +168,9 @@ impl VenuePool for WeightedPool {
         let gamma = 1.0 - self.swap_fee;
         let alpha = self.weights[i] / self.weights[j];
 
-        let base = b_in_h / (b_in_h + gamma * x_h);
-        let y_h = b_out_h * (1.0 - base.powf(alpha));
+        let ratio = gamma * x_h / b_in_h;
+        let y_h = b_out_h * (-(-alpha * ratio.ln_1p()).exp_m1());
+        let base = 1.0 / (1.0 + ratio);
         let amount_out_raw = (y_h * out_scale)
             .floor()
             .clamp(0.0, b_out.saturating_sub(1) as f64) as u128;

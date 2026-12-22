@@ -24,6 +24,9 @@ const FEE_DENOM_1E10: u128 = 10_000_000_000;
 pub static TOPIC_CURVE_TOKEN_EXCHANGE: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("TokenExchange(address,int128,uint256,int128,uint256)")
 });
+pub static TOPIC_CURVE_TOKEN_EXCHANGE_UINT256: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("TokenExchange(address,uint256,uint256,uint256,uint256)")
+});
 pub static SEL_CURVE_A: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("A()"));
 pub static SEL_CURVE_BALANCES: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("balances(uint256)"));
 
@@ -62,7 +65,10 @@ impl StableSwapPool {
             label,
             tokens.clone(),
         )
-        .with_subscribed_topics(vec![*TOPIC_CURVE_TOKEN_EXCHANGE])
+        .with_subscribed_topics(vec![
+            *TOPIC_CURVE_TOKEN_EXCHANGE,
+            *TOPIC_CURVE_TOKEN_EXCHANGE_UINT256,
+        ])
         .with_update_mode(update_mode);
         let n = tokens.len();
         Ok(Self {
@@ -449,21 +455,33 @@ impl VenuePool for StableSwapPool {
         let Some(&topic0) = log.topics.first() else {
             return VenueDeltaOutcome::Ignored;
         };
-        if topic0 != *TOPIC_CURVE_TOKEN_EXCHANGE {
+        if topic0 != *TOPIC_CURVE_TOKEN_EXCHANGE && topic0 != *TOPIC_CURVE_TOKEN_EXCHANGE_UINT256 {
             return VenueDeltaOutcome::Ignored;
         }
-        // TokenExchange(address indexed buyer, int128 sold_id, uint256 tokens_sold,
-        //               int128 bought_id, uint256 tokens_bought)
-        let (Some(sold_id), Some(tokens_sold), Some(bought_id), Some(tokens_bought)) = (
-            read_abi_i128(&log.data, 0),
+        // TokenExchange(address indexed buyer, int128|uint256 sold_id, uint256 tokens_sold,
+        //               int128|uint256 bought_id, uint256 tokens_bought)
+        let (sold_opt, bought_opt) = if topic0 == *TOPIC_CURVE_TOKEN_EXCHANGE {
+            (
+                read_abi_i128(&log.data, 0).and_then(|v| usize::try_from(v).ok()),
+                read_abi_i128(&log.data, 64).and_then(|v| usize::try_from(v).ok()),
+            )
+        } else {
+            (
+                read_abi_u256(&log.data, 0)
+                    .and_then(U256::to_u128_checked)
+                    .and_then(|v| usize::try_from(v).ok()),
+                read_abi_u256(&log.data, 64)
+                    .and_then(U256::to_u128_checked)
+                    .and_then(|v| usize::try_from(v).ok()),
+            )
+        };
+        let (Some(si), Some(tokens_sold), Some(bi), Some(tokens_bought)) = (
+            sold_opt,
             read_abi_u256(&log.data, 32).and_then(U256::to_u128_checked),
-            read_abi_i128(&log.data, 64),
+            bought_opt,
             read_abi_u256(&log.data, 96).and_then(U256::to_u128_checked),
         ) else {
             return VenueDeltaOutcome::NeedsRpcRefresh("malformed Curve TokenExchange log");
-        };
-        let (Ok(si), Ok(bi)) = (usize::try_from(sold_id), usize::try_from(bought_id)) else {
-            return VenueDeltaOutcome::NeedsRpcRefresh("negative Curve token index");
         };
         if si >= self.balances.len() || bi >= self.balances.len() || si == bi {
             return VenueDeltaOutcome::NeedsRpcRefresh("out-of-range Curve token index");

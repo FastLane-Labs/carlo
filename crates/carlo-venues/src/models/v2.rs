@@ -60,10 +60,43 @@ impl ConstantProductV2Pool {
             fee_ppm: fee_ppm.min(999_999),
             reserve0: 0,
             reserve1: 0,
-            base_gas: 90_000,
+            base_gas: 96_000,
             ready: false,
             last_block: 0,
         }
+    }
+
+    /// Preset for standard 30 bps (`3000` ppm) Uniswap V2-style pools.
+    pub fn uniswap_v2(
+        address: [u8; 20],
+        label: impl Into<String>,
+        token0: TokenInfo,
+        token1: TokenInfo,
+        update_mode: UpdateMode,
+    ) -> Self {
+        Self::new(address, label, token0, token1, 3_000, update_mode)
+    }
+
+    /// Preset for 25 bps (`2500` ppm) PancakeSwap V2-style pools.
+    pub fn pancake_v2(
+        address: [u8; 20],
+        label: impl Into<String>,
+        token0: TokenInfo,
+        token1: TokenInfo,
+        update_mode: UpdateMode,
+    ) -> Self {
+        Self::new(address, label, token0, token1, 2_500, update_mode)
+    }
+
+    /// Preset for 100 bps (`10000` ppm) high-fee constant-product V2 pools.
+    pub fn high_fee_v2(
+        address: [u8; 20],
+        label: impl Into<String>,
+        token0: TokenInfo,
+        token1: TokenInfo,
+        update_mode: UpdateMode,
+    ) -> Self {
+        Self::new(address, label, token0, token1, 10_000, update_mode)
     }
 
     pub fn with_reserves(mut self, reserve0: u128, reserve1: u128, block_number: u64) -> Self {
