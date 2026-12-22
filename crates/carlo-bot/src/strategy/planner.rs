@@ -263,14 +263,14 @@ impl TakerPlanner for MooseTakerPlanner {
             let Some(depth) = world.fresh_moose_depth(pair_key) else {
                 continue;
             };
-            if depth.lanes.is_empty() {
+            if depth.depth.lanes.is_empty() {
                 continue;
             }
 
             let sizing = size_taker_swap_local(
                 snap,
                 &live_prices,
-                &depth.lanes,
+                &depth.depth.lanes,
                 &TakerSizingParams {
                     token_in_idx: in_idx,
                     token_out_idx: out_idx,
@@ -383,6 +383,22 @@ impl TakerPlanner for MooseTakerPlanner {
         let Ok(quote) = &resp.result else {
             return;
         };
+        // Reject quotes whose simulation block has been superseded by a newer same-epoch depth
+        // snapshot (e.g. external liquidity collapsed between quote request and response).
+        if let Some(q_depth) = quote.depth.as_deref()
+            && let Some(cached) = world.fresh_moose_depth(resp.pair_key)
+            && cached.depth.simulation_block > 0
+            && (q_depth.simulation_block == 0
+                || q_depth.simulation_block < cached.depth.simulation_block)
+        {
+            debug!(
+                pair = %resp.pair_label,
+                quote_block = q_depth.simulation_block,
+                cached_block = cached.depth.simulation_block,
+                "discarding Moose quote superseded by newer cached depth block"
+            );
+            return;
+        }
         let Some(head) = world.head() else {
             return;
         };
@@ -493,13 +509,14 @@ impl TakerPlanner for MooseTakerPlanner {
 
         // Reprice expected output against the CURRENT live market rate & latest lanes!
         let active_lanes = quote
-            .refreshed_lanes
+            .depth
             .as_deref()
+            .map(|d| d.lanes.as_slice())
             .filter(|l| !l.is_empty())
             .or_else(|| {
                 world
                     .fresh_moose_depth(resp.pair_key)
-                    .map(|d| d.lanes.as_slice())
+                    .map(|d| d.depth.lanes.as_slice())
             });
         let (expected_gross_out_human, expected_net_out_human) = match active_lanes {
             Some(lanes) if !lanes.is_empty() => {

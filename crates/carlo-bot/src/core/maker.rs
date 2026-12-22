@@ -169,7 +169,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
-            mined_nonce_recorded: false,
+            early_booking: None,
             cancel: Some(Arc::clone(&cancel)),
         });
         self.active_assignments
@@ -270,7 +270,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: Some(risk_meta),
             taker_pair: None,
             receipt_poll_in_flight: false,
-            mined_nonce_recorded: false,
+            early_booking: None,
             cancel: None,
         });
         self.active_assignments
@@ -358,7 +358,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
-            mined_nonce_recorded: false,
+            early_booking: None,
             cancel: None,
         });
         self.active_assignments
@@ -442,7 +442,7 @@ impl<S: Strategy> EngineCore<S> {
             risk_meta: None,
             taker_pair: None,
             receipt_poll_in_flight: false,
-            mined_nonce_recorded: false,
+            early_booking: None,
             cancel: None,
         });
         self.active_assignments

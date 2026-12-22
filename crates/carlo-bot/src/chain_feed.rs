@@ -15,7 +15,7 @@ use crate::rpc::RpcClient;
 use crate::runtime::EventSender;
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::{
-    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion,
+    ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion, ChainTxMetadata,
 };
 use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::wire::parse_address;
@@ -444,6 +444,22 @@ enum WireExecEvent {
         effective_gas_price: String,
         #[serde(default)]
         logs: Vec<WireChainLog>,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        gas_limit: Option<u64>,
+        /// Optional decimal or `0x`-hex wei string.
+        #[serde(default)]
+        max_fee_per_gas: Option<String>,
+        /// Optional decimal or `0x`-hex wei string.
+        #[serde(default)]
+        max_priority_fee_per_gas: Option<String>,
+        /// Optional decimal or `0x`-hex wei string.
+        #[serde(default)]
+        value_wei: Option<String>,
+        /// Optional `0x`-hex calldata bytes.
+        #[serde(default)]
+        input: Option<String>,
     },
     Account {
         address: String,
@@ -642,15 +658,55 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
             gas_used,
             effective_gas_price,
             logs,
+            to,
+            gas_limit,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            value_wei,
+            input,
         } => {
             let proposal_id = match proposal_id.as_deref() {
                 Some(h) if !h.trim().is_empty() => Some(parse_hex_32(h)?),
                 _ => None,
             };
+            let to = match to.as_deref() {
+                Some(a) if !a.trim().is_empty() => Some(parse_address(a)?),
+                _ => None,
+            };
+            let max_fee_per_gas = match max_fee_per_gas.as_deref() {
+                Some(s) if !s.trim().is_empty() => Some(parse_u128_str(s)?),
+                _ => None,
+            };
+            let max_priority_fee_per_gas = match max_priority_fee_per_gas.as_deref() {
+                Some(s) if !s.trim().is_empty() => Some(parse_u128_str(s)?),
+                _ => None,
+            };
+            let value_wei = match value_wei.as_deref() {
+                Some(s) if !s.trim().is_empty() => Some(parse_u128_str(s)?),
+                _ => None,
+            };
+            let input = match input.as_deref() {
+                Some(s) => Some(parse_hex_bytes(s)?),
+                None => None,
+            };
             let mut decoded_logs = Vec::with_capacity(logs.len());
             for l in logs {
                 decoded_logs.push(decode_wire_log(l)?);
             }
+            let metadata = (to.is_some()
+                || max_fee_per_gas.is_some()
+                || max_priority_fee_per_gas.is_some()
+                || value_wei.is_some()
+                || input.is_some())
+            .then(|| {
+                Arc::new(ChainTxMetadata {
+                    to,
+                    max_fee_per_gas,
+                    max_priority_fee_per_gas,
+                    value_wei,
+                    input,
+                })
+            });
             Ok(ChainEvent::TxIncluded(ChainTxInclusion {
                 tx_hash: parse_hex_32(&tx_hash)?,
                 sender: parse_address(&sender)?,
@@ -662,6 +718,8 @@ pub fn parse_exec_event_json(payload: &[u8]) -> Result<ChainEvent> {
                 gas_used,
                 effective_gas_price: parse_u128_str(&effective_gas_price)?,
                 logs: decoded_logs,
+                gas_limit,
+                metadata,
             }))
         }
         WireExecEvent::Account {
@@ -1048,5 +1106,79 @@ mod tests {
                 ..
             } if p == [0x55; 32]
         ));
+    }
+
+    #[test]
+    fn parses_tx_exec_event_with_optional_metadata_fields() {
+        let minimal_tx = br#"{
+            "type": "tx",
+            "tx_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "sender": "0x2222222222222222222222222222222222222222",
+            "nonce": 3,
+            "status": true,
+            "block_number": 50000,
+            "gas_used": 80000,
+            "effective_gas_price": "50000000000"
+        }"#;
+        match parse_exec_event_json(minimal_tx).unwrap() {
+            ChainEvent::TxIncluded(inc) => {
+                assert_eq!(inc.gas_limit, None);
+                assert_eq!(inc.metadata, None);
+                assert_eq!(inc.billed_gas(), 80_000);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let full_tx = br#"{
+            "type": "tx",
+            "tx_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+            "sender": "0x4444444444444444444444444444444444444444",
+            "nonce": 9,
+            "status": true,
+            "block_number": 50001,
+            "tx_index": 2,
+            "gas_used": 91000,
+            "effective_gas_price": "55000000000",
+            "to": "0x5555555555555555555555555555555555555555",
+            "gas_limit": 150000,
+            "max_fee_per_gas": "0xdf8475800",
+            "max_priority_fee_per_gas": "5000000000",
+            "value_wei": "1000000000000000000",
+            "input": "0xdeadbeef"
+        }"#;
+        match parse_exec_event_json(full_tx).unwrap() {
+            ChainEvent::TxIncluded(inc) => {
+                assert_eq!(inc.gas_limit, Some(150_000));
+                assert_eq!(inc.billed_gas(), 150_000);
+                let meta = inc.metadata.as_deref().expect("metadata must be populated");
+                assert_eq!(meta.to, Some([0x55; 20]));
+                assert_eq!(meta.max_fee_per_gas, Some(60_000_000_000));
+                assert_eq!(meta.max_priority_fee_per_gas, Some(5_000_000_000));
+                assert_eq!(meta.value_wei, Some(1_000_000_000_000_000_000));
+                assert_eq!(meta.input.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let empty_calldata_tx = br#"{
+            "type": "tx",
+            "tx_hash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+            "sender": "0x7777777777777777777777777777777777777777",
+            "nonce": 1,
+            "status": true,
+            "block_number": 50002,
+            "gas_used": 21000,
+            "effective_gas_price": "50000000000",
+            "to": "",
+            "input": "0x"
+        }"#;
+        match parse_exec_event_json(empty_calldata_tx).unwrap() {
+            ChainEvent::TxIncluded(inc) => {
+                let meta = inc.metadata.as_deref().expect("input=0x sets metadata");
+                assert_eq!(meta.to, None);
+                assert_eq!(meta.input, Some(Vec::new()));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

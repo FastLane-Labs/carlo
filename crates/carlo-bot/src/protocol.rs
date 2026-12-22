@@ -2,6 +2,7 @@
 //! single-threaded deterministic [`crate::core::EngineCore`], and pluggable [`crate::strategy::Strategy`]s.
 
 use crate::leader::LeaderBlockInfo;
+use crate::moose::MooseDepthSnapshot;
 use crate::planning::PricePlan;
 use crate::signals::SignalDelta;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
@@ -9,7 +10,7 @@ use carlo_core::execution::{SenderTier, TxFeeQuote, TxKind, TxRouteIntent};
 use carlo_core::sender_pool::{SenderAccountSnapshot, SenderAssignment};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use carlo_core::taker::{MooseLaneDepth, TakerFireDecision};
+use carlo_core::taker::TakerFireDecision;
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
@@ -118,9 +119,8 @@ pub enum Event {
     /// Background Moose depth profile refreshed for a configured pair.
     MooseDepthUpdated {
         pair: ([u8; 20], [u8; 20]),
-        lanes: Vec<MooseLaneDepth>,
-        est_tx_gas: u64,
-        est_execution_gas: u64,
+        epoch: u64,
+        depth: Arc<MooseDepthSnapshot>,
     },
     /// Background Moose depth refresh pass finished (clears in-flight guard even if all pairs failed).
     MooseDepthRefreshDone,
@@ -369,7 +369,9 @@ pub struct MooseQuoteData {
     pub est_tx_gas: u64,
     pub est_execution_gas: u64,
     pub used_onchain_sizing: bool,
-    pub refreshed_lanes: Option<Vec<MooseLaneDepth>>,
+    /// Immutable coherent depth snapshot (lanes + raw routes + `simulation_block` + gas estimates)
+    /// derived from this exact quote, shared via `Arc` without deep cloning on Core.
+    pub depth: Option<Arc<MooseDepthSnapshot>>,
 }
 
 /// Pre-assigned, ready-to-sign transaction dispatched from [`crate::core::EngineCore`] to the
@@ -483,6 +485,7 @@ pub enum Command {
     },
     /// Refresh cached Moose depth profiles off-loop.
     RefreshMooseDepths {
+        epoch: u64,
         head: ChainBlockHead,
         snap: Arc<DecodedPoolSnapshot>,
     },

@@ -4,6 +4,7 @@ use super::EngineCore;
 use crate::protocol::Command;
 use crate::strategy::Strategy;
 use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS};
+use crate::world::{EarlyReceiptBooking, InclusionLookup};
 use carlo_core::chain_feed::ChainTxInclusion;
 use carlo_core::sender_pool::{RpcErrorAction, SenderAccountSnapshot};
 use std::sync::atomic::Ordering;
@@ -25,7 +26,7 @@ impl<S: Strategy> EngineCore<S> {
             .world
             .in_flight
             .get_by_id(dispatch_id)
-            .is_some_and(|t| t.mined_nonce_recorded);
+            .is_some_and(|t| t.early_booking.is_some());
         if !already_mined
             && let Some(assign) = self.active_assignments.get(&dispatch_id).cloned()
             && let Some(pool) = self.world.senders.as_mut()
@@ -152,7 +153,17 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) -> bool {
         if let Some(inc) = inclusion {
-            self.reconcile_tx_inclusion(inc, true, cmds);
+            // Only apply a positive RPC receipt when the exact tx_hash is still in flight with an
+            // active receipt poll on the current branch. This prevents delayed RPC responses from
+            // reapplying rolled-back receipts or resurrecting already-retired dispatches.
+            if self
+                .world
+                .in_flight
+                .get_by_hash(tx_hash)
+                .is_some_and(|e| e.receipt_poll_in_flight)
+            {
+                self.reconcile_tx_inclusion(inc, true, cmds);
+            }
         } else if timed_out {
             // Match strictly by exact `tx_hash` so a stale timeout for hash A can NEVER
             // remove a newer replacement tx with hash B on the same (sender, nonce)!
@@ -202,56 +213,100 @@ impl<S: Strategy> EngineCore<S> {
         from_rpc_receipt: bool,
         cmds: &mut Vec<Command>,
     ) {
-        // Ignore late inclusions from already-rejected proposals, and isolate BOTH known inactive
-        // siblings AND unseen future `proposal_id`s inside `ProposalTree` without mutating the
-        // active parent or `SenderPool`!
-        if !from_rpc_receipt
-            && let Some(pid) = inc.proposal_id.filter(|id| *id != [0u8; 32])
+        self.reconcile_tx_inclusion_inner(inc, from_rpc_receipt, false, cmds);
+    }
+
+    pub(super) fn reconcile_tx_inclusion_inner(
+        &mut self,
+        inc: &ChainTxInclusion,
+        from_rpc_receipt: bool,
+        replayed_from_buffer: bool,
+        cmds: &mut Vec<Command>,
+    ) {
+        let non_zero_proposal = if !from_rpc_receipt {
+            inc.proposal_id
+                .filter(|id| *id != [0u8; 32])
+                .map(carlo_core::proposal_tree::ProposalKey)
+        } else {
+            None
+        };
+        // Ignore late inclusions from already-rejected proposals.
+        if let Some(pkey) = non_zero_proposal
+            && self.world.chain.is_rejected(pkey, [0u8; 32])
         {
-            let pkey = carlo_core::proposal_tree::ProposalKey(pid);
-            if self.world.chain.is_rejected(pkey, [0u8; 32]) {
-                return;
-            }
-            if self.world.chain.active_key() != Some(pkey) {
-                let _ = self.world.chain.record_tx_inclusion(
-                    inc.proposal_id,
-                    inc.sender,
-                    inc.nonce,
-                    None,
-                    None,
-                );
-                if self.buffered_inclusions.len() >= 64
-                    && !self.buffered_inclusions.contains_key(&pkey)
-                    && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
-                {
-                    self.buffered_inclusions.remove(&first_key);
-                }
-                self.buffered_inclusions
-                    .entry(pkey)
-                    .or_default()
-                    .push(inc.clone());
-                return;
-            }
+            return;
         }
 
-        let matched_id = if from_rpc_receipt {
-            self.world
+        // Fire speculative feed-order observation once for every non-rejected execution-event tx
+        // (tracked and third-party on the same timeline) before buffering or reconciliation.
+        if !from_rpc_receipt && !replayed_from_buffer {
+            self.strategy.on_tx_observed(inc, self.world.now);
+        }
+
+        // Single-probe lookup distinguishes exact/unhashed match, same-nonce conflict (e.g.
+        // rotated-out sender replaced by another hash), and completely untracked transactions.
+        let (matched_id, is_tracked) = if from_rpc_receipt {
+            let id = self
+                .world
                 .in_flight
-                .get_mut_by_hash(inc.tx_hash)
-                .map(|t| t.dispatch_id)
+                .get_by_hash(inc.tx_hash)
+                .map(|t| t.dispatch_id);
+            (id, id.is_some())
         } else {
-            self.world
+            match self
+                .world
                 .in_flight
-                .find_id_by_hash_or_unhashed_sender_nonce(inc.tx_hash, inc.sender, inc.nonce)
+                .lookup_inclusion(inc.tx_hash, inc.sender, inc.nonce)
+            {
+                InclusionLookup::Matched(id) => (Some(id), true),
+                InclusionLookup::SameNonceConflict => (None, true),
+                InclusionLookup::NotFound => (
+                    None,
+                    self.world
+                        .senders
+                        .as_ref()
+                        .is_some_and(|pool| pool.contains_address(&inc.sender)),
+                ),
+            }
         };
+        if !from_rpc_receipt && !is_tracked {
+            return;
+        }
+
+        // Isolate BOTH known inactive siblings AND unseen future `proposal_id`s inside
+        // `ProposalTree` without mutating the active parent or `SenderPool`.
+        if let Some(pkey) = non_zero_proposal
+            && self.world.chain.active_key() != Some(pkey)
+        {
+            let _ = self.world.chain.record_tx_inclusion(
+                inc.proposal_id,
+                inc.sender,
+                inc.nonce,
+                None,
+                None,
+            );
+            if self.buffered_inclusions.len() >= 64
+                && !self.buffered_inclusions.contains_key(&pkey)
+                && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
+            {
+                self.buffered_inclusions.remove(&first_key);
+            }
+            self.buffered_inclusions
+                .entry(pkey)
+                .or_default()
+                .push(inc.clone());
+            return;
+        }
+
         let already_recorded_nonce = matched_id
             .and_then(|id| self.world.in_flight.get_by_id(id))
-            .is_some_and(|t| t.mined_nonce_recorded);
+            .is_some_and(|t| t.early_booking.is_some());
 
+        let billed_gas = inc.billed_gas();
         let mut balance_after = None;
         if !already_recorded_nonce {
             self.strategy.on_tx_included(inc, self.world.now);
-            let gas_spent = u128::from(inc.gas_used).saturating_mul(inc.effective_gas_price);
+            let gas_spent = u128::from(billed_gas).saturating_mul(inc.effective_gas_price);
             if let Some(pool) = self.world.senders.as_mut() {
                 pool.mark_mined_for_proposal(
                     inc.sender,
@@ -275,6 +330,22 @@ impl<S: Strategy> EngineCore<S> {
             && let Some(entry) = self.world.in_flight.get_by_id(id)
             && (entry.publication_lane.is_some() || entry.taker_pair.is_some())
         {
+            // Duplicate header-only receipt for an already-booked tx on the active branch: keep
+            // the original fee booking intact and avoid scheduling a redundant CheckReceipt.
+            if already_recorded_nonce {
+                if !entry.receipt_poll_in_flight {
+                    if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
+                        e.receipt_poll_in_flight = true;
+                    }
+                    cmds.push(Command::CheckReceipt {
+                        tx_hash: inc.tx_hash,
+                        sender: inc.sender,
+                        nonce: inc.nonce,
+                        timed_out: false,
+                    });
+                }
+                return;
+            }
             if entry.tx_hash.is_none() {
                 let _ = self
                     .world
@@ -282,13 +353,22 @@ impl<S: Strategy> EngineCore<S> {
                     .attach_broadcast(id, inc.tx_hash, self.world.now);
                 self.world.publications.attach_tx_hash(id, inc.tx_hash);
             }
-            if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
+            let should_poll = if let Some(e) = self.world.in_flight.get_mut_by_id(id) {
                 if let Some(c) = e.cancel.as_ref() {
                     c.store(true, Ordering::Release);
                 }
-                e.mined_nonce_recorded = true;
+                e.early_booking = Some(EarlyReceiptBooking {
+                    block_number: inc.block_number,
+                    proposal_id: inc.proposal_id,
+                    billed_gas,
+                    effective_gas_price: inc.effective_gas_price,
+                });
+                let emit = !e.receipt_poll_in_flight;
                 e.receipt_poll_in_flight = true;
-            }
+                emit
+            } else {
+                false
+            };
             // Cancel and retire any OTHER same-nonce siblings or held replacements immediately
             // now that the nonce has been consumed onchain, while preserving `id` for full log check.
             let other_siblings = self.world.in_flight.take_other_for_sender_nonce(
@@ -310,12 +390,14 @@ impl<S: Strategy> EngineCore<S> {
                 balance_after,
                 None,
             );
-            cmds.push(Command::CheckReceipt {
-                tx_hash: inc.tx_hash,
-                sender: inc.sender,
-                nonce: inc.nonce,
-                timed_out: false,
-            });
+            if should_poll {
+                cmds.push(Command::CheckReceipt {
+                    tx_hash: inc.tx_hash,
+                    sender: inc.sender,
+                    nonce: inc.nonce,
+                    timed_out: false,
+                });
+            }
             return;
         }
 
@@ -359,6 +441,17 @@ impl<S: Strategy> EngineCore<S> {
         let Some(meta) = taken else {
             return;
         };
+        let (telemetry_gas, telemetry_price) = match meta.early_booking {
+            Some(b) => (
+                b.billed_gas,
+                if b.effective_gas_price > 0 {
+                    b.effective_gas_price
+                } else {
+                    inc.effective_gas_price
+                },
+            ),
+            None => (billed_gas, inc.effective_gas_price),
+        };
         self.active_assignments.remove(&meta.dispatch_id);
 
         if let Some(lane) = meta.publication_lane
@@ -376,8 +469,8 @@ impl<S: Strategy> EngineCore<S> {
             self.world.telemetry.on_maker_tx_outcome(
                 lane,
                 applied,
-                inc.gas_used,
-                inc.effective_gas_price,
+                telemetry_gas,
+                telemetry_price,
             );
             if applied {
                 if lane == LANE_RISK {
@@ -410,8 +503,8 @@ impl<S: Strategy> EngineCore<S> {
             self.world.telemetry.on_taker_outcome(
                 &pair_label,
                 filled,
-                inc.gas_used,
-                inc.effective_gas_price,
+                telemetry_gas,
+                telemetry_price,
             );
         }
     }

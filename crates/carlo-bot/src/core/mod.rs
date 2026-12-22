@@ -18,6 +18,7 @@ use crate::world::{CachedPairDepth, WorldState};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::proposal_tree::ProposalKey;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -112,6 +113,11 @@ impl<S: Strategy> EngineCore<S> {
     #[inline]
     pub fn fatal_error(&self) -> Option<&str> {
         self.fatal_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_inclusions_len(&self) -> usize {
+        self.buffered_inclusions.len()
     }
 
     /// Next monotonic wakeup deadline requested by either the active [`Strategy`] or Core timers.
@@ -310,21 +316,8 @@ impl<S: Strategy> EngineCore<S> {
                 false
             }
 
-            Event::MooseDepthUpdated {
-                pair,
-                lanes,
-                est_tx_gas,
-                est_execution_gas,
-            } => {
-                self.world.moose_depths.insert(
-                    *pair,
-                    CachedPairDepth {
-                        lanes: lanes.clone(),
-                        est_tx_gas: *est_tx_gas,
-                        est_execution_gas: *est_execution_gas,
-                        updated_at: self.world.now,
-                    },
-                );
+            Event::MooseDepthUpdated { pair, epoch, depth } => {
+                self.update_moose_depth_cache(*pair, *epoch, Arc::clone(depth));
                 true
             }
 
@@ -341,17 +334,9 @@ impl<S: Strategy> EngineCore<S> {
             Event::MooseQuoteReady(resp) => {
                 if resp.epoch == self.world.chain.chain_epoch()
                     && let Ok(q) = &resp.result
-                    && let Some(refreshed) = &q.refreshed_lanes
+                    && let Some(depth) = &q.depth
                 {
-                    self.world.moose_depths.insert(
-                        resp.pair_key,
-                        CachedPairDepth {
-                            lanes: refreshed.clone(),
-                            est_tx_gas: q.est_tx_gas,
-                            est_execution_gas: q.est_execution_gas,
-                            updated_at: self.world.now,
-                        },
-                    );
+                    self.update_moose_depth_cache(resp.pair_key, resp.epoch, Arc::clone(depth));
                 }
                 true
             }
@@ -359,6 +344,37 @@ impl<S: Strategy> EngineCore<S> {
             Event::TimerTick | Event::Custom(_) => true,
             Event::Wake => false,
         }
+    }
+
+    /// Inserts `depth` into `world.moose_depths` with a single `Arc::clone` (zero deep copy),
+    /// rejecting empty profiles, superseded chain epochs, and out-of-order responses from an
+    /// older (or unversioned) `simulation_block` within the same epoch.
+    fn update_moose_depth_cache(
+        &mut self,
+        pair: crate::world::PairKey,
+        epoch: u64,
+        depth: Arc<crate::moose::MooseDepthSnapshot>,
+    ) -> bool {
+        if epoch != self.world.chain.chain_epoch() || depth.lanes.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self.world.moose_depths.get(&pair)
+            && existing.epoch == epoch
+            && existing.depth.simulation_block > 0
+            && (depth.simulation_block == 0
+                || depth.simulation_block < existing.depth.simulation_block)
+        {
+            return false;
+        }
+        self.world.moose_depths.insert(
+            pair,
+            CachedPairDepth {
+                epoch,
+                depth,
+                updated_at: self.world.now,
+            },
+        );
+        true
     }
 
     #[inline]

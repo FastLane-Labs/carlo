@@ -71,6 +71,16 @@ pub trait Strategy: 'static {
         _is_fastlane: bool,
     ) {
     }
+    /// Immediate speculative feed-order observation for every non-rejected execution-event
+    /// transaction (both tracked and third-party), fired as soon as `TxnEnd` arrives — even before
+    /// its proposal's `BlockEnd` completes.
+    ///
+    /// Correlate events by `proposal_id` and `tx_index`, and discard speculative state for any
+    /// rejected proposal inside [`Self::on_proposal_rejected`]. For reconciled tracked-sender
+    /// lifecycle callbacks in canonical/active-proposal order, use [`Self::on_tx_included`].
+    fn on_tx_observed(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
+    /// Reconciled inclusion callback for tracked transactions on the active branch (in activation
+    /// order; never mixes speculative third-party observations).
     fn on_tx_included(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
     fn on_proposal_rejected(
         &mut self,
@@ -543,6 +553,10 @@ impl Strategy for StandardStrategy {
     ) {
         self.scheduler
             .on_tx_broadcast(tx_hash, target_block, sent_at, is_fastlane);
+    }
+
+    fn on_tx_observed(&mut self, inc: &ChainTxInclusion, observed_at: Instant) {
+        self.scheduler.on_tx_observed(inc, observed_at);
     }
 
     fn on_tx_included(&mut self, inc: &ChainTxInclusion, observed_at: Instant) {

@@ -11,8 +11,9 @@ use carlo_core::proposal_tree::{
     BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, RejectionOutcome,
     SenderProposalOverlay,
 };
+use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
@@ -332,52 +333,72 @@ impl<S: Strategy> EngineCore<S> {
                                     prev_active_senders.as_deref(),
                                     &new_tip.senders,
                                 );
-                                self.apply_branch_switch(&new_tip, &reverted, cmds);
+                                self.activate_branch_with_replay(
+                                    &new_tip,
+                                    &reverted,
+                                    drained_accounts,
+                                    None,
+                                    None,
+                                    cmds,
+                                );
                             } else {
                                 cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+                                self.invalidate_branch_scoped_in_flight();
+                                self.last_moose_depth_refresh = None;
+                                self.moose_depth_in_flight = false;
                             }
-                            if !drained_accounts.is_empty()
-                                && let Some(pool) = self.world.senders.as_mut()
+                        } else if head_changed {
+                            // Replay buffered pre-proposal tracked receipts FIRST (without holding
+                            // a cloned `ProposalNode`!) so `Arc::make_mut` inside
+                            // `record_tx_inclusion` updates `node.senders` in place with zero
+                            // redundant `BTreeMap` copy.
+                            if self.world.chain.active_key() == Some(key)
+                                && let Some(buffered) = self.buffered_inclusions.remove(&key)
                             {
-                                for acct in drained_accounts {
+                                for inc in &buffered {
+                                    self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
+                                }
+                            }
+                            let mut acct_updated_addrs =
+                                HashSet::with_capacity(drained_accounts.len());
+                            for acct in drained_accounts {
+                                acct_updated_addrs.insert(acct.address);
+                                self.world
+                                    .chain
+                                    .record_account_snapshot_for_proposal(
+                                        head.proposal_id,
+                                        acct.clone(),
+                                    );
+                                if let Some(pool) = self.world.senders.as_mut() {
                                     pool.reconcile_rpc_snapshot(acct);
                                 }
                             }
-                        } else if head_changed
-                            && let Some(new_tip) = self.world.chain.active().cloned()
-                            && let Some(pool) = self.world.senders.as_mut()
-                        {
-                            // Apply buffered pre-proposal full account snapshots directly (preserving
-                            // exact balance, latest_nonce, and pending_nonce identically to post-block
-                            // `AccountUpdated` events), and advance nonces for receipt-only overlays.
-                            let mut acct_updated_addrs =
-                                std::collections::HashSet::with_capacity(drained_accounts.len());
-                            for acct in drained_accounts {
-                                acct_updated_addrs.insert(acct.address);
-                                pool.reconcile_rpc_snapshot(acct);
-                            }
-                            for &addr in &new_tip.dirty_senders {
-                                if acct_updated_addrs.contains(&addr) {
-                                    continue;
-                                }
-                                if let Some(ov) = new_tip.senders.get(&addr)
-                                    && ov.next_nonce > 0
-                                {
-                                    pool.mark_mined_for_proposal(
-                                        addr,
-                                        ov.next_nonce - 1,
-                                        0,
-                                        new_tip.head.block_number,
-                                        new_tip.head.proposal_id,
-                                    );
+                            // Borrow active tip directly (zero clone) for the nonce-only fallback.
+                            if let Some(new_tip) = self.world.chain.active()
+                                && let Some(pool) = self.world.senders.as_mut()
+                            {
+                                for &addr in &new_tip.dirty_senders {
+                                    if acct_updated_addrs.contains(&addr) {
+                                        continue;
+                                    }
+                                    if let Some(ov) = new_tip.senders.get(&addr)
+                                        && ov.next_nonce > 0
+                                    {
+                                        pool.mark_mined_for_proposal(
+                                            addr,
+                                            ov.next_nonce - 1,
+                                            0,
+                                            new_tip.head.block_number,
+                                            new_tip.head.proposal_id,
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        if self.world.chain.active_key() == Some(key)
+                        } else if self.world.chain.active_key() == Some(key)
                             && let Some(buffered) = self.buffered_inclusions.remove(&key)
                         {
                             for inc in &buffered {
-                                self.reconcile_tx_inclusion(inc, false, cmds);
+                                self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
                             }
                         }
                         if let Some(snap) = self.world.pool().cloned() {
@@ -447,7 +468,14 @@ impl<S: Strategy> EngineCore<S> {
                         reverted_senders,
                         ..
                     } => {
-                        self.apply_branch_switch(&new_tip, &reverted_senders, cmds);
+                        self.activate_branch_with_replay(
+                            &new_tip,
+                            &reverted_senders,
+                            Vec::new(),
+                            None,
+                            None,
+                            cmds,
+                        );
                         true
                     }
                     RejectionOutcome::NeedsResnapshot { .. } => {
@@ -475,6 +503,17 @@ impl<S: Strategy> EngineCore<S> {
                 block_hash,
                 proposal_id,
             } => {
+                // Capture pre-finalization sender baseline only when the finalized proposal has
+                // buffered receipts awaiting replay (`mark_finalized` promotes node overlays and
+                // prunes the parent before returning).
+                let fin_key = ProposalKey::from_id_or_hash(*proposal_id, *block_hash);
+                let pre_receipt_baseline = fin_key
+                    .filter(|k| self.buffered_inclusions.contains_key(k))
+                    .map(|k| {
+                        let parent = self.world.chain.parent_senders(k).cloned();
+                        let fin = self.world.chain.finalized_senders().clone();
+                        (parent, fin)
+                    });
                 match self
                     .world
                     .chain
@@ -489,7 +528,18 @@ impl<S: Strategy> EngineCore<S> {
                             finalized_block = block_number,
                             "BlockFinalized conflicted with active branch; switched atomically to finalized lineage"
                         );
-                        self.apply_branch_switch(&new_tip, &reverted_senders, cmds);
+                        let (parent_ov, fin_ov) = match pre_receipt_baseline {
+                            Some((p, f)) => (p, Some(f)),
+                            None => (None, None),
+                        };
+                        self.activate_branch_with_replay(
+                            &new_tip,
+                            &reverted_senders,
+                            Vec::new(),
+                            parent_ov.as_ref(),
+                            fin_ov.as_ref(),
+                            cmds,
+                        );
                         true
                     }
                     FinalizationOutcome::NeedsResnapshot { reverted_senders } => {
@@ -595,30 +645,107 @@ impl<S: Strategy> EngineCore<S> {
             .on_block(head.block_number, head.base_fee_wei, snap, from_fallback);
     }
 
-    /// Unified active-branch transition helper ensuring epoch bump, publication rollback, and
-    /// reverted-sender restoration ALWAYS execute atomically together across direct reorgs,
+    /// Invalidates speculative early receipt bookings whose originating proposal is no longer on
+    /// the active branch and resets in-flight RPC receipt polls so stale pre-switch responses
+    /// cannot mutate the new branch.
+    fn invalidate_branch_scoped_in_flight(&mut self) {
+        for tx in self.world.in_flight.values_mut() {
+            if let Some(b) = tx.early_booking
+                && !self
+                    .world
+                    .chain
+                    .is_on_active_branch(b.block_number, [0u8; 32], b.proposal_id)
+            {
+                tx.early_booking = None;
+            }
+            tx.receipt_poll_in_flight = false;
+        }
+    }
+
+    /// Unified active-branch transition helper ensuring epoch bump, branch-scoped receipt-booking
+    /// invalidation, publication rollback, pre-receipt sender restoration, buffered-receipt replay,
+    /// and authoritative account reconciliation execute atomically across direct reorgs,
     /// `ProposalRejected` rollbacks, and conflicting `BlockFinalized` switches.
-    fn apply_branch_switch(
+    fn activate_branch_with_replay(
         &mut self,
         new_tip: &ProposalNode,
         reverted_senders: &[[u8; 20]],
+        drained_accounts: Vec<SenderAccountSnapshot>,
+        parent_override: Option<&BTreeMap<[u8; 20], SenderProposalOverlay>>,
+        finalized_override: Option<&BTreeMap<[u8; 20], SenderProposalOverlay>>,
         cmds: &mut Vec<Command>,
     ) {
         cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
+        self.invalidate_branch_scoped_in_flight();
+        self.moose_depth_in_flight = false;
+        self.last_moose_depth_refresh = None;
         self.world
             .publications
             .on_rollback(&new_tip.pool, new_tip.highest_applied_price_seq);
-        if !reverted_senders.is_empty()
+
+        let buffered = self
+            .buffered_inclusions
+            .remove(&new_tip.key)
+            .unwrap_or_default();
+        let acct_updated_addrs: HashSet<[u8; 20]> =
+            drained_accounts.iter().map(|a| a.address).collect();
+
+        // Any sender with a buffered receipt awaiting replay (and no authoritative account
+        // snapshot overriding its balance) must be restored to its pre-receipt parent baseline
+        // first so replaying the receipt advances the nonce and deducts exact gas once.
+        let mut restore_addrs: Vec<[u8; 20]> = reverted_senders.to_vec();
+        let mut buffered_senders = HashSet::new();
+        for inc in &buffered {
+            if !acct_updated_addrs.contains(&inc.sender) {
+                buffered_senders.insert(inc.sender);
+                if !restore_addrs.contains(&inc.sender) {
+                    restore_addrs.push(inc.sender);
+                }
+            }
+        }
+
+        if !restore_addrs.is_empty()
             && let Some(pool) = self.world.senders.as_mut()
         {
+            let adjusted_map: Option<BTreeMap<[u8; 20], SenderProposalOverlay>> =
+                if !buffered_senders.is_empty() {
+                    let parent = parent_override
+                        .or_else(|| self.world.chain.parent_senders(new_tip.key));
+                    let mut m = (*new_tip.senders).clone();
+                    for addr in &buffered_senders {
+                        if let Some(ov) = parent.and_then(|p| p.get(addr)) {
+                            m.insert(*addr, *ov);
+                        } else {
+                            m.remove(addr);
+                        }
+                    }
+                    Some(m)
+                } else {
+                    None
+                };
+            let restore_map = adjusted_map.as_ref().unwrap_or(new_tip.senders.as_ref());
+            let finalized_map = finalized_override.unwrap_or_else(|| self.world.chain.finalized_senders());
             let need_rpc = pool.restore_from_proposal_rollback(
-                &new_tip.senders,
-                self.world.chain.finalized_senders(),
-                reverted_senders,
+                restore_map,
+                finalized_map,
+                &restore_addrs,
                 new_tip.head.block_number,
             );
             if need_rpc > 0 {
                 self.emit_sender_poll(new_tip.head.block_number, false, false, cmds);
+            }
+        }
+
+        for inc in &buffered {
+            self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
+        }
+
+        for acct in drained_accounts {
+            self.world
+                .chain
+                .record_account_snapshot_for_proposal(new_tip.head.proposal_id, acct.clone());
+            if let Some(pool) = self.world.senders.as_mut() {
+                pool.reconcile_rpc_snapshot(acct);
             }
         }
     }

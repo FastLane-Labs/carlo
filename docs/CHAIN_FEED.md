@@ -127,11 +127,22 @@ Publish tagged JSON envelopes (`"type"` discriminator; encode wei fields as deci
   "status": true,
   "block_number": 42000,
   "proposal_id": "0x...",
+  "tx_index": 0,
   "gas_used": 91234,
   "effective_gas_price": "55000000000",
-  "logs": []
+  "logs": [],
+  "to": "0x...",
+  "gas_limit": 120000,
+  "max_fee_per_gas": "60000000000",
+  "max_priority_fee_per_gas": "5000000000",
+  "value_wei": "0",
+  "input": "0x..."
 }
 ```
+
+The `to`, `gas_limit`, `max_fee_per_gas`, `max_priority_fee_per_gas`, `value_wei`, and `input` fields are all optional and default to `None` when omitted. On `ChainTxInclusion`, `gas_limit` stays inline for gas accounting (`billed_gas()`), while the remaining five fields live behind `metadata: Option<Arc<ChainTxMetadata>>` so receipt-only feeds allocate nothing and avoid inflating unrelated `Event` variants.
+
+Every non-rejected execution-event transaction (both tracked and third-party) triggers `Strategy::on_tx_observed` immediately in feed arrival order (explicitly speculative — correlate by `proposal_id` and `tx_index`, and discard rejected proposals in `on_proposal_rejected`). Non-tracked senders skip `ProposalTree`, `SenderPool`, and `buffered_inclusions`; `Strategy::on_tx_included` fires strictly for reconciled tracked transactions in active-branch order.
 
 ```json
 {

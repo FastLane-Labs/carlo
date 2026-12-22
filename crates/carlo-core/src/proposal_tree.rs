@@ -988,6 +988,26 @@ impl ProposalTree {
         false
     }
 
+    /// Returns `true` if `(block_number, block_hash, proposal_id)` lies on the current active
+    /// lineage (used to invalidate speculative early receipt bookings across branch switches).
+    pub fn is_on_active_branch(
+        &self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    ) -> bool {
+        self.active_branch_matches_identity(block_number, block_hash, proposal_id)
+    }
+
+    /// Returns the sender overlay map of `key`'s parent proposal (pre-receipt baseline for `key`).
+    pub fn parent_senders(
+        &self,
+        key: ProposalKey,
+    ) -> Option<&BTreeMap<[u8; 20], SenderProposalOverlay>> {
+        let pk = self.nodes.get(&key)?.parent_key?;
+        self.nodes.get(&pk).map(|n| n.senders.as_ref())
+    }
+
     fn active_branch_matches_identity(
         &self,
         block_number: u64,
