@@ -3,19 +3,23 @@
 
 use monte_core::InstrumentId;
 use monte_engine::{MarketDataEngine, MarketDataPacket, MarketDataUpdate, SourceExchange};
+#[cfg(feature = "nats-market-data")]
 use monte_market_data::live_consume::{EnvelopeMeta, ParsedEnvelope};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
 /// Default hold duration after a publisher sequence gap (10s, configurable via `[runtime].feed_gap_hold_ms`).
-pub(crate) const DEFAULT_FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
+pub const DEFAULT_FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
 /// On-chain recorders publish whole-book snapshots every minute, so silence allowance adds 60s.
-pub(crate) const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
+pub const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
 
-pub(crate) struct FeedSequences {
+/// Tracks publisher sequence numbers, session restarts, and gap holds across feeds.
+pub struct FeedSequences {
+    #[cfg_attr(not(feature = "nats-market-data"), allow(dead_code))]
     gap_hold_ns: u64,
     feeds: BTreeMap<InstrumentId, FeedSequence>,
-    pub(crate) reseeding: BTreeSet<InstrumentId>,
+    /// Instruments waiting for a fresh recorder book snapshot after reconnect or session restart.
+    pub reseeding: BTreeSet<InstrumentId>,
 }
 
 impl Default for FeedSequences {
@@ -24,6 +28,7 @@ impl Default for FeedSequences {
     }
 }
 
+#[cfg_attr(not(feature = "nats-market-data"), allow(dead_code))]
 struct FeedSequence {
     session: Option<String>,
     last_sequence: u64,
@@ -31,7 +36,7 @@ struct FeedSequence {
 }
 
 impl FeedSequences {
-    pub(crate) fn with_gap_hold_ns(gap_hold_ns: u64) -> Self {
+    pub fn with_gap_hold_ns(gap_hold_ns: u64) -> Self {
         Self {
             gap_hold_ns,
             feeds: BTreeMap::new(),
@@ -41,13 +46,14 @@ impl FeedSequences {
 
     /// Marks all feeds for book reseeding on NATS reconnect WITHOUT wiping tracked sequence numbers
     /// or active gap holds, so messages dropped during the disconnect still trigger a real gap hold.
-    pub(crate) fn on_reconnect(&mut self, instruments: &[InstrumentId]) {
+    pub fn on_reconnect(&mut self, instruments: &[InstrumentId]) {
         for inst in instruments {
             self.reseeding.insert(inst.clone());
         }
     }
 
-    pub(crate) fn observe(
+    #[cfg(feature = "nats-market-data")]
+    pub fn observe(
         &mut self,
         engine: &mut MarketDataEngine,
         meta: &EnvelopeMeta,
@@ -113,11 +119,11 @@ impl FeedSequences {
         }
     }
 
-    pub(crate) fn next_release_ns(&self) -> Option<u64> {
+    pub fn next_release_ns(&self) -> Option<u64> {
         self.feeds.values().filter_map(|f| f.hold_until_ns).min()
     }
 
-    pub(crate) fn release_expired_holds(
+    pub fn release_expired_holds(
         &mut self,
         engine: &mut MarketDataEngine,
         now_ns: u64,
@@ -147,14 +153,15 @@ struct HeardFeed {
     silent: bool,
 }
 
-pub(crate) struct FeedSilence {
+/// Tracks per-feed silence durations and marks silent feeds stale in [`MarketDataEngine`].
+pub struct FeedSilence {
     offchain_limit_ns: u64,
     per_instrument_limits_ns: BTreeMap<InstrumentId, u64>,
     feeds: BTreeMap<InstrumentId, HeardFeed>,
 }
 
 impl FeedSilence {
-    pub(crate) fn new(
+    pub fn new(
         offchain_limit_ns: u64,
         per_instrument_secs: &BTreeMap<InstrumentId, f64>,
     ) -> Self {
@@ -182,11 +189,12 @@ impl FeedSilence {
         }
     }
 
-    pub(crate) fn last_envelope_was_new(&self, inst: &InstrumentId) -> bool {
+    pub fn last_envelope_was_new(&self, inst: &InstrumentId) -> bool {
         self.feeds.get(inst).is_none_or(|f| f.last_envelope_was_new)
     }
 
-    pub(crate) fn heard_envelope(
+    #[cfg(feature = "nats-market-data")]
+    pub fn heard_envelope(
         &mut self,
         engine: &MarketDataEngine,
         env: &ParsedEnvelope,
@@ -202,7 +210,7 @@ impl FeedSilence {
         self.heard_inner(engine, inst, session, packet_ts_ns, now_ns);
     }
 
-    pub(crate) fn heard_direct(
+    pub fn heard_direct(
         &mut self,
         engine: &MarketDataEngine,
         inst: &InstrumentId,
@@ -256,7 +264,7 @@ impl FeedSilence {
         );
     }
 
-    pub(crate) fn next_check_ns(&self) -> Option<u64> {
+    pub fn next_check_ns(&self) -> Option<u64> {
         self.feeds
             .values()
             .filter(|f| !f.silent)
@@ -264,7 +272,7 @@ impl FeedSilence {
             .min()
     }
 
-    pub(crate) fn hold_silent(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
+    pub fn hold_silent(&mut self, engine: &mut MarketDataEngine, now_ns: u64) -> bool {
         let mut changed = false;
         for (inst, feed) in &mut self.feeds {
             let silence_ns = now_ns.saturating_sub(feed.last_heard_ns);
@@ -286,7 +294,7 @@ impl FeedSilence {
     }
 }
 
-pub(crate) fn is_unexpected_snapshot(packet: &MarketDataPacket, engine: &MarketDataEngine) -> bool {
+pub fn is_unexpected_snapshot(packet: &MarketDataPacket, engine: &MarketDataEngine) -> bool {
     let Some(first) = packet.updates().first() else {
         return false;
     };
@@ -296,7 +304,7 @@ pub(crate) fn is_unexpected_snapshot(packet: &MarketDataPacket, engine: &MarketD
         && engine.feed_is_seeded_order_by_order(first.instrument())
 }
 
-pub(crate) fn update_feed_age(
+pub fn update_feed_age(
     engine: &mut MarketDataEngine,
     packet: &MarketDataPacket,
     meta_event_ts_ns: Option<u64>,
@@ -335,7 +343,7 @@ pub(crate) fn update_feed_age(
     }
 }
 
-pub(crate) fn without_seeded_recorder_snapshots(
+pub fn without_seeded_recorder_snapshots(
     packet: MarketDataPacket,
     engine: &MarketDataEngine,
     sequences: &mut FeedSequences,
