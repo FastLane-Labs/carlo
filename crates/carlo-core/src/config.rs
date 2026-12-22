@@ -581,6 +581,8 @@ pub struct CadenceConfig {
     #[serde(default)]
     pub fastlane: FastLaneCadenceConfig,
     /// Minimum interval in ms between consecutive price update evaluations.
+    /// Deprecated / unused: retained for config backwards compatibility. The event-driven Core
+    /// loop reacts immediately to incoming events rather than polling on this interval.
     #[serde(default = "default_eval_interval_ms")]
     pub eval_interval_ms: u64,
     /// Maximum blocks after `head_block` that a signed `pushPrices` payload stays valid onchain
@@ -691,7 +693,8 @@ pub struct SendersConfig {
     /// Blocks after target block before an unmined EOA nonce is polled & reused/replaced.
     #[serde(default = "default_reuse_after_blocks")]
     pub reuse_after_blocks: u64,
-    /// Background RPC nonce & balance polling interval in milliseconds.
+    /// Deprecated / unused: retained for config backwards compatibility. Receipt and sender-resync
+    /// sweeps now run on the Core event loop's block/timer cadence.
     #[serde(default = "default_sender_poll_ms")]
     pub rpc_poll_interval_ms: u64,
     /// Blocks between periodic RPC balance sweeps for idle EOAs (discovers external funding).
@@ -1849,5 +1852,59 @@ mod tests {
         assert_eq!(qs.taker.pairs.len(), 2);
         qs.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
         assert!(qs.validate().is_ok());
+    }
+
+    #[test]
+    fn example_toml_matches_core_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let cfg = BotConfig::load_with_options(&path, true).unwrap();
+
+        let rt = RuntimeTuningConfig::default();
+        assert_eq!(cfg.runtime.max_signal_coalesce, rt.max_signal_coalesce);
+        assert_eq!(cfg.runtime.moose_fallback_tx_gas, rt.moose_fallback_tx_gas);
+        assert_eq!(
+            cfg.runtime.moose_fallback_exec_gas,
+            rt.moose_fallback_exec_gas
+        );
+        assert_eq!(
+            cfg.runtime.valuation_heartbeat_ms,
+            rt.valuation_heartbeat_ms
+        );
+        assert_eq!(cfg.runtime.feed_gap_hold_ms, rt.feed_gap_hold_ms);
+        assert_eq!(cfg.runtime.fresh_feed_age_ms, rt.fresh_feed_age_ms);
+
+        assert_eq!(
+            cfg.chain.max_concurrent_rpc_calls,
+            default_max_concurrent_rpc_calls()
+        );
+        assert_eq!(
+            cfg.chain.max_concurrent_high_gas_calls,
+            default_max_concurrent_high_gas_calls()
+        );
+        assert_eq!(
+            cfg.chain.high_gas_eth_call_threshold,
+            default_high_gas_eth_call_threshold()
+        );
+        assert_eq!(cfg.chain.head_poll_ms, default_head_poll_ms());
+
+        let risk = RiskConfig::default();
+        assert_eq!(
+            cfg.risk.xstock_sync_interval_secs,
+            risk.xstock_sync_interval_secs
+        );
+
+        let cadence = CadenceConfig::default();
+        assert_eq!(
+            cfg.cadence.fastlane.leader_poll_ms,
+            cadence.fastlane.leader_poll_ms
+        );
+        assert_eq!(
+            cfg.cadence.regular.spread_move_pct,
+            cadence.regular.spread_move_pct
+        );
+        assert_eq!(
+            cfg.cadence.fastlane.triggers.spread_move_pct,
+            cadence.fastlane.triggers.spread_move_pct
+        );
     }
 }
