@@ -6,6 +6,7 @@
 //! and reducing 30 sequential round trips down to 1).
 
 use anyhow::{Context, Result, anyhow, bail};
+use carlo_core::chain_feed::ChainLog;
 use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
@@ -13,8 +14,9 @@ pub use carlo_venues::PoolStateDecoder;
 use carlo_core::wire::{
     MAX_TOKENS, SLOT_NATIVE, ShadowSwapResult, Word, decode_address_return, decode_bool_return,
     decode_shadow_simulate_swap_result, encode_address_arg_call, encode_get_pool_data_call,
-    encode_shadow_simulate_swap_call, format_address, function_selector,
+    encode_shadow_simulate_swap_call, format_address, function_selector, parse_address,
 };
+use carlo_core::xstock::XStockTokenSchedule;
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -818,6 +820,188 @@ impl RpcClient {
         Ok(u128_from_word(&ret[0..32]))
     }
 
+    /// Reads initial Backed xStock multiplier schedules (`getCurrentMultiplier()` + raw slots
+    /// `0x106`, `0x10b`, `0x10c`) for `tokens` in ONE batched JSON-RPC round-trip. Used strictly
+    /// at cold start and explicit recovery resnapshot (zero periodic polling).
+    pub async fn read_xstock_schedules_at(
+        &self,
+        tokens: &[[u8; 20]],
+        block_tag: &str,
+        block_timestamp: Option<u64>,
+    ) -> Vec<([u8; 20], XStockTokenSchedule)> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let call_data = format!("0x{}", hex::encode(*SEL_GET_CURRENT_MULTIPLIER));
+        let mut reqs = Vec::with_capacity(tokens.len() * 4);
+        for tok in tokens {
+            let addr_hex = format_address(tok);
+            reqs.push(RpcBatchRequest::new(
+                "eth_call",
+                json!([{ "to": addr_hex, "data": call_data, "gasPrice": "0x1" }, block_tag]),
+            ));
+            reqs.push(RpcBatchRequest::new(
+                "eth_getStorageAt",
+                json!([addr_hex, "0x106", block_tag]),
+            ));
+            reqs.push(RpcBatchRequest::new(
+                "eth_getStorageAt",
+                json!([addr_hex, "0x10b", block_tag]),
+            ));
+            reqs.push(RpcBatchRequest::new(
+                "eth_getStorageAt",
+                json!([addr_hex, "0x10c", block_tag]),
+            ));
+        }
+        let Ok(results) = self.call_batch(&reqs).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            let base = i * 4;
+            if base + 3 >= results.len() {
+                break;
+            }
+            let live_mult = results[base]
+                .as_ref()
+                .ok()
+                .and_then(Value::as_str)
+                .and_then(|s| parse_hex_bytes(s).ok())
+                .filter(|b| b.len() >= 32)
+                .map(|b| u128_from_word(&b[0..32]))
+                .unwrap_or(0);
+            let last_mult = results[base + 1]
+                .as_ref()
+                .ok()
+                .and_then(Value::as_str)
+                .and_then(|s| parse_hex_word(s).ok())
+                .map(|w| u128_from_word(&w.0))
+                .unwrap_or(0);
+            let new_mult = results[base + 2]
+                .as_ref()
+                .ok()
+                .and_then(Value::as_str)
+                .and_then(|s| parse_hex_word(s).ok())
+                .map(|w| u128_from_word(&w.0))
+                .unwrap_or(0);
+            let act_time = results[base + 3]
+                .as_ref()
+                .ok()
+                .and_then(Value::as_str)
+                .and_then(|s| parse_hex_word(s).ok())
+                .map(|w| {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&w.0[24..32]);
+                    u64::from_be_bytes(b)
+                })
+                .unwrap_or(0);
+
+            let sched = if new_mult != 0 && last_mult != 0 {
+                let consistent = if live_mult == 0 {
+                    true
+                } else if let Some(ts) = block_timestamp {
+                    let eff = if ts >= act_time { new_mult } else { last_mult };
+                    eff == live_mult
+                } else {
+                    live_mult == new_mult || live_mult == last_mult
+                };
+                if consistent {
+                    Some(XStockTokenSchedule {
+                        last_multiplier: last_mult,
+                        scheduled_multiplier: new_mult,
+                        activation_time: act_time,
+                        observed_event: true,
+                        pending_block_commit: false,
+                    })
+                } else if live_mult != 0 {
+                    Some(XStockTokenSchedule {
+                        last_multiplier: live_mult,
+                        scheduled_multiplier: live_mult,
+                        activation_time: 0,
+                        observed_event: true,
+                        pending_block_commit: false,
+                    })
+                } else {
+                    None
+                }
+            } else if live_mult != 0 {
+                Some(XStockTokenSchedule {
+                    last_multiplier: live_mult,
+                    scheduled_multiplier: live_mult,
+                    activation_time: 0,
+                    observed_event: true,
+                    pending_block_commit: false,
+                })
+            } else {
+                None
+            };
+            if let Some(s) = sched {
+                out.push((tok, s));
+            }
+        }
+        out
+    }
+
+    /// Installs a stateful EVM log filter (`eth_newFilter`) matching `addresses` and any topic0 in `topics0`.
+    pub async fn new_log_filter(
+        &self,
+        addresses: &[[u8; 20]],
+        topics0: &[[u8; 32]],
+        from_block: u64,
+    ) -> Result<String> {
+        let addr_list: Vec<String> = addresses.iter().map(format_address).collect();
+        let topic0_list: Vec<String> = topics0
+            .iter()
+            .map(|t| format!("0x{}", hex::encode(t)))
+            .collect();
+        let res = self
+            .call(
+                "eth_newFilter",
+                json!([{
+                    "fromBlock": format!("0x{from_block:x}"),
+                    "address": addr_list,
+                    "topics": [topic0_list],
+                }]),
+            )
+            .await?;
+        res.as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| anyhow!("bad eth_newFilter result"))
+    }
+
+    /// Polls new logs from a previously installed `eth_newFilter` (`eth_getFilterChanges`).
+    pub async fn get_filter_changes(&self, filter_id: &str) -> Result<Vec<ChainLog>> {
+        let res = self.call("eth_getFilterChanges", json!([filter_id])).await?;
+        parse_rpc_chain_logs(&res)
+    }
+
+    /// Queries EVM logs over an inclusive `[from_block, to_block]` range (`eth_getLogs`).
+    pub async fn get_logs_range(
+        &self,
+        addresses: &[[u8; 20]],
+        topics0: &[[u8; 32]],
+        from_block: u64,
+        to_block: u64,
+    ) -> Result<Vec<ChainLog>> {
+        let addr_list: Vec<String> = addresses.iter().map(format_address).collect();
+        let topic0_list: Vec<String> = topics0
+            .iter()
+            .map(|t| format!("0x{}", hex::encode(t)))
+            .collect();
+        let res = self
+            .call(
+                "eth_getLogs",
+                json!([{
+                    "fromBlock": format!("0x{from_block:x}"),
+                    "toBlock": format!("0x{to_block:x}"),
+                    "address": addr_list,
+                    "topics": [topic0_list],
+                }]),
+            )
+            .await?;
+        parse_rpc_chain_logs(&res)
+    }
+
     /// Reads Neverland reserve token addresses `(aToken, stableDebtToken, variableDebtToken)` at `block_tag`.
     /// Unlisted assets (e.g. xStocks like SPYx) return `(0, 0, 0)` on Neverland's PoolDataProvider.
     pub async fn read_neverland_reserve_tokens_at(
@@ -1331,6 +1515,45 @@ fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
     hex::decode(normalized).with_context(|| format!("invalid hex bytes: {s}"))
 }
 
+fn parse_rpc_chain_logs(val: &Value) -> Result<Vec<ChainLog>> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| anyhow!("expected JSON array of RPC logs"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item.get("removed").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(addr_str) = item.get("address").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(address) = parse_address(addr_str) else {
+            continue;
+        };
+        let mut topics = Vec::new();
+        if let Some(ts) = item.get("topics").and_then(Value::as_array) {
+            for t in ts {
+                if let Some(ts_str) = t.as_str()
+                    && let Ok(w) = parse_hex_word(ts_str)
+                {
+                    topics.push(w.0);
+                }
+            }
+        }
+        let data = item
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(|s| parse_hex_bytes(s).ok())
+            .unwrap_or_default();
+        out.push(ChainLog {
+            address,
+            topics,
+            data,
+        });
+    }
+    Ok(out)
+}
+
 fn parse_hex_word(s: &str) -> Result<Word> {
     let raw = parse_hex_bytes(s)?;
     if raw.len() > 32 {
@@ -1695,6 +1918,120 @@ mod tests {
         let _ = generic_waiter.await.unwrap();
         let _ = batch_waiter.await.unwrap();
         assert_eq!(high_gas_hits.load(Ordering::Acquire), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn xstock_rpc_log_filter_installs_polls_filter_and_seeds_schedules() {
+        use crate::chain_feed::XStockRpcLogFilter;
+        use carlo_core::wire::topics;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spyx = [0x99u8; 20];
+        let m_old = 1_050_000_000_000_000_000u128;
+        let m_new = 4_200_000_000_000_000_000u128;
+        let act_ts = 1_700_000_500u64;
+        let topic_sched = format!("0x{}", hex::encode(*topics::XSTOCK_MULTIPLIER_SCHEDULED));
+        let mut sched_data = Vec::with_capacity(64);
+        sched_data.extend_from_slice(&Word::from_u128(m_new).0);
+        sched_data.extend_from_slice(&Word::from_u64(act_ts).0);
+        let sched_data_hex = format!("0x{}", hex::encode(&sched_data));
+        let spyx_hex = format_address(&spyx);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let filter_changes_hits = Arc::new(AtomicUsize::new(0));
+        let fc_hits = Arc::clone(&filter_changes_hits);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let fc = Arc::clone(&fc_hits);
+                let topic_c = topic_sched.clone();
+                let data_c = sched_data_hex.clone();
+                let spyx_c = spyx_hex.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let resp_body = if let Some(arr) = parsed.as_array() {
+                        // Batched read_xstock_schedules_at: [eth_call, slot 0x106, slot 0x10b, slot 0x10c]
+                        let out: Vec<Value> = arr
+                            .iter()
+                            .map(|it| {
+                                let id = it["id"].clone();
+                                let method = it["method"].as_str().unwrap_or("");
+                                let result = if method == "eth_call" {
+                                    format!("0x{}", hex::encode(Word::from_u128(m_old).0))
+                                } else {
+                                    let slot = it["params"][1].as_str().unwrap_or("");
+                                    match slot {
+                                        "0x106" => format!("0x{}", hex::encode(Word::from_u128(m_old).0)),
+                                        "0x10b" => format!("0x{}", hex::encode(Word::from_u128(m_new).0)),
+                                        "0x10c" => format!("0x{}", hex::encode(Word::from_u64(act_ts).0)),
+                                        _ => "0x0".to_owned(),
+                                    }
+                                };
+                                json!({"jsonrpc":"2.0","id":id,"result":result})
+                            })
+                            .collect();
+                        serde_json::to_string(&out).unwrap()
+                    } else {
+                        let id = parsed["id"].clone();
+                        let method = parsed["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "eth_getLogs" => json!([]),
+                            "eth_newFilter" => json!("0xf1"),
+                            "eth_getFilterChanges" => {
+                                fc.fetch_add(1, Ordering::SeqCst);
+                                json!([{
+                                    "address": spyx_c,
+                                    "topics": [topic_c],
+                                    "data": data_c,
+                                    "removed": false
+                                }])
+                            }
+                            _ => json!(null),
+                        };
+                        json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+
+        // 1. Cold-start batched schedule read captures pending future split from slots 0x106/0x10b/0x10c.
+        let seeded = client
+            .read_xstock_schedules_at(&[spyx], "0x64", Some(act_ts - 60))
+            .await;
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].0, spyx);
+        assert_eq!(seeded[0].1.last_multiplier, m_old);
+        assert_eq!(seeded[0].1.scheduled_multiplier, m_new);
+        assert_eq!(seeded[0].1.activation_time, act_ts);
+        assert!(seeded[0].1.observed_event);
+
+        // 2. XStockRpcLogFilter installs eth_newFilter on block 101 and polls eth_getFilterChanges on block 102.
+        let mut filter = XStockRpcLogFilter::new(vec![spyx]);
+        let logs101 = filter.poll_range(&client, 101, 101).await;
+        assert!(logs101.is_empty());
+        let logs102 = filter.poll_range(&client, 102, 102).await;
+        assert_eq!(logs102.len(), 1);
+        assert_eq!(logs102[0].address, spyx);
+        assert_eq!(logs102[0].topics, vec![*topics::XSTOCK_MULTIPLIER_SCHEDULED]);
+        assert_eq!(filter_changes_hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
 }

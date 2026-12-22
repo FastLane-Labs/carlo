@@ -18,7 +18,9 @@ use carlo_core::chain_feed::{
     ChainBlockHead, ChainEvent, ChainFeedCapabilities, ChainLog, ChainTxInclusion, ChainTxMetadata,
 };
 use carlo_core::sender_pool::SenderAccountSnapshot;
+use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::wire::parse_address;
+use carlo_core::xstock::xstock_multiplier_log_topics;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +38,10 @@ pub struct ChainFeedContext {
     /// Public addresses of our rotating updater EOAs (so an execution-events feed can filter
     /// `TxnEnd` / `AccountUpdated` events to only our tracked senders).
     pub tracked_senders: Vec<[u8; 20]>,
+    /// Contract addresses of actively listed/configured rebasing xStocks so execution-events
+    /// feeds can subscribe to their storage slots (`0x106`/`0x10b`/`0x10c`) and RPC feeds can
+    /// install an EVM log event filter (`MultiplierScheduled` / `MultiplierUpdated`).
+    pub tracked_xstocks: Vec<[u8; 20]>,
     pub initial_head: ChainBlockHead,
     /// True when running `--shadow-mode local` against a zero `prop_amm_address` (synthetic sandbox).
     pub synthetic_local: bool,
@@ -188,9 +194,116 @@ impl ChainFeed for ChannelChainFeed {
 // 2. `RpcPollingChainFeed` — Default Built-In HTTP JSON-RPC Polling Feed
 // -----------------------------------------------------------------------------
 
+/// Stateful EVM log event filter for rebasing xStock multiplier events (`eth_newFilter` +
+/// `eth_getFilterChanges`), falling back automatically to ranged `eth_getLogs` if a stateless
+/// RPC endpoint rejects `eth_newFilter` or drops an expired filter.
+pub(crate) struct XStockRpcLogFilter {
+    addresses: Vec<[u8; 20]>,
+    topics0: [[u8; 32]; 2],
+    filter_id: Option<String>,
+    stateful_supported: bool,
+}
+
+impl XStockRpcLogFilter {
+    pub(crate) fn new(addresses: Vec<[u8; 20]>) -> Self {
+        Self {
+            addresses,
+            topics0: xstock_multiplier_log_topics(),
+            filter_id: None,
+            stateful_supported: true,
+        }
+    }
+
+    /// Automatically adds any newly listed rebasing xStock discovered in `snap` and forces a
+    /// filter reinstall so active xStocks are always monitored.
+    pub(crate) fn sync_addresses_from_snapshot(&mut self, snap: &DecodedPoolSnapshot) {
+        let mut added = false;
+        for tok in &snap.tokens {
+            if tok.is_rebasing && !self.addresses.contains(&tok.address) {
+                self.addresses.push(tok.address);
+                added = true;
+            }
+        }
+        if added {
+            self.filter_id = None;
+        }
+    }
+
+    pub(crate) async fn poll_range(
+        &mut self,
+        rpc: &RpcClient,
+        from_block: u64,
+        to_block: u64,
+    ) -> Vec<ChainLog> {
+        if self.addresses.is_empty() || from_block > to_block {
+            return Vec::new();
+        }
+        if self.stateful_supported {
+            if let Some(id) = self.filter_id.as_deref() {
+                match rpc.get_filter_changes(id).await {
+                    Ok(logs) => return logs,
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            from_block,
+                            to_block,
+                            "eth_getFilterChanges failed for xStock log filter; catching up via eth_getLogs and reinstalling"
+                        );
+                        self.filter_id = None;
+                    }
+                }
+            }
+            let logs = match rpc
+                .get_logs_range(&self.addresses, &self.topics0, from_block, to_block)
+                .await
+            {
+                Ok(logs) => logs,
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        from_block,
+                        to_block,
+                        "eth_getLogs catch-up failed for xStock multiplier log filter"
+                    );
+                    Vec::new()
+                }
+            };
+            match rpc
+                .new_log_filter(&self.addresses, &self.topics0, to_block.saturating_add(1))
+                .await
+            {
+                Ok(id) => self.filter_id = Some(id),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "eth_newFilter unavailable for xStock log filter; falling back to eth_getLogs"
+                    );
+                    self.stateful_supported = false;
+                }
+            }
+            return logs;
+        }
+        match rpc
+            .get_logs_range(&self.addresses, &self.topics0, from_block, to_block)
+            .await
+        {
+            Ok(logs) => logs,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    from_block,
+                    to_block,
+                    "eth_getLogs failed for xStock multiplier log filter"
+                );
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// Built-in HTTP JSON-RPC polling feed (default when no execution-events feed is configured).
-/// Polls `eth_getBlockByNumber("latest")` and performs one atomic pinned `getPoolData(0, 20)`
-/// call per new block.
+/// Polls `eth_getBlockByNumber("latest")`, performs one atomic pinned `getPoolData(0, 20)`
+/// call per new block, and listens for rebasing xStock multiplier logs via an EVM log filter.
 pub struct RpcPollingChainFeed {
     rpc: RpcClient,
     head_poll_ms: u64,
@@ -238,6 +351,7 @@ impl ChainFeed for RpcPollingChainFeed {
             let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
             let mut synthetic_last = Instant::now();
             let block_time = Duration::from_millis(ctx.block_time_ms.max(100));
+            let mut xstock_filter = XStockRpcLogFilter::new(ctx.tracked_xstocks.clone());
 
             loop {
                 tokio::select! {
@@ -265,12 +379,13 @@ impl ChainFeed for RpcPollingChainFeed {
                                 if next.block_number <= last_block {
                                     continue;
                                 }
-                                let head = ChainBlockHead::new(
+                                let mut head = ChainBlockHead::new(
                                     next.block_number,
                                     next.block_hash,
                                     None,
                                     next.base_fee_wei,
                                 );
+                                head.timestamp = next.timestamp;
                                 if ctx.synthetic_local || !prop_amm_bootstrap {
                                     last_block = next.block_number;
                                     if tx.send(ChainEvent::Block { head, logs: Vec::new(), snapshot: None }).await.is_err() {
@@ -278,12 +393,17 @@ impl ChainFeed for RpcPollingChainFeed {
                                     }
                                     continue;
                                 }
+                                let from_block = last_block.saturating_add(1);
                                 match rpc.read_prop_amm_state_at(ctx.prop_amm, &next.block_tag()).await {
                                     Ok(snap) => {
+                                        xstock_filter.sync_addresses_from_snapshot(&snap);
+                                        let logs = xstock_filter
+                                            .poll_range(&rpc, from_block, next.block_number)
+                                            .await;
                                         last_block = next.block_number;
                                         if tx.send(ChainEvent::Block {
                                             head,
-                                            logs: Vec::new(),
+                                            logs,
                                             snapshot: Some(Box::new(snap)),
                                         }).await.is_err() {
                                             break;

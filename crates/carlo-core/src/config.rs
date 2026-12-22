@@ -513,9 +513,6 @@ pub struct RiskConfig {
     /// Reject/hold risk publication if an offchain Monte position snapshot is older than this threshold.
     #[serde(default = "default_stale_position_ms")]
     pub stale_position_ms: u64,
-    /// Interval in seconds to check xStock issuer multipliers and call syncMultipliers if changed.
-    #[serde(default = "default_xstock_sync_interval_secs")]
-    pub xstock_sync_interval_secs: u64,
     /// When `true`, Lane 2 `pushRiskParams` quantizes `lambda`, `widen_per_block_bps`, and spreads
     /// conservatively upward (`ceil`) instead of nearest-tick rounding (default: `false`).
     #[serde(default)]
@@ -534,7 +531,6 @@ impl Default for RiskConfig {
             risk_push_interval_secs: default_risk_push_interval_secs(),
             stale_valuation_ms: default_stale_valuation_ms(),
             stale_position_ms: default_stale_position_ms(),
-            xstock_sync_interval_secs: default_xstock_sync_interval_secs(),
             round_up_spreads: false,
         }
     }
@@ -1549,9 +1545,6 @@ fn default_idle_poll_interval_blocks() -> u64 {
 fn default_replacement_bump_pct() -> u64 {
     15
 }
-fn default_xstock_sync_interval_secs() -> u64 {
-    5
-}
 fn default_true() -> bool {
     true
 }
@@ -1923,10 +1916,7 @@ mod tests {
         assert_eq!(cfg.chain.head_poll_ms, default_head_poll_ms());
 
         let risk = RiskConfig::default();
-        assert_eq!(
-            cfg.risk.xstock_sync_interval_secs,
-            risk.xstock_sync_interval_secs
-        );
+        assert_eq!(cfg.risk.round_up_spreads, risk.round_up_spreads);
 
         let cadence = CadenceConfig::default();
         assert_eq!(

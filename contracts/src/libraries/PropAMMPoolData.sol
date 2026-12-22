@@ -107,14 +107,20 @@ library PropAMMPoolData {
         require(uint56(value) >= MIN_PRICE_MANTISSA && value >> 56 <= 18, "maker: bad price");
     }
 
-    function encodePrice(uint256 priceWad) internal pure returns (uint64) {
+    function tryEncodePrice(uint256 priceWad) internal pure returns (uint64 encoded, bool ok) {
         uint8 exponent = 18;
         while (priceWad > type(uint56).max && exponent != 0) {
             priceWad /= 10;
             --exponent;
         }
-        require(priceWad <= type(uint56).max && priceWad >= MIN_PRICE_MANTISSA, "maker: price range");
-        return uint64(priceWad) | (uint64(exponent) << 56);
+        if (priceWad > type(uint56).max || priceWad < MIN_PRICE_MANTISSA) return (0, false);
+        return (uint64(priceWad) | (uint64(exponent) << 56), true);
+    }
+
+    function encodePrice(uint256 priceWad) internal pure returns (uint64) {
+        (uint64 encoded, bool ok) = tryEncodePrice(priceWad);
+        require(ok, "maker: price range");
+        return encoded;
     }
 
     function pairLocation(uint8 left, uint8 right) internal pure returns (uint16 slot, uint8 offset) {

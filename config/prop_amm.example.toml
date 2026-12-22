@@ -322,13 +322,15 @@ category = 0
 # is_rebasing — Set true ONLY for rebasing xStock tokens exposing `sharesOf`/`multiplier`
 #   (listed onchain via `PropAMM.addNewTokenWithRebasing`). False for ordinary ERC-20s.
 #   Depends on: actual token contract interface and how it was registered onchain.
-#   Depended on by: periodic `syncMultipliers` polling in `carlo-bot` (onchain, `PropAMM`
-#   uses its own stored rebasing flag for share-ledger accounting and `transferDust`).
+#   Depended on by: event-driven xStock multiplier tracking in `carlo-bot` (execution-events
+#   storage/log subscriptions or RPC `eth_newFilter` log filter, submitting
+#   `PropAMM.syncMultipliers(tokens, expectedMultipliers)` only when an issuer event arrives;
+#   onchain, `PropAMM` uses its own stored rebasing flag for share-ledger accounting and `transferDust`).
 #   Default: false (most crypto tokens are standard non-rebasing ERC-20s).
 #   Range: false | true.
-#   WARNING: Setting false on an onchain rebasing xStock prevents the bot from calling
-#   `syncMultipliers` after an issuer rebase; swaps will revert with `"xstock: multiplier stale"`
-#   until synced (safe fail-closed, but halts trading on that xStock).
+#   WARNING: Setting false on an onchain rebasing xStock prevents the bot from subscribing to its
+#   issuer multiplier events and calling `syncMultipliers` after an issuer rebase; swaps will
+#   revert with `"xstock: multiplier stale"` until synced (safe fail-closed, but halts trading).
 is_rebasing = false
 
 # fixed_price_usd — Optional hardcoded USD fair value (primarily for the USD numeraire anchor
@@ -806,18 +808,6 @@ stale_valuation_ms = 5000
 #   WARNING: Only enforced for quote pulling when `lambda > 0` and `monte_position_instrument` is
 #   configured. If `lambda == 0.0`, offchain positions are not part of onchain quoting.
 stale_position_ms = 30000
-
-# xstock_sync_interval_secs — Interval (seconds) to poll onchain issuer multipliers for any token
-#   with `is_rebasing = true` and submit `PropAMM.syncMultipliers` whenever a multiplier changed.
-#   (No-op if no rebasing tokens are listed.)
-#   Depends on: `[[monte.tokens]].is_rebasing = true` and RPC availability.
-#   Depended on by: xStock swap liveness (after an issuer rebase, swaps on that xStock revert with
-#   `"xstock: multiplier stale"` until `syncMultipliers` lands).
-#   Default: 5 (restores xStock quoting within ~5 seconds of an issuer rebase with tiny RPC cost).
-#   Range: min 5 (hard runtime clamp `.max(5)`) | max u64::MAX (practical: 5-15s).
-#   Increase (e.g. 60s): slightly fewer RPC calls, but xStock swaps stay reverted longer after rebases.
-#   Decrease (below 5s): clamped to 5s at runtime.
-xstock_sync_interval_secs = 5
 
 # =============================================================================
 # [cadence] — Price-Update Evaluation, Replay Expiry, Regular & FastLane Routing

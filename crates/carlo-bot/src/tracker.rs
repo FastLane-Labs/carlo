@@ -164,6 +164,17 @@ impl PublicationTracker {
         }
     }
 
+    pub fn observe_canonical_price_seq(&mut self, canon_seq: u16) {
+        if canon_seq == 0 {
+            return;
+        }
+        if self.highest_applied_price_seq == 0
+            || !sequence_advances(canon_seq, self.highest_applied_price_seq)
+        {
+            self.highest_applied_price_seq = canon_seq;
+        }
+    }
+
     pub fn observe_applied_price_seq(&mut self, seq: u16) {
         if seq != 0
             && (self.highest_applied_price_seq == 0
@@ -208,7 +219,7 @@ impl PublicationTracker {
             self.wrapper_backoff.reset();
         }
         let canon_seq = snap.price_sequence;
-        self.observe_applied_price_seq(canon_seq);
+        self.observe_canonical_price_seq(canon_seq);
         let prev_len = self.pending_prices.len();
         self.pending_prices.retain(|p| {
             p.registry_generation == reg_gen
@@ -247,7 +258,14 @@ impl PublicationTracker {
     }
 
     pub fn next_price_sequence_for(&self, snap: &DecodedPoolSnapshot) -> Option<u16> {
-        let base = self.highest_applied_price_seq.max(snap.price_sequence);
+        let base = if snap.price_sequence == 0
+            || (self.highest_applied_price_seq != 0
+                && sequence_advances(snap.price_sequence, self.highest_applied_price_seq))
+        {
+            self.highest_applied_price_seq
+        } else {
+            snap.price_sequence
+        };
         let reg_gen = snap.registry_generation;
         let in_flight_count = self
             .pending_prices

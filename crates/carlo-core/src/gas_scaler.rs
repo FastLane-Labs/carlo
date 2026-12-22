@@ -173,7 +173,7 @@ impl GasScaler {
         };
         let wrapper_push = self.with_headroom(wrapper_base);
 
-        // 4. syncMultipliers(address[]): accounts for proxy beacon + proxied xStock issuer calls
+        // 4. syncMultipliers(address[],uint256[]): accounts for proxy beacon + proxied xStock issuer calls
         let xstock_sync_base = self.with_headroom(65_000);
         let xstock_per_base = match self.observed_xstock_per_token {
             Some((g, obs)) if g == registry_generation => obs.max(30_000),

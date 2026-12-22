@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {PropAMMStorage as S} from "./PropAMMStorage.sol";
 import {PropAMMPoolData as P} from "./PropAMMPoolData.sol";
+import {PropAMMInventory as I} from "./PropAMMInventory.sol";
 
 /// @notice Atomic wire-v9 publication lanes for prices (lane 1), risk params (lane 2),
 ///         and wrapper params (lane 4). Matches ThogAMM wire format and semantics.
@@ -43,6 +44,14 @@ library PropAMMRiskPublication {
     /// @dev header: sequence:16, enabled:1, sides:64, count:8, version:8, registryGeneration:32, validUntilBlock:32.
     /// Prices follow in active token order, four uint64 values per word, low first.
     function pushPrices(bytes calldata payload) internal {
+        pushPricesWithEpochJump(payload, false);
+    }
+
+    /// @dev Variant used by `syncMultipliersAndPushPrices`: validates `payload` against the
+    ///      current sequence and, when `jumpEpoch` is true, advances the stored `CONTROL.sequence`
+    ///      by +16 (skipping 0) so already-pending pre-rebase `pushPrices` txs cannot overwrite
+    ///      the freshly published post-rebase prices.
+    function pushPricesWithEpochJump(bytes calldata payload, bool jumpEpoch) internal {
         uint256 control = S.read(S.CONTROL);
         require(uint8(control) == S.LAYOUT_VERSION, "propamm: not initialized");
         uint256 header = word(payload, 0);
@@ -72,7 +81,8 @@ library PropAMMRiskPublication {
             S.writeBatch(S.PRICE + uint16(i), prices);
         }
         require(block.number <= type(uint32).max, "maker: block overflow");
-        control = (control & ~PRICE_CONTROL_MASK) | (uint256(sequence) << S.SEQUENCE_SHIFT)
+        uint16 storedSeq = jumpEpoch ? I.advancePriceSequenceEpoch(sequence) : sequence;
+        control = (control & ~PRICE_CONTROL_MASK) | (uint256(storedSeq) << S.SEQUENCE_SHIFT)
             | (block.number << S.BLOCK_SHIFT) | (sides << S.SIDES_SHIFT);
         if (header & (uint256(1) << 16) != 0) control |= S.ENABLED;
         S.write(S.CONTROL, control);

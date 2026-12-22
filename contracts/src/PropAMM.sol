@@ -529,6 +529,10 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
             return false;
         }
         if (P.price(inInfo.index, false) == 0 || P.price(outInfo.index, true) == 0) return false;
+        if (
+            !I.isLiveMultiplierSyncedView(inInfo.index, tokenIn, inInfo.isRebasing)
+                || !I.isLiveMultiplierSyncedView(outInfo.index, tokenOut, outInfo.isRebasing)
+        ) return false;
         return I.physicalUnits(tokenOut, outInfo.isRebasing) > 0;
     }
 
@@ -1289,11 +1293,20 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         if (pull) SafeTransferLib.safeTransferFrom(ERC20(token), party, address(this), amount);
         else SafeTransferLib.safeTransfer(ERC20(token), party, amount);
         if (party == address(this)) return 0;
-        units = I.unitsAtMultiplier(amount, m);
-        if (m != 0) {
-            uint256 next = I.physicalUnits(token, rebasing);
-            require((next > held ? next - held : held - next) == units, "xstock: multiplier stale");
+        uint256 expected = I.unitsAtMultiplier(amount, m);
+        if (m == 0) return expected;
+
+        uint256 next = I.physicalUnits(token, rebasing);
+        if (pull) {
+            require(next >= held, "xstock: transfer shortfall");
+            units = next - held;
+            if (expected != 0) require(units != 0, "xstock: zero shares");
+        } else {
+            require(held >= next, "xstock: transfer direction");
+            units = held - next;
         }
+        uint256 diff = units > expected ? units - expected : expected - units;
+        require(diff <= I.shareDust(m), "xstock: multiplier stale");
     }
 
     function _makerCheckSetFeeToken(address recipient, address token) private {
@@ -1351,14 +1364,66 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         Caps.setInventoryCaps(tokens, tokenLimits, categories, categoryLimits);
     }
 
-    /// @notice Permissionless: syncs stored xStock multipliers from the issuer contract(s).
-    function syncMultipliers(address[] calldata tokens) external nonReentrant {
+    /// @notice Syncs stored xStock multipliers only when the backend's `expectedMultipliers` match
+    ///         each issuer's live onchain `getCurrentMultiplier()`.
+    /// @dev Restricted to updaters/admin. Reverts with `"xstock: multiplier mismatch"` if any
+    ///      backend view differs from onchain, leaving the token disabled/fail-closed. Whenever a
+    ///      token's stored multiplier changes, this clears its bid/ask side bits in `CONTROL`,
+    ///      proportionally rescales its stored `S.PRICE` by `oldMultiplier / newMultiplier` (keeping
+    ///      taker reservation pricing, shared-category caps, and Kelly covariance consistent across
+    ///      the transition), and jumps `CONTROL.sequence` by +16 so already-pending pre-rebase
+    ///      `pushPrices` transactions cannot reopen stale quotes.
+    function syncMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers)
+        external
+        onlyUpdater
+        nonReentrant
+    {
         S.requireInitialized();
+        _syncExpectedMultipliers(tokens, expectedMultipliers, true);
+    }
+
+    /// @notice Atomically verifies backend `expectedMultipliers` against each issuer's live onchain
+    ///         multiplier, updates `S.MULTIPLIER`, publishes fresh post-rebase prices/sides, and
+    ///         jumps `CONTROL.sequence` by +16 when any multiplier changed so stale pre-rebase
+    ///         in-flight `pushPrices` transactions cannot overwrite the new prices.
+    /// @dev If ANY token's expected multiplier differs from onchain, the entire tx reverts so
+    ///      neither multipliers nor sides are updated.
+    function syncMultipliersAndPushPrices(
+        address[] calldata tokens,
+        uint256[] calldata expectedMultipliers,
+        bytes calldata packedPrices
+    ) external onlyUpdater nonReentrant {
+        S.requireInitialized();
+        bool anyChanged = _syncExpectedMultipliers(tokens, expectedMultipliers, false);
+        Publication.pushPricesWithEpochJump(packedPrices, anyChanged);
+    }
+
+    function _syncExpectedMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers, bool standalone)
+        private
+        returns (bool anyChanged)
+    {
+        require(tokens.length == expectedMultipliers.length, "xstock: length mismatch");
         for (uint256 j; j < tokens.length; ++j) {
             (P.TokenInfo memory info, bool known) = P.resolve(tokens[j]);
             require(known, "maker: unknown token");
-            I.syncMultiplierByIndex(info.index, tokens[j]);
+            (bool changed, uint256 oldM, uint256 newM) =
+                I.syncExpectedMultiplierByIndex(info.index, tokens[j], expectedMultipliers[j], standalone);
+            if (changed) {
+                anyChanged = true;
+                if (standalone) {
+                    _rescaleStoredPrice(info.index, oldM, newM);
+                }
+            }
         }
+    }
+
+    function _rescaleStoredPrice(uint8 index, uint256 oldM, uint256 newM) private {
+        if (oldM == 0 || newM == 0) return;
+        uint256 oldPriceWad = P.price(index, false);
+        if (oldPriceWad == 0) return;
+        uint256 rescaledWad = Math.mulDiv(oldPriceWad, oldM, newM);
+        (uint64 encoded, bool ok) = P.tryEncodePrice(rescaledWad);
+        S.setField(S.PRICE, index, 64, 4, ok ? encoded : 0);
     }
 
     function storedMultiplier(address token) external view returns (uint256) {

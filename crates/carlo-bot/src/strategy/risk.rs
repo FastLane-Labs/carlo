@@ -58,6 +58,9 @@ impl TakerPolicyOverlay {
         snap: &DecodedPoolSnapshot,
         idx: usize,
     ) -> u64 {
+        if world.is_xstock_held(snap, idx) {
+            return 0;
+        }
         let max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
         let base = allowed_side_bits(
             world.cfg.find_token_by_address(&snap.tokens[idx].address),
@@ -118,14 +121,16 @@ pub trait RiskPolicy: 'static {
             .pool()
             .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
         let compromised = self.compute_compromised_categories(world);
-        build_price_plan_bound(
+        let mut plan = build_price_plan_bound(
             &world.cfg,
             world.signal_bindings(),
             snap,
             &world.signals,
             world.now,
             &compromised,
-        )
+        )?;
+        apply_xstock_holds_to_plan(world, snap, &mut plan);
+        Ok(plan)
     }
 
     /// Evaluates Taker-side risk/edge/valuation/side controls from the same unified `&WorldState`.
@@ -197,6 +202,22 @@ pub trait RiskPolicy: 'static {
     fn on_block(&mut self, _world: &WorldState) {}
     fn on_risk_confirmed(&mut self, _risk_seq: u32, _block_number: u64) {}
     fn on_wrappers_confirmed(&mut self, _wrapper_seq: u32, _block_number: u64) {}
+}
+
+/// Clears Maker bid/ask side bits and active flags for any rebasing xStock held out by an
+/// imminent or unsynced issuer multiplier change.
+#[inline]
+pub(crate) fn apply_xstock_holds_to_plan(
+    world: &WorldState,
+    snap: &DecodedPoolSnapshot,
+    plan: &mut PricePlan,
+) {
+    for i in 0..snap.token_count.min(plan.token_active.len()) {
+        if world.is_xstock_held(snap, i) {
+            plan.sides_mask &= !(3u64 << (i * 2));
+            plan.token_active[i] = false;
+        }
+    }
 }
 
 /// Default Lane 2 push trigger rules (initial/generation readiness, post-capital refresh, offchain
