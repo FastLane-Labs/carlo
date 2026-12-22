@@ -601,8 +601,38 @@ pub fn bps_to_u16_units(bps: f64) -> Result<u16> {
     Ok(units as u16)
 }
 
+/// Conservative upward quantization (`ceil`) into `0.01 bps` `uint16` wire units, guaranteeing
+/// protective spreads and widen rates never round downward.
+pub fn bps_to_u16_units_ceil(bps: f64) -> Result<u16> {
+    if !bps.is_finite() || bps < 0.0 {
+        bail!("invalid bps {bps}");
+    }
+    let units = (bps * SPREAD_UNITS_PER_BPS).ceil();
+    if units > f64::from(u16::MAX) {
+        bail!("bps {bps} overflows uint16 0.01bp units");
+    }
+    Ok(units as u16)
+}
+
 /// Pack lane-2 `pushRiskParams` payload matching `PropAMMRiskPublication.pushRiskParams`.
 pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
+    pack_risk_params_payload_with_rounding(input, false)
+}
+
+/// Pack lane-2 `pushRiskParams` payload with explicit rounding policy.
+///
+/// When `round_up` is `true`, `lambda`, `widen_per_block_bps`, category spreads, token
+/// bid/ask/volume-rate spreads, and pair spreads are quantized upward (`ceil`) so protective
+/// spreads and inventory-risk curvature never round downward.
+pub fn pack_risk_params_payload_with_rounding(
+    input: &RiskParamsInput,
+    round_up: bool,
+) -> Result<Vec<u8>> {
+    let bps_to_units = if round_up {
+        bps_to_u16_units_ceil
+    } else {
+        bps_to_u16_units
+    };
     let tokens = input.token_count;
     let cats = input.category_count;
     if tokens == 0 || tokens > MAX_TOKENS || cats == 0 || cats > MAX_CATEGORIES {
@@ -623,11 +653,16 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
         bail!("mismatched risk input array lengths");
     }
 
-    let lambda_q = (input.lambda * LAMBDA_SCALE).round();
+    let lambda_scaled = input.lambda * LAMBDA_SCALE;
+    let lambda_q = if round_up {
+        lambda_scaled.ceil()
+    } else {
+        lambda_scaled.round()
+    };
     if !lambda_q.is_finite() || lambda_q < 0.0 || lambda_q > f64::from(u32::MAX) {
         bail!("lambda out of uint32 range: {}", input.lambda);
     }
-    let widen_u16 = bps_to_u16_units(input.widen_per_block_bps)?;
+    let widen_u16 = bps_to_units(input.widen_per_block_bps)?;
     let cov_triangle = encode_psd_covariance(&input.covariance_matrix)?;
 
     if input.risk_sequence == 0 {
@@ -656,7 +691,7 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
                 break;
             }
             let offset_u64 = input.category_offsets_micro[c] as u64;
-            let spread_u16 = bps_to_u16_units(input.category_spreads_bps[c])?;
+            let spread_u16 = bps_to_units(input.category_spreads_bps[c])?;
             let anchor = input.category_anchors[c];
             if usize::from(anchor) >= tokens {
                 bail!("category {c} anchor {anchor} >= token_count {tokens}");
@@ -686,9 +721,9 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
             if i >= tokens {
                 break;
             }
-            let bid = bps_to_u16_units(input.token_bid_spreads_bps[i])?;
-            let ask = bps_to_u16_units(input.token_ask_spreads_bps[i])?;
-            let vol = bps_to_u16_units(input.token_volume_rates_bps[i])?;
+            let bid = bps_to_units(input.token_bid_spreads_bps[i])?;
+            let ask = bps_to_units(input.token_ask_spreads_bps[i])?;
+            let vol = bps_to_units(input.token_volume_rates_bps[i])?;
             let field = u128::from(bid) | (u128::from(ask) << 16) | (u128::from(vol) << 32);
             w.or_bits(j * 48, 48, field)?;
         }
@@ -699,7 +734,7 @@ pub fn pack_risk_params_payload(input: &RiskParamsInput) -> Result<Vec<u8>> {
     for chunk in input.pair_spreads_bps.chunks(PAIR_SPREAD_PER_WORD) {
         let mut w = Word::zero();
         for (j, &bps) in chunk.iter().enumerate() {
-            let u = bps_to_u16_units(bps)?;
+            let u = bps_to_units(bps)?;
             w.or_bits(j * 16, 16, u128::from(u))?;
         }
         words.push(w);
@@ -1687,5 +1722,56 @@ mod tests {
         assert_eq!(f_t[163], 1);
         assert_eq!(t_t[131], 1);
         assert_eq!(t_t[163], 1);
+    }
+
+    #[test]
+    fn conservative_risk_rounding_rounds_spreads_and_lambda_upward() {
+        assert_eq!(bps_to_u16_units(1.004).unwrap(), 100);
+        assert_eq!(bps_to_u16_units_ceil(1.004).unwrap(), 101);
+        assert_eq!(bps_to_u16_units_ceil(1.00).unwrap(), 100);
+
+        let input = RiskParamsInput {
+            token_count: 2,
+            category_count: 1,
+            lambda: 0.0000011, // 1.1 scaled -> round=1, ceil=2
+            max_age_blocks: 10,
+            widen_per_block_bps: 0.011, // 1.1 -> round=1, ceil=2
+            lending_sequence: 1,
+            registry_generation: 1,
+            risk_sequence: 1,
+            category_offsets_micro: vec![0],
+            category_spreads_bps: vec![1.001], // 100.1 -> round=100, ceil=101
+            category_anchors: vec![0],
+            covariance_matrix: vec![vec![0.000001, 0.0], vec![0.0, 0.000001]],
+            token_bid_spreads_bps: vec![2.001, 0.0],
+            token_ask_spreads_bps: vec![0.0, 3.001],
+            token_volume_rates_bps: vec![0.0, 0.0],
+            pair_spreads_bps: vec![4.001],
+        };
+        let rounded = pack_risk_params_payload_with_rounding(&input, false).unwrap();
+        let ceiled = pack_risk_params_payload_with_rounding(&input, true).unwrap();
+        assert_eq!(rounded, pack_risk_params_payload(&input).unwrap());
+        assert_ne!(rounded, ceiled);
+
+        let read_bits = |buf: &[u8], word: usize, bit_offset: usize, bits: usize| -> u128 {
+            let mut w = [0u8; 32];
+            w.copy_from_slice(&buf[word * 32..(word + 1) * 32]);
+            let shift = bit_offset;
+            let mask = (1u128 << bits) - 1;
+            let low = u128::from_be_bytes(w[16..32].try_into().unwrap());
+            (low >> shift) & mask
+        };
+        assert_eq!(read_bits(&rounded, 0, 24, 32), 1);
+        assert_eq!(read_bits(&ceiled, 0, 24, 32), 2);
+        assert_eq!(read_bits(&rounded, 0, 64, 16), 1);
+        assert_eq!(read_bits(&ceiled, 0, 64, 16), 2);
+        assert_eq!(read_bits(&rounded, 1, 64, 16), 100);
+        assert_eq!(read_bits(&ceiled, 1, 64, 16), 101);
+        assert_eq!(read_bits(&rounded, 3, 0, 16), 200);
+        assert_eq!(read_bits(&ceiled, 3, 0, 16), 201);
+        assert_eq!(read_bits(&rounded, 3, 64, 16), 300);
+        assert_eq!(read_bits(&ceiled, 3, 64, 16), 301);
+        assert_eq!(read_bits(&rounded, 4, 0, 16), 400);
+        assert_eq!(read_bits(&ceiled, 4, 0, 16), 401);
     }
 }

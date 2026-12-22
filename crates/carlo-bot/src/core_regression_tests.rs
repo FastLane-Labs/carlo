@@ -6280,3 +6280,61 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
         "depth from superseded epoch must not be eligible for sizing"
     );
 }
+
+// =============================================================================
+// 39. Decoupled lending exposure refresh & standalone capital_manager_enabled
+// =============================================================================
+
+#[test]
+fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
+    struct RefreshOnce(bool);
+    impl Strategy for RefreshOnce {
+        fn name(&self) -> &'static str {
+            "refresh-once"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if !self.0 && matches!(event, Event::TimerTick) {
+                self.0 = true;
+                out.push(Action::RefreshLendingExposures);
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.lending.enabled = false;
+    cfg.lending.capital_manager_enabled = true;
+    cfg.lending.check_interval_secs = 5;
+    cfg.validate_with_options(true)
+        .expect("capital_manager_enabled without Neverland/Euler must pass validation");
+
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, RefreshOnce(false));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::RefreshLendingExposures { .. })),
+        "Action::RefreshLendingExposures must emit Command::RefreshLendingExposures"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::RunCapitalCycle { .. })),
+        "lending.capital_manager_enabled must schedule RunCapitalCycle independently of lending.enabled"
+    );
+}

@@ -288,7 +288,10 @@ impl<S: Strategy> EngineCore<S> {
 
             Event::SendersPolled { snapshots } => self.handle_senders_polled(snapshots),
 
-            Event::RiskPayloadReady { .. } | Event::RiskBuildFailed { .. } => true,
+            Event::RiskPayloadReady { .. }
+            | Event::RiskBuildFailed { .. }
+            | Event::LendingExposuresLoaded { .. }
+            | Event::LendingExposuresFailed { .. } => true,
 
             Event::StaleXStocksFound { .. } => {
                 self.xstock_check_in_flight = false;

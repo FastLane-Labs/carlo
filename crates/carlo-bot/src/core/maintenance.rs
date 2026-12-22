@@ -111,9 +111,10 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 6. Capital management (live mode only!).
+        // 6. Capital management (live mode only; supports standalone custom CapitalManager via
+        //    `lending.capital_manager_enabled` without requiring Neverland/Euler lending).
         if self.world.shadow_mode == ShadowMode::Off
-            && self.world.cfg.lending.enabled
+            && (self.world.cfg.lending.enabled || self.world.cfg.lending.capital_manager_enabled)
             && !self.capital_in_flight
         {
             let cap_interval = Duration::from_secs(self.world.cfg.lending.check_interval_secs.max(5));

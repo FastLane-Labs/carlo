@@ -324,6 +324,36 @@ impl AsyncWorkers {
                 });
             }
 
+            Command::RefreshLendingExposures { epoch, head, snap } => {
+                self.rt_handle.spawn(async move {
+                    match read_onchain_lending_exposures_rpc(
+                        &w.cfg,
+                        &w.rpc,
+                        &head,
+                        &snap,
+                        w.prop_amm,
+                    )
+                    .await
+                    {
+                        Ok((debts, collaterals)) => {
+                            let _ = w.event_tx.send(Event::LendingExposuresLoaded {
+                                epoch,
+                                registry_generation: snap.registry_generation,
+                                block_number: head.block_number,
+                                debts,
+                                collaterals,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = w.event_tx.send(Event::LendingExposuresFailed {
+                                epoch,
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+
             Command::CheckStaleXStocks { head, snap } => {
                 self.rt_handle.spawn(async move {
                     let tokens = read_stale_xstock_multipliers_rpc(&w.rpc, &head, &snap)

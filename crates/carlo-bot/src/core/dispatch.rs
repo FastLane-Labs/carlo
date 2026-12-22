@@ -81,6 +81,17 @@ impl<S: Strategy> EngineCore<S> {
                     });
                 }
             }
+            Action::RefreshLendingExposures => {
+                if let (Some(head), Some(snap)) =
+                    (self.world.head().cloned(), self.world.pool().cloned())
+                {
+                    cmds.push(Command::RefreshLendingExposures {
+                        epoch: self.world.chain.chain_epoch(),
+                        head,
+                        snap,
+                    });
+                }
+            }
             Action::CustomEffect(payload) => cmds.push(Command::Custom(payload)),
         }
     }
