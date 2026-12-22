@@ -15,7 +15,6 @@ pub const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
 
 /// Tracks publisher sequence numbers, session restarts, and gap holds across feeds.
 pub struct FeedSequences {
-    #[cfg_attr(not(feature = "nats-market-data"), allow(dead_code))]
     gap_hold_ns: u64,
     feeds: BTreeMap<InstrumentId, FeedSequence>,
     /// Instruments waiting for a fresh recorder book snapshot after reconnect or session restart.
@@ -28,7 +27,6 @@ impl Default for FeedSequences {
     }
 }
 
-#[cfg_attr(not(feature = "nats-market-data"), allow(dead_code))]
 struct FeedSequence {
     session: Option<String>,
     last_sequence: u64,
@@ -52,21 +50,19 @@ impl FeedSequences {
         }
     }
 
-    #[cfg(feature = "nats-market-data")]
-    pub fn observe(
+    /// Records a publisher `(session, seq)` observation for `inst` and marks the feed gapped in
+    /// `engine` if any sequence numbers were skipped (available with or without `nats-market-data`).
+    pub fn observe_sequence(
         &mut self,
         engine: &mut MarketDataEngine,
-        meta: &EnvelopeMeta,
+        inst: &InstrumentId,
+        session: Option<&str>,
+        seq: u64,
         now_ns: u64,
     ) -> bool {
-        let inst = &meta.instrument;
         if !engine.feeds.contains_key(inst) {
             return false;
         }
-        let Some(seq) = meta.publisher_sequence else {
-            return false;
-        };
-        let session = meta.publisher_session_id.as_deref();
         match self.feeds.get_mut(inst) {
             Some(entry) => {
                 let restarted = entry.session.as_deref() != session;
@@ -101,7 +97,8 @@ impl FeedSequences {
                     restarted,
                     missing,
                     seq,
-                    "Monte NATS feed sequence gap detected; holding feed invalid for 10s"
+                    hold_ms = self.gap_hold_ns / 1_000_000,
+                    "Monte feed sequence gap detected; holding feed invalid"
                 );
                 changed
             }
@@ -117,6 +114,25 @@ impl FeedSequences {
                 false
             }
         }
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    pub fn observe(
+        &mut self,
+        engine: &mut MarketDataEngine,
+        meta: &EnvelopeMeta,
+        now_ns: u64,
+    ) -> bool {
+        let Some(seq) = meta.publisher_sequence else {
+            return false;
+        };
+        self.observe_sequence(
+            engine,
+            &meta.instrument,
+            meta.publisher_session_id.as_deref(),
+            seq,
+            now_ns,
+        )
     }
 
     pub fn next_release_ns(&self) -> Option<u64> {

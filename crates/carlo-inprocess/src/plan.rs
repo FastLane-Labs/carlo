@@ -409,7 +409,10 @@ impl ValidatedMontePlan {
         Ok(())
     }
 
-    pub(crate) fn into_processor_config(
+    /// Converts this validated plan into `(nats_subjects, MonteProcessorConfig)` so custom
+    /// embedders can build [`crate::MonteSignalProcessor`] directly (e.g. on a dedicated signal
+    /// thread). When compiled without `nats-market-data`, `nats_subjects` is empty.
+    pub fn into_processor_config(
         self,
         cfg: &BotConfig,
         signal_observer: Option<SignalObserver>,

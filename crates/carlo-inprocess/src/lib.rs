@@ -2391,4 +2391,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn validated_plan_into_processor_config_and_direct_sequence_gap_guard() {
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("wmon_mid".to_owned());
+        let json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [{"id": "wmon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}]
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let (_subjects, proc_cfg) =
+            plan.into_processor_config(&cfg, None, None, None, Arc::new(AtomicBool::new(false)));
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            Instant::now(),
+            unix_now_ns(),
+        )
+        .unwrap();
+        let proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        assert!(proc.engine().feeds.contains_key(&inst));
+
+        // Direct sequence-gap detection works identically with or without `nats-market-data`.
+        let loaded = load_monte_config(json).unwrap();
+        let mut engine = monte_engine::MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut seqs = feed_guard::FeedSequences::with_gap_hold_ns(500_000_000);
+        let t0 = 10_000_000_000u64;
+        let snap = BookSnapshot::new(
+            t0,
+            inst.clone(),
+            vec![BookLevel::new(0.99, 10.0)],
+            vec![BookLevel::new(1.01, 10.0)],
+        );
+        let _ = engine.on_packet_signal_notifications(MarketDataPacket::new(vec![
+            MarketDataUpdate::book_snapshot(snap),
+        ]));
+        assert!(engine.feed_is_valid(&inst));
+        assert!(!seqs.observe_sequence(&mut engine, &inst, Some("s1"), 1, t0));
+        assert!(seqs.observe_sequence(&mut engine, &inst, Some("s1"), 3, t0 + 10));
+        assert!(!engine.feed_is_valid(&inst));
+        assert_eq!(seqs.next_release_ns(), Some(t0 + 10 + 500_000_000));
+        assert!(seqs.release_expired_holds(&mut engine, t0 + 10 + 500_000_000));
+        assert!(engine.feed_is_valid(&inst));
+    }
 }
