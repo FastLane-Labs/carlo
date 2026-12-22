@@ -1950,7 +1950,7 @@ fn dummy_dispatch(id: u64, epoch: u64, send_at: Option<Instant>, signer: &LocalS
         client_tag: 0,
         epoch,
         kind: carlo_core::execution::TxKind::MakerPrices,
-        label: "test".to_owned(),
+        label: std::borrow::Cow::Borrowed("test"),
         assignment,
         chain_id: 143,
         to: [0x11; 20],
@@ -4638,7 +4638,7 @@ fn sync_transport_journals_first_send_before_completion_and_once_per_send() {
             client_tag: id,
             epoch: 1,
             kind: carlo_core::execution::TxKind::Custom,
-            label: "sync-probe".to_owned(),
+            label: std::borrow::Cow::Borrowed("sync-probe"),
             assignment: carlo_core::sender_pool::SenderAssignment {
                 assignment_id: id,
                 address: signer.address(),
@@ -6504,4 +6504,583 @@ fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
         !c3.iter().any(|c| matches!(c, Command::FetchMooseQuote(_))),
         "must stop at max_concurrent_quotes = 2"
     );
+}
+
+#[test]
+fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas() {
+    use carlo_core::execution::{ActionRejectReason, SenderTier, TxRouteIntent};
+    use carlo_core::sender_pool::{SenderAccountSnapshot, SenderPool};
+    use carlo_core::signer::LocalSigner;
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+
+    // 1. Follow-up from on_proposal_rejected_with_actions runs AFTER rollback & epoch bump.
+    {
+        struct ReorgFollowup;
+        impl Strategy for ReorgFollowup {
+            fn name(&self) -> &'static str {
+                "reorg-followup"
+            }
+            fn on_event(&mut self, _: &WorldState, _: &Event, _: &mut ActionBuf) {}
+            fn on_proposal_rejected_with_actions(
+                &mut self,
+                _world: &WorldState,
+                _block_number: u64,
+                _block_hash: [u8; 32],
+                _proposal_id: Option<[u8; 32]>,
+                out: &mut ActionBuf,
+            ) {
+                out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    client_tag: 700,
+                    label: "reorg-recovery",
+                    to: [0x22; 20],
+                    calldata: vec![0xcd],
+                    value_wei: 0,
+                    gas_limit: 50_000,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    priority_fee_wei: 2_000_000_000,
+                    max_effective_tip_cap: None,
+                    sender_tier: SenderTier::Any,
+                    route: TxRouteIntent::DirectPga,
+                    access_list: Vec::new(),
+                    target_block: 102,
+                    send_at: None,
+                    cancel: None,
+                }));
+            }
+        }
+
+        let signer = LocalSigner::from_hex(&format!("0x{:064x}", 0x31u8)).unwrap();
+        let addr = signer.address();
+        let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 4,
+            pending_nonce: 4,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 100,
+        });
+        let world = WorldState::new(
+            Arc::new(base_config()),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(world, ReorgFollowup);
+        core.seed_initial_state(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(101, 0x11, 0x10, t0),
+                    snapshot: Some(Box::new(two_token_snap(101, 1))),
+                    logs: vec![],
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(10),
+            now_ns + 10_000_000,
+        );
+        let pre_epoch = core.world.chain.chain_epoch();
+        let cmds = core.step(
+            Event::Chain {
+                event: ChainEvent::ProposalRejected {
+                    block_number: 101,
+                    block_hash: [0x11; 32],
+                    proposal_id: Some([0x11; 32]),
+                    reason: "reorg".to_owned(),
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(20),
+            now_ns + 20_000_000,
+        );
+        let post_epoch = core.world.chain.chain_epoch();
+        assert!(post_epoch > pre_epoch);
+        let bump_pos = cmds
+            .iter()
+            .position(|c| matches!(c, Command::BumpEpoch(ep) if *ep == post_epoch))
+            .expect("rollback must emit BumpEpoch(post_epoch)");
+        let submit_pos = cmds
+            .iter()
+            .position(|c| matches!(c, Command::SubmitTx(d) if d.client_tag == 700 && d.epoch == post_epoch))
+            .expect("reorg follow-up tx must carry post-rollback epoch");
+        assert!(
+            bump_pos < submit_pos,
+            "BumpEpoch must precede reorg follow-up SubmitTx so broadcaster never drops it"
+        );
+    }
+
+    // 2. Follow-up from on_tx_included_with_actions runs AFTER EOA release (1 EOA + late timeout).
+    {
+        struct InclusionFollowup {
+            sent_first: bool,
+        }
+        impl Strategy for InclusionFollowup {
+            fn name(&self) -> &'static str {
+                "inclusion-followup"
+            }
+            fn on_event(&mut self, _: &WorldState, event: &Event, out: &mut ActionBuf) {
+                if matches!(event, Event::TimerTick) && !self.sent_first {
+                    self.sent_first = true;
+                    out.push(Action::RawTx(crate::protocol::RawTxAction {
+                        client_tag: 801,
+                        label: "first",
+                        to: [0x22; 20],
+                        calldata: vec![0x01],
+                        value_wei: 0,
+                        gas_limit: 50_000,
+                        max_fee_per_gas_wei: 60_000_000_000,
+                        priority_fee_wei: 2_000_000_000,
+                        max_effective_tip_cap: None,
+                        sender_tier: SenderTier::Any,
+                        route: TxRouteIntent::DirectPga,
+                        access_list: Vec::new(),
+                        target_block: 101,
+                        send_at: None,
+                        cancel: None,
+                    }));
+                }
+            }
+            fn on_tx_included_with_actions(
+                &mut self,
+                _: &WorldState,
+                inc: &ChainTxInclusion,
+                _: Instant,
+                out: &mut ActionBuf,
+            ) {
+                if inc.nonce == 4 || inc.nonce == 5 {
+                    out.push(Action::RawTx(crate::protocol::RawTxAction {
+                        client_tag: 802 + inc.nonce,
+                        label: "after-inclusion",
+                        to: [0x22; 20],
+                        calldata: vec![0x02],
+                        value_wei: 0,
+                        gas_limit: 50_000,
+                        max_fee_per_gas_wei: 60_000_000_000,
+                        priority_fee_wei: 2_000_000_000,
+                        max_effective_tip_cap: None,
+                        sender_tier: SenderTier::Any,
+                        route: TxRouteIntent::DirectPga,
+                        access_list: Vec::new(),
+                        target_block: 102,
+                        send_at: None,
+                        cancel: None,
+                    }));
+                }
+            }
+        }
+
+        let signer = LocalSigner::from_hex(&format!("0x{:064x}", 0x32u8)).unwrap();
+        let addr = signer.address();
+        let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 4,
+            pending_nonce: 4,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 100,
+        });
+        let world = WorldState::new(
+            Arc::new(base_config()),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(world, InclusionFollowup { sent_first: false });
+        core.seed_initial_state(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let d1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) => Some(d.as_ref().clone()),
+                _ => None,
+            })
+            .expect("first tx on single EOA");
+        assert_eq!(d1.assignment.nonce, 4);
+
+        // Normal inclusion of nonce 4 frees single EOA -> follow-up gets nonce 5 and stays uncancelled!
+        let c2 = core.step(
+            Event::Chain {
+                event: ChainEvent::TxIncluded(ChainTxInclusion {
+                    tx_hash: [0xaa; 32],
+                    sender: addr,
+                    nonce: 4,
+                    status: true,
+                    block_number: 100,
+                    proposal_id: Some([0x10; 32]),
+                    gas_used: 40_000,
+                    gas_limit: Some(50_000),
+                    effective_gas_price: 52_000_000_000,
+                    logs: vec![],
+                    tx_index: Some(0),
+                    metadata: None,
+                }),
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(5),
+            now_ns + 5_000_000,
+        );
+        let d2 = c2
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.client_tag == 806 => Some(d.as_ref().clone()),
+                _ => None,
+            })
+            .expect("inclusion follow-up must succeed on the newly freed single EOA");
+        assert_eq!(d2.assignment.nonce, 5);
+        assert!(
+            !d2.cancel.as_ref().unwrap().load(Ordering::Acquire),
+            "follow-up tx must NOT be cancelled"
+        );
+        assert!(matches!(d2.label, std::borrow::Cow::Borrowed("after-inclusion")));
+
+        // Late-landing timed-out tx (not in in_flight): simulate eviction of d2, then late inclusion
+        // of nonce 5 -> follow-up gets nonce 6 and stays uncancelled!
+        let _ = core.world.in_flight.remove_by_id(d2.dispatch_id);
+        let c3 = core.step(
+            Event::Chain {
+                event: ChainEvent::TxIncluded(ChainTxInclusion {
+                    tx_hash: [0xbb; 32],
+                    sender: addr,
+                    nonce: 5,
+                    status: true,
+                    block_number: 100,
+                    proposal_id: Some([0x10; 32]),
+                    gas_used: 40_000,
+                    gas_limit: Some(50_000),
+                    effective_gas_price: 52_000_000_000,
+                    logs: vec![],
+                    tx_index: Some(1),
+                    metadata: None,
+                }),
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(10),
+            now_ns + 10_000_000,
+        );
+        let d3 = c3
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.client_tag == 807 => Some(d.as_ref().clone()),
+                _ => None,
+            })
+            .expect("late-timeout inclusion follow-up must emit on fresh nonce");
+        assert_eq!(d3.assignment.nonce, 6);
+        assert!(
+            !d3.cancel.as_ref().unwrap().load(Ordering::Acquire),
+            "late-timeout inclusion follow-up must NOT be cancelled"
+        );
+    }
+
+    // 3, 4, 5. Mid-batch follow-up does NOT jump ahead of later leg; multi-wave rejection
+    //          follow-ups execute cleanly; Taker SenderUnavailable triggers rejection hook!
+    {
+        struct WaveAndBatchStrategy {
+            fired: bool,
+        }
+        impl Strategy for WaveAndBatchStrategy {
+            fn name(&self) -> &'static str {
+                "wave-and-batch"
+            }
+            fn on_event(&mut self, _: &WorldState, event: &Event, out: &mut ActionBuf) {
+                if matches!(event, Event::TimerTick) && !self.fired {
+                    self.fired = true;
+                    // Primary batch: Leg 1 (tag 101) rejects via TipCapExceeded,
+                    // Leg 2 (tag 102) MUST acquire the single available EOA before Leg 1's follow-up!
+                    out.push(Action::RawTx(crate::protocol::RawTxAction {
+                        client_tag: 101,
+                        label: "leg1-bad-tip",
+                        to: [0x22; 20],
+                        calldata: vec![0x01],
+                        value_wei: 0,
+                        gas_limit: 50_000,
+                        max_fee_per_gas_wei: 60_000_000_000,
+                        priority_fee_wei: 5_000_000_000,
+                        max_effective_tip_cap: Some(1_000_000_000),
+                        sender_tier: SenderTier::Any,
+                        route: TxRouteIntent::DirectPga,
+                        access_list: Vec::new(),
+                        target_block: 102,
+                        send_at: None,
+                        cancel: None,
+                    }));
+                    out.push(Action::RawTx(crate::protocol::RawTxAction {
+                        client_tag: 102,
+                        label: "leg2-primary",
+                        to: [0x22; 20],
+                        calldata: vec![0x02],
+                        value_wei: 0,
+                        gas_limit: 50_000,
+                        max_fee_per_gas_wei: 60_000_000_000,
+                        priority_fee_wei: 2_000_000_000,
+                        max_effective_tip_cap: None,
+                        sender_tier: SenderTier::Any,
+                        route: TxRouteIntent::DirectPga,
+                        access_list: Vec::new(),
+                        target_block: 102,
+                        send_at: None,
+                        cancel: None,
+                    }));
+                }
+            }
+            fn on_action_rejected_with_actions(
+                &mut self,
+                _: &WorldState,
+                client_tag: u64,
+                reason: ActionRejectReason,
+                out: &mut ActionBuf,
+            ) {
+                if client_tag == 101 && reason == ActionRejectReason::TipCapExceeded {
+                    // Wave 1 follow-up: tries ExecuteTaker with NO available EOA -> SenderUnavailable!
+                    out.push(Action::ExecuteTaker(Box::new(crate::protocol::TakerAction {
+                        client_tag: 201,
+                        pair_label: "USDC/WMON".to_owned(),
+                        pair_key: ([0x01; 20], [0x02; 20]),
+                        tokens_touched: vec![[0x01; 20], [0x02; 20]],
+                        amount_in_raw: 1_000_000,
+                        planned_min_amount_out_raw: 1,
+                        expected_gross_out_human: 1.0,
+                        expected_net_out_human: 1.0,
+                        protocol_fee_usd: 0.0,
+                        expected_surplus_usd: 1.0,
+                        decision: carlo_core::taker::TakerFireDecision {
+                            should_fire: true,
+                            reason: "test",
+                            raw_gas_cost_usd: 0.01,
+                            min_gas_hurdle_usd: 0.012,
+                            net_surplus_usd: 0.99,
+                            payment: carlo_core::taker::TakerPayment::DirectPga {
+                                priority_fee_wei: 1_000_000_000,
+                            },
+                            max_allowed_tip_wei: 5_000_000_000,
+                        },
+                        outer_gas_limit: 300_000,
+                        taker_gas_limit: 0,
+                        access_list: Vec::new(),
+                        send_at: None,
+                        bid_funded_by_contract: false,
+                        sender_tier: SenderTier::Any,
+                        taker_calldata: vec![0xaa, 0xbb],
+                        used_onchain_sizing: false,
+                        target_block: 102,
+                        valid_until_block: 105,
+                        min_pga_tip_wei: 1_000_000_000,
+                        bundled_price_plan: None,
+                        requires_bundled_prices: false,
+                    })));
+                } else if client_tag == 201 && reason == ActionRejectReason::SenderUnavailable {
+                    // Wave 2 follow-up: Taker SenderUnavailable MUST invoke this hook and execute!
+                    out.push(Action::CustomEffect(Box::new(202u32)));
+                }
+            }
+        }
+
+        let signer = LocalSigner::from_hex(&format!("0x{:064x}", 0x33u8)).unwrap();
+        let addr = signer.address();
+        let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 0,
+            pending_nonce: 0,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 100,
+        });
+        let world = WorldState::new(
+            Arc::new(base_config()),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(world, WaveAndBatchStrategy { fired: false });
+        let mut snap = two_token_snap(100, 1);
+        snap.taker_contract = [0x99; 20];
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(snap))
+            .unwrap();
+
+        let cmds = core.step(Event::TimerTick, t0, now_ns);
+        let submitted_tags: Vec<u64> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::SubmitTx(d) => Some(d.client_tag),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            submitted_tags,
+            vec![102],
+            "Leg 2 must acquire the single EOA before Leg 1's rejection follow-up runs"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::Custom(_))),
+            "wave-2 replacement after Taker SenderUnavailable must run in same turn (not be dropped)"
+        );
+    }
+
+    // 6. Parallel Moose quotes sharing an input token cannot overspend available physical balance.
+    {
+        let mut cfg = base_config();
+        cfg.taker.enabled = true;
+        cfg.taker.max_concurrent_quotes = 2;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.use_onchain_sizing_call = false;
+        cfg.taker.moose_timeout_ms = 750;
+        // Add a 3rd token (WETH) so two pairs share USDC as token_in.
+        cfg.monte.tokens.push(carlo_core::config::TokenConfig {
+            symbol: "WETH".to_owned(),
+            address: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            decimals: 18,
+            category: 1,
+            is_rebasing: false,
+            fixed_price_usd: Some(2000.0),
+            monte_valuation_key: None,
+            monte_strategy_id: None,
+            monte_position_instrument: None,
+            monte_position_unit_scale: 1.0,
+            bid_spread_bps: 1.0,
+            ask_spread_bps: 1.0,
+            volume_rate_bps_per_1000_usd: 0.0,
+            wrapper_kind: 0,
+            wrapper_coeff: 0.0,
+            wrapper_refund_permille: 0,
+        });
+        let pair_a = TakerPairConfig {
+            token_in: "USDC".to_owned(),
+            token_out: "WMON".to_owned(),
+            monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+            monte_onchain_price_in_key: None,
+            monte_onchain_price_out_key: None,
+            invert_rate: false,
+            monte_strategy_id: None,
+            taker_volume_buffer: Some(0.0),
+            min_trade_usd: Some(25.0),
+            max_trade_usd: Some(100.0),
+            depth_probe_usd: None,
+        };
+        let pair_b = TakerPairConfig {
+            token_in: "USDC".to_owned(),
+            token_out: "WETH".to_owned(),
+            monte_market_rate_key: Some("usdc_weth_rate".to_owned()),
+            ..pair_a.clone()
+        };
+        let (mut w, key_a) = setup_taker_world(cfg.clone(), pair_a, t0, now_ns, 22.0);
+        let weth_addr = [0xee; 20];
+        let key_b = (key_a.0, weth_addr);
+
+        let mut cfg_full = (*w.cfg).clone();
+        cfg_full.taker.pairs.push(pair_b);
+        w.cfg = Arc::new(cfg_full);
+        w.rebind_signals();
+        // Pool holds ONLY 100 USDC (100_000_000 raw); two pairs both want 100 USDC!
+        let mut snap = (**w.pool().unwrap()).clone();
+        snap.tokens[0].physical_balance = 100_000_000;
+        snap.tokens[0].accounted_units = 100_000_000;
+        let mut weth_tok = snap.tokens[1].clone();
+        weth_tok.index = 2;
+        weth_tok.address = weth_addr;
+        weth_tok.price_usd = Some(2000.0);
+        weth_tok.packed_price = carlo_core::wire::encode_price_usd(2000.0).unwrap();
+        snap.tokens.push(weth_tok);
+        snap.token_count = 3;
+        snap.token_enabled_mask = 0b111;
+        snap.token_risk_ready_mask = 0b111;
+        snap.token_wrapper_ready_mask = 0b111;
+        snap.sides_mask = 0b11_11_11;
+        let _ = w.chain.apply_block(
+            w.prop_amm,
+            head_id(101, 0x22, 0x10, t0),
+            &[],
+            Some(Arc::new(snap)),
+        );
+
+        let cur_epoch = w.chain.chain_epoch();
+        w.signals
+            .set_market_rate("usdc_weth_rate", 0.0006, true, t0, Some(now_ns));
+        w.moose_depths.insert(
+            key_a,
+            crate::world::CachedPairDepth {
+                epoch: cur_epoch,
+                depth: Arc::new(crate::moose::MooseDepthSnapshot {
+                    lanes: vec![MooseLaneDepth {
+                        max_input_raw: 100_000_000,
+                        start_offset_wad: 0,
+                        slope_wad_per_input: 0,
+                        quad_wad_per_input2: 0,
+                    }],
+                    routes: vec![],
+                    simulation_block: 0,
+                    est_tx_gas: 250_000,
+                    est_execution_gas: 180_000,
+                }),
+                updated_at: t0,
+            },
+        );
+        w.moose_depths.insert(
+            key_b,
+            crate::world::CachedPairDepth {
+                epoch: cur_epoch,
+                depth: Arc::new(crate::moose::MooseDepthSnapshot {
+                    lanes: vec![MooseLaneDepth {
+                        max_input_raw: 100_000_000,
+                        start_offset_wad: 0,
+                        slope_wad_per_input: 0,
+                        quad_wad_per_input2: 0,
+                    }],
+                    routes: vec![],
+                    simulation_block: 0,
+                    est_tx_gas: 250_000,
+                    est_execution_gas: 180_000,
+                }),
+                updated_at: t0,
+            },
+        );
+        let mut core = EngineCore::new(
+            w,
+            StandardStrategy::defaults(&cfg).with_taker_planner(
+                crate::strategy::MooseTakerPlanner::new(100, 1_000).with_max_concurrent_quotes(2),
+            ),
+        );
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let r1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::FetchMooseQuote(r) => Some(r.clone()),
+                _ => None,
+            })
+            .expect("first quote must launch");
+        let c2 = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(1),
+            now_ns + 1_000_000,
+        );
+        let r2 = c2.iter().find_map(|c| match c {
+            Command::FetchMooseQuote(r) => Some(r.clone()),
+            _ => None,
+        });
+        let total_reserved = r1.amount_in_raw + r2.as_ref().map_or(0, |r| r.amount_in_raw);
+        assert!(
+            total_reserved <= 100_000_000,
+            "concurrent quotes sharing USDC must not reserve {total_reserved} > 100_000_000 balance"
+        );
+    }
 }

@@ -91,6 +91,7 @@ struct PendingQuoteMeta {
     epoch: u64,
     registry_generation: u32,
     pair_key: ([u8; 20], [u8; 20]),
+    amount_in_raw: u128,
 }
 
 /// Built-in Moose taker planner: zero-lock local scoring + async quote fetch + synchronous
@@ -99,6 +100,8 @@ struct PendingQuoteMeta {
 pub struct MooseTakerPlanner {
     next_request_id: u64,
     in_flight_quotes: HashMap<([u8; 20], [u8; 20]), PendingQuoteMeta>,
+    committed_epoch: u64,
+    committed_in_raw: HashMap<[u8; 20], u128>,
     max_concurrent_quotes: Option<usize>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
     consecutive_failures: u32,
@@ -112,6 +115,8 @@ impl MooseTakerPlanner {
         Self {
             next_request_id: 1,
             in_flight_quotes: HashMap::new(),
+            committed_epoch: 0,
+            committed_in_raw: HashMap::new(),
             max_concurrent_quotes: None,
             last_fire: HashMap::new(),
             consecutive_failures: 0,
@@ -119,6 +124,31 @@ impl MooseTakerPlanner {
             backoff_base_ms: backoff_base_ms.max(100),
             backoff_max_ms: backoff_max_ms.max(1_000),
         }
+    }
+
+    #[inline]
+    fn sync_epoch_reservations(&mut self, cur_epoch: u64) {
+        self.in_flight_quotes
+            .retain(|_, meta| meta.epoch == cur_epoch);
+        if self.committed_epoch != cur_epoch {
+            self.committed_epoch = cur_epoch;
+            self.committed_in_raw.clear();
+        }
+    }
+
+    #[inline]
+    fn reserved_input_raw(&self, token_in: [u8; 20], cur_epoch: u64) -> u128 {
+        let mut total = if self.committed_epoch == cur_epoch {
+            self.committed_in_raw.get(&token_in).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        for meta in self.in_flight_quotes.values() {
+            if meta.epoch == cur_epoch && meta.pair_key.0 == token_in {
+                total = total.saturating_add(meta.amount_in_raw);
+            }
+        }
+        total
     }
 
     /// Overrides `taker.max_concurrent_quotes` for parallel multi-pair Moose quote fetches.
@@ -168,8 +198,7 @@ impl TakerPlanner for MooseTakerPlanner {
         out: &mut ActionBuf,
     ) {
         let cur_epoch = world.chain.chain_epoch();
-        self.in_flight_quotes
-            .retain(|_, meta| meta.epoch == cur_epoch);
+        self.sync_epoch_reservations(cur_epoch);
         let max_quotes = self
             .max_concurrent_quotes
             .unwrap_or(world.cfg.taker.max_concurrent_quotes)
@@ -256,10 +285,21 @@ impl TakerPlanner for MooseTakerPlanner {
             let pair_min_trade_usd = pair_cfg
                 .min_trade_usd
                 .unwrap_or(world.cfg.taker.min_trade_usd);
-            let pair_max_trade_usd = pair_cfg
+            let reserved_in = self.reserved_input_raw(addr_in, cur_epoch);
+            let avail_in_raw = snap.tokens[in_idx]
+                .physical_balance
+                .saturating_sub(reserved_in);
+            if avail_in_raw == 0 {
+                continue;
+            }
+            let avail_in_usd = ((avail_in_raw as f64)
+                / 10f64.powi(i32::from(snap.tokens[in_idx].decimals)))
+                * price_in;
+            let pair_max_trade_usd = (pair_cfg
                 .max_trade_usd
                 .unwrap_or(world.cfg.taker.max_trade_usd)
-                * overlay.max_trade_notional_scale;
+                * overlay.max_trade_notional_scale)
+                .min(avail_in_usd);
             if !pair_max_trade_usd.is_finite()
                 || pair_max_trade_usd <= 0.0
                 || pair_max_trade_usd < pair_min_trade_usd
@@ -355,6 +395,7 @@ impl TakerPlanner for MooseTakerPlanner {
                     epoch: req.epoch,
                     registry_generation: req.registry_generation,
                     pair_key: req.pair_key,
+                    amount_in_raw: req.amount_in_raw,
                 },
             );
             self.next_request_id = self.next_request_id.saturating_add(1);
@@ -661,6 +702,23 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
 
+        let cur_epoch = world.chain.chain_epoch();
+        self.sync_epoch_reservations(cur_epoch);
+        // Guard against concurrent/same-epoch quotes sharing an input token overspending balance.
+        let other_reserved = self.reserved_input_raw(resp.pair_key.0, cur_epoch);
+        if quote.amount_in_raw.saturating_add(other_reserved)
+            > snap.tokens[in_idx].physical_balance
+        {
+            debug!(
+                pair = %resp.pair_label,
+                amount_in_raw = quote.amount_in_raw,
+                other_reserved,
+                balance = snap.tokens[in_idx].physical_balance,
+                "discarding Moose quote: concurrent same-epoch swaps exceed available input balance"
+            );
+            return;
+        }
+
         // Embed the final post-quote floor & policy extra spread directly into `taker_calldata`!
         let final_min_out = req.min_amount_out_raw.max(quote.planned_min_amount_out_raw);
         let extra_spread_units = (overlay.extra_edge_bps * 100.0)
@@ -675,6 +733,9 @@ impl TakerPlanner for MooseTakerPlanner {
         let sender_tier = pricer.taker_sender_tier(world, &resp.pair_label, &decision);
         let bid_funded_by_contract =
             pricer.taker_bid_funded_by_contract(world, &resp.pair_label, &decision);
+
+        let entry = self.committed_in_raw.entry(resp.pair_key.0).or_insert(0);
+        *entry = entry.saturating_add(quote.amount_in_raw);
 
         out.push(Action::ExecuteTaker(Box::new(TakerAction {
             client_tag: 0,

@@ -20,6 +20,11 @@ use carlo_core::proposal_tree::ProposalKey;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::warn;
+
+/// Upper bound on same-turn follow-up waves drained after an event or action batch settles.
+/// Prevents unbounded synchronous rejection loops while letting rejected follow-ups react cleanly.
+const MAX_FOLLOWUP_WAVES: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(super) struct QueuedResnap {
@@ -35,7 +40,7 @@ pub struct EngineCore<S: Strategy> {
     pub world: WorldState,
     pub strategy: S,
     actions_buf: ActionBuf,
-    lifecycle_reject_depth: u8,
+    followup_buf: ActionBuf,
     next_dispatch_id: u64,
     /// Pending `SenderAssignment`s indexed by `dispatch_id` so broadcast errors can feed back into
     /// `SenderPool::on_rpc_send_error` / `cancel_assignment` accurately.
@@ -86,7 +91,7 @@ impl<S: Strategy> EngineCore<S> {
             world,
             strategy,
             actions_buf: ActionBuf::with_capacity(8),
-            lifecycle_reject_depth: 0,
+            followup_buf: ActionBuf::with_capacity(8),
             next_dispatch_id,
             active_assignments: HashMap::new(),
             buffered_inclusions: BTreeMap::new(),
@@ -171,8 +176,12 @@ impl<S: Strategy> EngineCore<S> {
         // Phase 1: Apply event to single-owner WorldState (ProposalTree, signals, senders, receipts).
         let invoke_strategy = self.apply_event(&event, cmds);
         if self.fatal_error.is_some() {
+            self.followup_buf.clear();
             return;
         }
+        // Drain any lifecycle follow-ups queued during Phase 1 AFTER state transitions (rollbacks,
+        // epoch bumps, EOA nonce releases, and in-flight retirements) have fully settled.
+        self.drain_followups(cmds);
 
         // Phase 2: Invoke pure synchronous Strategy::on_event(&WorldState, &Event, &mut ActionBuf)
         // reusing `actions_buf`'s backing capacity across turns (zero per-step Vec allocation).
@@ -184,6 +193,9 @@ impl<S: Strategy> EngineCore<S> {
                 self.translate_action(action, cmds);
             }
             self.actions_buf = actions;
+            // Drain any rejection follow-ups AFTER the entire primary batch has run so mid-batch
+            // follow-ups never jump ahead of later primary legs or steal their EOAs.
+            self.drain_followups(cmds);
         }
 
         // Phase 3: Periodic background maintenance (respects Strategy::is_quiet_window).
@@ -258,7 +270,6 @@ impl<S: Strategy> EngineCore<S> {
                 *sent_at,
                 *effective_fee_cap,
                 *effective_tip_cap,
-                cmds,
             ),
 
             Event::TxBroadcastFailed {
@@ -380,34 +391,47 @@ impl<S: Strategy> EngineCore<S> {
         true
     }
 
-    #[inline]
-    pub(super) fn drain_lifecycle_actions(&mut self, actions: &mut ActionBuf, cmds: &mut Vec<Command>) {
-        if actions.is_empty() {
-            return;
-        }
-        for action in actions.drain() {
-            self.translate_action(action, cmds);
+    /// Drains queued lifecycle and rejection follow-up actions in bounded same-turn waves once the
+    /// enclosing event application or primary action batch has settled.
+    fn drain_followups(&mut self, cmds: &mut Vec<Command>) {
+        for wave in 0..MAX_FOLLOWUP_WAVES {
+            if self.followup_buf.is_empty() {
+                return;
+            }
+            let mut current = std::mem::take(&mut self.followup_buf);
+            for action in current.drain() {
+                self.translate_action(action, cmds);
+            }
+            if self.followup_buf.is_empty() {
+                self.followup_buf = current;
+                return;
+            }
+            if wave + 1 == MAX_FOLLOWUP_WAVES {
+                warn!(
+                    dropped = self.followup_buf.len(),
+                    max_waves = MAX_FOLLOWUP_WAVES,
+                    "same-turn follow-up wave limit reached; dropping remaining follow-ups"
+                );
+                self.followup_buf.clear();
+                self.followup_buf = current;
+            }
         }
     }
 
-    /// Invokes [`Strategy::on_action_rejected_with_actions`] and translates up to one level of
-    /// synchronous follow-up actions (preventing unbounded rejection recursion).
+    /// Invokes [`Strategy::on_action_rejected_with_actions`] and queues any follow-up actions to
+    /// execute in the same turn once the current action batch has settled.
+    #[inline]
     pub(super) fn reject_action(
         &mut self,
         client_tag: u64,
         reason: carlo_core::execution::ActionRejectReason,
-        cmds: &mut Vec<Command>,
     ) {
-        let mut followup = ActionBuf::default();
-        self.strategy
-            .on_action_rejected_with_actions(&self.world, client_tag, reason, &mut followup);
-        if self.lifecycle_reject_depth == 0 && !followup.is_empty() {
-            self.lifecycle_reject_depth += 1;
-            for action in followup.drain() {
-                self.translate_action(action, cmds);
-            }
-            self.lifecycle_reject_depth -= 1;
-        }
+        self.strategy.on_action_rejected_with_actions(
+            &self.world,
+            client_tag,
+            reason,
+            &mut self.followup_buf,
+        );
     }
 
     #[inline]

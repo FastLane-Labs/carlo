@@ -449,22 +449,13 @@ impl<S: Strategy> EngineCore<S> {
                     reason = %reason,
                     "consensus proposal rejected"
                 );
-                let mut followup = crate::protocol::ActionBuf::default();
-                self.strategy.on_proposal_rejected_with_actions(
-                    &self.world,
-                    *block_number,
-                    *block_hash,
-                    *proposal_id,
-                    &mut followup,
-                );
-                self.drain_lifecycle_actions(&mut followup, cmds);
                 if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
                     self.buffered_inclusions.remove(&ProposalKey(pid));
                 }
                 if *block_hash != [0u8; 32] {
                     self.buffered_inclusions.remove(&ProposalKey(*block_hash));
                 }
-                match self
+                let notify = match self
                     .world
                     .chain
                     .reject(*block_number, *block_hash, *proposal_id)
@@ -502,7 +493,17 @@ impl<S: Strategy> EngineCore<S> {
                         );
                         false
                     }
-                }
+                };
+                // Notify AFTER rollback/epoch bump so the strategy sees restored nonces, pool
+                // state, and the new chain epoch; follow-ups drain immediately after apply_event.
+                self.strategy.on_proposal_rejected_with_actions(
+                    &self.world,
+                    *block_number,
+                    *block_hash,
+                    *proposal_id,
+                    &mut self.followup_buf,
+                );
+                notify
             }
 
             ChainEvent::BlockFinalized {

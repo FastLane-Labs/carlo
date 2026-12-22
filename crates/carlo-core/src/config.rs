@@ -877,6 +877,9 @@ pub struct TakerConfig {
     /// Expected MooseAggregator proxy address verified against `/v1/config` & `/v1/quote`.
     #[serde(default = "default_moose_aggregator")]
     pub moose_aggregator_address: String,
+    /// Per-request HTTP timeout in ms for Moose `/v1/config` and `/v1/quote` calls (default: 2500).
+    #[serde(default = "default_moose_timeout_ms")]
+    pub moose_timeout_ms: u64,
     /// Wide slippage bps requested on Moose `/v1/quote` so Moose's stale-simulation floor does
     /// not block swaps that pass our live onchain `minAmountOut` (default: 1000 = 10%, max 5000).
     #[serde(default = "default_moose_slippage_bps")]
@@ -964,6 +967,7 @@ impl Default for TakerConfig {
             enabled: true,
             moose_api_url: default_moose_api_url(),
             moose_aggregator_address: default_moose_aggregator(),
+            moose_timeout_ms: default_moose_timeout_ms(),
             moose_slippage_bps: default_moose_slippage_bps(),
             taker_volume_buffer: default_taker_volume_buffer(),
             required_surplus_gas_multiplier: default_required_surplus_gas_multiplier(),
@@ -1665,6 +1669,9 @@ fn default_moose_api_url() -> String {
 }
 fn default_moose_aggregator() -> String {
     MONAD_DEFAULT_MOOSE_AGGREGATOR.to_owned()
+}
+fn default_moose_timeout_ms() -> u64 {
+    2_500
 }
 fn default_moose_slippage_bps() -> u16 {
     1000

@@ -991,7 +991,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
         let moose = if cfg.taker.enabled && !cfg.taker.pairs.is_empty() {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
-            let client = MooseClient::new(cfg.taker.moose_api_url.clone(), agg, cfg.chain.chain_id)?;
+            let client = MooseClient::with_timeout(
+                cfg.taker.moose_api_url.clone(),
+                agg,
+                cfg.chain.chain_id,
+                Duration::from_millis(cfg.taker.moose_timeout_ms.max(50)),
+            )?;
             if let Err(err) = client.verify_config().await {
                 warn!(
                     error = %err,
