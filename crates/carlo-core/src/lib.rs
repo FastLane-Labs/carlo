@@ -19,3 +19,4 @@ pub mod signer;
 pub mod snapshot;
 pub mod taker;
 pub mod wire;
+pub mod xstock;

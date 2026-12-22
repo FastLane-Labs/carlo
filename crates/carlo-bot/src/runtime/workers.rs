@@ -2,9 +2,9 @@
 //! [`EffectHandler`].
 //!
 //! All slow HTTP/RPC I/O — recovery resnapshots, Moose depth/quote HTTP calls, Neverland/Euler
-//! lending RPC reads, xStock issuer checks, durable EOA refills, onchain shadow swap probes, and
-//! overdue receipt queries — executes strictly off Core's pinned thread and returns typed
-//! [`Event`]s into Core's ingress channel.
+//! lending RPC reads, durable EOA refills, onchain shadow swap probes, and overdue receipt
+//! queries — executes strictly off Core's pinned thread and returns typed [`Event`]s into Core's
+//! ingress channel.
 
 use crate::lending::run_lending_cycle;
 use crate::moose::{
@@ -199,11 +199,28 @@ impl AsyncWorkers {
                             .rpc
                             .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
                             .await?;
-                        Ok::<_, anyhow::Error>((head, snap))
+                        let rebasing: Vec<[u8; 20]> = snap
+                            .tokens
+                            .iter()
+                            .filter(|t| t.is_rebasing)
+                            .map(|t| t.address)
+                            .collect();
+                        let xstock_schedules = if rebasing.is_empty() {
+                            Vec::new()
+                        } else {
+                            w.rpc
+                                .read_xstock_schedules_at(
+                                    &rebasing,
+                                    &head.block_tag(),
+                                    head.timestamp,
+                                )
+                                .await
+                        };
+                        Ok::<_, anyhow::Error>((head, snap, xstock_schedules))
                     }
                     .await;
                     match res {
-                        Ok((head, snap)) => {
+                        Ok((head, snap, xstock_schedules)) => {
                             let _ = w.event_tx.send_high(Event::ResnapshotLoaded {
                                 epoch,
                                 head,
@@ -212,6 +229,12 @@ impl AsyncWorkers {
                                 refresh_senders,
                                 allow_lower_height,
                             });
+                            if !xstock_schedules.is_empty() {
+                                let _ = w.event_tx.send_high(Event::XStockSchedulesSeeded {
+                                    epoch,
+                                    schedules: xstock_schedules,
+                                });
+                            }
                         }
                         Err(err) => {
                             let _ = w.event_tx.send_high(Event::ResnapshotFailed {
@@ -321,15 +344,6 @@ impl AsyncWorkers {
                             });
                         }
                     }
-                });
-            }
-
-            Command::CheckStaleXStocks { head, snap } => {
-                self.rt_handle.spawn(async move {
-                    let tokens = read_stale_xstock_multipliers_rpc(&w.rpc, &head, &snap)
-                        .await
-                        .unwrap_or_default();
-                    let _ = w.event_tx.send(Event::StaleXStocksFound { tokens });
                 });
             }
 
@@ -837,30 +851,6 @@ pub async fn read_onchain_lending_exposures_rpc(
     }
 
     Ok((debts, collaterals))
-}
-
-/// Checks rebasing xStock issuer multipliers against `snap.tokens`.
-pub async fn read_stale_xstock_multipliers_rpc(
-    rpc: &RpcClient,
-    head: &ChainBlockHead,
-    snap: &DecodedPoolSnapshot,
-) -> Result<Vec<[u8; 20]>> {
-    let block_tag = head.block_tag();
-    let mut stale = Vec::new();
-    for tok in &snap.tokens {
-        if !tok.is_rebasing {
-            continue;
-        }
-        if let Ok(issuer) = rpc
-            .read_xstock_issuer_multiplier_at(tok.address, &block_tag)
-            .await
-            && issuer != 0
-            && issuer != tok.stored_multiplier
-        {
-            stale.push(tok.address);
-        }
-    }
-    Ok(stale)
 }
 
 async fn run_onchain_shadow_probes(

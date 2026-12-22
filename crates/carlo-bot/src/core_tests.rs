@@ -1238,3 +1238,291 @@ fn replay_runner_produces_bit_for_bit_identical_commands() {
         "two deterministic ReplayRunner runs must be bit-for-bit identical"
     );
 }
+
+// -----------------------------------------------------------------------------
+// 12. Event-driven xStock multiplier hold & expected-multiplier sync (zero 5s polling!)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn event_driven_xstock_listener_holds_quotes_and_submits_expected_multiplier_sync() {
+    use carlo_core::chain_feed::ChainLog;
+    use carlo_core::execution::TxKind;
+    use carlo_core::wire::{
+        Word, encode_sync_multipliers_call, topics,
+    };
+    use carlo_core::xstock::{
+        XSTOCK_SLOT_ACTIVATION_TIME, XSTOCK_SLOT_LAST_MULTIPLIER, XSTOCK_SLOT_NEW_MULTIPLIER,
+    };
+
+    let mut cfg = test_config();
+    // Mark token 1 as a rebasing xStock.
+    cfg.monte.tokens[1].is_rebasing = true;
+    let spyx_addr = parse_address(&cfg.monte.tokens[1].address).unwrap();
+    let prop_amm_addr = parse_address(&cfg.contract.prop_amm_address).unwrap();
+
+    let m_old = 1_050_000_000_000_000_000u128;
+    let m_new = 4_200_000_000_000_000_000u128;
+    let t0 = Instant::now();
+    let (pool, _) = test_sender_pool(3, 5, 100);
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        1_700_000_100 * 1_000_000_000,
+    )
+    .unwrap();
+    let mut snap0 = two_token_snapshot(100, false, 1);
+    snap0.tokens[1].is_rebasing = true;
+    snap0.tokens[1].stored_multiplier = m_old;
+    snap0.sides_mask = 0b1111;
+
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(head_with_id(100, 0x10, 0x09, t0), Arc::new(snap0.clone()))
+        .unwrap();
+
+    // Helper: mark all SubmitTx commands from a step as mined so senders stay available.
+    let mine_cmds = |core: &mut EngineCore<StandardStrategy>, cmds: &[Command], blk: u64, now: Instant, ns: u64| {
+        for cmd in cmds {
+            if let Command::SubmitTx(d) = cmd {
+                let mut h = [0u8; 32];
+                h[0..8].copy_from_slice(&d.dispatch_id.to_be_bytes());
+                let _ = core.step(
+                    Event::Chain {
+                        event: ChainEvent::TxIncluded(ChainTxInclusion {
+                            tx_hash: h,
+                            sender: d.assignment.address,
+                            nonce: d.assignment.nonce,
+                            status: true,
+                            block_number: blk,
+                            proposal_id: core.world.head().and_then(|hd| hd.proposal_id),
+                            tx_index: Some(0),
+                            gas_used: 80_000,
+                            effective_gas_price: 50_000_000_000,
+                            logs: vec![],
+                            ..Default::default()
+                        }),
+                        from_fallback: false,
+                    },
+                    now,
+                    ns,
+                );
+            }
+        }
+    };
+
+    // Feed live valuation for token 1 so both sides are active.
+    let init_cmds = core.step(
+        Event::SignalDelta(SignalDelta::Valuation {
+            key: "mon_fair_usd".to_owned(),
+            price_usd: 500.0,
+            valid: true,
+            source_timestamp_ns: Some(1_700_000_100 * 1_000_000_000),
+        }),
+        t0,
+        1_700_000_100 * 1_000_000_000,
+    );
+    mine_cmds(&mut core, &init_cmds, 100, t0, 1_700_000_100 * 1_000_000_000);
+
+    // 1. Execution-events storage writes schedule a 4-for-1 split activating at ts = 1_700_000_110.
+    //    Mid-tx (0x106 + 0x10b before 0x10c & BlockEnd): spyx is held, ZERO sync tx fires!
+    let c_s1 = core.step(
+        Event::Chain {
+            event: ChainEvent::StorageUpdated {
+                block_number: 101,
+                proposal_id: Some([0x11; 32]),
+                tx_index: Some(0),
+                address: spyx_addr,
+                slot: XSTOCK_SLOT_LAST_MULTIPLIER,
+                value: Word::from_u128(m_old).0,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(100),
+        1_700_000_101 * 1_000_000_000,
+    );
+    mine_cmds(&mut core, &c_s1, 100, t0 + Duration::from_millis(105), 1_700_000_101 * 1_000_000_000);
+    let mid_cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::StorageUpdated {
+                block_number: 101,
+                proposal_id: Some([0x11; 32]),
+                tx_index: Some(0),
+                address: spyx_addr,
+                slot: XSTOCK_SLOT_NEW_MULTIPLIER,
+                value: Word::from_u128(m_new).0,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(110),
+        1_700_000_101 * 1_000_000_000,
+    );
+    assert!(
+        !mid_cmds.iter().any(|c| matches!(c, Command::SubmitTx(d) if d.kind == TxKind::XStockMultiplierSync)),
+        "torn mid-tx storage update must never emit premature syncMultipliers"
+    );
+    assert!(
+        core.world
+            .is_xstock_held(core.world.pool().unwrap(), 1),
+        "mid-tx storage update must fail-closed hold xStock"
+    );
+    mine_cmds(&mut core, &mid_cmds, 100, t0 + Duration::from_millis(115), 1_700_000_101 * 1_000_000_000);
+
+    let c_s3 = core.step(
+        Event::Chain {
+            event: ChainEvent::StorageUpdated {
+                block_number: 101,
+                proposal_id: Some([0x11; 32]),
+                tx_index: Some(0),
+                address: spyx_addr,
+                slot: XSTOCK_SLOT_ACTIVATION_TIME,
+                value: Word::from_u64(1_700_000_110).0,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(120),
+        1_700_000_101 * 1_000_000_000,
+    );
+    mine_cmds(&mut core, &c_s3, 100, t0 + Duration::from_millis(125), 1_700_000_101 * 1_000_000_000);
+
+    // Block 101 (ts = 1_700_000_101, 9s before activation): commit storage writes -> NOT held yet, NO sync yet!
+    let mut head101 = head_with_id(101, 0x11, 0x10, t0 + Duration::from_secs(1));
+    head101.timestamp = Some(1_700_000_101);
+    let cmds101 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head101,
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_secs(1),
+        1_700_000_101 * 1_000_000_000,
+    );
+    assert!(!core.world.is_xstock_held(core.world.pool().unwrap(), 1));
+    assert!(
+        !cmds101.iter().any(|c| matches!(c, Command::SubmitTx(d) if d.kind == TxKind::XStockMultiplierSync)),
+        "must not submit syncMultipliers before activation timestamp"
+    );
+    mine_cmds(&mut core, &cmds101, 101, t0 + Duration::from_secs(1), 1_700_000_101 * 1_000_000_000);
+
+    // Refresh valuation right before Block 102 so valuation freshness is guaranteed.
+    let val102 = core.step(
+        Event::SignalDelta(SignalDelta::Valuation {
+            key: "mon_fair_usd".to_owned(),
+            price_usd: 500.0,
+            valid: true,
+            source_timestamp_ns: Some(1_700_000_108 * 1_000_000_000),
+        }),
+        t0 + Duration::from_secs(8),
+        1_700_000_108 * 1_000_000_000,
+    );
+    mine_cmds(&mut core, &val102, 101, t0 + Duration::from_secs(8), 1_700_000_108 * 1_000_000_000);
+
+    // 2. Block 102 (ts = 1_700_000_108, 2s before activation -> inside 3s lead window):
+    //    spyx is proactively held OFF (both Maker sides pulled and Taker overlay blocked), still no sync yet!
+    let mut head102 = head_with_id(102, 0x12, 0x11, t0 + Duration::from_secs(8));
+    head102.timestamp = Some(1_700_000_108);
+    let cmds102 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head102,
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_secs(8),
+        1_700_000_108 * 1_000_000_000,
+    );
+    let snap_now = core.world.pool().unwrap();
+    assert!(core.world.is_xstock_held(snap_now, 1));
+    let overlay = crate::strategy::TakerPolicyOverlay::from_config(&cfg);
+    assert_eq!(overlay.allowed_sides_for_token(&core.world, snap_now, 1), 0);
+    assert!(
+        !cmds102.iter().any(|c| matches!(c, Command::SubmitTx(d) if d.kind == TxKind::XStockMultiplierSync)),
+        "must wait until activation_time before submitting syncMultipliers"
+    );
+    mine_cmds(&mut core, &cmds102, 102, t0 + Duration::from_secs(8), 1_700_000_108 * 1_000_000_000);
+
+    // 3. Block 103 (ts = 1_700_000_110 == activation_time):
+    //    Strategy IMMEDIATELY emits syncMultipliers([spyx], [m_new])!
+    let mut head103 = head_with_id(103, 0x13, 0x12, t0 + Duration::from_secs(10));
+    head103.timestamp = Some(1_700_000_110);
+    let cmds103 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head103,
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_secs(10),
+        1_700_000_110 * 1_000_000_000,
+    );
+    let sync_tx = cmds103
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == TxKind::XStockMultiplierSync => Some(d),
+            _ => None,
+        })
+        .expect("activation block must emit XStockMultiplierSync tx");
+    assert_eq!(sync_tx.to, prop_amm_addr);
+    assert_eq!(
+        sync_tx.calldata,
+        encode_sync_multipliers_call(&[(spyx_addr, m_new)]),
+        "syncMultipliers calldata must include backend's exact expected multiplier"
+    );
+    mine_cmds(&mut core, &cmds103, 103, t0 + Duration::from_secs(10), 1_700_000_110 * 1_000_000_000);
+
+    // Refresh post-split valuation ($125) and land MakerMultiplierUpdated(spyx, m_new) on Block 104!
+    let val104 = core.step(
+        Event::SignalDelta(SignalDelta::Valuation {
+            key: "mon_fair_usd".to_owned(),
+            price_usd: 125.0,
+            valid: true,
+            source_timestamp_ns: Some(1_700_000_111 * 1_000_000_000),
+        }),
+        t0 + Duration::from_secs(11),
+        1_700_000_111 * 1_000_000_000,
+    );
+    mine_cmds(&mut core, &val104, 103, t0 + Duration::from_secs(11), 1_700_000_111 * 1_000_000_000);
+
+    // 4. Block 104: MakerMultiplierUpdated(spyx, m_new) lands onchain -> stored_multiplier updates,
+    //    side bits clear in snapshot, hold releases, and Maker pushPrices re-enables spyx!
+    let mut topic_token = [0u8; 32];
+    topic_token[12..32].copy_from_slice(&spyx_addr);
+    let mult_log = ChainLog {
+        address: prop_amm_addr,
+        topics: vec![*topics::MAKER_MULTIPLIER_UPDATED, topic_token],
+        data: Word::from_u128(m_new).0.to_vec(),
+    };
+    let mut head104 = head_with_id(104, 0x14, 0x13, t0 + Duration::from_secs(11));
+    head104.timestamp = Some(1_700_000_111);
+    let cmds104 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head104,
+                logs: vec![mult_log],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_secs(11),
+        1_700_000_111 * 1_000_000_000,
+    );
+    let snap104 = core.world.pool().unwrap();
+    assert_eq!(snap104.tokens[1].stored_multiplier, m_new);
+    assert!(!core.world.is_xstock_held(snap104, 1));
+    assert!(core.world.pending_xstock_syncs().is_empty());
+    assert!(
+        cmds104
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(d) if d.kind == TxKind::MakerPrices)),
+        "after MakerMultiplierUpdated confirms sync, Strategy must push fresh prices to re-enable spyx"
+    );
+}

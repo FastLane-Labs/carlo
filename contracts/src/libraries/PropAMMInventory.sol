@@ -42,20 +42,35 @@ library PropAMMInventory {
         require(value != 0, "xstock: multiplier not synced");
     }
 
+    /// @notice Initial multiplier sync used when listing a new rebasing token via `PropAMMPoolData.add`.
     function syncMultiplierByIndex(uint8 index, address token) internal {
         require(isRebasingIndex(index), "xstock: not rebasing");
         (uint256 value,,) = IXStockMultiplier(token).getCurrentMultiplier();
         require(value != 0 && value <= MAX_MULTIPLIER, "xstock: multiplier range");
         if (S.field(S.MULTIPLIER, index, 128, 2) == value) return;
         S.setField(S.MULTIPLIER, index, 128, 2, value);
-        // Clear this token's bid/ask side bits in CONTROL so trading cannot reopen on stale
-        // pre-rebase prices; a fresh `pushPrices` is required to re-enable either side.
+        emit MakerMultiplierUpdated(token, value);
+    }
+
+    /// @notice Verifies that the backend's `expectedMultiplier` equals the issuer's live onchain
+    ///         `getCurrentMultiplier()` before updating `S.MULTIPLIER`. Reverts on mismatch so
+    ///         the token stays fail-closed/disabled until both views agree.
+    /// @dev Whenever `S.MULTIPLIER` actually changes, clears this token's bid/ask side bits in
+    ///      `CONTROL` so trading cannot reopen on stale pre-rebase prices without a fresh `pushPrices`.
+    function syncExpectedMultiplierByIndex(uint8 index, address token, uint256 expectedMultiplier) internal {
+        require(isRebasingIndex(index), "xstock: not rebasing");
+        require(expectedMultiplier != 0 && expectedMultiplier <= MAX_MULTIPLIER, "xstock: multiplier range");
+        (uint256 live,,) = IXStockMultiplier(token).getCurrentMultiplier();
+        require(live != 0 && live <= MAX_MULTIPLIER, "xstock: multiplier range");
+        require(live == expectedMultiplier, "xstock: multiplier mismatch");
+        if (S.field(S.MULTIPLIER, index, 128, 2) == live) return;
+        S.setField(S.MULTIPLIER, index, 128, 2, live);
         uint256 sideMask = uint256(3) << (S.SIDES_SHIFT + uint256(index) * 2);
         uint256 control = S.read(S.CONTROL);
         if ((control & sideMask) != 0) {
             S.write(S.CONTROL, control & ~sideMask);
         }
-        emit MakerMultiplierUpdated(token, value);
+        emit MakerMultiplierUpdated(token, live);
     }
 
     /// @notice Verifies that a rebasing token's live issuer multiplier matches `stored`, caching

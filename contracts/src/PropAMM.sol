@@ -1364,16 +1364,41 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         Caps.setInventoryCaps(tokens, tokenLimits, categories, categoryLimits);
     }
 
-    /// @notice Syncs stored xStock multipliers from the issuer contract(s).
-    /// @dev Restricted to updaters/admin so third parties cannot advance a stored multiplier ahead
-    ///      of fresh post-split valuations. Whenever a token's multiplier actually changes, both of
-    ///      its bid/ask side bits in `CONTROL` are cleared so trading only reopens on a fresh `pushPrices`.
-    function syncMultipliers(address[] calldata tokens) external onlyUpdater nonReentrant {
+    /// @notice Syncs stored xStock multipliers only when the backend's `expectedMultipliers` match
+    ///         each issuer's live onchain `getCurrentMultiplier()`.
+    /// @dev Restricted to updaters/admin. Reverts with `"xstock: multiplier mismatch"` if any
+    ///      backend view differs from onchain, leaving the token disabled/fail-closed. Whenever a
+    ///      token's stored multiplier changes, its bid/ask side bits in `CONTROL` are cleared so
+    ///      trading only reopens after a fresh `pushPrices`.
+    function syncMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers)
+        external
+        onlyUpdater
+        nonReentrant
+    {
         S.requireInitialized();
+        _syncExpectedMultipliers(tokens, expectedMultipliers);
+    }
+
+    /// @notice Atomically verifies backend `expectedMultipliers` against each issuer's live onchain
+    ///         multiplier, updates `S.MULTIPLIER`, and publishes fresh post-rebase prices/sides.
+    /// @dev If ANY token's expected multiplier differs from onchain, the entire tx reverts so
+    ///      neither multipliers nor sides are updated.
+    function syncMultipliersAndPushPrices(
+        address[] calldata tokens,
+        uint256[] calldata expectedMultipliers,
+        bytes calldata packedPrices
+    ) external onlyUpdater nonReentrant {
+        S.requireInitialized();
+        _syncExpectedMultipliers(tokens, expectedMultipliers);
+        Publication.pushPrices(packedPrices);
+    }
+
+    function _syncExpectedMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers) private {
+        require(tokens.length == expectedMultipliers.length, "xstock: length mismatch");
         for (uint256 j; j < tokens.length; ++j) {
             (P.TokenInfo memory info, bool known) = P.resolve(tokens[j]);
             require(known, "maker: unknown token");
-            I.syncMultiplierByIndex(info.index, tokens[j]);
+            I.syncExpectedMultiplierByIndex(info.index, tokens[j], expectedMultipliers[j]);
         }
     }
 

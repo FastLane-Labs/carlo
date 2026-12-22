@@ -27,13 +27,18 @@ use crate::world::WorldState;
 use carlo_core::cadence::UpdateRoute;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::config::{BotConfig, ShadowMode};
-use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxRouteIntent};
+use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxKind, TxRouteIntent};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::wire::{
     pack_risk_params_payload, pack_wrapper_params_payload, price_push_access_list_keys,
 };
+use carlo_core::xstock::is_xstock_multiplier_slot;
 use std::time::{Duration, Instant};
 use tracing::warn;
+
+/// Minimum block spacing between consecutive `syncMultipliers(tokens, expectedMultipliers)`
+/// attempts if a previous attempt reverted (e.g., transient backend/onchain mismatch).
+const XSTOCK_SYNC_RETRY_BLOCKS: u64 = 8;
 
 /// The single authoritative trading brain plugged into [`crate::core::EngineCore`].
 ///
@@ -51,8 +56,8 @@ pub trait Strategy: 'static {
         None
     }
 
-    /// When `true`, Core defers non-critical background RPC maintenance (sender sweeps, xStock
-    /// checks, shadow probes) so hot latency windows stay quiet.
+    /// When `true`, Core defers non-critical background RPC maintenance (sender sweeps, shadow
+    /// probes) so hot latency windows stay quiet.
     fn is_quiet_window(&self, _world: &WorldState) -> bool {
         false
     }
@@ -108,6 +113,7 @@ pub struct StandardStrategy {
     pub taker: Box<dyn TakerPlanner>,
     last_risk_periodic_check: Option<Instant>,
     risk_build_in_flight: bool,
+    last_xstock_sync_attempt_block: Option<u64>,
 }
 
 impl StandardStrategy {
@@ -122,6 +128,7 @@ impl StandardStrategy {
             )),
             last_risk_periodic_check: None,
             risk_build_in_flight: false,
+            last_xstock_sync_attempt_block: None,
         }
     }
 
@@ -184,12 +191,57 @@ impl StandardStrategy {
             self.evaluate_maker_prices(world, head, out);
         }
 
-        // 3. Evaluate Maker Lane 2 (`pushRiskParams`) & Lane 4 (`pushWrapperParams`) in live /
-        //    onchain-shadow modes.
+        // 3. Evaluate Maker Lane 2 (`pushRiskParams`), Lane 4 (`pushWrapperParams`), and
+        //    event-driven xStock multiplier syncs in live / onchain-shadow modes.
         if world.shadow_mode != ShadowMode::Local {
+            self.evaluate_xstock_sync(world, head, out);
             self.evaluate_risk_lane(world, out);
             self.evaluate_wrapper_lane(world, out);
         }
+    }
+
+    fn evaluate_xstock_sync(
+        &mut self,
+        world: &WorldState,
+        head: &ChainBlockHead,
+        out: &mut ActionBuf,
+    ) {
+        let Some(snap) = world.pool() else {
+            return;
+        };
+        let updates = world.pending_xstock_syncs();
+        if updates.is_empty() {
+            self.last_xstock_sync_attempt_block = None;
+            return;
+        }
+        if world
+            .in_flight
+            .values()
+            .any(|tx| tx.kind == TxKind::XStockMultiplierSync)
+        {
+            return;
+        }
+        if self
+            .last_xstock_sync_attempt_block
+            .is_some_and(|b| head.block_number < b.saturating_add(XSTOCK_SYNC_RETRY_BLOCKS))
+        {
+            return;
+        }
+        let gas_limit =
+            world
+                .gas_scaler
+                .compute_xstock_sync_limit(snap.registry_generation, updates.len(), None);
+        let fee = self.pricer.price_maintenance(
+            world,
+            MaintenanceTxKind::XStockMultiplierSync,
+            gas_limit,
+        );
+        self.last_xstock_sync_attempt_block = Some(head.block_number);
+        out.push(Action::SyncXStocks {
+            updates,
+            fee,
+            gas_limit,
+        });
     }
 
     fn evaluate_maker_prices(
@@ -201,9 +253,10 @@ impl StandardStrategy {
         let Some(snap) = world.pool() else {
             return;
         };
-        let Ok(plan) = self.risk.evaluate_maker_prices(world) else {
+        let Ok(mut plan) = self.risk.evaluate_maker_prices(world) else {
             return;
         };
+        risk::apply_xstock_holds_to_plan(world, snap, &mut plan);
         // Urgent side pulls (closing currently active onchain sides) MUST bypass ordinary Lane 1
         // failure backoff so stale or halted quotes are always withdrawn immediately!
         let is_urgent_side_pull = (snap.sides_mask & !plan.sides_mask) != 0;
@@ -449,9 +502,18 @@ impl Strategy for StandardStrategy {
                 self.risk.on_block(world);
                 self.evaluate_trading_pass(world, out);
             }
+            Event::Chain {
+                event: ChainEvent::StorageUpdated { address, slot, .. },
+                ..
+            } if is_xstock_multiplier_slot(slot)
+                && world.xstock_multipliers.schedule(address).is_some() =>
+            {
+                self.evaluate_trading_pass(world, out);
+            }
             Event::SignalsUpdated { .. }
             | Event::SignalDelta(_)
             | Event::MooseDepthUpdated { .. }
+            | Event::XStockSchedulesSeeded { .. }
             | Event::TimerTick => {
                 self.evaluate_trading_pass(world, out);
             }
@@ -505,22 +567,6 @@ impl Strategy for StandardStrategy {
             }
             Event::RiskBuildFailed { .. } => {
                 self.risk_build_in_flight = false;
-            }
-            Event::StaleXStocksFound { tokens } => {
-                if tokens.is_empty() || world.shadow_mode == ShadowMode::Local {
-                    return;
-                }
-                let gas_limit = 90_000u64.saturating_add((tokens.len() as u64).saturating_mul(65_000));
-                let fee = self.pricer.price_maintenance(
-                    world,
-                    MaintenanceTxKind::XStockMultiplierSync,
-                    gas_limit,
-                );
-                out.push(Action::SyncXStocks {
-                    tokens: tokens.clone(),
-                    fee,
-                    gas_limit,
-                });
             }
             Event::CapitalCycleDone {
                 trigger_risk_republish,
@@ -591,5 +637,11 @@ impl Strategy for StandardStrategy {
 
     fn on_wrappers_confirmed(&mut self, wrapper_seq: u32, block_number: u64) {
         self.risk.on_wrappers_confirmed(wrapper_seq, block_number);
+    }
+
+    fn on_action_rejected(&mut self, _client_tag: u64, reason: ActionRejectReason) {
+        if reason == ActionRejectReason::SenderUnavailable {
+            self.last_xstock_sync_attempt_block = None;
+        }
     }
 }

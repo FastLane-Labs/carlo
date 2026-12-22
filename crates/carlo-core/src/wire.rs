@@ -307,6 +307,12 @@ pub mod topics {
         )
     });
     pub static UPGRADED: LazyLock<[u8; 32]> = LazyLock::new(|| event_topic("Upgraded(address)"));
+    /// Backed xStock `MultiplierScheduled(uint256 newMultiplier, uint256 activationTime)`.
+    pub static XSTOCK_MULTIPLIER_SCHEDULED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MultiplierScheduled(uint256,uint256)"));
+    /// Immediate xStock multiplier update `MultiplierUpdated(uint256 newMultiplier)`.
+    pub static XSTOCK_MULTIPLIER_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("MultiplierUpdated(uint256)"));
 }
 
 static SEL_PUSH_PRICES: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("pushPrices(bytes)"));
@@ -814,7 +820,7 @@ pub fn encode_single_bytes_call(signature: &str, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// ABI-encode `syncMultipliers(address[])` or `syncInventory(address[])`.
+/// ABI-encode `syncInventory(address[])` (or any single `address[]` function).
 pub fn encode_address_array_call(signature: &str, tokens: &[[u8; 20]]) -> Vec<u8> {
     let sel = function_selector(signature);
     let mut out = Vec::with_capacity(4 + 64 + tokens.len() * 32);
@@ -829,8 +835,65 @@ pub fn encode_address_array_call(signature: &str, tokens: &[[u8; 20]]) -> Vec<u8
     out
 }
 
-pub fn encode_sync_multipliers_call(tokens: &[[u8; 20]]) -> Vec<u8> {
-    encode_address_array_call("syncMultipliers(address[])", tokens)
+/// ABI-encode `PropAMM.syncMultipliers(address[],uint256[])` with each token's backend-expected
+/// live issuer multiplier.
+pub fn encode_sync_multipliers_call(updates: &[([u8; 20], u128)]) -> Vec<u8> {
+    let sel = function_selector("syncMultipliers(address[],uint256[])");
+    let n = updates.len();
+    let offset_tokens = 2 * 32u64;
+    let offset_multipliers = offset_tokens + 32 + (n as u64) * 32;
+    let mut out = Vec::with_capacity(4 + (4 + 2 * n) * 32);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(offset_tokens).0);
+    out.extend_from_slice(&Word::from_u64(offset_multipliers).0);
+    // tokens[]
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for (addr, _) in updates {
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(addr);
+        out.extend_from_slice(&w);
+    }
+    // expectedMultipliers[]
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for (_, mult) in updates {
+        out.extend_from_slice(&Word::from_u128(*mult).0);
+    }
+    out
+}
+
+/// ABI-encode `PropAMM.syncMultipliersAndPushPrices(address[],uint256[],bytes)`.
+pub fn encode_sync_multipliers_and_push_prices_call(
+    updates: &[([u8; 20], u128)],
+    packed_prices: &[u8],
+) -> Vec<u8> {
+    let sel = function_selector("syncMultipliersAndPushPrices(address[],uint256[],bytes)");
+    let n = updates.len();
+    let padded_prices = packed_prices.len().div_ceil(32) * 32;
+    let offset_tokens = 3 * 32u64;
+    let offset_multipliers = offset_tokens + 32 + (n as u64) * 32;
+    let offset_prices = offset_multipliers + 32 + (n as u64) * 32;
+    let mut out = Vec::with_capacity(4 + (6 + 2 * n) * 32 + padded_prices);
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&Word::from_u64(offset_tokens).0);
+    out.extend_from_slice(&Word::from_u64(offset_multipliers).0);
+    out.extend_from_slice(&Word::from_u64(offset_prices).0);
+    // tokens[]
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for (addr, _) in updates {
+        let mut w = [0u8; 32];
+        w[12..32].copy_from_slice(addr);
+        out.extend_from_slice(&w);
+    }
+    // expectedMultipliers[]
+    out.extend_from_slice(&Word::from_u64(n as u64).0);
+    for (_, mult) in updates {
+        out.extend_from_slice(&Word::from_u128(*mult).0);
+    }
+    // packedPrices
+    out.extend_from_slice(&Word::from_u64(packed_prices.len() as u64).0);
+    out.extend_from_slice(packed_prices);
+    out.resize(4 + (6 + 2 * n) * 32 + padded_prices, 0);
+    out
 }
 
 pub fn encode_sync_inventory_call(tokens: &[[u8; 20]]) -> Vec<u8> {
@@ -1687,5 +1750,45 @@ mod tests {
         assert_eq!(f_t[163], 1);
         assert_eq!(t_t[131], 1);
         assert_eq!(t_t[163], 1);
+    }
+
+    #[test]
+    fn encode_sync_multipliers_and_push_prices_matches_solidity_abi() {
+        let tok_a = [0x11u8; 20];
+        let tok_b = [0x22u8; 20];
+        let m_a = 1_200_000_000_000_000_000u128;
+        let m_b = 4_200_000_000_000_000_000u128;
+        let cd = encode_sync_multipliers_call(&[(tok_a, m_a), (tok_b, m_b)]);
+        assert_eq!(&cd[0..4], &function_selector("syncMultipliers(address[],uint256[])"));
+        // Head: offset(tokens)=64, offset(expectedMultipliers)=160
+        assert_eq!(cd[35], 64);
+        assert_eq!(cd[67], 160);
+        // tokens.length = 2
+        assert_eq!(cd[99], 2);
+        assert_eq!(&cd[112..132], &tok_a);
+        assert_eq!(&cd[144..164], &tok_b);
+        // expectedMultipliers.length = 2
+        assert_eq!(cd[195], 2);
+        assert_eq!(&cd[212..228], &m_a.to_be_bytes());
+        assert_eq!(&cd[244..260], &m_b.to_be_bytes());
+        assert_eq!(cd.len(), 4 + 8 * 32);
+
+        let packed = [0xde, 0xad, 0xbe, 0xef, 0x99];
+        let combined = encode_sync_multipliers_and_push_prices_call(&[(tok_a, m_a)], &packed);
+        assert_eq!(
+            &combined[0..4],
+            &function_selector("syncMultipliersAndPushPrices(address[],uint256[],bytes)")
+        );
+        // Head offsets: tokens=96, expected=160, packedPrices=224
+        assert_eq!(combined[35], 96);
+        assert_eq!(combined[67], 160);
+        assert_eq!(combined[99], 224);
+        assert_eq!(combined[131], 1);
+        assert_eq!(&combined[144..164], &tok_a);
+        assert_eq!(combined[195], 1);
+        assert_eq!(&combined[212..228], &m_a.to_be_bytes());
+        assert_eq!(combined[259], 5);
+        assert_eq!(&combined[260..265], &packed);
+        assert_eq!(combined.len(), 4 + 9 * 32);
     }
 }

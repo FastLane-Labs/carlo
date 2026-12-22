@@ -163,6 +163,7 @@ impl<S: Strategy> EngineCore<S> {
         self.world
             .chain
             .seed_canonical(head.clone(), Arc::clone(&snap), sender_overlays, true)?;
+        self.world.xstock_multipliers.seed_from_snapshot(&snap);
         self.on_canonical_head_accepted(&head, &snap, false);
         Ok(())
     }
@@ -222,6 +223,8 @@ impl<S: Strategy> EngineCore<S> {
         self.resnap_failures = 0;
         self.buffered_inclusions.clear();
         self.world.using_fallback_rpc = from_fallback;
+        self.world.xstock_multipliers.seed_from_snapshot(snap);
+        self.world.xstock_multipliers.on_block_applied();
         self.on_canonical_head_accepted(head, snap, from_fallback);
         if refresh_senders {
             self.emit_sender_poll(head.block_number, true, false, cmds);
@@ -266,11 +269,28 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) -> bool {
         match chain_ev {
-            ChainEvent::BlockStart(_)
-            | ChainEvent::BlockQc { .. }
-            | ChainEvent::StorageUpdated { .. } => {
-                // Early consensus proposal start, QC, and tracked storage writes wake Strategy
-                // immediately without altering the completed pool snapshot in ProposalTree.
+            ChainEvent::BlockStart(_) | ChainEvent::BlockQc { .. } => {
+                // Early consensus proposal start and QC wake Strategy immediately without
+                // altering the completed pool snapshot in ProposalTree.
+                true
+            }
+
+            ChainEvent::StorageUpdated {
+                address,
+                slot,
+                value,
+                ..
+            } => {
+                // Tracked Backed xStock multiplier storage writes (0x106 / 0x10b / 0x10c) update
+                // the event-driven schedule tracker immediately (marked pending_block_commit until
+                // BlockEnd so mid-tx updates hold trading without firing a premature sync).
+                let snap = self.world.pool().cloned();
+                self.world.xstock_multipliers.apply_storage_update(
+                    *address,
+                    *slot,
+                    *value,
+                    snap.as_deref(),
+                );
                 true
             }
 
@@ -412,6 +432,13 @@ impl<S: Strategy> EngineCore<S> {
                                 self.fatal_error = Some(err.to_string());
                                 return false;
                             }
+                            self.world.xstock_multipliers.seed_from_snapshot(&snap);
+                            self.world.xstock_multipliers.on_block_applied();
+                            self.world.xstock_multipliers.apply_logs(
+                                logs,
+                                head.timestamp,
+                                Some(&snap),
+                            );
                             self.on_canonical_head_accepted(head, &snap, from_fallback);
                         }
                         true
@@ -682,6 +709,7 @@ impl<S: Strategy> EngineCore<S> {
         self.world
             .publications
             .on_rollback(&new_tip.pool, new_tip.highest_applied_price_seq);
+        self.world.xstock_multipliers.on_block_applied();
 
         let buffered = self
             .buffered_inclusions

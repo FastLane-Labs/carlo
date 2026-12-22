@@ -11,6 +11,7 @@ use carlo_core::sender_pool::{SenderAccountSnapshot, SenderAssignment};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerFireDecision;
+use carlo_core::xstock::XStockTokenSchedule;
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
@@ -105,8 +106,11 @@ pub enum Event {
     },
     /// Background Lane 2 build failed.
     RiskBuildFailed { epoch: u64, error: String },
-    /// Background rebasing xStock issuer multiplier check completed.
-    StaleXStocksFound { tokens: Vec<[u8; 20]> },
+    /// Authoritative Backed xStock multiplier schedules seeded during recovery resnapshot.
+    XStockSchedulesSeeded {
+        epoch: u64,
+        schedules: Vec<([u8; 20], XStockTokenSchedule)>,
+    },
     /// Background capital management (Neverland/Euler lending or custom CEX hedger) cycle finished.
     CapitalCycleDone {
         module: &'static str,
@@ -148,9 +152,10 @@ pub enum Action {
     PushRisk(RiskAction),
     /// Submit a Maker Lane 4 (`pushWrapperParams`) update with an already-encoded wire payload.
     PushWrappers(WrapperAction),
-    /// Submit an updater-authenticated `syncMultipliers(tokens)` transaction for stale rebasing xStocks.
+    /// Submit an updater-authenticated `syncMultipliers(tokens, expectedMultipliers)` transaction
+    /// carrying the backend's expected live multiplier for each rebasing xStock.
     SyncXStocks {
-        tokens: Vec<[u8; 20]>,
+        updates: Vec<([u8; 20], u128)>,
         fee: TxFeeQuote,
         gas_limit: u64,
     },
@@ -459,11 +464,6 @@ pub enum Command {
         clears_capital_refresh: bool,
         token_prices_usd: Vec<Option<f64>>,
         offchain_shorts: Vec<(usize, f64)>,
-    },
-    /// Query rebasing xStock issuer multipliers off-loop.
-    CheckStaleXStocks {
-        head: ChainBlockHead,
-        snap: Arc<DecodedPoolSnapshot>,
     },
     /// Execute one capital management cycle (Neverland/Euler lending or custom CEX hedger) off-loop.
     RunCapitalCycle {

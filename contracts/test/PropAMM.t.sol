@@ -906,13 +906,32 @@ contract PropAMMTest is Test {
         // Stranger CANNOT call syncMultipliers!
         address[] memory syncList = new address[](1);
         syncList[0] = address(spyx);
+        uint256[] memory expectedList = new uint256[](1);
+        expectedList[0] = 1.2e18;
         vm.prank(attacker);
         vm.expectRevert("propamm: not updater");
-        amm.syncMultipliers(syncList);
+        amm.syncMultipliers(syncList, expectedList);
 
-        // Updater calls syncMultipliers -> updates stored multiplier AND clears spyx's side bits!
+        // Length mismatch MUST revert!
+        uint256[] memory badLen = new uint256[](2);
+        badLen[0] = 1.2e18;
+        badLen[1] = 1.2e18;
         vm.prank(updater1);
-        amm.syncMultipliers(syncList);
+        vm.expectRevert("xstock: length mismatch");
+        amm.syncMultipliers(syncList, badLen);
+
+        // Backend multiplier mismatch (backend thinks 1.15, onchain is 1.20) MUST revert and keep spyx disabled!
+        uint256[] memory wrongExpected = new uint256[](1);
+        wrongExpected[0] = 1.15e18;
+        vm.prank(updater1);
+        vm.expectRevert("xstock: multiplier mismatch");
+        amm.syncMultipliers(syncList, wrongExpected);
+        assertEq(amm.storedMultiplier(address(spyx)), 1.05e18, "mismatch must not update stored multiplier");
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+
+        // Updater calls syncMultipliers with matching backend view -> updates stored multiplier AND clears spyx's side bits!
+        vm.prank(updater1);
+        amm.syncMultipliers(syncList, expectedList);
         assertEq(amm.storedMultiplier(address(spyx)), 1.2e18);
         assertFalse(amm.isPairReady(address(usdc), address(spyx)));
         assertTrue(amm.isPairReady(address(usdc), address(weth)), "unrelated pair sides must remain on");
@@ -938,12 +957,59 @@ contract PropAMMTest is Test {
 
         // Calling syncMultipliers again when multiplier is UNCHANGED must NOT clear spyx's sides!
         vm.prank(updater1);
-        amm.syncMultipliers(syncList);
+        amm.syncMultipliers(syncList, expectedList);
         assertTrue(amm.isPairReady(address(usdc), address(spyx)));
+
+        // Even when S.MULTIPLIER is already current, a mismatched backend view MUST still revert!
+        vm.prank(updater1);
+        vm.expectRevert("xstock: multiplier mismatch");
+        amm.syncMultipliers(syncList, wrongExpected);
 
         vm.prank(trader);
         uint256 out = amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
         assertGt(out, 0);
+    }
+
+    function testXStockSyncMultipliersAndPushPricesOnlyReenablesWhenMatching() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+
+        // Issuer rebases from 1.05 -> 2.10 (2-for-1 split -> $250 fair value).
+        spyx.setMultiplier(2.1e18);
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+
+        address[] memory syncList = new address[](1);
+        syncList[0] = address(spyx);
+        uint256[] memory wrongExpected = new uint256[](1);
+        wrongExpected[0] = 1.05e18;
+        uint256[] memory rightExpected = new uint256[](1);
+        rightExpected[0] = 2.1e18;
+
+        uint64[] memory postPrices = new uint64[](3);
+        postPrices[0] = P.encodePrice(1e18);
+        postPrices[1] = P.encodePrice(2000e18);
+        postPrices[2] = P.encodePrice(250e18);
+        bytes memory postPayload = _packPrices(++priceSeq, true, 0x3f, postPrices);
+
+        // Mismatched backend multiplier reverts the ENTIRE atomic tx (neither multiplier nor CONTROL/prices change!).
+        uint256 controlBefore = amm.getPoolData(0, 20).words[0].value;
+        vm.prank(updater1);
+        vm.expectRevert("xstock: multiplier mismatch");
+        amm.syncMultipliersAndPushPrices(syncList, wrongExpected, postPayload);
+        assertEq(amm.storedMultiplier(address(spyx)), 1.05e18);
+        assertEq(amm.getPoolData(0, 20).words[0].value, controlBefore);
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+
+        // Matching backend multiplier atomically syncs S.MULTIPLIER AND re-enables spyx at post-split prices!
+        vm.prank(updater1);
+        amm.syncMultipliersAndPushPrices(syncList, rightExpected, postPayload);
+        assertEq(amm.storedMultiplier(address(spyx)), 2.1e18);
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
+
+        vm.prank(trader);
+        uint256 usdcOut = amm.makerSwapExactInput(address(spyx), address(usdc), 10e18, 1, trader, block.number);
+        assertLt(usdcOut, 2_550e6, "atomic sync+push must price at ~$250 post-split");
+        assertGt(usdcOut, 2_300e6, "atomic sync+push must execute normally");
     }
 
     function _setupTwoXStocksWithRisk() internal returns (MockXStock qqqx, uint64[] memory prices) {
@@ -1091,8 +1157,10 @@ contract PropAMMTest is Test {
         amm.setPaused(true);
         address[] memory syncList = new address[](1);
         syncList[0] = address(spyx);
+        uint256[] memory expectedList = new uint256[](1);
+        expectedList[0] = 4.2e18;
         vm.prank(updater1);
-        amm.syncMultipliers(syncList);
+        amm.syncMultipliers(syncList, expectedList);
         vm.prank(admin);
         amm.setPaused(false);
 
@@ -1135,8 +1203,10 @@ contract PropAMMTest is Test {
         // Updater sync clears spyx sides so stale $500 price still cannot be traded.
         address[] memory syncList = new address[](1);
         syncList[0] = address(spyx);
+        uint256[] memory expectedList = new uint256[](1);
+        expectedList[0] = 0.105e18;
         vm.prank(updater1);
-        amm.syncMultipliers(syncList);
+        amm.syncMultipliers(syncList, expectedList);
 
         vm.prank(trader);
         vm.expectRevert("maker: side off");
@@ -1177,14 +1247,15 @@ contract PropAMMTest is Test {
         spyx.setMultiplier(0.105e18);
         address[] memory syncList = new address[](1);
         syncList[0] = address(spyx);
+        uint256[] memory expectedList = new uint256[](1);
+        expectedList[0] = 0.105e18;
         uint64[] memory revPrices = new uint64[](3);
         revPrices[0] = P.encodePrice(1e18);
         revPrices[1] = P.encodePrice(2000e18);
         revPrices[2] = P.encodePrice(5000e18);
-        vm.startPrank(updater1);
-        amm.syncMultipliers(syncList);
-        amm.pushPrices(_packPrices(++priceSeq, true, 0x3f, revPrices));
-        vm.stopPrank();
+        bytes memory revPayload = _packPrices(++priceSeq, true, 0x3f, revPrices);
+        vm.prank(updater1);
+        amm.syncMultipliersAndPushPrices(syncList, expectedList, revPayload);
 
         spyx.setShareBias(10);
         vm.prank(trader);

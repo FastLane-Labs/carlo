@@ -14,6 +14,7 @@ use carlo_core::proposal_tree::ProposalTree;
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::wire::parse_address;
+use carlo_core::xstock::{XSTOCK_MULTIPLIER_LEAD_SECS, XStockMultiplierTracker};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -793,6 +794,7 @@ pub struct WorldState {
     pub virtual_shadow: VirtualShadowState,
     pub feed_caps: ChainFeedCapabilities,
     pub using_fallback_rpc: bool,
+    pub xstock_multipliers: XStockMultiplierTracker,
     pub extensions: Extensions,
     pub telemetry: Arc<dyn TelemetrySink>,
 }
@@ -837,6 +839,7 @@ impl WorldState {
             virtual_shadow: VirtualShadowState::default(),
             feed_caps,
             using_fallback_rpc: false,
+            xstock_multipliers: XStockMultiplierTracker::new(),
             extensions: Extensions::default(),
             telemetry: telemetry.unwrap_or_else(|| Arc::new(NoopTelemetry)),
         })
@@ -855,6 +858,43 @@ impl WorldState {
     #[inline]
     pub fn is_chain_ready(&self) -> bool {
         self.chain.is_synced() && self.chain.active().is_some()
+    }
+
+    /// Active block timestamp (UNIX seconds), falling back to wall-clock `now_unix_ns` when
+    /// the feed head does not carry an explicit block timestamp.
+    #[inline]
+    pub fn current_block_timestamp_secs(&self) -> u64 {
+        self.head()
+            .and_then(|h| h.timestamp)
+            .unwrap_or(self.now_unix_ns / 1_000_000_000)
+    }
+
+    /// Returns `true` if rebasing token `idx` is held out because an observed xStock issuer
+    /// multiplier change is active (not yet synced) or imminent within [`XSTOCK_MULTIPLIER_LEAD_SECS`].
+    #[inline]
+    pub fn is_xstock_held(&self, snap: &DecodedPoolSnapshot, idx: usize) -> bool {
+        let Some(tok) = snap.tokens.get(idx) else {
+            return false;
+        };
+        if !tok.is_rebasing {
+            return false;
+        }
+        self.xstock_multipliers.is_held(
+            &tok.address,
+            tok.stored_multiplier,
+            self.current_block_timestamp_secs(),
+            XSTOCK_MULTIPLIER_LEAD_SECS,
+        )
+    }
+
+    /// Returns `(token, expected_multiplier)` pairs for rebasing xStocks whose observed active
+    /// issuer multiplier differs from `PropAMM`'s stored `S.MULTIPLIER`.
+    pub fn pending_xstock_syncs(&self) -> Vec<([u8; 20], u128)> {
+        let Some(snap) = self.pool() else {
+            return Vec::new();
+        };
+        self.xstock_multipliers
+            .pending_syncs(snap, self.current_block_timestamp_secs())
     }
 
     /// Resolves whether FastLane is enabled on `target_block` using `leader` freshness rules.

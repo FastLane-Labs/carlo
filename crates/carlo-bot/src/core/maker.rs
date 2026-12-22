@@ -387,12 +387,12 @@ impl<S: Strategy> EngineCore<S> {
 
     pub(super) fn handle_sync_xstocks(
         &mut self,
-        tokens: Vec<[u8; 20]>,
+        updates: Vec<([u8; 20], u128)>,
         fee: carlo_core::execution::TxFeeQuote,
         gas_limit: u64,
         cmds: &mut Vec<Command>,
     ) {
-        if tokens.is_empty()
+        if updates.is_empty()
             || self.world.shadow_mode == ShadowMode::Local
             || !self.world.is_chain_ready()
         {
@@ -419,7 +419,7 @@ impl<S: Strategy> EngineCore<S> {
             }
         };
         let dispatch_id = self.alloc_dispatch_id();
-        let calldata = encode_sync_multipliers_call(&tokens);
+        let calldata = encode_sync_multipliers_call(&updates);
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
             client_tag: 0,

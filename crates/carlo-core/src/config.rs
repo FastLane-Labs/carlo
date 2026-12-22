@@ -502,9 +502,6 @@ pub struct RiskConfig {
     /// Reject/hold risk publication if an offchain Monte position snapshot is older than this threshold.
     #[serde(default = "default_stale_position_ms")]
     pub stale_position_ms: u64,
-    /// Interval in seconds to check xStock issuer multipliers and call syncMultipliers if changed.
-    #[serde(default = "default_xstock_sync_interval_secs")]
-    pub xstock_sync_interval_secs: u64,
 }
 
 impl Default for RiskConfig {
@@ -519,7 +516,6 @@ impl Default for RiskConfig {
             risk_push_interval_secs: default_risk_push_interval_secs(),
             stale_valuation_ms: default_stale_valuation_ms(),
             stale_position_ms: default_stale_position_ms(),
-            xstock_sync_interval_secs: default_xstock_sync_interval_secs(),
         }
     }
 }
@@ -1516,9 +1512,6 @@ fn default_idle_poll_interval_blocks() -> u64 {
 }
 fn default_replacement_bump_pct() -> u64 {
     15
-}
-fn default_xstock_sync_interval_secs() -> u64 {
-    5
 }
 fn default_true() -> bool {
     true

@@ -64,8 +64,8 @@ pub trait SendScheduler: 'static {
         None
     }
 
-    /// When `true`, Core defers non-critical background RPC maintenance (sender sweeps, xStock
-    /// checks, shadow probes) so the hot window stays clean.
+    /// When `true`, Core defers non-critical background RPC maintenance (sender sweeps, shadow
+    /// probes) so the hot window stays clean.
     fn is_quiet_window(&self, _world: &WorldState) -> bool {
         false
     }

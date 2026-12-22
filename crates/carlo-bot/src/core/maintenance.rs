@@ -91,28 +91,7 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 5. Rebasing xStock multiplier check (non-local shadow; set interval to 0 to disable auto-sync).
-        if self.world.shadow_mode != ShadowMode::Local
-            && self.world.cfg.risk.xstock_sync_interval_secs > 0
-            && !self.xstock_check_in_flight
-            && snap.tokens.iter().any(|t| t.is_rebasing)
-        {
-            let xstock_interval =
-                Duration::from_secs(self.world.cfg.risk.xstock_sync_interval_secs.max(5));
-            if self
-                .last_xstock_check
-                .is_none_or(|t| now.saturating_duration_since(t) >= xstock_interval)
-            {
-                self.last_xstock_check = Some(now);
-                self.xstock_check_in_flight = true;
-                cmds.push(Command::CheckStaleXStocks {
-                    head: head.clone(),
-                    snap: Arc::clone(&snap),
-                });
-            }
-        }
-
-        // 6. Capital management (live mode only!).
+        // 5. Capital management (live mode only!).
         if self.world.shadow_mode == ShadowMode::Off
             && self.world.cfg.lending.enabled
             && !self.capital_in_flight
@@ -134,7 +113,7 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 7. Durable `gasRefiller` EOA refill cycle (non-local shadow).
+        // 6. Durable `gasRefiller` EOA refill cycle (non-local shadow).
         if self.world.shadow_mode != ShadowMode::Local
             && self.world.cfg.senders.refill.enabled
             && !self.refill_in_flight
@@ -166,7 +145,7 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 8. Dual shadow-mode swap probes.
+        // 7. Dual shadow-mode swap probes.
         if self.world.shadow_mode != ShadowMode::Off {
             let probe_interval =
                 Duration::from_secs(self.world.cfg.shadow.probe_interval_secs.max(1));
