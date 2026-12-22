@@ -693,7 +693,8 @@ pub struct SendersConfig {
     /// Blocks after target block before an unmined EOA nonce is polled & reused/replaced.
     #[serde(default = "default_reuse_after_blocks")]
     pub reuse_after_blocks: u64,
-    /// Background RPC nonce & balance polling interval in milliseconds.
+    /// Deprecated / unused: retained for config backwards compatibility. Receipt and sender-resync
+    /// sweeps now run on the Core event loop's block/timer cadence.
     #[serde(default = "default_sender_poll_ms")]
     pub rpc_poll_interval_ms: u64,
     /// Blocks between periodic RPC balance sweeps for idle EOAs (discovers external funding).

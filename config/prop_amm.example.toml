@@ -93,8 +93,8 @@ block_time_ms = 300
 #   Depended on by: latency of cadence.regular.max_blocks triggers, baseFee tracking for EIP-1559
 #   pricing, validUntilBlock computation, and sender nonce timeout checks.
 #   Default: 100 (polls ~3x per 300ms Monad block so new blocks are noticed within ~100ms).
-#   Range: min 20 for RPC polling (runtime clamp `.max(20)`) / min 50 for exec-events fallback
-#   polling (runtime clamp `.max(50)`) | max u64::MAX (practical: 50-250ms).
+#   Range: min 25 for RPC polling (runtime clamp `.max(25)` in `RpcPollingChainFeed`) / min 50
+#   for exec-events fallback polling (runtime clamp `.max(50)`) | max u64::MAX (practical: 50-250ms).
 #   Increase (e.g. 300ms): cuts RPC request volume, but adds up to ~300ms detection lag for new
 #   blocks and baseFee jumps (causing later updates, more block-age widening, or underpriced gas).
 #   Decrease (e.g. 50ms): faster head/baseFee detection and tighter adverse-selection response,
@@ -759,7 +759,7 @@ widen_per_block_bps = 0.50
 #   Depends on: `borrows_mode`, RPC read latency (onchain debt reads), and updater gas budget.
 #   Depended on by: freshness of onchain `externalOffset` (hedges/debts) and config policy sync.
 #   Default: 15 (keeps external hedge/debt offsets reasonably fresh while spending minimal gas).
-#   Range: min 2 (hard runtime clamp `.max(2)`) | max u64::MAX (practical: 5-30s when `lambda > 0`).
+#   Range: min 1 (hard runtime clamp `.max(1)`) | max u64::MAX (practical: 5-30s when `lambda > 0`).
 #   Increase (e.g. 60s): saves risk-push gas and debt RPC calls, but delays propagating hedge fills
 #   or onchain debt changes into Kelly quotes (stale offset lag when `lambda > 0`).
 #   Decrease (e.g. 3-5s): faster hedge-offset propagation into Kelly skew, at higher MON gas cost
@@ -853,6 +853,9 @@ max_price_tx_age_blocks = 6
 # -----------------------------------------------------------------------------
 # Fires a regular direct `pushPrices` tx (with `gas.priority_fee_pct_of_base_fee`)
 # whenever ANY enabled condition below is met (unless an urgent FastLane trigger fires first).
+# NOTE: Defaults apply only when the entire `[cadence.regular]` table is omitted. If you define
+# `[cadence.regular]` with only `max_blocks`, omitted `price_move_bps` / `spread_move_pct` fields
+# deserialize as `None` (disabled) — set every trigger you want explicitly when defining the table.
 [cadence.regular]
 
 # max_blocks — Heartbeat interval in Monad blocks (~300ms each). Fires a regular price update
@@ -991,6 +994,7 @@ lookahead_blocks = 1
 # -----------------------------------------------------------------------------
 # Evaluated BEFORE `[cadence.regular]`. Set wider than `[cadence.regular]` so routine small
 # moves use cheap regular txs while sharp adverse-selection jumps pay for urgent landing!
+# NOTE: Just like `[cadence.regular]`, defining this table disables any omitted trigger (`None`).
 [cadence.fastlane.triggers]
 
 # max_blocks — Optional urgent heartbeat interval (blocks). Omitted by default so you NEVER
@@ -1179,16 +1183,10 @@ gas_refiller_key_env = "PROP_AMM_GAS_REFILLER_KEY"
 #   +15% fee-bump replacements while earlier txs are still propagating normally.
 reuse_after_blocks = 5
 
-# rpc_poll_interval_ms — Background polling interval (ms) for checking receipts of in-flight
-#   updater transactions and refreshing nonces/balances of EOAs flagged for polling.
-#   Depends on: RPC rate-limit budget and `chain.head_poll_ms`.
-#   Depended on by: how quickly mined EOAs return to the free rotation pool and how fast nonce
-#   desyncs are recovered without a local node stream.
-#   Default: 300 (~1 Monad block — learns mined confirmations within ~1 block on hosted RPCs).
-#   Range: min 100 (hard runtime clamp `.max(100)`) | max u64::MAX (practical: 150-500ms).
-#   Increase (e.g. 1000ms): cuts RPC calls, BUT leaves mined EOAs marked `in_use` longer (needs
-#   more updater EOAs to avoid pool exhaustion) and slows confirmed-state / desync updates.
-#   Decrease (e.g. 100ms): frees EOAs immediately after confirmation; higher RPC QPS.
+# rpc_poll_interval_ms — DEPRECATED / UNUSED.
+#   Receipt and sender-resync sweeps now run on the Core event loop's block/timer cadence rather
+#   than a separate `rpc_poll_interval_ms` timer. Retained for config backwards compatibility;
+#   changing this value has no runtime effect.
 rpc_poll_interval_ms = 300
 
 # idle_poll_interval_blocks — Blocks between periodic canonical RPC balance/nonce sweeps for
@@ -1863,7 +1861,9 @@ valuation_heartbeat_ms = 250
 feed_gap_hold_ms = 10000
 fresh_feed_age_ms = 2000
 
-# Fallback Moose gas estimates when `/v1/quote` omits gas numbers.
+# Fallback Moose gas estimates when `/v1/quote` omits gas numbers (deliberately conservative
+# upper bounds matching `carlo-core` defaults so multi-hop Monad aggregator routes do not OOG and
+# profitability checks stay conservative; lower if you only route simple swaps).
 moose_fallback_tx_gas = 12000000
 moose_fallback_exec_gas = 10000000
 

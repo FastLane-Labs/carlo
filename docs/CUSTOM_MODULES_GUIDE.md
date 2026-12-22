@@ -55,15 +55,14 @@ monte-signals = { path = "../monte/crates/signals" }
 
 *(If you only subscribe to an external Monte NATS publisher via `carlo-bot`, you only need `carlo-core` and `carlo-bot`.)*
 
-**Non-sibling checkouts & git worktrees:** If `monte/` is not at `../monte` relative to `carlo/`, override the path dependencies in your downstream repo's `.cargo/config.toml` (keeping `carlo` unchanged):
+**Non-sibling checkouts & git worktrees:** Because Cargo resolves relative `path` dependencies against each manifest (`carlo-inprocess/Cargo.toml` points to `../../../monte/crates/*`), if `monte/` is not located at `../monte` beside `carlo/`, either symlink `../monte` to your checkout or override each crate source in your downstream repo's `Cargo.toml` / `.cargo/config.toml` using a `file://` URL matching the path Carlo expects (note: Cargo `[patch]` requires a registry name or URL, not a bare relative path):
 
 ```toml
-[patch."../monte"]
-# Or use per-crate paths if Cargo resolves them relative to the workspace root:
-# monte-config = { path = "/abs/path/to/monte/crates/config" }
+# Example per-crate patch in your downstream Cargo.toml when `carlo` lives at /work/carlo
+# and expects `/work/monte/crates/*`, while your actual checkout lives at /alt/monte:
+[patch."file:///work/monte/crates/config"]
+monte-config = { path = "/alt/monte/crates/config" }
 ```
-
-*(Cargo resolves `[dependencies]` `path` entries relative to each manifest, so when using worktrees either place symlinks/checkouts at the matching relative layout or override individual `monte-*` crates in your workspace manifest.)*
 
 **Avoiding `serde_json/arbitrary_precision` when injecting packets directly:** By default, `carlo-inprocess` enables its `nats-market-data` feature, which pulls in `monte-market-data` (and transitively `apache-avro`, `bigdecimal`, and `serde_json/arbitrary_precision`). If your application feeds `DirectMarketPacket`s directly in-process and does not consume Monte NATS `md.*` subjects, disable default features:
 
@@ -157,17 +156,21 @@ See [`crates/carlo-bot/examples/custom_strategy.rs`](../crates/carlo-bot/example
 
 ### `StandardStrategy` vs. Custom `Strategy` Event Visibility
 
-`StandardStrategy` handles the core trading loop and ignores events it does not consume. Implement `Strategy` directly when your strategy needs early consensus, raw storage, leader-schedule, or custom events:
+`StandardStrategy` drives the built-in Maker + Moose Taker loop and ignores events it does not consume. Implement `Strategy` directly when your strategy needs early consensus, raw storage, leader-schedule, or custom events:
 
 | Event / Hook | `StandardStrategy` | Custom `impl Strategy` |
 | --- | --- | --- |
-| `Event::Chain(Block / ResnapshotLoaded)` | Evaluates Taker + Maker | Full access |
+| `Event::Chain(Block)` / `ResnapshotLoaded` | Notifies `SendScheduler` & `RiskPolicy`, evaluates Taker + Maker | Full access |
 | `Event::Chain(BlockStart / BlockQc / StorageUpdated)` | Ignored | Full access |
 | `Event::LeaderScheduleUpdated` | Ignored (read via `world.leader`) | Full access |
-| `Event::SignalsUpdated / SignalDelta` | Evaluates Taker + Maker | Full access |
+| `Event::SignalsUpdated` / `SignalDelta` / `MooseDepthUpdated` / `TimerTick` | Evaluates Taker + Maker | Full access |
+| `Event::MooseQuoteReady` | Handled by `TakerPlanner::on_moose_quote_ready` | Full access |
+| `Event::RiskPayloadReady` / `RiskBuildFailed` | Emits `PushRisk` / clears in-flight flag | Full access |
+| `Event::StaleXStocksFound` / `CapitalCycleDone` | Emits `SyncXStocks` / refreshes Lane 2 risk | Full access |
 | `Event::Custom(_)` | Ignored | Full access |
-| `on_action_rejected` | Default no-op | Full access |
-| `on_tx_broadcast / on_tx_observed / on_tx_included` | Forwarded to `SendScheduler` | Full access |
+| `on_tx_broadcast` / `on_tx_observed` / `on_tx_included` / `on_proposal_rejected` | Forwarded to `SendScheduler` | Full access |
+| `on_taker_dispatched` / `on_taker_dispatch_error` / `on_taker_confirmed` | Forwarded to `TakerPlanner` | Full access |
+| `on_action_rejected` | Default no-op (forwarded to `SendScheduler` when using lifecycle hooks) | Full access |
 
 ---
 
@@ -240,7 +243,7 @@ Key `carlo-inprocess` capabilities:
   ```
 - **Validated namespace:** `MontePlan::validate()` enforces destination-key uniqueness across assets, rejects unused `bind_valuation` typos, and checks `BotConfig` compatibility when launched via `from_plan`.
 - **NATS disabling caveat:** `InProcessApp` automatically sets `accept_nats_valuations = false` so external NATS valuations never overwrite inline signals, **but control subjects (`short.*` / `side_control.*`) stay subscribed** unless you also call `.with_disable_control_nats(true)`.
-- **Feed validity vs. signal validity:** Monte tracks both per-signal validity and upstream feed health (sequence gaps, silence limits, packet age). A signal with a finite cached value still evaluates invalid in `world.signals` if any transitive feed dependency is marked stale or gapped by `MarketDataEngine`.
+- **Feed validity vs. signal validity:** Monte tracks per-signal validity and upstream feed health (sequence gaps, silence limits, packet age) separately. `MonteSignalProcessor` gates every slot in `world.signals` on transitive feed validity (`engine().feed_is_valid(inst)`), so `world.signals` flips invalid whenever an upstream feed is stale or gapped — **caveat:** raw `engine().signal_snapshot_by_index(...)` (and `SignalObserver` snapshots) can still report `snap.is_valid == true` during a feed stale/gap hold, so callers inspecting the engine directly must also check `engine().feed_is_valid(inst)`.
 - **Dedicated signal-thread ingestion:** For zero-hop direct feeds, push `DirectMarketPacket`s via `FeedHandles::direct_packets` (from `with_feed_starter`). Core coalesces up to `runtime.max_signal_coalesce` packets per flush and only sends `Event::Wake` when Core is sleeping.
 - **Custom Rust `Signal` types:** Register constructors on `SignalRegistry` before calling `MontePlan::from_json` (see [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs)).
 - **Clean multi-instance lifecycle:** Multiple `InProcessApp` instances can coexist under one Tokio runtime with independent shutdown watches; normal shutdown, closed watches, and aborted futures cleanly stop Core and reader threads.
