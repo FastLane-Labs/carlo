@@ -415,6 +415,13 @@ impl EventSender {
         self.send_high(Event::Custom(Box::new(payload)))
     }
 
+    /// Non-blocking zero-payload wakeup for pairing an external signal thread / lock-free ring
+    /// with [`InlineEventProcessor::poll_direct`] on a sleeping Core thread.
+    #[inline]
+    pub fn send_wake(&self) -> bool {
+        self.try_send_high(Event::Wake)
+    }
+
     #[inline]
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
@@ -985,7 +992,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
         let moose = if cfg.taker.enabled && !cfg.taker.pairs.is_empty() {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
-            let client = MooseClient::new(cfg.taker.moose_api_url.clone(), agg, cfg.chain.chain_id)?;
+            let client = MooseClient::with_timeout(
+                cfg.taker.moose_api_url.clone(),
+                agg,
+                cfg.chain.chain_id,
+                Duration::from_millis(cfg.taker.moose_timeout_ms.max(50)),
+            )?;
             if let Err(err) = client.verify_config().await {
                 warn!(
                     error = %err,
@@ -1305,7 +1317,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
                 let mut cmds_buf: Vec<Command> = Vec::with_capacity(16);
                 let mut last_timer = Instant::now();
-                let fallback_tick = Duration::from_millis(100);
+                let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms.max(1));
 
                 while !stop_flag_c.load(Ordering::Acquire) {
                     // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal).

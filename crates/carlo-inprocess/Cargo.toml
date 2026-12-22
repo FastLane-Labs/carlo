@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["nats-market-data"]
+# Enables the NATS market-data reader and `monte-market-data` dependency (which pulls in Avro,
+# Databento, and `serde_json/arbitrary_precision`). Disable with `default-features = false` when
+# feeding `DirectMarketPacket`s in-process.
+nats-market-data = ["dep:monte-market-data"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -22,7 +29,7 @@ carlo-bot = { path = "../carlo-bot" }
 monte-config = { path = "../../../monte/crates/config" }
 monte-core = { path = "../../../monte/crates/core" }
 monte-engine = { path = "../../../monte/crates/engine" }
-monte-market-data = { path = "../../../monte/crates/market_data" }
+monte-market-data = { path = "../../../monte/crates/market_data", optional = true }
 monte-signals = { path = "../../../monte/crates/signals" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

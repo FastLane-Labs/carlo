@@ -335,17 +335,17 @@ impl<S: Strategy> EngineCore<S> {
                     .chain
                     .active()
                     .map(|n| Arc::clone(&n.senders));
-                let prev_xstock_mults: Vec<([u8; 20], u128)> = self
-                    .world
-                    .pool()
-                    .map(|s| {
-                        s.tokens
-                            .iter()
-                            .filter(|t| t.is_rebasing)
-                            .map(|t| (t.address, t.stored_multiplier))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut prev_xstock_mults = [([0u8; 20], 0u128); 32];
+                let mut prev_xstock_len = 0usize;
+                if let Some(s) = self.world.pool() {
+                    for tok in &s.tokens {
+                        if tok.is_rebasing && prev_xstock_len < prev_xstock_mults.len() {
+                            prev_xstock_mults[prev_xstock_len] =
+                                (tok.address, tok.stored_multiplier);
+                            prev_xstock_len += 1;
+                        }
+                    }
+                }
                 match self
                     .world
                     .chain
@@ -447,16 +447,20 @@ impl<S: Strategy> EngineCore<S> {
                             // (via MakerMultiplierUpdated or snapshot diff), invalidate any cached
                             // pre-rebase valuation in SignalState so a fresh post-rebase valuation
                             // is required before reopening Maker sides.
-                            for tok in &snap.tokens {
-                                if !tok.is_rebasing {
-                                    continue;
-                                }
-                                if prev_xstock_mults
-                                    .iter()
-                                    .find(|(a, _)| *a == tok.address)
-                                    .is_some_and(|(_, prev)| *prev != 0 && *prev != tok.stored_multiplier)
-                                {
-                                    self.world.invalidate_token_valuation(tok.address);
+                            if prev_xstock_len > 0 {
+                                for tok in &snap.tokens {
+                                    if !tok.is_rebasing {
+                                        continue;
+                                    }
+                                    if prev_xstock_mults[..prev_xstock_len]
+                                        .iter()
+                                        .find(|(a, _)| *a == tok.address)
+                                        .is_some_and(|(_, prev)| {
+                                            *prev != 0 && *prev != tok.stored_multiplier
+                                        })
+                                    {
+                                        self.world.invalidate_token_valuation(tok.address);
+                                    }
                                 }
                             }
                             self.world.xstock_multipliers.seed_from_snapshot(&snap);
@@ -503,15 +507,13 @@ impl<S: Strategy> EngineCore<S> {
                     reason = %reason,
                     "consensus proposal rejected"
                 );
-                self.strategy
-                    .on_proposal_rejected(*block_number, *block_hash, *proposal_id);
                 if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
                     self.buffered_inclusions.remove(&ProposalKey(pid));
                 }
                 if *block_hash != [0u8; 32] {
                     self.buffered_inclusions.remove(&ProposalKey(*block_hash));
                 }
-                match self
+                let notify = match self
                     .world
                     .chain
                     .reject(*block_number, *block_hash, *proposal_id)
@@ -549,7 +551,17 @@ impl<S: Strategy> EngineCore<S> {
                         );
                         false
                     }
-                }
+                };
+                // Notify AFTER rollback/epoch bump so the strategy sees restored nonces, pool
+                // state, and the new chain epoch; follow-ups drain immediately after apply_event.
+                self.strategy.on_proposal_rejected_with_actions(
+                    &self.world,
+                    *block_number,
+                    *block_hash,
+                    *proposal_id,
+                    &mut self.followup_buf,
+                );
+                notify
             }
 
             ChainEvent::BlockFinalized {

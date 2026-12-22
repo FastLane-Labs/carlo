@@ -4,6 +4,7 @@ use crate::planning::PricePlan;
 use crate::world::WorldState;
 use carlo_core::cadence::{CadenceSnapshot, UpdateRoute, evaluate_cadence};
 use carlo_core::chain_feed::{ChainBlockHead, ChainTxInclusion};
+use carlo_core::execution::ActionRejectReason;
 use std::time::Instant;
 
 /// Baseline Maker price state (pending or canonical) passed into [`SendScheduler::decide_maker`].
@@ -94,6 +95,7 @@ pub trait SendScheduler: 'static {
     }
     fn on_tx_observed(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
     fn on_tx_included(&mut self, _inc: &ChainTxInclusion, _observed_at: Instant) {}
+    fn on_action_rejected(&mut self, _client_tag: u64, _reason: ActionRejectReason) {}
 }
 
 /// Default config-driven send scheduler (3 blocks / 6 bps / 30% spread cadence + FastLane

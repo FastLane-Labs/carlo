@@ -128,6 +128,13 @@ pub struct RuntimeTuningConfig {
     /// Maximum directed pairs probed per shadow-mode swap probe interval (default: 6).
     #[serde(default = "default_shadow_max_probe_pairs")]
     pub shadow_max_probe_pairs: usize,
+    /// Fallback Core idle wakeup interval (ms) when no event or timer deadline arrives (default: 100).
+    #[serde(default = "default_idle_tick_ms")]
+    pub idle_tick_ms: u64,
+    /// Periodic wakeup interval (ms) while at least one transaction is in flight so overdue RPC
+    /// receipt fallback sweeps run promptly (default: 250).
+    #[serde(default = "default_in_flight_tick_ms")]
+    pub in_flight_tick_ms: u64,
 }
 
 impl Default for RuntimeTuningConfig {
@@ -159,6 +166,8 @@ impl Default for RuntimeTuningConfig {
             maintenance_low_balance_warn_mon: default_maintenance_low_balance_warn_mon(),
             lending_max_phases_per_cycle: default_lending_max_phases_per_cycle(),
             shadow_max_probe_pairs: default_shadow_max_probe_pairs(),
+            idle_tick_ms: default_idle_tick_ms(),
+            in_flight_tick_ms: default_in_flight_tick_ms(),
         }
     }
 }
@@ -185,6 +194,8 @@ fn default_moose_fallback_exec_gas() -> u64 { 10_000_000 }
 fn default_maintenance_low_balance_warn_mon() -> f64 { 0.5 }
 fn default_lending_max_phases_per_cycle() -> usize { 4 }
 fn default_shadow_max_probe_pairs() -> usize { 6 }
+fn default_idle_tick_ms() -> u64 { 100 }
+fn default_in_flight_tick_ms() -> u64 { 250 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -502,6 +513,10 @@ pub struct RiskConfig {
     /// Reject/hold risk publication if an offchain Monte position snapshot is older than this threshold.
     #[serde(default = "default_stale_position_ms")]
     pub stale_position_ms: u64,
+    /// When `true`, Lane 2 `pushRiskParams` quantizes `lambda`, `widen_per_block_bps`, and spreads
+    /// conservatively upward (`ceil`) instead of nearest-tick rounding (default: `false`).
+    #[serde(default)]
+    pub round_up_spreads: bool,
 }
 
 impl Default for RiskConfig {
@@ -516,6 +531,7 @@ impl Default for RiskConfig {
             risk_push_interval_secs: default_risk_push_interval_secs(),
             stale_valuation_ms: default_stale_valuation_ms(),
             stale_position_ms: default_stale_position_ms(),
+            round_up_spreads: false,
         }
     }
 }
@@ -577,6 +593,8 @@ pub struct CadenceConfig {
     #[serde(default)]
     pub fastlane: FastLaneCadenceConfig,
     /// Minimum interval in ms between consecutive price update evaluations.
+    /// Deprecated / unused: retained for config backwards compatibility. The event-driven Core
+    /// loop reacts immediately to incoming events rather than polling on this interval.
     #[serde(default = "default_eval_interval_ms")]
     pub eval_interval_ms: u64,
     /// Maximum blocks after `head_block` that a signed `pushPrices` payload stays valid onchain
@@ -687,7 +705,8 @@ pub struct SendersConfig {
     /// Blocks after target block before an unmined EOA nonce is polled & reused/replaced.
     #[serde(default = "default_reuse_after_blocks")]
     pub reuse_after_blocks: u64,
-    /// Background RPC nonce & balance polling interval in milliseconds.
+    /// Deprecated / unused: retained for config backwards compatibility. Receipt and sender-resync
+    /// sweeps now run on the Core event loop's block/timer cadence.
     #[serde(default = "default_sender_poll_ms")]
     pub rpc_poll_interval_ms: u64,
     /// Blocks between periodic RPC balance sweeps for idle EOAs (discovers external funding).
@@ -730,6 +749,10 @@ impl Default for SendersConfig {
 pub struct LendingConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Schedule the plugged-in `CapitalManager` cycle independently of
+    /// Neverland/Euler lending validation (for custom capital/hedging managers).
+    #[serde(default)]
+    pub capital_manager_enabled: bool,
     /// Environment variable containing the least-privilege `lendingManager` EOA private key (hex).
     #[serde(default = "default_lending_manager_key_env")]
     pub lending_manager_key_env: String,
@@ -764,6 +787,7 @@ impl Default for LendingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            capital_manager_enabled: false,
             lending_manager_key_env: default_lending_manager_key_env(),
             check_interval_secs: default_lending_check_interval_secs(),
             min_debt_delta_usd: default_min_debt_delta_usd(),
@@ -862,6 +886,9 @@ pub struct TakerConfig {
     /// Expected MooseAggregator proxy address verified against `/v1/config` & `/v1/quote`.
     #[serde(default = "default_moose_aggregator")]
     pub moose_aggregator_address: String,
+    /// Per-request HTTP timeout in ms for Moose `/v1/config` and `/v1/quote` calls (default: 2500).
+    #[serde(default = "default_moose_timeout_ms")]
+    pub moose_timeout_ms: u64,
     /// Wide slippage bps requested on Moose `/v1/quote` so Moose's stale-simulation floor does
     /// not block swaps that pass our live onchain `minAmountOut` (default: 1000 = 10%, max 5000).
     #[serde(default = "default_moose_slippage_bps")]
@@ -935,6 +962,9 @@ pub struct TakerConfig {
     /// Direct NATS JSON subjects supplying onchain market rates (default: ["prop_amm.taker_rate.*"]).
     #[serde(default = "default_taker_rate_subjects")]
     pub rate_subjects: Vec<String>,
+    /// Maximum concurrent in-flight Moose `/v1/quote` requests across distinct pairs (default: 1).
+    #[serde(default = "default_taker_max_concurrent_quotes")]
+    pub max_concurrent_quotes: usize,
     /// Directed pairs eligible for taker execution.
     #[serde(default)]
     pub pairs: Vec<TakerPairConfig>,
@@ -946,6 +976,7 @@ impl Default for TakerConfig {
             enabled: true,
             moose_api_url: default_moose_api_url(),
             moose_aggregator_address: default_moose_aggregator(),
+            moose_timeout_ms: default_moose_timeout_ms(),
             moose_slippage_bps: default_moose_slippage_bps(),
             taker_volume_buffer: default_taker_volume_buffer(),
             required_surplus_gas_multiplier: default_required_surplus_gas_multiplier(),
@@ -968,6 +999,7 @@ impl Default for TakerConfig {
             stale_market_rate_ms: default_stale_valuation_ms(),
             mon_valuation_key: None,
             rate_subjects: default_taker_rate_subjects(),
+            max_concurrent_quotes: default_taker_max_concurrent_quotes(),
             pairs: Vec::new(),
         }
     }
@@ -1644,6 +1676,9 @@ fn default_moose_api_url() -> String {
 fn default_moose_aggregator() -> String {
     MONAD_DEFAULT_MOOSE_AGGREGATOR.to_owned()
 }
+fn default_moose_timeout_ms() -> u64 {
+    2_500
+}
 fn default_moose_slippage_bps() -> u16 {
     1000
 }
@@ -1679,6 +1714,9 @@ fn default_taker_depth_refresh_secs() -> u64 {
 }
 fn default_taker_depth_probe_usd() -> f64 {
     1_000.0
+}
+fn default_taker_max_concurrent_quotes() -> usize {
+    1
 }
 fn default_taker_min_trade_usd() -> f64 {
     50.0
@@ -1842,5 +1880,56 @@ mod tests {
         assert_eq!(qs.taker.pairs.len(), 2);
         qs.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
         assert!(qs.validate().is_ok());
+    }
+
+    #[test]
+    fn example_toml_matches_core_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let cfg = BotConfig::load_with_options(&path, true).unwrap();
+
+        let rt = RuntimeTuningConfig::default();
+        assert_eq!(cfg.runtime.max_signal_coalesce, rt.max_signal_coalesce);
+        assert_eq!(cfg.runtime.moose_fallback_tx_gas, rt.moose_fallback_tx_gas);
+        assert_eq!(
+            cfg.runtime.moose_fallback_exec_gas,
+            rt.moose_fallback_exec_gas
+        );
+        assert_eq!(
+            cfg.runtime.valuation_heartbeat_ms,
+            rt.valuation_heartbeat_ms
+        );
+        assert_eq!(cfg.runtime.feed_gap_hold_ms, rt.feed_gap_hold_ms);
+        assert_eq!(cfg.runtime.fresh_feed_age_ms, rt.fresh_feed_age_ms);
+
+        assert_eq!(
+            cfg.chain.max_concurrent_rpc_calls,
+            default_max_concurrent_rpc_calls()
+        );
+        assert_eq!(
+            cfg.chain.max_concurrent_high_gas_calls,
+            default_max_concurrent_high_gas_calls()
+        );
+        assert_eq!(
+            cfg.chain.high_gas_eth_call_threshold,
+            default_high_gas_eth_call_threshold()
+        );
+        assert_eq!(cfg.chain.head_poll_ms, default_head_poll_ms());
+
+        let risk = RiskConfig::default();
+        assert_eq!(cfg.risk.round_up_spreads, risk.round_up_spreads);
+
+        let cadence = CadenceConfig::default();
+        assert_eq!(
+            cfg.cadence.fastlane.leader_poll_ms,
+            cadence.fastlane.leader_poll_ms
+        );
+        assert_eq!(
+            cfg.cadence.regular.spread_move_pct,
+            cadence.regular.spread_move_pct
+        );
+        assert_eq!(
+            cfg.cadence.fastlane.triggers.spread_move_pct,
+            cadence.fastlane.triggers.spread_move_pct
+        );
     }
 }

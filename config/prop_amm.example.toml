@@ -17,7 +17,7 @@
 #       + pair_spreads_bps + (age * widen_per_block_bps) + volume_rate_bps_per_1000_usd
 #       + wrapper_coeff (kind 1/2) + Kelly (lambda * covariance) + onchain DEFENSE_CONFIG
 #   * Adverse-selection / stale-quote protection:
-#       cadence.regular.* + cadence.fastlane.* + head_poll_ms + eval_interval_ms
+#       cadence.regular.* + cadence.fastlane.* + head_poll_ms
 #       + widen_per_block_bps + max_age_blocks + max_price_tx_age_blocks
 #       + stale_valuation_ms + onchain DEFENSE_CONFIG
 #   * Inventory / depeg / blow-up protection:
@@ -73,10 +73,10 @@ rpc_urls = [
 # Enable TCP_NODELAY on HTTP JSON-RPC sockets (default: true).
 rpc_tcp_nodelay = true
 
-# Optional read-RPC concurrency controls (0 = unlimited; high-gas eth_call uses its own cap).
-max_concurrent_rpc_calls = 0
-max_concurrent_high_gas_calls = 0
-high_gas_eth_call_threshold = 5000000
+# Read-RPC concurrency controls (0 = unlimited; high-gas eth_call uses its own cap).
+max_concurrent_rpc_calls = 32
+max_concurrent_high_gas_calls = 2
+high_gas_eth_call_threshold = 8100000
 
 # block_time_ms — Expected nominal block interval in milliseconds (informational / timing
 #   reference; actual quote expiration and cadence count onchain block numbers directly).
@@ -93,7 +93,8 @@ block_time_ms = 300
 #   Depended on by: latency of cadence.regular.max_blocks triggers, baseFee tracking for EIP-1559
 #   pricing, validUntilBlock computation, and sender nonce timeout checks.
 #   Default: 100 (polls ~3x per 300ms Monad block so new blocks are noticed within ~100ms).
-#   Range: min 25 (hard runtime clamp `.max(25)`) | max u64::MAX (practical: 50-250ms).
+#   Range: min 25 for RPC polling (runtime clamp `.max(25)` in `RpcPollingChainFeed`) / min 50
+#   for exec-events fallback polling (runtime clamp `.max(50)`) | max u64::MAX (practical: 50-250ms).
 #   Increase (e.g. 300ms): cuts RPC request volume, but adds up to ~300ms detection lag for new
 #   blocks and baseFee jumps (causing later updates, more block-age widening, or underpriced gas).
 #   Decrease (e.g. 50ms): faster head/baseFee detection and tighter adverse-selection response,
@@ -253,9 +254,10 @@ offchain_short_subjects = ["prop_amm.shorts.*"]
 #   and B->A). Stored onchain in Page 0 `PAIR_SPREAD` slots (190 pairs packed 15/word).
 #   Depends on: exact uppercase/case-insensitive token `symbol`s listed in `[[monte.tokens]]`.
 #   Depended on by: onchain effective spread in `PropAMMQuoteCache` (Lane 2 `pushRiskParams`).
-#   NOTE: Pair spreads do NOT change `cadence.*.spread_move_pct` denominator (which uses only
-#   `bid_spread_bps + ask_spread_bps`). Also remember pairs start OFF onchain until enabled by
-#   `admin` via `PropAMM.setPairEnabled(tokenIn, tokenOut, true)`.
+#   NOTE: Pair spreads DO count toward `cadence.*.spread_move_pct`'s denominator (effective
+#   one-way spread = `token_in_bid + token_out_ask + cat_in + cat_out + pair_spread`, floored at
+#   1.0 bp across enabled pairs, falling back to all pairs). Also remember pairs start OFF onchain
+#   until enabled by `admin` via `PropAMM.setPairEnabled(tokenIn, tokenOut, true)`.
 #   Default: {} (0.0 bp override for all pairs; template sets 5.0 bp on "USDC/WMON").
 #   Range: min 0.0 bp | max 655.35 bp (`uint16` 0.01 bp ticks; total quote spread must be < 100%).
 #   Increase: widens quotes strictly on this pair (e.g. to protect a volatile/thin pair like
@@ -351,9 +353,9 @@ fixed_price_usd = 1.0
 #   (`ask_spread_bps` of `tokenOut`, `category_spread_bps`, `pair_spreads_bps`, `widen_per_block_bps`).
 #   Depended on by:
 #     1) Onchain quote spread (`spreadUnits += bid_spread_bps * 100`) on every trade selling this token INTO the pool.
-#     2) Offchain cadence `spread_move_pct` denominator = `(bid_spread_bps + ask_spread_bps).max(1.0)`!
-#        Example: with bid=1.0, ask=1.0 (sum=2.0 bp) and spread_move_pct=30%, a 0.6 bp move fires
-#        an update; raising bid/ask to 5.0/5.0 (sum=10 bp) raises that trigger to 3.0 bp!
+#     2) Offchain cadence `spread_move_pct` denominator = tightest effective one-way quote spread
+#        across enabled pairs (`bid_in + ask_out + cat_in + cat_out + pair_spread`, floored at 1.0 bp;
+#        falls back to all pairs if none are enabled yet).
 #   Default: 0.0 (blank slate; template uses 1.0 bp for USDC, 2.0 bp for WMON).
 #   Range: min 0.0 bp | max 655.35 bp (`uint16` 0.01 bp ticks).
 #   Increase: protects against buying this token too expensively (e.g. toxic dumps / depeg risk),
@@ -368,7 +370,7 @@ bid_spread_bps = 1.0
 #   a trader receives this token as `tokenOut`).
 #   Depends on: volatility, inventory/liquidity value, and overlapping spread terms.
 #   Depended on by: onchain quote spread whenever this token is `tokenOut`, AND the offchain
-#   `spread_move_pct` denominator `(bid_spread_bps + ask_spread_bps).max(1.0)`.
+#   `spread_move_pct` denominator (tightest effective one-way pair spread, floored at 1.0 bp).
 #   Default: 0.0 (blank slate; template uses 1.0 bp for USDC, 2.0 bp for WMON).
 #   Range: min 0.0 bp | max 655.35 bp (`uint16` 0.01 bp ticks).
 #   Increase: charges more to buy this token from the pool; protects inventory during rallies
@@ -398,7 +400,7 @@ volume_rate_bps_per_1000_usd = 0.0
 #     2 = Sliding quadratic curve (entry fee grows linearly with wrapper USD inventory I / T;
 #         exit credits back `wrapper_refund_permille / 1000` of the curve to incentivize drainage)
 #   Depends on: multi-token category membership; kind=2 REQUIRES category `wrapper_target_usd > 0`.
-#   Depended on by: Lane 3 `pushWrapperParams`, `PropAMMQuoteCache._loadWrapperCurve`, and
+#   Depended on by: Lane 4 `pushWrapperParams`, `PropAMMQuoteCache._loadWrapperCurve`, and
 #   validation rules on `wrapper_coeff` and `wrapper_refund_permille`.
 #   Default: 0 (canonical token, zero wrapper math overhead).
 #   Range: 0, 1, or 2 (hard validation `<= 2`).
@@ -415,7 +417,7 @@ wrapper_kind = 0
 #     Calibration formula: to charge `f_bps` marginal fee when wrapper hits weight `w = I / T`,
 #     set `wrapper_coeff = (f_bps / 10_000) / w` (e.g. 12 bp at 25% weight -> 0.0012 / 0.25 = 0.0048).
 #   Depends on: `wrapper_kind` and (for kind=2) category `wrapper_target_usd` & `wrapper_refund_permille`.
-#   Depended on by: `PropAMMRoutingMath.entryCost`, `exitCost`, `outputForBudget` (Lane 3).
+#   Depended on by: `PropAMMRoutingMath.entryCost`, `exitCost`, `outputForBudget` (Lane 4).
 #   Default: 0.0 (no wrapper charge).
 #   Range:
 #     kind 0: min 0.0 | max 0.0
@@ -434,7 +436,7 @@ wrapper_coeff = 0.0
 #   Example: 500 = 50% exit rebate; 0 = charge entry curve only, no exit rebate.
 #   Depends on: `wrapper_kind = 2` (MUST be 0 for kind 0 and kind 1), `wrapper_coeff`, and
 #   category `wrapper_target_usd`.
-#   Depended on by: `exitSlopeQ36 = wrapper_coeff * (refund / 1000) / wrapper_target_usd` (Lane 3).
+#   Depended on by: `exitSlopeQ36 = wrapper_coeff * (refund / 1000) / wrapper_target_usd` (Lane 4).
 #   Default: 0 (no rebate).
 #   Range: min 0 | max 1000 (`0..=1000` for kind=2; MUST be 0 for kind 0 or 1). Practical: 300-750.
 #   Increase (e.g. 0 -> 500 -> 800): gives stronger price improvement to traders draining excess
@@ -609,7 +611,7 @@ target_anchor_units = 0.0
 #   Ignored if every token in the category has `wrapper_kind = 0` or `1`.
 #   Depends on: expected total category capital (e.g. your USD or BTC category budget / cap).
 #   Depended on by: `entrySlopeQ36 = wrapper_coeff / T` and `exitSlopeQ36 = wrapper_coeff * r / T`
-#   in Lane 3 `pushWrapperParams`; REQUIRED `> 0.0` if any token in this category has `wrapper_kind = 2`.
+#   in Lane 4 `pushWrapperParams`; REQUIRED `> 0.0` if any token in this category has `wrapper_kind = 2`.
 #   Default: 0.0 (blank slate — no sliding wrappers active).
 #   Range: min 0.0 (> 0.0 required if any token has wrapper_kind=2) | max < 9.22e12 USD (uint64 micro-USD < 2^63).
 #   Increase (larger T): flattens the sliding wrapper curve (lower fee per dollar of wrapper
@@ -752,6 +754,11 @@ max_age_blocks = 20
 #   tight during a bot crash or RPC freeze until hard expiry!
 widen_per_block_bps = 0.50
 
+# round_up_spreads — When true, Lane 2 `pushRiskParams` quantizes `lambda`, `widen_per_block_bps`,
+#   and spreads conservatively upward (`ceil`) instead of nearest-tick rounding.
+#   Default: false (nearest 0.01 bp wire tick).
+round_up_spreads = false
+
 # risk_push_interval_secs — Periodic background interval (seconds) for refreshing Lane 2
 #   `pushRiskParams` (which publishes `externalOffset` from latest offchain positions / onchain
 #   debts, plus spreads, `lambda`, `max_age_blocks`, `widen_per_block_bps`, and covariance).
@@ -759,7 +766,7 @@ widen_per_block_bps = 0.50
 #   Depends on: `borrows_mode`, RPC read latency (onchain debt reads), and updater gas budget.
 #   Depended on by: freshness of onchain `externalOffset` (hedges/debts) and config policy sync.
 #   Default: 15 (keeps external hedge/debt offsets reasonably fresh while spending minimal gas).
-#   Range: min 2 (hard runtime clamp `.max(2)`) | max u64::MAX (practical: 5-30s when `lambda > 0`).
+#   Range: min 1 (hard runtime clamp `.max(1)`) | max u64::MAX (practical: 5-30s when `lambda > 0`).
 #   Increase (e.g. 60s): saves risk-push gas and debt RPC calls, but delays propagating hedge fills
 #   or onchain debt changes into Kelly quotes (stale offset lag when `lambda > 0`).
 #   Decrease (e.g. 3-5s): faster hedge-offset propagation into Kelly skew, at higher MON gas cost
@@ -810,15 +817,10 @@ stale_position_ms = 30000
 # thresholds and fires immediately on the urgent lane (FastLane or PGA fallback)!
 [cadence]
 
-# eval_interval_ms — How frequently (ms) the main loop evaluates Monte valuations against
-#   regular and FastLane trigger thresholds.
-#   Depends on: CPU/event-loop budget and how quickly Monte updates arrive over NATS.
-#   Depended on by: reaction latency to sudden `price_move_bps` / `spread_move_pct` / stale-feed events.
-#   Default: 50 (checks 6x per 300ms Monad block — fast reaction with negligible CPU load).
-#   Range: min 20 (hard runtime clamp `.max(20)`) | max u64::MAX (practical: 20-100ms).
-#   Increase (e.g. 300ms): adds up to 300ms delay before noticing a sharp CEX move or stale-side pull,
-#   increasing adverse-selection losses.
-#   Decrease (e.g. 20ms): fastest intra-block reaction to Monte price ticks; trivial CPU cost.
+# eval_interval_ms — DEPRECATED / UNUSED.
+#   The Core engine is fully event-driven and reacts immediately to incoming chain, signal, and
+#   timer events rather than polling on `eval_interval_ms`. Retained for config backwards
+#   compatibility; changing this value has no runtime effect.
 eval_interval_ms = 50
 
 # max_price_tx_age_blocks — Onchain payload replay-expiry horizon for `pushPrices`:
@@ -846,6 +848,9 @@ max_price_tx_age_blocks = 6
 # -----------------------------------------------------------------------------
 # Fires a regular direct `pushPrices` tx (with `gas.priority_fee_pct_of_base_fee`)
 # whenever ANY enabled condition below is met (unless an urgent FastLane trigger fires first).
+# NOTE: Defaults apply only when the entire `[cadence.regular]` table is omitted. If you define
+# `[cadence.regular]` with only `max_blocks`, omitted `price_move_bps` / `spread_move_pct` fields
+# deserialize as `None` (disabled) — set every trigger you want explicitly when defining the table.
 [cadence.regular]
 
 # max_blocks — Heartbeat interval in Monad blocks (~300ms each). Fires a regular price update
@@ -931,7 +936,7 @@ leader_api_url = "https://monad-leader.fastlane.xyz/v1/leaderinfo"
 #   Depends on: `leader_api_url` rate limits and Monad's 300ms block time.
 #   Depended on by: accuracy of `target_validator_fastlane` at `head_block + lookahead_blocks`.
 #   Default: 200 (refreshes faster than every 300ms block without hammering the API).
-#   Range: min 50 (hard runtime clamp `.max(50)`) | max u64::MAX (practical: 100-500ms).
+#   Range: min 100 (hard runtime clamp `.max(100)`) | max u64::MAX (practical: 100-500ms).
 #   Increase (e.g. 2000ms): may hold a stale leader schedule and route to PGA when FastLane was
 #   available (or submit a FastLane bid to a non-FastLane leader).
 #   Decrease (e.g. 100ms): slightly fresher schedule; more HTTP requests to leader API.
@@ -984,6 +989,7 @@ lookahead_blocks = 1
 # -----------------------------------------------------------------------------
 # Evaluated BEFORE `[cadence.regular]`. Set wider than `[cadence.regular]` so routine small
 # moves use cheap regular txs while sharp adverse-selection jumps pay for urgent landing!
+# NOTE: Just like `[cadence.regular]`, defining this table disables any omitted trigger (`None`).
 [cadence.fastlane.triggers]
 
 # max_blocks — Optional urgent heartbeat interval (blocks). Omitted by default so you NEVER
@@ -1172,16 +1178,10 @@ gas_refiller_key_env = "PROP_AMM_GAS_REFILLER_KEY"
 #   +15% fee-bump replacements while earlier txs are still propagating normally.
 reuse_after_blocks = 5
 
-# rpc_poll_interval_ms — Background polling interval (ms) for checking receipts of in-flight
-#   updater transactions and refreshing nonces/balances of EOAs flagged for polling.
-#   Depends on: RPC rate-limit budget and `chain.head_poll_ms`.
-#   Depended on by: how quickly mined EOAs return to the free rotation pool and how fast nonce
-#   desyncs are recovered without a local node stream.
-#   Default: 300 (~1 Monad block — learns mined confirmations within ~1 block on hosted RPCs).
-#   Range: min 100 (hard runtime clamp `.max(100)`) | max u64::MAX (practical: 150-500ms).
-#   Increase (e.g. 1000ms): cuts RPC calls, BUT leaves mined EOAs marked `in_use` longer (needs
-#   more updater EOAs to avoid pool exhaustion) and slows confirmed-state / desync updates.
-#   Decrease (e.g. 100ms): frees EOAs immediately after confirmation; higher RPC QPS.
+# rpc_poll_interval_ms — DEPRECATED / UNUSED.
+#   Receipt and sender-resync sweeps now run on the Core event loop's block/timer cadence rather
+#   than a separate `rpc_poll_interval_ms` timer. Retained for config backwards compatibility;
+#   changing this value has no runtime effect.
 rpc_poll_interval_ms = 300
 
 # idle_poll_interval_blocks — Blocks between periodic canonical RPC balance/nonce sweeps for
@@ -1275,7 +1275,8 @@ maintain_native_reserve = true
 #   tx_hash, raw_tx_hex, fees)` so crashes/restarts after a lost RPC receipt reconcile the exact
 #   nonce (and fee-bump it if stuck) instead of sending a duplicate refill payment!
 #   Depends on: writable persistent filesystem path (do NOT point at ephemeral tmpfs across restarts).
-#   Depended on by: crash-safe idempotent refill recovery in `publisher.rs`.
+#   Depended on by: crash-safe idempotent refill recovery in `crates/carlo-bot/src/refill_worker.rs`
+#   and `crates/carlo-bot/src/core/`.
 #   Default: ".runtime/refill_state.json".
 #   Range: valid writable file path (unique per bot instance / `prop_amm_address`!).
 #   WARNING: Deleting this file while a refill tx is still pending in the mempool can cause the
@@ -1322,6 +1323,13 @@ check_interval_secs = 15
 #   to `"onchain"` or `"both"` AND enable matching `risk.neverland_enabled` / `risk.euler_enabled`
 #   flags so `pushRiskParams` never overwrites live onchain debt or posted collateral with zero!
 enabled = false
+
+# capital_manager_enabled — Independently schedule periodic `CapitalManager::run_cycle` ticks even
+#   when `lending.enabled = false` (so custom capital adapters installed via
+#   `RuntimeBuilder::with_capital_manager(...)` can run without enabling Neverland/Euler lending).
+#   Note: installing an adapter and enabling periodic scheduling are separate steps.
+#   Default: false (automatic when `lending.enabled = true`).
+capital_manager_enabled = false
 
 # lending_manager_key_env — Environment variable name containing the dedicated least-privilege
 #   `lendingManager` EOA hex private key. Keep funded with MON for gas (bot warns below 0.5 MON).
@@ -1649,6 +1657,15 @@ moose_api_url = "https://api.moose.trade"
 #   Default: "0xD1B844a2443704BCB2f737A7434513437438B65e" (Monad mainnet).
 moose_aggregator_address = "0xD1B844a2443704BCB2f737A7434513437438B65e"
 
+# moose_timeout_ms — Per-request HTTP timeout (ms) for Moose `/v1/config` and `/v1/quote` calls.
+#   Default: 2500. Range: min 50 (runtime clamp `.max(50)`).
+moose_timeout_ms = 2500
+
+# max_concurrent_quotes — Maximum concurrent in-flight Moose `/v1/quote` requests across distinct
+#   directed pairs in the default `MooseTakerPlanner`.
+#   Default: 1 (single-pair serial quoting; raise to enable parallel multi-pair quote fetches).
+max_concurrent_quotes = 1
+
 # moose_slippage_bps — Wide slippage requested on Moose `/v1/quote` so Moose's stale-simulation
 #   `trade.minAmountOut` does not block trades that pass our live onchain `PropAMMMooseTaker`
 #   `minAmountOut` check (Moose surplus fees are measured against quotedOutput, not minAmountOut).
@@ -1804,6 +1821,14 @@ bind_addr = "127.0.0.1:9108"
 #   sub-microsecond wakeups at the cost of one dedicated CPU core. CLI `--busy-poll` overrides.
 busy_poll = false
 
+# idle_tick_ms — Core fallback timer cadence (ms) when no strategy timer or pending tx deadline
+#   is earlier (default: 100 ms; runtime clamp `.max(1)`).
+idle_tick_ms = 100
+
+# in_flight_tick_ms — Core wakeup cadence (ms) while at least one transaction is in flight for
+#   overdue receipt fallback sweeps (default: 250 ms; runtime clamp `.max(1)`).
+in_flight_tick_ms = 250
+
 # event_queue_capacity — Bounded capacity of Core's ingress event queue (default: 8192).
 event_queue_capacity = 8192
 
@@ -1827,8 +1852,8 @@ precision_spin_window_us = 500
 spin_before_timer_us = 0
 
 # max_signal_coalesce — Max consecutive direct-ring market-data packets coalesced into one
-#   `SignalsUpdated` micro-batch flush in `carlo-inprocess` (default: 32).
-max_signal_coalesce = 32
+#   `SignalsUpdated` micro-batch flush in `carlo-inprocess` (default: 64).
+max_signal_coalesce = 64
 
 # proposal_tree_capacity — Max speculative proposal DAG nodes retained in `ProposalTree` (default: 16).
 proposal_tree_capacity = 16
@@ -1855,9 +1880,11 @@ valuation_heartbeat_ms = 250
 feed_gap_hold_ms = 10000
 fresh_feed_age_ms = 2000
 
-# Fallback Moose gas estimates when `/v1/quote` omits gas numbers.
-moose_fallback_tx_gas = 320000
-moose_fallback_exec_gas = 220000
+# Fallback Moose gas estimates when `/v1/quote` omits gas numbers (deliberately conservative
+# upper bounds matching `carlo-core` defaults so multi-hop Monad aggregator routes do not OOG and
+# profitability checks stay conservative; lower if you only route simple swaps).
+moose_fallback_tx_gas = 12000000
+moose_fallback_exec_gas = 10000000
 
 # Maintenance operational thresholds & batching limits.
 maintenance_low_balance_warn_mon = 0.5

@@ -29,7 +29,8 @@ use carlo_core::taker::{
 };
 use carlo_core::wire::{
     decode_moose_taker_sizing_result, encode_moose_taker_estimate_volume_call,
-    encode_moose_taker_swap_calldata, format_address, pack_risk_params_payload, parse_address,
+    encode_moose_taker_swap_calldata, format_address, pack_risk_params_payload_with_rounding,
+    parse_address,
 };
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -322,7 +323,10 @@ impl AsyncWorkers {
                             &collaterals,
                             risk_sequence,
                         )?;
-                        let payload = pack_risk_params_payload(&input)?;
+                        let payload = pack_risk_params_payload_with_rounding(
+                            &input,
+                            w.cfg.risk.round_up_spreads,
+                        )?;
                         Ok::<Vec<u8>, anyhow::Error>(payload)
                     }
                     .await;
@@ -339,6 +343,48 @@ impl AsyncWorkers {
                         }
                         Err(err) => {
                             let _ = w.event_tx.send(Event::RiskBuildFailed {
+                                epoch,
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+
+            Command::RefreshLendingExposures { epoch, head, snap } => {
+                self.rt_handle.spawn(async move {
+                    if !matches!(
+                        w.cfg.risk.borrows_mode,
+                        BorrowsMode::Onchain | BorrowsMode::Both
+                    ) {
+                        let _ = w.event_tx.send(Event::LendingExposuresFailed {
+                            epoch,
+                            error:
+                                "onchain borrows disabled (risk.borrows_mode is not onchain/both)"
+                                    .to_owned(),
+                        });
+                        return;
+                    }
+                    match read_onchain_lending_exposures_rpc(
+                        &w.cfg,
+                        &w.rpc,
+                        &head,
+                        &snap,
+                        w.prop_amm,
+                    )
+                    .await
+                    {
+                        Ok((debts, collaterals)) => {
+                            let _ = w.event_tx.send(Event::LendingExposuresLoaded {
+                                epoch,
+                                registry_generation: snap.registry_generation,
+                                block_number: head.block_number,
+                                debts,
+                                collaterals,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = w.event_tx.send(Event::LendingExposuresFailed {
                                 epoch,
                                 error: err.to_string(),
                             });

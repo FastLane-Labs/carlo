@@ -30,7 +30,8 @@ use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxKind, TxRouteIntent};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::wire::{
-    pack_risk_params_payload, pack_wrapper_params_payload, price_push_access_list_keys,
+    pack_risk_params_payload_with_rounding, pack_wrapper_params_payload,
+    price_push_access_list_keys,
 };
 use carlo_core::xstock::is_xstock_multiplier_slot;
 use std::time::{Duration, Instant};
@@ -102,6 +103,60 @@ pub trait Strategy: 'static {
     /// Invoked synchronously by Core whenever an emitted `Action` is rejected before broadcast
     /// (EOA exhaustion, tip cap exceeded, insufficient funds, expired block, unsynced chain, etc.).
     fn on_action_rejected(&mut self, _client_tag: u64, _reason: ActionRejectReason) {}
+
+    /// Same-turn action-emitting variant of [`Self::on_tx_broadcast`].
+    fn on_tx_broadcast_with_actions(
+        &mut self,
+        _world: &WorldState,
+        tx_hash: [u8; 32],
+        target_block: u64,
+        sent_at: Instant,
+        is_fastlane: bool,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_tx_broadcast(tx_hash, target_block, sent_at, is_fastlane);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_tx_observed`].
+    fn on_tx_observed_with_actions(
+        &mut self,
+        _world: &WorldState,
+        inc: &ChainTxInclusion,
+        observed_at: Instant,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_tx_observed(inc, observed_at);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_tx_included`].
+    fn on_tx_included_with_actions(
+        &mut self,
+        _world: &WorldState,
+        inc: &ChainTxInclusion,
+        observed_at: Instant,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_tx_included(inc, observed_at);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_proposal_rejected`].
+    fn on_proposal_rejected_with_actions(
+        &mut self,
+        _world: &WorldState,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_proposal_rejected(block_number, block_hash, proposal_id);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_action_rejected`].
+    fn on_action_rejected_with_actions(
+        &mut self,
+        _world: &WorldState,
+        client_tag: u64,
+        reason: ActionRejectReason,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_action_rejected(client_tag, reason);
+    }
 }
 
 /// Composable default Maker + Taker strategy combining four clean pure sub-traits:
@@ -413,7 +468,10 @@ impl StandardStrategy {
         }
 
         match self.risk.build_risk_input_sync(world, risk_seq) {
-            Ok(input) => match pack_risk_params_payload(&input) {
+            Ok(input) => match pack_risk_params_payload_with_rounding(
+                &input,
+                world.cfg.risk.round_up_spreads,
+            ) {
                 Ok(payload) => {
                     let scaled = world.gas_scaler.compute(
                         snap.registry_generation,
@@ -639,7 +697,8 @@ impl Strategy for StandardStrategy {
         self.risk.on_wrappers_confirmed(wrapper_seq, block_number);
     }
 
-    fn on_action_rejected(&mut self, _client_tag: u64, reason: ActionRejectReason) {
+    fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
+        self.scheduler.on_action_rejected(client_tag, reason);
         if reason == ActionRejectReason::SenderUnavailable {
             self.last_xstock_sync_attempt_block = None;
         }

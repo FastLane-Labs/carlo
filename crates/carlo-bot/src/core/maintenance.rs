@@ -25,6 +25,9 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         // 1. Overdue receipt fallback sweeper (runs even during quiet windows so stuck txs clear).
+        if !self.world.in_flight.is_empty() {
+            self.in_flight_tick_anchor = Some(self.world.now);
+        }
         let defer = if self.world.feed_caps.provides_tx_receipts && !self.world.using_fallback_rpc {
             Duration::from_millis(self.world.cfg.runtime.receipt_rpc_defer_ms)
         } else {
@@ -91,9 +94,10 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 5. Capital management (live mode only!).
+        // 5. Capital management (live mode only; supports standalone custom CapitalManager via
+        //    `lending.capital_manager_enabled` without requiring Neverland/Euler lending).
         if self.world.shadow_mode == ShadowMode::Off
-            && self.world.cfg.lending.enabled
+            && (self.world.cfg.lending.enabled || self.world.cfg.lending.capital_manager_enabled)
             && !self.capital_in_flight
         {
             let cap_interval = Duration::from_secs(self.world.cfg.lending.check_interval_secs.max(5));
