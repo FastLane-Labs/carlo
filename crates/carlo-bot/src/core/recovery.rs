@@ -163,6 +163,9 @@ impl<S: Strategy> EngineCore<S> {
         self.world
             .chain
             .seed_canonical(head.clone(), Arc::clone(&snap), sender_overlays, true)?;
+        if let Some(venues) = self.world.venues.as_mut() {
+            venues.seed_canonical(&head);
+        }
         self.on_canonical_head_accepted(&head, &snap, false);
         Ok(())
     }
@@ -192,12 +195,14 @@ impl<S: Strategy> EngineCore<S> {
             self.flush_queued_resnap(cmds);
             return false;
         }
-        if let Err(err) = validate_shadow_mode_snapshot(
-            self.world.shadow_mode,
-            self.world.prop_amm,
-            snap,
-            &self.world.cfg.chain.rpc_urls,
-        ) {
+        if self.world.prop_amm_bootstrap
+            && let Err(err) = validate_shadow_mode_snapshot(
+                self.world.shadow_mode,
+                self.world.prop_amm,
+                snap,
+                &self.world.cfg.chain.rpc_urls,
+            )
+        {
             error!(error = %err, "fail-closed shadow mode violation on resnapshot");
             self.fatal_error = Some(err.to_string());
             return false;
@@ -216,6 +221,9 @@ impl<S: Strategy> EngineCore<S> {
             warn!(reason, block = head.block_number, "rejected resnapshot seed");
             self.flush_queued_resnap(cmds);
             return false;
+        }
+        if let Some(venues) = self.world.venues.as_mut() {
+            venues.seed_canonical(head);
         }
         self.retry_resnap = None;
         self.next_resnap_retry_at = None;
@@ -266,11 +274,30 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) -> bool {
         match chain_ev {
-            ChainEvent::BlockStart(_)
-            | ChainEvent::BlockQc { .. }
-            | ChainEvent::StorageUpdated { .. } => {
-                // Early consensus proposal start, QC, and tracked storage writes wake Strategy
-                // immediately without altering the completed pool snapshot in ProposalTree.
+            ChainEvent::BlockStart(_) | ChainEvent::BlockQc { .. } => {
+                // Early consensus proposal start and QC wake Strategy immediately without altering
+                // the completed pool snapshot in ProposalTree.
+                true
+            }
+
+            ChainEvent::StorageUpdated {
+                block_number,
+                proposal_id,
+                tx_index,
+                address,
+                slot,
+                value,
+            } => {
+                if let Some(venues) = self.world.venues.as_mut() {
+                    let upd = carlo_venues::StorageUpdate {
+                        address: *address,
+                        slot: *slot,
+                        value: *value,
+                        tx_index: *tx_index,
+                    };
+                    venues.apply_storage_update(*block_number, *proposal_id, upd);
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
+                }
                 true
             }
 
@@ -280,8 +307,9 @@ impl<S: Strategy> EngineCore<S> {
                 snapshot,
             } => {
                 self.world.using_fallback_rpc = from_fallback;
-                let snap_arc = snapshot.as_ref().map(|b| Arc::new((**b).clone()));
-                if let Some(s) = &snap_arc
+                let mut snap_arc = snapshot.as_ref().map(|b| Arc::new((**b).clone()));
+                if self.world.prop_amm_bootstrap
+                    && let Some(s) = &snap_arc
                     && let Err(err) = validate_shadow_mode_snapshot(
                         self.world.shadow_mode,
                         self.world.prop_amm,
@@ -293,9 +321,15 @@ impl<S: Strategy> EngineCore<S> {
                     self.fatal_error = Some(err.to_string());
                     return false;
                 }
-                // Partial heads-only feed (no pool events and no embedded snapshot): suspend
-                // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
-                if snap_arc.is_none() && !self.world.feed_caps.provides_pool_events {
+                if !self.world.prop_amm_bootstrap && snap_arc.is_none() {
+                    // Without PropAMM bootstrap, advance ProposalTree cleanly on every block
+                    // without requiring `getPoolData(0, 20)` or PropAMM log coverage.
+                    snap_arc = Some(Arc::new(DecodedPoolSnapshot::empty_placeholder(
+                        head.block_number,
+                    )));
+                } else if snap_arc.is_none() && !self.world.feed_caps.provides_pool_events {
+                    // Partial heads-only feed (no pool events and no embedded snapshot): suspend
+                    // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
                     let epoch = self.world.chain.mark_unsynced();
                     cmds.push(Command::BumpEpoch(epoch));
                     self.request_resnapshot(
@@ -401,13 +435,19 @@ impl<S: Strategy> EngineCore<S> {
                                 self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
                             }
                         }
+                        if let Some(venues) = self.world.venues.as_mut() {
+                            venues.apply_block(head, logs);
+                            venues.drain_triggers_into(&mut self.world.venue_triggers);
+                        }
                         if let Some(snap) = self.world.pool().cloned() {
-                            if let Err(err) = validate_shadow_mode_snapshot(
-                                self.world.shadow_mode,
-                                self.world.prop_amm,
-                                &snap,
-                                &self.world.cfg.chain.rpc_urls,
-                            ) {
+                            if self.world.prop_amm_bootstrap
+                                && let Err(err) = validate_shadow_mode_snapshot(
+                                    self.world.shadow_mode,
+                                    self.world.prop_amm,
+                                    &snap,
+                                    &self.world.cfg.chain.rpc_urls,
+                                )
+                            {
                                 error!(error = %err, "fail-closed shadow mode turned off live");
                                 self.fatal_error = Some(err.to_string());
                                 return false;
@@ -423,6 +463,33 @@ impl<S: Strategy> EngineCore<S> {
                     } => {
                         let epoch = self.world.chain.chain_epoch();
                         cmds.push(Command::BumpEpoch(epoch));
+                        if !self.world.prop_amm_bootstrap {
+                            let placeholder = Arc::new(DecodedPoolSnapshot::empty_placeholder(
+                                head.block_number,
+                            ));
+                            let sender_overlays = self
+                                .world
+                                .senders
+                                .as_ref()
+                                .map(|p| p.overlay_snapshot());
+                            let _ = self.world.chain.seed_canonical(
+                                head.clone(),
+                                Arc::clone(&placeholder),
+                                sender_overlays,
+                                reorg_detected,
+                            );
+                            if let Some(venues) = self.world.venues.as_mut() {
+                                venues.seed_canonical(head);
+                                venues.apply_block(head, logs);
+                                venues.mark_all_needs_rpc_refresh();
+                                venues.drain_triggers_into(&mut self.world.venue_triggers);
+                            }
+                            if reorg_detected {
+                                self.emit_sender_poll(head.block_number, true, false, cmds);
+                            }
+                            self.on_canonical_head_accepted(head, &placeholder, from_fallback);
+                            return true;
+                        }
                         self.request_resnapshot(
                             QueuedResnap {
                                 target_head: Some(head.clone()),
@@ -455,6 +522,12 @@ impl<S: Strategy> EngineCore<S> {
                 if *block_hash != [0u8; 32] {
                     self.buffered_inclusions.remove(&ProposalKey(*block_hash));
                 }
+                if let Some(venues) = self.world.venues.as_mut()
+                    && let Some(key) = ProposalKey::from_id_or_hash(*proposal_id, *block_hash)
+                {
+                    venues.reject_proposal(key);
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
+                }
                 let notify = match self
                     .world
                     .chain
@@ -481,16 +554,18 @@ impl<S: Strategy> EngineCore<S> {
                         if let Some(pool) = self.world.senders.as_mut() {
                             pool.mark_reorg_resync_for_proposal(*block_number, *proposal_id);
                         }
-                        self.request_resnapshot(
-                            QueuedResnap {
-                                target_head: None,
-                                from_fallback,
-                                refresh_senders: true,
-                                allow_lower_height: true,
-                                reason: "proposal_rejected_no_ancestor",
-                            },
-                            cmds,
-                        );
+                        if self.world.prop_amm_bootstrap {
+                            self.request_resnapshot(
+                                QueuedResnap {
+                                    target_head: None,
+                                    from_fallback,
+                                    refresh_senders: true,
+                                    allow_lower_height: true,
+                                    reason: "proposal_rejected_no_ancestor",
+                                },
+                                cmds,
+                            );
+                        }
                         false
                     }
                 };
@@ -515,6 +590,12 @@ impl<S: Strategy> EngineCore<S> {
                 // buffered receipts awaiting replay (`mark_finalized` promotes node overlays and
                 // prunes the parent before returning).
                 let fin_key = ProposalKey::from_id_or_hash(*proposal_id, *block_hash);
+                if let Some(venues) = self.world.venues.as_mut()
+                    && let Some(key) = fin_key
+                {
+                    venues.finalize_proposal(key, *block_number);
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
+                }
                 let pre_receipt_baseline = fin_key
                     .filter(|k| self.buffered_inclusions.contains_key(k))
                     .map(|k| {
@@ -561,16 +642,18 @@ impl<S: Strategy> EngineCore<S> {
                         {
                             pool.mark_reorg_resync_for_proposal(*block_number, None);
                         }
-                        self.request_resnapshot(
-                            QueuedResnap {
-                                target_head: None,
-                                from_fallback,
-                                refresh_senders: true,
-                                allow_lower_height: true,
-                                reason: "finalized_branch_conflict",
-                            },
-                            cmds,
-                        );
+                        if self.world.prop_amm_bootstrap {
+                            self.request_resnapshot(
+                                QueuedResnap {
+                                    target_head: None,
+                                    from_fallback,
+                                    refresh_senders: true,
+                                    allow_lower_height: true,
+                                    reason: "finalized_branch_conflict",
+                                },
+                                cmds,
+                            );
+                        }
                         false
                     }
                 }
@@ -597,6 +680,14 @@ impl<S: Strategy> EngineCore<S> {
 
             ChainEvent::ResyncRequired { reason } => {
                 warn!(reason = %reason, "chain feed requested full resync");
+                if let Some(venues) = self.world.venues.as_mut() {
+                    venues.mark_all_needs_rpc_refresh();
+                }
+                if !self.world.prop_amm_bootstrap {
+                    let epoch = self.world.chain.bump_epoch();
+                    cmds.push(Command::BumpEpoch(epoch));
+                    return false;
+                }
                 let epoch = self.world.chain.mark_unsynced();
                 cmds.push(Command::BumpEpoch(epoch));
                 self.request_resnapshot(

@@ -13,7 +13,8 @@ use tracing::info;
 impl<S: Strategy> EngineCore<S> {
     pub(super) fn schedule_maintenance(&mut self, cmds: &mut Vec<Command>) {
         // 0. Retry pending recovery resnapshot even while unsynced (never stall recovery!).
-        if !self.world.is_chain_ready()
+        if self.world.prop_amm_bootstrap
+            && !self.world.is_chain_ready()
             && !self.resnap_in_flight
             && self
                 .next_resnap_retry_at
@@ -73,6 +74,23 @@ impl<S: Strategy> EngineCore<S> {
             self.emit_sender_metrics();
         }
 
+        // 3b. Optional VenueStore eth_call polling (for RpcPoll / Hybrid / NeedsRpcRefresh pools).
+        if !self.venue_poll_in_flight
+            && let Some(venues) = self.world.venues.as_ref()
+        {
+            let now_ms = self.world.now_unix_ns / 1_000_000;
+            let reqs = venues.pools_due_for_rpc_poll(head.block_number, now_ms);
+            if !reqs.is_empty() {
+                self.venue_poll_in_flight = true;
+                cmds.push(Command::PollVenues {
+                    block_number: head.block_number,
+                    block_tag: head.block_tag(),
+                    proposal_key: self.world.chain.active_key(),
+                    requests: reqs,
+                });
+            }
+        }
+
         // 4. Moose liquidity-depth refresh.
         if self.world.cfg.taker.enabled
             && !self.world.cfg.taker.pairs.is_empty()
@@ -94,8 +112,9 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 5. Rebasing xStock multiplier check (non-local shadow).
-        if self.world.shadow_mode != ShadowMode::Local
+        // 5. Rebasing xStock multiplier check (non-local shadow, PropAMM bootstrap only).
+        if self.world.prop_amm_bootstrap
+            && self.world.shadow_mode != ShadowMode::Local
             && !self.xstock_check_in_flight
             && snap.tokens.iter().any(|t| t.is_rebasing)
         {
@@ -169,8 +188,8 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 8. Dual shadow-mode swap probes.
-        if self.world.shadow_mode != ShadowMode::Off {
+        // 8. Dual shadow-mode swap probes (PropAMM bootstrap only).
+        if self.world.prop_amm_bootstrap && self.world.shadow_mode != ShadowMode::Off {
             let probe_interval =
                 Duration::from_secs(self.world.cfg.shadow.probe_interval_secs.max(1));
             if self

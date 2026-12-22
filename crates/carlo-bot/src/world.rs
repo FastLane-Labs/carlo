@@ -14,6 +14,7 @@ use carlo_core::proposal_tree::ProposalTree;
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::wire::parse_address;
+use carlo_venues::{VenueStore, VenueTriggerEvent};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -793,6 +794,16 @@ pub struct WorldState {
     pub virtual_shadow: VirtualShadowState,
     pub feed_caps: ChainFeedCapabilities,
     pub using_fallback_rpc: bool,
+    /// When `false` (configured via `RuntimeBuilder::without_prop_amm_bootstrap()`), Core skips
+    /// `PropAMM` `getPoolData(0, 20)` resnapshot stalls and Maker-only maintenance while retaining
+    /// fork-safe `ProposalTree`, `SenderPool`, and optional `VenueStore` synchronization.
+    pub prop_amm_bootstrap: bool,
+    /// Optional deterministic, Copy-on-Write, fork-safe multi-venue pool state store (zero cost
+    /// when `None`).
+    pub venues: Option<VenueStore>,
+    /// Trigger events emitted by `venues` hooks during the current `EngineCore::step` turn
+    /// (cleared automatically at the start of every step; zero allocations when no hooks fire).
+    pub venue_triggers: Vec<VenueTriggerEvent>,
     pub extensions: Extensions,
     pub telemetry: Arc<dyn TelemetrySink>,
 }
@@ -837,6 +848,9 @@ impl WorldState {
             virtual_shadow: VirtualShadowState::default(),
             feed_caps,
             using_fallback_rpc: false,
+            prop_amm_bootstrap: true,
+            venues: None,
+            venue_triggers: Vec::new(),
             extensions: Extensions::default(),
             telemetry: telemetry.unwrap_or_else(|| Arc::new(NoopTelemetry)),
         })
@@ -850,6 +864,21 @@ impl WorldState {
     #[inline]
     pub fn pool(&self) -> Option<&Arc<DecodedPoolSnapshot>> {
         self.chain.active_pool()
+    }
+
+    #[inline]
+    pub fn venues(&self) -> Option<&VenueStore> {
+        self.venues.as_ref()
+    }
+
+    #[inline]
+    pub fn venues_mut(&mut self) -> Option<&mut VenueStore> {
+        self.venues.as_mut()
+    }
+
+    #[inline]
+    pub fn venue_triggers(&self) -> &[VenueTriggerEvent] {
+        &self.venue_triggers
     }
 
     #[inline]

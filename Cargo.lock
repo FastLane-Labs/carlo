@@ -293,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "carlo-core",
+ "carlo-venues",
  "chrono",
  "clap",
  "crossbeam-channel",
@@ -339,6 +340,17 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "carlo-venues"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "carlo-core",
+ "serde",
+ "serde_json",
+ "sha3",
 ]
 
 [[package]]

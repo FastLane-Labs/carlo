@@ -63,6 +63,7 @@ Every guide in [`docs/`](docs/README.md) answers one focused question:
 ├── contracts/       Solidity contracts (PropAMM, PropAMMFactory, PropAMMMooseTaker) & Foundry tests
 ├── crates/
 │   ├── carlo-core/       Wire v9 codec, ProposalTree DAG, gas scaler, signer, EOA pool, taker/risk math
+│   ├── carlo-venues/     Deterministic, Copy-on-Write, reorg-proof venue models, curves, overrides & triggers
 │   ├── carlo-bot/        Single-threaded EngineCore, Strategy/StandardStrategy, TxBroadcaster, ReplayRunner, CLI
 │   └── carlo-inprocess/  Inline Monte runner (InProcessApp, MontePlan, InProcessReplayRunner) & starter examples
 ├── config/          quickstart.toml, monte_signals.example.json, and prop_amm.example.toml reference

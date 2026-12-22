@@ -20,7 +20,7 @@ use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::MooseClient;
 use crate::planning::{build_synthetic_local_snapshot, validate_shadow_mode_snapshot};
 use crate::protocol::{Command, Event};
-use crate::rpc::{RpcClient, RpcClientConfig};
+use crate::rpc::{PoolStateDecoder, RpcClient, RpcClientConfig};
 use crate::signals::{SignalDelta, unix_now_ns};
 use crate::strategy::{StandardStrategy, Strategy};
 use crate::telemetry::{PrometheusTelemetry, TelemetrySink, spawn_metrics_http_server};
@@ -30,7 +30,9 @@ use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::signer::LocalSigner;
+use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::wire::parse_address;
+use carlo_venues::VenueStore;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -683,6 +685,9 @@ pub struct RuntimeBuilder<S: Strategy> {
     telemetry: Option<Arc<dyn TelemetrySink>>,
     custom_effects: Option<Arc<dyn EffectHandler>>,
     inline_processor: Option<InlineProcessorFactory>,
+    pool_state_decoder: Option<PoolStateDecoder>,
+    prop_amm_bootstrap: bool,
+    venue_store: Option<VenueStore>,
     initial_in_flight: Vec<InFlightTx>,
     accept_nats_valuations: bool,
     disable_nats_listener: bool,
@@ -717,6 +722,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
             telemetry: None,
             custom_effects: None,
             inline_processor: None,
+            pool_state_decoder: None,
+            prop_amm_bootstrap: true,
+            venue_store: None,
             initial_in_flight: Vec::new(),
             accept_nats_valuations: true,
             disable_nats_listener: false,
@@ -761,6 +769,35 @@ impl<S: Strategy> RuntimeBuilder<S> {
         F: FnOnce(&mut WorldState) -> Result<Box<dyn InlineEventProcessor>> + Send + 'static,
     {
         self.inline_processor = Some(Box::new(factory));
+        self
+    }
+
+    /// Overrides the default Wire-v9 `getPoolData(0, 20)` ABI decoder on Carlo's RPC client so
+    /// deployments with a custom onchain pool layout can populate [`DecodedPoolSnapshot`] cleanly.
+    pub fn with_pool_state_decoder(mut self, decoder: PoolStateDecoder) -> Self {
+        self.pool_state_decoder = Some(decoder);
+        self
+    }
+
+    /// Disables cold-start `PropAMM.getPoolData(0, 20)` bootstrapping, onchain `PropAMM` shadow
+    /// checks, and Maker-only resnapshot stalls — enabling non-`PropAMM`, external-venue, or
+    /// custom-contract strategies to use Carlo's fork-safe `ProposalTree`, `SenderPool`,
+    /// `TxBroadcaster`, and optional [`VenueStore`] directly.
+    pub fn without_prop_amm_bootstrap(mut self) -> Self {
+        self.prop_amm_bootstrap = false;
+        self
+    }
+
+    /// Explicitly toggles `PropAMM` `getPoolData(0, 20)` bootstrapping (default: `true`).
+    pub fn with_prop_amm_bootstrap(mut self, enabled: bool) -> Self {
+        self.prop_amm_bootstrap = enabled;
+        self
+    }
+
+    /// Attaches a deterministic, Copy-on-Write, fork-safe [`VenueStore`] kept automatically in
+    /// lockstep with `ProposalTree` across blocks, storage updates, reorgs, and `eth_call` polls.
+    pub fn with_venue_store(mut self, store: VenueStore) -> Self {
+        self.venue_store = Some(store);
         self
     }
 
@@ -833,7 +870,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let shadow_mode = self.shadow_mode;
         let prop_amm = parse_address(&cfg.contract.prop_amm_address).unwrap_or([0u8; 20]);
         let wmon = parse_address(&cfg.contract.wmon_address).unwrap_or([0u8; 20]);
-        let synthetic_local = shadow_mode == ShadowMode::Local && prop_amm == [0u8; 20];
+        let prop_amm_bootstrap = self.prop_amm_bootstrap;
+        let synthetic_local =
+            prop_amm_bootstrap && shadow_mode == ShadowMode::Local && prop_amm == [0u8; 20];
         let quiet_window = Arc::new(AtomicBool::new(false));
 
         // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
@@ -858,7 +897,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             });
         }
 
-        let rpc = RpcClient::with_config(
+        let mut rpc = RpcClient::with_config(
             cfg.chain.rpc_urls.clone(),
             RpcClientConfig {
                 tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
@@ -870,6 +909,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 max_quiet_defer: Duration::from_millis(120),
             },
         )?;
+        if let Some(decoder) = self.pool_state_decoder {
+            rpc = rpc.with_pool_state_decoder(decoder);
+        }
         let submit_urls = if cfg.chain.submit_rpc_urls.is_empty() {
             cfg.chain.rpc_urls.clone()
         } else {
@@ -926,8 +968,22 @@ impl<S: Strategy> RuntimeBuilder<S> {
             (Some(pool), addrs, refiller)
         };
 
-        // 2. Cold-start initial head + canonical Page-0 snapshot (or synthetic local sandbox).
-        let (initial_head, initial_snap, offline_clock) = if synthetic_local {
+        // 2. Cold-start initial head + canonical Page-0 snapshot (or non-PropAMM / synthetic local).
+        let (initial_head, initial_snap, offline_clock) = if !prop_amm_bootstrap {
+            match rpc.latest_block_head().await {
+                Ok(h) => {
+                    let ch = ChainBlockHead::from(h);
+                    let snap = DecodedPoolSnapshot::empty_placeholder(ch.block_number);
+                    (ch, Arc::new(snap), false)
+                }
+                Err(_) if shadow_mode == ShadowMode::Local => {
+                    let ch = ChainBlockHead::new(1, [0u8; 32], None, 50_000_000_000);
+                    let snap = DecodedPoolSnapshot::empty_placeholder(ch.block_number);
+                    (ch, Arc::new(snap), true)
+                }
+                Err(err) => return Err(err),
+            }
+        } else if synthetic_local {
             match rpc.latest_block_head().await {
                 Ok(h) => {
                     let ch = ChainBlockHead::from(h);
@@ -1026,10 +1082,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 };
                 Box::new(NatsExecEventsFeed::new(nats_addr, ee.subjects.clone(), caps))
             }
-            None => Box::new(RpcPollingChainFeed::new(
-                rpc.clone(),
-                cfg.chain.head_poll_ms.max(20),
-            )),
+            None => Box::new(
+                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms.max(20))
+                    .with_prop_amm_bootstrap(prop_amm_bootstrap),
+            ),
         };
         let feed_name = chain_feed.name();
         let feed_caps = chain_feed.capabilities();
@@ -1174,18 +1230,32 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             if (primary_disconnected.load(Ordering::Acquire) || silent)
                                 && let Ok(h) = rpc_c.latest_block_head().await
                                 && h.block_number > last_fallback_block
-                                && let Ok(snap) =
-                                    rpc_c.read_prop_amm_state_at(prop_amm, &h.block_tag()).await
                             {
-                                last_fallback_block = h.block_number;
-                                let _ = tx_c.send_high(Event::Chain {
-                                    event: ChainEvent::Block {
-                                        head: ChainBlockHead::from(h),
-                                        logs: Vec::new(),
-                                        snapshot: Some(Box::new(snap)),
-                                    },
-                                    from_fallback: true,
-                                });
+                                if prop_amm_bootstrap {
+                                    if let Ok(snap) =
+                                        rpc_c.read_prop_amm_state_at(prop_amm, &h.block_tag()).await
+                                    {
+                                        last_fallback_block = h.block_number;
+                                        let _ = tx_c.send_high(Event::Chain {
+                                            event: ChainEvent::Block {
+                                                head: ChainBlockHead::from(h),
+                                                logs: Vec::new(),
+                                                snapshot: Some(Box::new(snap)),
+                                            },
+                                            from_fallback: true,
+                                        });
+                                    }
+                                } else {
+                                    last_fallback_block = h.block_number;
+                                    let _ = tx_c.send_high(Event::Chain {
+                                        event: ChainEvent::Block {
+                                            head: ChainBlockHead::from(h),
+                                            logs: Vec::new(),
+                                            snapshot: None,
+                                        },
+                                        from_fallback: true,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1202,6 +1272,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let spin_before_timer = Duration::from_micros(cfg.runtime.spin_before_timer_us);
         let strategy_factory = self.strategy_factory;
         let inline_factory = self.inline_processor;
+        let venue_store = self.venue_store;
         let initial_in_flight = self.initial_in_flight;
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
@@ -1238,6 +1309,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         now,
                         unix_now_ns(),
                     )?;
+                    world.prop_amm_bootstrap = prop_amm_bootstrap;
+                    world.venues = venue_store;
                     let inline_proc = match inline_factory {
                         Some(f) => Some(f(&mut world)?),
                         None => None,

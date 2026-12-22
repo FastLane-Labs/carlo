@@ -7460,3 +7460,290 @@ fn standard_strategy_respects_risk_round_up_spreads_config_toggle() {
     assert_eq!(read_widen(&p_round), 1);
     assert_eq!(read_widen(&p_ceil), 2);
 }
+
+#[test]
+fn without_prop_amm_bootstrap_advances_heads_and_gaps_without_resnapshot() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities {
+            provides_heads: true,
+            provides_pool_events: false, // heads-only feed
+            provides_tx_receipts: false,
+            provides_account_updates: false,
+        },
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world.prop_amm_bootstrap = false;
+
+    let seen_blocks = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    struct HeadWatcher(Arc<std::sync::Mutex<Vec<u64>>>);
+    impl Strategy for HeadWatcher {
+        fn name(&self) -> &'static str {
+            "head-watcher"
+        }
+        fn on_event(&mut self, world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            if let Some(h) = world.head() {
+                self.0.lock().unwrap().push(h.block_number);
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, HeadWatcher(Arc::clone(&seen_blocks)));
+    core.seed_initial_state(
+        head_id(100, 0x01, 0x00, t0),
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+
+    // Contiguous head-only block (no snapshot, no PropAMM logs) advances without Resnapshot!
+    let cmds1 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x02, 0x01, t0),
+                logs: Vec::new(),
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(300),
+        now_ns + 300_000_000,
+    );
+    assert!(
+        !cmds1.iter().any(|c| matches!(c, Command::Resnapshot { .. })),
+        "without_prop_amm_bootstrap must NOT stall on getPoolData Resnapshot"
+    );
+    assert_eq!(core.world.head().unwrap().block_number, 101);
+    assert!(core.world.is_chain_ready());
+
+    // Multi-block gap re-seeds cleanly without issuing Command::Resnapshot!
+    let cmds2 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(105, 0x06, 0x05, t0),
+                logs: Vec::new(),
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(600),
+        now_ns + 600_000_000,
+    );
+    assert!(!cmds2.iter().any(|c| matches!(c, Command::Resnapshot { .. })));
+    assert_eq!(core.world.head().unwrap().block_number, 105);
+    assert!(core.world.is_chain_ready());
+    assert_eq!(*seen_blocks.lock().unwrap(), vec![101, 105]);
+}
+
+#[test]
+fn engine_core_syncs_venue_store_across_blocks_rollbacks_rpc_and_same_turn_triggers() {
+    use carlo_venues::models::v2::{RPC_TAG_GET_RESERVES, TOPIC_V2_SYNC};
+    use carlo_venues::{
+        ConstantProductV2Pool, HookConfig, PoolKey, QuoteContext, TokenInfo, TriggerCondition,
+        U256, UpdateMode, VenueStore,
+    };
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let tok_a = [0x01; 20];
+    let tok_b = [0x02; 20];
+    let pool_addr = [0xab; 20];
+    let pool_key = PoolKey::Address(pool_addr);
+
+    let mut venues = VenueStore::default();
+    venues
+        .register_pool(Box::new(
+            ConstantProductV2Pool::new(
+                pool_addr,
+                "v2-test",
+                TokenInfo::new(tok_a, 6),
+                TokenInfo::new(tok_b, 18),
+                0,
+                UpdateMode::rpc_every_blocks(1),
+            )
+            .with_reserves(1_000_000_000_000, 10_000_000u128 * 1_000_000_000_000_000_000, 100),
+        ))
+        .unwrap();
+    venues.register_hook(HookConfig::new(
+        "rate-above-14",
+        Some(pool_key),
+        TriggerCondition::RateAbove {
+            token_in: tok_a,
+            token_out: tok_b,
+            threshold: 14.0,
+            context: QuoteContext::direct(),
+        },
+    ));
+
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world.prop_amm_bootstrap = false;
+    world.venues = Some(venues);
+
+    let seen_triggers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    struct TriggerSpy(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Strategy for TriggerSpy {
+        fn name(&self) -> &'static str {
+            "trigger-spy"
+        }
+        fn on_event(&mut self, world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            for trig in world.venue_triggers() {
+                self.0.lock().unwrap().push(trig.hook_name.clone());
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, TriggerSpy(Arc::clone(&seen_triggers)));
+    let h100 = head_id(100, 0x10, 0x09, t0);
+    core.seed_initial_state(
+        h100,
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+
+    // Block 101 emits Sync moving rate from 10.0 -> 15.0 -> Strategy sees trigger on SAME turn!
+    let h101 = head_id(101, 0x11, 0x10, t0);
+    let mut sync_data = Vec::with_capacity(64);
+    sync_data.extend_from_slice(&U256::from_u128(1_000_000_000_000).to_be_bytes());
+    sync_data.extend_from_slice(
+        &U256::from_u128(15_000_000u128 * 1_000_000_000_000_000_000).to_be_bytes(),
+    );
+    let cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h101.clone(),
+                logs: vec![ChainLog {
+                    address: pool_addr,
+                    topics: vec![*TOPIC_V2_SYNC],
+                    data: sync_data,
+                }],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(300),
+        now_ns + 300_000_000,
+    );
+    assert_eq!(*seen_triggers.lock().unwrap(), vec!["rate-above-14"]);
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::PollVenues { .. })),
+        "RpcPoll pool should schedule Command::PollVenues during maintenance"
+    );
+    let r_101 = core
+        .world
+        .venues()
+        .unwrap()
+        .curve(pool_key, tok_a, tok_b, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r_101 - 15.0).abs() < 1e-6);
+
+    // Reject block 101 -> VenueStore rolls back in lockstep with ProposalTree back to 10.0!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: h101.block_hash,
+                proposal_id: h101.proposal_id,
+                reason: "rejected".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    let r_back = core
+        .world
+        .venues()
+        .unwrap()
+        .curve(pool_key, tok_a, tok_b, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r_back - 10.0).abs() < 1e-6);
+
+    // Event::VenueRpcUpdated applies eth_call response batch and fires trigger on same turn!
+    let mut rpc_bytes = Vec::with_capacity(96);
+    rpc_bytes.extend_from_slice(&U256::from_u128(1_000_000_000_000).to_be_bytes());
+    rpc_bytes.extend_from_slice(
+        &U256::from_u128(18_000_000u128 * 1_000_000_000_000_000_000).to_be_bytes(),
+    );
+    rpc_bytes.extend_from_slice(&U256::from_u128(0).to_be_bytes());
+    let _ = core.step(
+        Event::VenueRpcUpdated(Box::new(crate::protocol::VenueRpcUpdate {
+            pool_key,
+            block_number: 102,
+            proposal_key: None,
+            responses: vec![(RPC_TAG_GET_RESERVES, rpc_bytes)],
+        })),
+        t0 + Duration::from_millis(500),
+        now_ns + 500_000_000,
+    );
+    let r_rpc = core
+        .world
+        .venues()
+        .unwrap()
+        .curve(pool_key, tok_a, tok_b, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r_rpc - 18.0).abs() < 1e-6);
+    assert_eq!(seen_triggers.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn rpc_client_custom_pool_state_decoder_overrides_default_abi() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let decoder: crate::rpc::PoolStateDecoder = Arc::new(|raw| {
+            assert_eq!(raw, &[0xde, 0xad, 0xbe, 0xef]);
+            let mut snap = DecodedPoolSnapshot::empty_placeholder(777);
+            snap.schema_version = 42;
+            Ok(snap)
+        });
+        let client = crate::rpc::RpcClient::new(vec![format!("http://{addr}")])
+            .unwrap()
+            .with_pool_state_decoder(decoder);
+        let decoded = client
+            .read_prop_amm_state_at([0x11; 20], "0x309")
+            .await
+            .unwrap();
+        assert_eq!(decoded.block_number, 777);
+        assert_eq!(decoded.schema_version, 42);
+        let _ = server.await;
+    });
+}

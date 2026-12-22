@@ -13,11 +13,13 @@ use crate::moose::{
 use crate::planning::{build_risk_input_from_slices, token_symbol_for_addr};
 use crate::protocol::{
     BoxFuture, Command, Event, MooseQuoteData, MooseQuoteRequest, MooseQuoteResponse,
+    VenueRpcUpdate,
 };
 use crate::refill_worker::run_refill_cycle;
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
 use crate::runtime::{EventSender, RuntimeContext};
 use crate::telemetry::TelemetrySink;
+use crate::venues::VenueRpcPoller;
 use anyhow::{Context, Result, anyhow};
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog, ChainTxInclusion};
 use carlo_core::config::{BorrowsMode, BotConfig, ShadowMode};
@@ -544,6 +546,29 @@ impl AsyncWorkers {
                 self.rt_handle.spawn(async move {
                     let resp = execute_moose_quote_request(&w, req).await;
                     let _ = w.event_tx.send(Event::MooseQuoteReady(resp));
+                });
+            }
+
+            Command::PollVenues {
+                block_number,
+                block_tag,
+                proposal_key,
+                requests,
+            } => {
+                self.rt_handle.spawn(async move {
+                    let poller = VenueRpcPoller::default();
+                    let outputs = poller.poll_batch(&w.rpc, &block_tag, requests).await;
+                    for item in outputs {
+                        let _ = w.event_tx.send(Event::VenueRpcUpdated(Box::new(
+                            VenueRpcUpdate {
+                                pool_key: item.pool_key,
+                                block_number,
+                                proposal_key,
+                                responses: item.responses,
+                            },
+                        )));
+                    }
+                    let _ = w.event_tx.send(Event::VenuePollDone);
                 });
             }
 

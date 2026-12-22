@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/carlo-core",
+    "crates/carlo-venues",
     "crates/carlo-bot",
     "crates/carlo-inprocess",
 ]

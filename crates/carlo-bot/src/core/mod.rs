@@ -59,6 +59,7 @@ pub struct EngineCore<S: Strategy> {
     xstock_check_in_flight: bool,
     moose_depth_in_flight: bool,
     shadow_probe_in_flight: bool,
+    venue_poll_in_flight: bool,
     last_xstock_check: Option<Instant>,
     last_capital_cycle: Option<Instant>,
     last_refill_cycle: Option<Instant>,
@@ -110,6 +111,7 @@ impl<S: Strategy> EngineCore<S> {
             xstock_check_in_flight: false,
             moose_depth_in_flight: false,
             shadow_probe_in_flight: false,
+            venue_poll_in_flight: false,
             last_xstock_check: None,
             last_capital_cycle: None,
             last_refill_cycle: None,
@@ -172,6 +174,7 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) {
         cmds.clear();
+        self.world.venue_triggers.clear();
         self.world.now = now;
         self.world.now_unix_ns = now_unix_ns;
         self.world.signals.set_clock_unix_ns(now_unix_ns);
@@ -358,6 +361,49 @@ impl<S: Strategy> EngineCore<S> {
 
             Event::ShadowProbesDone => {
                 self.shadow_probe_in_flight = false;
+                false
+            }
+
+            Event::VenueRpcUpdated(update) => {
+                let mut changed = false;
+                let base_fee_wei = self
+                    .world
+                    .head()
+                    .map(|h| h.base_fee_wei)
+                    .unwrap_or(0);
+                let now_ms = self.world.now_unix_ns / 1_000_000;
+                if let Some(venues) = self.world.venues.as_mut() {
+                    let block_ctx = carlo_venues::BlockContext {
+                        block_number: update.block_number,
+                        proposal_key: update.proposal_key,
+                        timestamp: 0,
+                        base_fee_wei,
+                    };
+                    match venues.apply_rpc_responses(
+                        update.pool_key,
+                        &block_ctx,
+                        &update.responses,
+                        now_ms,
+                    ) {
+                        Ok(c) => {
+                            changed = c;
+                            venues.drain_triggers_into(&mut self.world.venue_triggers);
+                        }
+                        Err(err) => {
+                            warn!(
+                                pool = ?update.pool_key,
+                                block = update.block_number,
+                                error = %err,
+                                "failed applying venue RPC response batch"
+                            );
+                        }
+                    }
+                }
+                changed || !self.world.venue_triggers.is_empty()
+            }
+
+            Event::VenuePollDone => {
+                self.venue_poll_in_flight = false;
                 false
             }
 
