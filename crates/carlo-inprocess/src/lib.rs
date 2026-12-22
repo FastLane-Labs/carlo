@@ -10,13 +10,14 @@
 //!   inline Monte engine and strategy logic as live/shadow mode, or
 //! - Launch a standalone binary via the thin [`InProcessApp::run_cli`] adapter.
 
-mod feed_guard;
+pub mod feed_guard;
 mod monte_processor;
 pub mod plan;
 pub mod replay;
 
 pub use monte_processor::{
-    BatchFlushObserver, DirectMarketPacket, DirectPacketSender, SignalObserver, WatchedRole,
+    BatchFlushObserver, DirectMarketPacket, DirectPacketSender, MonteProcessorConfig,
+    MonteSignalProcessor, SignalObserver, WatchedOutputSpec, WatchedRole,
 };
 pub use plan::{
     DoctorReport, FeedHealthStatus, MontePlan, ROOT_VALUATION_SENTINEL, SignalHealthStatus,
@@ -37,7 +38,8 @@ use carlo_core::config::{BotConfig, ShadowMode};
 use clap::Parser;
 use monte_core::SignalId;
 use monte_signals::SignalRegistry;
-use monte_processor::{MonteSignalProcessor, spawn_monte_nats_reader};
+#[cfg(feature = "nats-market-data")]
+use monte_processor::spawn_monte_nats_reader;
 use plan::AuxBindingSpec;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -525,6 +527,13 @@ impl<S: Strategy> InProcessApp<S> {
             "configured inline Monte SignalGraph"
         );
 
+        #[cfg(not(feature = "nats-market-data"))]
+        if !disable_nats_market_data && !plan.feed_instruments.is_empty() {
+            bail!(
+                "carlo-inprocess was compiled without the `nats-market-data` feature; enable it or call .with_disable_nats_market_data(true) for direct packet ingestion"
+            );
+        }
+
         let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
             cfg.runtime.event_queue_capacity.max(256),
         );
@@ -540,6 +549,7 @@ impl<S: Strategy> InProcessApp<S> {
         let stop_nats = Arc::new(AtomicBool::new(false));
         let _stop_nats_guard = StopAtomicGuard(Arc::clone(&stop_nats));
         let stop_nats_c = Arc::clone(&stop_nats);
+        #[cfg(feature = "nats-market-data")]
         let nats_addr = cfg.monte.nats_addr.clone();
         let cfg_for_hook = cfg.clone();
 
@@ -553,6 +563,7 @@ impl<S: Strategy> InProcessApp<S> {
                 Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
             })
             .with_on_started_ctx(move |ctx| {
+                #[cfg(feature = "nats-market-data")]
                 let mut nats_handle = if !disable_nats_market_data && !nats_subjects.is_empty() {
                     Some(spawn_monte_nats_reader(
                         nats_addr,
@@ -564,6 +575,8 @@ impl<S: Strategy> InProcessApp<S> {
                 } else {
                     None
                 };
+                #[cfg(not(feature = "nats-market-data"))]
+                let _ = (&nats_subjects, disable_nats_market_data, &stop_nats_c);
                 if !feed_starters.is_empty() {
                     let handles = FeedHandles {
                         direct_packets: DirectPacketSender::from_parts(
@@ -577,6 +590,7 @@ impl<S: Strategy> InProcessApp<S> {
                     for starter in feed_starters {
                         if let Err(err) = starter(&cfg_for_hook, &handles) {
                             stop_nats_c.store(true, Ordering::Release);
+                            #[cfg(feature = "nats-market-data")]
                             if let Some(h) = nats_handle.take() {
                                 let _ = h.join();
                             }
@@ -605,6 +619,13 @@ impl<S: Strategy> InProcessApp<S> {
         disable_nats: bool,
         busy_poll: bool,
     ) -> Result<DoctorReport> {
+        #[cfg(not(feature = "nats-market-data"))]
+        if !disable_nats && !plan.feed_instruments.is_empty() {
+            bail!(
+                "carlo-inprocess was compiled without the `nats-market-data` feature; enable it or call .with_disable_nats_market_data(true) for direct packet ingestion"
+            );
+        }
+
         let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
             cfg.runtime.event_queue_capacity.max(256),
         );
@@ -631,6 +652,7 @@ impl<S: Strategy> InProcessApp<S> {
         let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world)?;
         let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
 
+        #[cfg(feature = "nats-market-data")]
         let mut nats_guard = NatsReaderGuard {
             stop: Arc::clone(&stop),
             handle: if !disable_nats && !nats_subjects.is_empty() {
@@ -645,6 +667,8 @@ impl<S: Strategy> InProcessApp<S> {
                 None
             },
         };
+        #[cfg(not(feature = "nats-market-data"))]
+        let _ = (&nats_subjects, disable_nats, busy_poll, &stop);
         if !feed_starters.is_empty() {
             let handles = FeedHandles {
                 direct_packets: DirectPacketSender::from_parts(
@@ -691,6 +715,7 @@ impl<S: Strategy> InProcessApp<S> {
                 proc.arm_wake(false);
             }
         }
+        #[cfg(feature = "nats-market-data")]
         nats_guard.stop_and_join();
 
         world.now = Instant::now();
@@ -812,11 +837,13 @@ impl Drop for StopAtomicGuard {
     }
 }
 
+#[cfg(feature = "nats-market-data")]
 struct NatsReaderGuard {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "nats-market-data")]
 impl NatsReaderGuard {
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -826,6 +853,7 @@ impl NatsReaderGuard {
     }
 }
 
+#[cfg(feature = "nats-market-data")]
 impl Drop for NatsReaderGuard {
     fn drop(&mut self) {
         self.stop_and_join();
@@ -2209,37 +2237,51 @@ mod tests {
         assert!(!rep_sil.is_healthy(), "feed crossed silence threshold: {rep_sil:?}");
 
         // 4. Doctor starter error stops and joins the NATS reader thread cleanly (no reconnects).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let tap = listener.try_clone().unwrap();
-        let saw_connect = |l: &std::net::TcpListener, wait: Duration| {
-            let start = Instant::now();
-            while start.elapsed() < wait {
-                if l.accept().is_ok() {
-                    return true;
+        #[cfg(feature = "nats-market-data")]
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let tap = listener.try_clone().unwrap();
+            let saw_connect = |l: &std::net::TcpListener, wait: Duration| {
+                let start = Instant::now();
+                while start.elapsed() < wait {
+                    if l.accept().is_ok() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            false
-        };
-        let mut c_nats = cfg;
-        c_nats.monte.nats_addr = listener.local_addr().unwrap().to_string();
-        let p_nats = MontePlan::from_json(&c_nats, FEED, SignalRegistry::with_builtins())
-            .unwrap()
-            .validate()
-            .unwrap();
-        let err = InProcessApp::standard_from_plan(p_nats)
-            .with_feed_starter(move |_, _| {
-                let _ = saw_connect(&tap, Duration::from_millis(125));
-                bail!("intentional starter failure")
-            })
-            .run_doctor(c_nats, Duration::from_millis(10))
-            .unwrap_err();
-        assert!(err.to_string().contains("intentional starter failure"));
-        assert!(
-            !saw_connect(&listener, Duration::from_millis(1300)),
-            "NATS reader thread reconnected after doctor returned an error"
-        );
+                false
+            };
+            let mut c_nats = cfg;
+            c_nats.monte.nats_addr = listener.local_addr().unwrap().to_string();
+            let p_nats = MontePlan::from_json(&c_nats, FEED, SignalRegistry::with_builtins())
+                .unwrap()
+                .validate()
+                .unwrap();
+            let err = InProcessApp::standard_from_plan(p_nats)
+                .with_feed_starter(move |_, _| {
+                    let _ = saw_connect(&tap, Duration::from_millis(125));
+                    bail!("intentional starter failure")
+                })
+                .run_doctor(c_nats, Duration::from_millis(10))
+                .unwrap_err();
+            assert!(err.to_string().contains("intentional starter failure"));
+            assert!(
+                !saw_connect(&listener, Duration::from_millis(1300)),
+                "NATS reader thread reconnected after doctor returned an error"
+            );
+        }
+        #[cfg(not(feature = "nats-market-data"))]
+        {
+            let p_nats = MontePlan::from_json(&cfg, FEED, SignalRegistry::with_builtins())
+                .unwrap()
+                .validate()
+                .unwrap();
+            let err = InProcessApp::standard_from_plan(p_nats)
+                .run_doctor(cfg, Duration::from_millis(10))
+                .unwrap_err();
+            assert!(err.to_string().contains("nats-market-data"));
+        }
     }
 
     #[test]
@@ -2348,5 +2390,61 @@ mod tests {
                 "{mode:?}: finished={finished}, processed_after_stop={processed}"
             );
         }
+    }
+
+    #[test]
+    fn validated_plan_into_processor_config_and_direct_sequence_gap_guard() {
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("wmon_mid".to_owned());
+        let json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [{"id": "wmon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}]
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let (_subjects, proc_cfg) =
+            plan.into_processor_config(&cfg, None, None, None, Arc::new(AtomicBool::new(false)));
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            Instant::now(),
+            unix_now_ns(),
+        )
+        .unwrap();
+        let proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        assert!(proc.engine().feeds.contains_key(&inst));
+
+        // Direct sequence-gap detection works identically with or without `nats-market-data`.
+        let loaded = load_monte_config(json).unwrap();
+        let mut engine = monte_engine::MarketDataEngine::from_signal_configs_and_feeds(
+            &loaded.strategy.signals,
+            &loaded.strategy.feeds,
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut seqs = feed_guard::FeedSequences::with_gap_hold_ns(500_000_000);
+        let t0 = 10_000_000_000u64;
+        let snap = BookSnapshot::new(
+            t0,
+            inst.clone(),
+            vec![BookLevel::new(0.99, 10.0)],
+            vec![BookLevel::new(1.01, 10.0)],
+        );
+        let _ = engine.on_packet_signal_notifications(MarketDataPacket::new(vec![
+            MarketDataUpdate::book_snapshot(snap),
+        ]));
+        assert!(engine.feed_is_valid(&inst));
+        assert!(!seqs.observe_sequence(&mut engine, &inst, Some("s1"), 1, t0));
+        assert!(seqs.observe_sequence(&mut engine, &inst, Some("s1"), 3, t0 + 10));
+        assert!(!engine.feed_is_valid(&inst));
+        assert_eq!(seqs.next_release_ns(), Some(t0 + 10 + 500_000_000));
+        assert!(seqs.release_expired_holds(&mut engine, t0 + 10 + 500_000_000));
+        assert!(engine.feed_is_valid(&inst));
     }
 }
