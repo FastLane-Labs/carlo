@@ -21,7 +21,7 @@ your-projects/
 - **Option A (embedded sample graph):** Requires Rust/Cargo + sibling `../monte` checkout (no Python, no Docker, no wallet).
 - **Option B (Python export):** Also requires Python 3.10+.
 
-> **Direct-only apps:** By default `carlo-inprocess` enables `nats-market-data` (pulling in `monte-market-data` and `serde_json/arbitrary_precision`). Pass `default-features = false` in `Cargo.toml` when feeding `DirectMarketPacket`s directly without NATS.
+> **Direct-only apps:** By default `carlo-inprocess` enables `nats-market-data` (pulling in `monte-market-data` and `serde_json/arbitrary_precision`). When feeding `DirectMarketPacket`s directly without NATS market data, pass `default-features = false` in `Cargo.toml` **and** call `.with_disable_nats_market_data(true)` on `InProcessApp` (control subjects `short.*` / `side_control.*` remain independent and are disabled separately via `.with_disable_control_nats(true)`).
 >
 > **Multi-token graphs:** `@root` auto-binding applies to a single token only; for multi-asset setups use `MontePlan::bind_valuation(...)` per token (see [`docs/CUSTOM_MODULES_GUIDE.md`](../../docs/CUSTOM_MODULES_GUIDE.md#5-programmatic-embedding-and-monte-signal-plans-carlo-inprocess)).
 
