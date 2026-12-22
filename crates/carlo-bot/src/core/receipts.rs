@@ -21,6 +21,7 @@ impl<S: Strategy> EngineCore<S> {
         sent_at: Instant,
         effective_fee_cap: u128,
         effective_tip_cap: u128,
+        cmds: &mut Vec<Command>,
     ) -> bool {
         let already_mined = self
             .world
@@ -52,12 +53,16 @@ impl<S: Strategy> EngineCore<S> {
             .attach_broadcast(dispatch_id, tx_hash, sent_at)
             .cloned()
         {
-            self.strategy.on_tx_broadcast(
+            let mut followup = crate::protocol::ActionBuf::default();
+            self.strategy.on_tx_broadcast_with_actions(
+                &self.world,
                 tx_hash,
                 meta.target_block,
                 sent_at,
                 meta.is_fastlane,
+                &mut followup,
             );
+            self.drain_lifecycle_actions(&mut followup, cmds);
         } else {
             // Inclusion already arrived and reconciled by (sender, nonce) before TxBroadcast!
             let _ = (sender, nonce);
@@ -240,7 +245,10 @@ impl<S: Strategy> EngineCore<S> {
         // Fire speculative feed-order observation once for every non-rejected execution-event tx
         // (tracked and third-party on the same timeline) before buffering or reconciliation.
         if !from_rpc_receipt && !replayed_from_buffer {
-            self.strategy.on_tx_observed(inc, self.world.now);
+            let mut followup = crate::protocol::ActionBuf::default();
+            self.strategy
+                .on_tx_observed_with_actions(&self.world, inc, self.world.now, &mut followup);
+            self.drain_lifecycle_actions(&mut followup, cmds);
         }
 
         // Single-probe lookup distinguishes exact/unhashed match, same-nonce conflict (e.g.
@@ -305,7 +313,10 @@ impl<S: Strategy> EngineCore<S> {
         let billed_gas = inc.billed_gas();
         let mut balance_after = None;
         if !already_recorded_nonce {
-            self.strategy.on_tx_included(inc, self.world.now);
+            let mut followup = crate::protocol::ActionBuf::default();
+            self.strategy
+                .on_tx_included_with_actions(&self.world, inc, self.world.now, &mut followup);
+            self.drain_lifecycle_actions(&mut followup, cmds);
             let gas_spent = u128::from(billed_gas).saturating_mul(inc.effective_gas_price);
             if let Some(pool) = self.world.senders.as_mut() {
                 pool.mark_mined_for_proposal(

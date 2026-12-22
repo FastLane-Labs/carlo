@@ -35,6 +35,7 @@ pub struct EngineCore<S: Strategy> {
     pub world: WorldState,
     pub strategy: S,
     actions_buf: ActionBuf,
+    lifecycle_reject_depth: u8,
     next_dispatch_id: u64,
     /// Pending `SenderAssignment`s indexed by `dispatch_id` so broadcast errors can feed back into
     /// `SenderPool::on_rpc_send_error` / `cancel_assignment` accurately.
@@ -85,6 +86,7 @@ impl<S: Strategy> EngineCore<S> {
             world,
             strategy,
             actions_buf: ActionBuf::with_capacity(8),
+            lifecycle_reject_depth: 0,
             next_dispatch_id,
             active_assignments: HashMap::new(),
             buffered_inclusions: BTreeMap::new(),
@@ -128,7 +130,7 @@ impl<S: Strategy> EngineCore<S> {
         }
         // If any tx is pending, wake before its RPC receipt fallback defer threshold.
         if !self.world.in_flight.is_empty() {
-            let poll_wait = Duration::from_millis(250);
+            let poll_wait = Duration::from_millis(self.world.cfg.runtime.in_flight_tick_ms.max(1));
             let candidate = self.world.now + poll_wait;
             earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));
         }
@@ -256,6 +258,7 @@ impl<S: Strategy> EngineCore<S> {
                 *sent_at,
                 *effective_fee_cap,
                 *effective_tip_cap,
+                cmds,
             ),
 
             Event::TxBroadcastFailed {
@@ -375,6 +378,36 @@ impl<S: Strategy> EngineCore<S> {
             },
         );
         true
+    }
+
+    #[inline]
+    pub(super) fn drain_lifecycle_actions(&mut self, actions: &mut ActionBuf, cmds: &mut Vec<Command>) {
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions.drain() {
+            self.translate_action(action, cmds);
+        }
+    }
+
+    /// Invokes [`Strategy::on_action_rejected_with_actions`] and translates up to one level of
+    /// synchronous follow-up actions (preventing unbounded rejection recursion).
+    pub(super) fn reject_action(
+        &mut self,
+        client_tag: u64,
+        reason: carlo_core::execution::ActionRejectReason,
+        cmds: &mut Vec<Command>,
+    ) {
+        let mut followup = ActionBuf::default();
+        self.strategy
+            .on_action_rejected_with_actions(&self.world, client_tag, reason, &mut followup);
+        if self.lifecycle_reject_depth == 0 && !followup.is_empty() {
+            self.lifecycle_reject_depth += 1;
+            for action in followup.drain() {
+                self.translate_action(action, cmds);
+            }
+            self.lifecycle_reject_depth -= 1;
+        }
     }
 
     #[inline]

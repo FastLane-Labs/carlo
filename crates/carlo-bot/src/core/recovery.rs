@@ -449,8 +449,15 @@ impl<S: Strategy> EngineCore<S> {
                     reason = %reason,
                     "consensus proposal rejected"
                 );
-                self.strategy
-                    .on_proposal_rejected(*block_number, *block_hash, *proposal_id);
+                let mut followup = crate::protocol::ActionBuf::default();
+                self.strategy.on_proposal_rejected_with_actions(
+                    &self.world,
+                    *block_number,
+                    *block_hash,
+                    *proposal_id,
+                    &mut followup,
+                );
+                self.drain_lifecycle_actions(&mut followup, cmds);
                 if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
                     self.buffered_inclusions.remove(&ProposalKey(pid));
                 }

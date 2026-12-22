@@ -16,7 +16,7 @@ use crate::protocol::{
 };
 use crate::world::WorldState;
 use carlo_core::config::ShadowMode;
-use carlo_core::execution::{SenderTier, compute_priority_fee};
+use carlo_core::execution::compute_priority_fee;
 use carlo_core::taker::{
     TakerFireInputs, TakerSizingParams, compute_taker_outer_gas_limit,
     evaluate_taker_required_out, moose_modeled_output_human, quantize_xstock_representable_amount,
@@ -98,7 +98,8 @@ struct PendingQuoteMeta {
 #[derive(Default)]
 pub struct MooseTakerPlanner {
     next_request_id: u64,
-    in_flight_quote: Option<PendingQuoteMeta>,
+    in_flight_quotes: HashMap<([u8; 20], [u8; 20]), PendingQuoteMeta>,
+    max_concurrent_quotes: Option<usize>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
@@ -110,13 +111,20 @@ impl MooseTakerPlanner {
     pub fn new(backoff_base_ms: u64, backoff_max_ms: u64) -> Self {
         Self {
             next_request_id: 1,
-            in_flight_quote: None,
+            in_flight_quotes: HashMap::new(),
+            max_concurrent_quotes: None,
             last_fire: HashMap::new(),
             consecutive_failures: 0,
             backoff_until: None,
             backoff_base_ms: backoff_base_ms.max(100),
             backoff_max_ms: backoff_max_ms.max(1_000),
         }
+    }
+
+    /// Overrides `taker.max_concurrent_quotes` for parallel multi-pair Moose quote fetches.
+    pub fn with_max_concurrent_quotes(mut self, max: usize) -> Self {
+        self.max_concurrent_quotes = Some(max.max(1));
+        self
     }
 
     #[inline]
@@ -159,12 +167,15 @@ impl TakerPlanner for MooseTakerPlanner {
         _scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
-        if let Some(meta) = self.in_flight_quote {
-            if meta.epoch != world.chain.chain_epoch() {
-                self.in_flight_quote = None;
-            } else {
-                return;
-            }
+        let cur_epoch = world.chain.chain_epoch();
+        self.in_flight_quotes
+            .retain(|_, meta| meta.epoch == cur_epoch);
+        let max_quotes = self
+            .max_concurrent_quotes
+            .unwrap_or(world.cfg.taker.max_concurrent_quotes)
+            .max(1);
+        if self.in_flight_quotes.len() >= max_quotes {
+            return;
         }
         if !self.is_enabled(world) || self.is_backed_off(world.now) {
             return;
@@ -222,7 +233,9 @@ impl TakerPlanner for MooseTakerPlanner {
                 continue;
             }
             let pair_key = (addr_in, addr_out);
-            if self.is_in_cooldown(pair_key, world.now, cooldown) {
+            if self.in_flight_quotes.contains_key(&pair_key)
+                || self.is_in_cooldown(pair_key, world.now, cooldown)
+            {
                 continue;
             }
             let in_cat = usize::from(snap.tokens[in_idx].category);
@@ -335,12 +348,15 @@ impl TakerPlanner for MooseTakerPlanner {
         }
 
         if let Some((_score, req)) = best_req {
-            self.in_flight_quote = Some(PendingQuoteMeta {
-                request_id: req.request_id,
-                epoch: req.epoch,
-                registry_generation: req.registry_generation,
-                pair_key: req.pair_key,
-            });
+            self.in_flight_quotes.insert(
+                req.pair_key,
+                PendingQuoteMeta {
+                    request_id: req.request_id,
+                    epoch: req.epoch,
+                    registry_generation: req.registry_generation,
+                    pair_key: req.pair_key,
+                },
+            );
             self.next_request_id = self.next_request_id.saturating_add(1);
             out.push(Action::RequestMooseQuote(req));
         }
@@ -355,9 +371,9 @@ impl TakerPlanner for MooseTakerPlanner {
         scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
-        if let Some(meta) = self.in_flight_quote {
+        if let Some(meta) = self.in_flight_quotes.get(&resp.pair_key).copied() {
             if meta.request_id == resp.request_id {
-                self.in_flight_quote = None;
+                self.in_flight_quotes.remove(&resp.pair_key);
                 if meta.pair_key != resp.pair_key
                     || world
                         .pool()
@@ -366,7 +382,7 @@ impl TakerPlanner for MooseTakerPlanner {
                     return;
                 }
             } else {
-                // Ignore unsolicited or older quote while a newer request is in flight.
+                // Ignore unsolicited or older quote while a newer request is in flight for this pair.
                 return;
             }
         }
@@ -656,6 +672,10 @@ impl TakerPlanner for MooseTakerPlanner {
             final_min_out,
         );
 
+        let sender_tier = pricer.taker_sender_tier(world, &resp.pair_label, &decision);
+        let bid_funded_by_contract =
+            pricer.taker_bid_funded_by_contract(world, &resp.pair_label, &decision);
+
         out.push(Action::ExecuteTaker(Box::new(TakerAction {
             client_tag: 0,
             pair_label: resp.pair_label.clone(),
@@ -672,8 +692,8 @@ impl TakerPlanner for MooseTakerPlanner {
             taker_gas_limit: 0,
             access_list: Vec::new(),
             send_at: sched.send_at,
-            bid_funded_by_contract: false,
-            sender_tier: SenderTier::Any,
+            bid_funded_by_contract,
+            sender_tier,
             taker_calldata: final_taker_calldata,
             used_onchain_sizing: quote.used_onchain_sizing,
             target_block: sched.target_block,

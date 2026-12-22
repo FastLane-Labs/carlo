@@ -6280,3 +6280,228 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
         "depth from superseded epoch must not be eligible for sizing"
     );
 }
+
+// =============================================================================
+// 39. Multi-pair concurrent Moose quotes, pricer tier/bid funding, wake cadence,
+//     send_wake(), and same-turn ActionBuf lifecycle hooks
+// =============================================================================
+
+#[test]
+fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+
+    // 1. Configurable in_flight_tick_ms and send_wake() work cleanly.
+    let mut cfg = base_config();
+    cfg.runtime.idle_tick_ms = 250;
+    cfg.runtime.in_flight_tick_ms = 75;
+    cfg.taker.max_concurrent_quotes = 2;
+    cfg.taker.bundle_fresh_prices = false;
+    cfg.taker.use_onchain_sizing_call = false;
+
+    let (tx, mut rx) = crate::runtime::event_channel(64);
+    assert!(tx.send_wake());
+    assert!(matches!(rx.try_recv().unwrap(), Event::Wake));
+
+    // 2. Same-turn ActionBuf emission from on_action_rejected_with_actions & on_tx_observed_with_actions.
+    struct ReactiveStrategy {
+        emitted_fallback: bool,
+    }
+    impl Strategy for ReactiveStrategy {
+        fn name(&self) -> &'static str {
+            "reactive-strategy"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if matches!(event, Event::TimerTick) && !self.emitted_fallback {
+                // Force a rejection by emitting RawTx in ShadowMode::Local.
+                out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    client_tag: 42,
+                    label: "primary",
+                    to: [0x11; 20],
+                    calldata: vec![0x01],
+                    value_wei: 0,
+                    gas_limit: 50_000,
+                    max_fee_per_gas_wei: 50_000_000_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_effective_tip_cap: None,
+                    sender_tier: carlo_core::execution::SenderTier::Any,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: Vec::new(),
+                    target_block: 101,
+                    send_at: None,
+                    cancel: None,
+                }));
+            }
+        }
+        fn on_action_rejected_with_actions(
+            &mut self,
+            _world: &WorldState,
+            client_tag: u64,
+            _reason: carlo_core::execution::ActionRejectReason,
+            out: &mut ActionBuf,
+        ) {
+            if client_tag == 42 && !self.emitted_fallback {
+                self.emitted_fallback = true;
+                out.push(Action::CustomEffect(Box::new(99u32)));
+            }
+        }
+        fn on_tx_observed_with_actions(
+            &mut self,
+            _world: &WorldState,
+            inc: &ChainTxInclusion,
+            _observed_at: Instant,
+            out: &mut ActionBuf,
+        ) {
+            if inc.tx_index == Some(7) {
+                out.push(Action::CustomEffect(Box::new(77u32)));
+            }
+        }
+    }
+
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, ReactiveStrategy { emitted_fallback: false });
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::Custom(_))),
+        "on_action_rejected_with_actions must emit follow-up command in the exact same turn"
+    );
+    let cmds_obs = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x55; 32],
+                sender: [0xef; 20],
+                nonce: 1,
+                status: true,
+                block_number: 100,
+                tx_index: Some(7),
+                gas_used: 21_000,
+                effective_gas_price: 50_000_000_000,
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(1),
+        now_ns + 1_000_000,
+    );
+    assert!(
+        cmds_obs.iter().any(|c| matches!(c, Command::Custom(_))),
+        "on_tx_observed_with_actions must emit follow-up command in the exact same turn"
+    );
+
+    // 3. Configurable in_flight_tick_ms drives EngineCore::next_deadline().
+    core.world.in_flight.insert(crate::world::InFlightTx {
+        dispatch_id: 1,
+        client_tag: 0,
+        kind: carlo_core::execution::TxKind::Custom,
+        sender: [0xaa; 20],
+        nonce: 0,
+        tx_hash: Some([0xbb; 32]),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 1_000_000_000,
+        is_fastlane: false,
+        publication_lane: None,
+        publication_seq: None,
+        publication_lane_seq: None,
+        publication_registry_generation: None,
+        publication_valid_until_block: None,
+        publication_sides_mask: None,
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: false,
+        early_booking: None,
+        cancel: None,
+    });
+    assert_eq!(
+        core.next_deadline(),
+        Some(core.world.now + Duration::from_millis(75))
+    );
+
+    // 4. Multi-pair MooseTakerPlanner allows two concurrent quotes (one per directed pair).
+    let pair_fwd = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+        depth_probe_usd: None,
+    };
+    let (mut w2, fwd_key) = setup_taker_world(cfg.clone(), pair_fwd.clone(), t0, now_ns, 22.0);
+    let rev_key = (fwd_key.1, fwd_key.0);
+    let mut cfg2 = (*w2.cfg).clone();
+    cfg2.taker.pairs.push(TakerPairConfig {
+        token_in: "WMON".to_owned(),
+        token_out: "USDC".to_owned(),
+        monte_market_rate_key: Some("wmon_usdc_rate".to_owned()),
+        ..pair_fwd
+    });
+    w2.cfg = Arc::new(cfg2);
+    w2.rebind_signals();
+    w2.signals.set_market_rate(
+        "wmon_usdc_rate",
+        0.055,
+        true,
+        t0,
+        Some(now_ns),
+    );
+    let rev_depth = crate::world::CachedPairDepth {
+        epoch: w2.chain.chain_epoch(),
+        depth: Arc::new(crate::moose::MooseDepthSnapshot {
+            lanes: vec![MooseLaneDepth {
+                max_input_raw: 100_000_000_000_000_000_000_000, // 100,000 WMON (18 dec)
+                start_offset_wad: 0,
+                slope_wad_per_input: 0,
+                quad_wad_per_input2: 0,
+            }],
+            routes: vec![],
+            simulation_block: 0,
+            est_tx_gas: 250_000,
+            est_execution_gas: 180_000,
+        }),
+        updated_at: t0,
+    };
+    w2.moose_depths.insert(rev_key, rev_depth);
+    let mut core2 = EngineCore::new(
+        w2,
+        StandardStrategy::defaults(&cfg).with_taker_planner(
+            crate::strategy::MooseTakerPlanner::new(100, 1_000).with_max_concurrent_quotes(2),
+        ),
+    );
+    let c1 = core2.step(Event::TimerTick, t0, now_ns);
+    let req1 = c1.iter().find_map(|c| match c {
+        Command::FetchMooseQuote(r) => Some(r.clone()),
+        _ => None,
+    }).expect("first pair must emit FetchMooseQuote");
+    let c2 = core2.step(Event::TimerTick, t0 + Duration::from_millis(1), now_ns + 1_000_000);
+    let req2 = c2.iter().find_map(|c| match c {
+        Command::FetchMooseQuote(r) => Some(r.clone()),
+        _ => None,
+    }).expect("second pair must emit concurrent FetchMooseQuote when max_concurrent_quotes = 2");
+    assert_ne!(req1.pair_key, req2.pair_key);
+    let c3 = core2.step(Event::TimerTick, t0 + Duration::from_millis(2), now_ns + 2_000_000);
+    assert!(
+        !c3.iter().any(|c| matches!(c, Command::FetchMooseQuote(_))),
+        "must stop at max_concurrent_quotes = 2"
+    );
+}
