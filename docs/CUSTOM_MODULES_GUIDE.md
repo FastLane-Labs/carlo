@@ -55,6 +55,24 @@ monte-signals = { path = "../monte/crates/signals" }
 
 *(If you only subscribe to an external Monte NATS publisher via `carlo-bot`, you only need `carlo-core` and `carlo-bot`.)*
 
+**Non-sibling checkouts & git worktrees:** If `monte/` is not at `../monte` relative to `carlo/`, override the path dependencies in your downstream repo's `.cargo/config.toml` (keeping `carlo` unchanged):
+
+```toml
+[patch."../monte"]
+# Or use per-crate paths if Cargo resolves them relative to the workspace root:
+# monte-config = { path = "/abs/path/to/monte/crates/config" }
+```
+
+*(Cargo resolves `[dependencies]` `path` entries relative to each manifest, so when using worktrees either place symlinks/checkouts at the matching relative layout or override individual `monte-*` crates in your workspace manifest.)*
+
+**Avoiding `serde_json/arbitrary_precision` when injecting packets directly:** By default, `carlo-inprocess` enables its `nats-market-data` feature, which pulls in `monte-market-data` (and transitively `apache-avro`, `bigdecimal`, and `serde_json/arbitrary_precision`). If your application feeds `DirectMarketPacket`s directly in-process and does not consume Monte NATS `md.*` subjects, disable default features:
+
+```toml
+carlo-inprocess = { path = "../carlo/crates/carlo-inprocess", default-features = false }
+```
+
+With `default-features = false`, call `.with_disable_nats_market_data(true)` on `InProcessApp`.
+
 ---
 
 ## 2. Core Guarantees You Get Automatically
@@ -137,6 +155,20 @@ pub trait Strategy: 'static {
 
 See [`crates/carlo-bot/examples/custom_strategy.rs`](../crates/carlo-bot/examples/custom_strategy.rs) for a compile-verified example of both Option A and Option B.
 
+### `StandardStrategy` vs. Custom `Strategy` Event Visibility
+
+`StandardStrategy` handles the core trading loop and ignores events it does not consume. Implement `Strategy` directly when your strategy needs early consensus, raw storage, leader-schedule, or custom events:
+
+| Event / Hook | `StandardStrategy` | Custom `impl Strategy` |
+| --- | --- | --- |
+| `Event::Chain(Block / ResnapshotLoaded)` | Evaluates Taker + Maker | Full access |
+| `Event::Chain(BlockStart / BlockQc / StorageUpdated)` | Ignored | Full access |
+| `Event::LeaderScheduleUpdated` | Ignored (read via `world.leader`) | Full access |
+| `Event::SignalsUpdated / SignalDelta` | Evaluates Taker + Maker | Full access |
+| `Event::Custom(_)` | Ignored | Full access |
+| `on_action_rejected` | Default no-op | Full access |
+| `on_tx_broadcast / on_tx_observed / on_tx_included` | Forwarded to `SendScheduler` | Full access |
+
 ---
 
 ## 5. Programmatic Embedding and Monte Signal Plans (`carlo-inprocess`)
@@ -198,10 +230,21 @@ fn check_readiness(cfg: BotConfig) -> Result<bool> {
 ```
 
 Key `carlo-inprocess` capabilities:
-- **`@root` auto-binding:** Set `monte_valuation_key = "@root"` (`ROOT_VALUATION_SENTINEL`) in TOML to bind automatically to an exported artifact's `valuation_id`.
+- **`@root` auto-binding (single-token only):** Set `monte_valuation_key = "@root"` (`ROOT_VALUATION_SENTINEL`) in TOML to bind automatically to an exported artifact's `valuation_id`. `MontePlan::validate()` rejects configs where multiple tokens use `@root`. For multi-token graphs, bind each token explicitly via `MontePlan::bind_valuation("token_key", "signal_id")`, plus `bind_aux` / `require_aux` for auxiliary signals:
+  ```rust
+  let plan = MontePlan::from_file(&cfg, path, registry)?
+      .bind_valuation("mon_fair_usd", "mon_expr")
+      .bind_valuation("eth_fair_usd", "eth_expr")
+      .require_aux("micro", "mon_microprice", None)
+      .validate()?;
+  ```
 - **Validated namespace:** `MontePlan::validate()` enforces destination-key uniqueness across assets, rejects unused `bind_valuation` typos, and checks `BotConfig` compatibility when launched via `from_plan`.
+- **NATS disabling caveat:** `InProcessApp` automatically sets `accept_nats_valuations = false` so external NATS valuations never overwrite inline signals, **but control subjects (`short.*` / `side_control.*`) stay subscribed** unless you also call `.with_disable_control_nats(true)`.
+- **Feed validity vs. signal validity:** Monte tracks both per-signal validity and upstream feed health (sequence gaps, silence limits, packet age). A signal with a finite cached value still evaluates invalid in `world.signals` if any transitive feed dependency is marked stale or gapped by `MarketDataEngine`.
+- **Dedicated signal-thread ingestion:** For zero-hop direct feeds, push `DirectMarketPacket`s via `FeedHandles::direct_packets` (from `with_feed_starter`). Core coalesces up to `runtime.max_signal_coalesce` packets per flush and only sends `Event::Wake` when Core is sleeping.
 - **Custom Rust `Signal` types:** Register constructors on `SignalRegistry` before calling `MontePlan::from_json` (see [`crates/carlo-inprocess/examples/custom_signal.rs`](../crates/carlo-inprocess/examples/custom_signal.rs)).
 - **Clean multi-instance lifecycle:** Multiple `InProcessApp` instances can coexist under one Tokio runtime with independent shutdown watches; normal shutdown, closed watches, and aborted futures cleanly stop Core and reader threads.
+- **Onchain snapshot schema version:** `carlo-core`'s built-in `getPoolData(0, 20)` decoder expects `PropAMM` `schemaVersion == 9`; contracts with a different layout require a matching decoder update.
 
 ---
 
