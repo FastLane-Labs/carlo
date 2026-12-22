@@ -1,9 +1,9 @@
 //! Curve-style N-token StableSwap invariant pool model.
 //!
-//! Solves `A * n^n * sum(x_i) + D = A * D * n^n + D^(n+1) / (n^n * prod(x_i))` in exact `U256`
-//! Newton-Raphson arithmetic for quoting, computes exact implicit-differentiation `(r0, r1, r2)`
-//! derivatives at `x = 0`, supports `TokenExchange`/`AddLiquidity`/`RemoveLiquidity` log deltas,
-//! and supports `balances(uint256)` + `A()` RPC polling.
+//! Solves `Ann * sum(x_i) + D = Ann * D + D^(n+1) / (n^n * prod(x_i))` with Curve's onchain
+//! amplification convention `Ann = A * n` in exact `U256` Newton-Raphson arithmetic for quoting,
+//! computes exact implicit-differentiation `(r0, r1, r2)` derivatives at `x = 0`, supports
+//! `TokenExchange` log deltas, and supports `balances(uint256)` + `A()` RPC polling.
 
 use crate::math::{U256, event_topic, fn_selector, pow10_f64, read_abi_i128, read_abi_u256};
 use crate::types::{
@@ -154,7 +154,8 @@ impl StableSwapPool {
         if s.is_zero() {
             return Some(U256::ZERO);
         }
-        let ann = U256::from_u64(amp).checked_mul(U256::from_u64(n.pow(n as u32)))?;
+        // Curve's onchain `A()` convention uses `Ann = A * n`.
+        let ann = U256::from_u64(amp).checked_mul(n_u256)?;
         let ann_minus_1 = ann.saturating_sub(U256::ONE);
         let mut d = s;
         for _ in 0..255 {
@@ -190,7 +191,8 @@ impl StableSwapPool {
         }
         let n = xp.len() as u64;
         let n_u256 = U256::from_u64(n);
-        let ann = U256::from_u64(amp).checked_mul(U256::from_u64(n.pow(n as u32)))?;
+        // Curve's onchain `A()` convention uses `Ann = A * n`.
+        let ann = U256::from_u64(amp).checked_mul(n_u256)?;
 
         let mut c = d;
         let mut s_prime = U256::ZERO;
@@ -243,8 +245,8 @@ impl StableSwapPool {
 
         // In normalized 1.0-scale human units:
         //   F(x, y) = c1 * (x + y) - K / (x * y) = const
-        //   c1 = A * n^n,  K = D^(n+1) / (n^n * prod_{k != i,j} x_k)
-        let c1 = (self.amp as f64) * n_pow_n;
+        //   c1 = Ann = A * n,  K = D^(n+1) / (n^n * prod_{k != i,j} x_k)
+        let c1 = (self.amp as f64) * n;
         let mut prod_other = 1.0f64;
         for (k, xk) in xp.iter().enumerate() {
             if k != i && k != j {

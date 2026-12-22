@@ -1125,6 +1125,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             rpc: rpc.clone(),
             moose,
             prop_amm,
+            prop_amm_bootstrap,
             wmon,
             gas_refiller,
             updater_addrs: updater_addrs.clone(),
@@ -1208,7 +1209,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 tracked_xstocks.push(addr);
             }
         }
-        let initial_xstock_schedules = if !synthetic_local && !tracked_xstocks.is_empty() {
+        let initial_xstock_schedules =
+            if prop_amm_bootstrap && !synthetic_local && !tracked_xstocks.is_empty() {
             rpc.read_xstock_schedules_at(
                 &tracked_xstocks,
                 &initial_head.block_tag(),

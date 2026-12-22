@@ -169,6 +169,7 @@ pub struct AsyncWorkers {
     pub rpc: RpcClient,
     pub moose: Option<MooseClient>,
     pub prop_amm: [u8; 20],
+    pub prop_amm_bootstrap: bool,
     pub wmon: [u8; 20],
     pub gas_refiller: Option<LocalSigner>,
     pub updater_addrs: Vec<[u8; 20]>,
@@ -198,6 +199,11 @@ impl AsyncWorkers {
                             Some(h) => h,
                             None => w.rpc.latest_block_head().await?.into(),
                         };
+                        if !w.prop_amm_bootstrap {
+                            let placeholder =
+                                DecodedPoolSnapshot::empty_placeholder(head.block_number);
+                            return Ok::<_, anyhow::Error>((head, placeholder, Vec::new()));
+                        }
                         let snap = w
                             .rpc
                             .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
@@ -565,13 +571,16 @@ impl AsyncWorkers {
 
             Command::PollVenues {
                 block_number,
+                block_hash,
                 block_tag,
                 proposal_key,
                 requests,
             } => {
                 self.rt_handle.spawn(async move {
                     let poller = VenueRpcPoller::default();
-                    let outputs = poller.poll_batch(&w.rpc, &block_tag, requests).await;
+                    let outputs = poller
+                        .poll_batch_at_hash(&w.rpc, block_hash, &block_tag, requests)
+                        .await;
                     for item in outputs {
                         let _ = w.event_tx.send(Event::VenueRpcUpdated(Box::new(
                             VenueRpcUpdate {
@@ -1242,6 +1251,7 @@ mod tests {
                     rpc,
                     moose: Some(moose),
                     prop_amm: [0x11; 20],
+                    prop_amm_bootstrap: true,
                     wmon: [0x22; 20],
                     gas_refiller: None,
                     updater_addrs: vec![],
@@ -1363,6 +1373,7 @@ mod tests {
                 rpc,
                 moose: Some(moose),
                 prop_amm: [0x11; 20],
+                prop_amm_bootstrap: true,
                 wmon: [0x22; 20],
                 gas_refiller: None,
                 updater_addrs: vec![],
@@ -1508,6 +1519,7 @@ mod tests {
                 rpc,
                 moose: Some(moose),
                 prop_amm: [0x11; 20],
+                prop_amm_bootstrap: true,
                 wmon: [0x22; 20],
                 gas_refiller: None,
                 updater_addrs: vec![],

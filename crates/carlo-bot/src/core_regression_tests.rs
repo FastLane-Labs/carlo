@@ -7748,3 +7748,388 @@ fn rpc_client_custom_pool_state_decoder_overrides_default_abi() {
         let _ = server.await;
     });
 }
+
+mod venue_sync_regression_tests {
+    use super::*;
+    use carlo_venues::models::v2::TOPIC_V2_SYNC;
+    use carlo_venues::{
+        ConstantProductV2Pool, PoolKey, QuoteContext, TokenInfo, U256, UpdateMode, VenueStore,
+    };
+
+    const VENUE: [u8; 20] = [0xab; 20];
+    const KEY: PoolKey = PoolKey::Address(VENUE);
+
+    struct Observer;
+    impl Strategy for Observer {
+        fn name(&self) -> &'static str {
+            "observer"
+        }
+        fn on_event(&mut self, _: &WorldState, _: &Event, _: &mut ActionBuf) {}
+    }
+
+    fn setup(t: Instant, bootstrap: bool) -> EngineCore<Observer> {
+        let mut world = WorldState::new(
+            Arc::new(base_config()),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t,
+            100_000_000_000,
+        )
+        .unwrap();
+        let mut s = VenueStore::default();
+        s.register_pool(Box::new(
+            ConstantProductV2Pool::new(
+                VENUE,
+                "v2",
+                TokenInfo::new([1; 20], 6),
+                TokenInfo::new([2; 20], 6),
+                0,
+                UpdateMode::default(),
+            )
+            .with_reserves(1000, 1000, 100),
+        ))
+        .unwrap();
+        world.prop_amm_bootstrap = bootstrap;
+        world.venues = Some(s);
+        let mut core = EngineCore::new(world, Observer);
+        let initial = if bootstrap {
+            two_token_snap(100, 1)
+        } else {
+            DecodedPoolSnapshot::empty_placeholder(100)
+        };
+        core.seed_initial_state(head_id(100, 1, 0, t), Arc::new(initial))
+            .unwrap();
+        core
+    }
+
+    fn send(core: &mut EngineCore<Observer>, event: ChainEvent) -> Vec<Command> {
+        core.step(
+            Event::Chain {
+                event,
+                from_fallback: false,
+            },
+            Instant::now(),
+            101_000_000_000,
+        )
+    }
+
+    fn block(n: u64, hash: u8, pid: u8, parent: u8, res: u128) -> ChainEvent {
+        let mut head = head_id(n, hash, parent, Instant::now());
+        head.proposal_id = Some([pid; 32]);
+        let logs = if res == 0 {
+            vec![]
+        } else {
+            vec![ChainLog {
+                address: VENUE,
+                topics: vec![*TOPIC_V2_SYNC],
+                data: [
+                    U256::from_u128(1000).to_be_bytes(),
+                    U256::from_u128(res).to_be_bytes(),
+                ]
+                .concat(),
+            }]
+        };
+        ChainEvent::Block {
+            head,
+            logs,
+            snapshot: None,
+        }
+    }
+
+    fn reserves(c: &EngineCore<Observer>) -> (u128, u128) {
+        c.world
+            .venues()
+            .unwrap()
+            .get_as::<ConstantProductV2Pool>(KEY)
+            .unwrap()
+            .reserves()
+    }
+
+    #[test]
+    fn hash_only_rejection_rolls_back_proposal_tree_and_venue_store_together() {
+        let mut c = setup(Instant::now(), false);
+        send(&mut c, block(101, 2, 12, 1, 2000));
+        send(
+            &mut c,
+            ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: [2; 32],
+                proposal_id: None,
+                reason: "rejected".into(),
+            },
+        );
+        assert_eq!(c.world.head().unwrap().block_number, 100);
+        assert_eq!(reserves(&c), (1000, 1000));
+    }
+
+    #[test]
+    fn hash_only_finalization_switches_proposal_tree_and_venue_store_together() {
+        let mut c = setup(Instant::now(), true);
+        send(&mut c, block(101, 2, 12, 1, 2000));
+        send(&mut c, block(101, 3, 13, 1, 3000));
+        send(
+            &mut c,
+            ChainEvent::BlockFinalized {
+                block_number: 101,
+                block_hash: [2; 32],
+                proposal_id: None,
+            },
+        );
+        assert_eq!(c.world.head().unwrap().block_hash, [2; 32]);
+        assert_eq!(reserves(&c), (1000, 2000));
+    }
+
+    #[test]
+    fn delayed_lower_sibling_without_bootstrap_keeps_core_and_venues_aligned() {
+        let mut c = setup(Instant::now(), false);
+        send(&mut c, block(101, 2, 12, 1, 2000));
+        send(&mut c, block(102, 3, 13, 2, 3000));
+        send(&mut c, block(101, 4, 14, 1, 4000));
+        assert_eq!(c.world.head().unwrap().block_number, 102);
+        assert_eq!(
+            c.world.head().unwrap().block_number,
+            c.world.venues().unwrap().active_block_number()
+        );
+        assert_eq!(reserves(&c), (1000, 3000));
+    }
+
+    #[test]
+    fn block_gap_without_bootstrap_invalidates_stale_venues_and_schedules_poll() {
+        let mut c = setup(Instant::now(), false);
+        let cmds = send(&mut c, block(105, 6, 16, 5, 0));
+        assert!(cmds.iter().any(|cmd| matches!(cmd, Command::PollVenues { .. })));
+        assert!(
+            c.world
+                .venues()
+                .unwrap()
+                .best_quote_for_pair([1; 20], [2; 20], 100, &QuoteContext::direct())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resnapshot_loaded_invalidates_stale_venues_and_schedules_poll() {
+        let mut c = setup(Instant::now(), true);
+        let cmds = send(&mut c, block(105, 6, 16, 5, 0));
+        assert!(cmds.iter().any(|cmd| matches!(cmd, Command::Resnapshot { .. })));
+        let cmds = c.step(
+            Event::ResnapshotLoaded {
+                epoch: c.world.chain.chain_epoch(),
+                head: head_id(105, 6, 5, Instant::now()),
+                snap: Arc::new(two_token_snap(105, 1)),
+                from_fallback: false,
+                refresh_senders: false,
+                allow_lower_height: false,
+            },
+            Instant::now(),
+            102_000_000_000,
+        );
+        assert!(c.world.is_chain_ready());
+        assert!(cmds.iter().any(|cmd| matches!(cmd, Command::PollVenues { .. })));
+        assert!(
+            c.world
+                .venues()
+                .unwrap()
+                .best_quote_for_pair([1; 20], [2; 20], 100, &QuoteContext::direct())
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn onchain_shadow_mode_rejects_live_embedded_snapshot_even_without_bootstrap() {
+    let t = Instant::now();
+    let cfg = base_config();
+    let mut w = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Onchain,
+        Some(sender_pool(4, 0, 100).0),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t,
+        100_000_000_000,
+    )
+    .unwrap();
+    w.prop_amm_bootstrap = false;
+    let mut c = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+    c.seed_initial_state(
+        head_id(100, 1, 0, t),
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+    let s = two_token_snap(101, 1);
+    assert!(!s.shadow_mode);
+    let cmds = c.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 2, 1, t),
+                logs: vec![],
+                snapshot: Some(Box::new(s)),
+            },
+            from_fallback: false,
+        },
+        t,
+        101_000_000_000,
+    );
+    let sent_maker = cmds.iter().any(|cmd| {
+        matches!(cmd, Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices)
+    });
+    assert!(
+        !sent_maker,
+        "Core must refuse MakerPrices for a live snapshot in onchain shadow mode"
+    );
+    assert!(c.fatal_error().is_some());
+}
+
+#[test]
+fn resync_required_suspends_raw_tx_dispatch_even_without_bootstrap() {
+    struct Tick;
+    impl Strategy for Tick {
+        fn name(&self) -> &'static str {
+            "tick"
+        }
+        fn on_event(&mut self, _: &WorldState, e: &Event, out: &mut ActionBuf) {
+            if matches!(e, Event::TimerTick) {
+                out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    client_tag: 0,
+                    label: "test",
+                    to: [7; 20],
+                    calldata: vec![],
+                    value_wei: 0,
+                    gas_limit: 100_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    max_effective_tip_cap: None,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: vec![],
+                    sender_tier: carlo_core::execution::SenderTier::Any,
+                    send_at: None,
+                    target_block: 101,
+                    cancel: None,
+                }));
+            }
+        }
+    }
+    let t = Instant::now();
+    let mut w = WorldState::new(
+        Arc::new(base_config()),
+        ShadowMode::Off,
+        Some(sender_pool(1, 0, 100).0),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t,
+        100_000_000_000,
+    )
+    .unwrap();
+    w.prop_amm_bootstrap = false;
+    let mut c = EngineCore::new(w, Tick);
+    c.seed_initial_state(
+        head_id(100, 1, 0, t),
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+    let resync_cmds = c.step(
+        Event::Chain {
+            event: ChainEvent::ResyncRequired {
+                reason: "gap".into(),
+            },
+            from_fallback: false,
+        },
+        t,
+        101_000_000_000,
+    );
+    assert!(!c.world.is_chain_ready());
+    assert!(
+        resync_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Resnapshot { .. }))
+    );
+    let cmds = c.step(Event::TimerTick, t, 102_000_000_000);
+    assert!(
+        !cmds.iter().any(|cmd| matches!(cmd, Command::SubmitTx(_))),
+        "Core must not emit SubmitTx during resync"
+    );
+    // Recovering via ResnapshotLoaded restores chain readiness and re-enables dispatch.
+    let _ = c.step(
+        Event::ResnapshotLoaded {
+            epoch: c.world.chain.chain_epoch(),
+            head: head_id(105, 6, 5, t),
+            snap: Arc::new(DecodedPoolSnapshot::empty_placeholder(105)),
+            from_fallback: false,
+            refresh_senders: true,
+            allow_lower_height: true,
+        },
+        t,
+        103_000_000_000,
+    );
+    assert!(c.world.is_chain_ready());
+    let recovered_cmds = c.step(Event::TimerTick, t, 104_000_000_000);
+    assert!(
+        recovered_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SubmitTx(_))),
+        "Core should resume dispatch after resnapshot recovery"
+    );
+}
+
+#[test]
+fn eth_call_at_block_hash_pins_eip1898_and_refuses_fallback_on_missing_block() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = match i {
+                    // Request 0: verifies EIP-1898 {"blockHash": "0x..."} succeeds directly.
+                    0 => {
+                        assert!(req.contains("\"blockHash\""), "expected EIP-1898 blockHash: {req}");
+                        r#"{"jsonrpc":"2.0","id":1,"result":"0xcafe"}"#
+                    }
+                    // Request 1: RPC rejects unknown blockHash -> must NOT fall back to numeric tag!
+                    1 => {
+                        assert!(req.contains("\"blockHash\""), "expected EIP-1898 blockHash: {req}");
+                        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"block not found"}}"#
+                    }
+                    // Request 2: unsupported param (-32602) -> triggers numeric fallback (not reached here if only 2 requests, keep for fallback test below).
+                    _ => r#"{"jsonrpc":"2.0","id":3,"result":"0xbeef"}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                if i == 1 {
+                    break;
+                }
+            }
+        });
+
+        let client = crate::rpc::RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        let ok = client
+            .eth_call_at_block_hash([0x11; 20], &[0xaa], [0x22; 32], "0x65")
+            .await
+            .unwrap();
+        assert_eq!(ok, vec![0xca, 0xfe]);
+
+        let err = client
+            .eth_call_at_block_hash([0x11; 20], &[0xaa], [0x33; 32], "0x65")
+            .await;
+        assert!(
+            err.is_err(),
+            "missing blockHash must fail rather than falling back to ambiguous numeric height"
+        );
+        let _ = server.await;
+    });
+}

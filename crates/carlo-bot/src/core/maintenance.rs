@@ -4,6 +4,7 @@ use super::EngineCore;
 use crate::planning::token_symbol_for_addr;
 use crate::protocol::Command;
 use crate::strategy::Strategy;
+use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::ShadowMode;
 use carlo_core::execution::SenderStatusMetric;
 use std::sync::Arc;
@@ -13,8 +14,7 @@ use tracing::info;
 impl<S: Strategy> EngineCore<S> {
     pub(super) fn schedule_maintenance(&mut self, cmds: &mut Vec<Command>) {
         // 0. Retry pending recovery resnapshot even while unsynced (never stall recovery!).
-        if self.world.prop_amm_bootstrap
-            && !self.world.is_chain_ready()
+        if !self.world.is_chain_ready()
             && !self.resnap_in_flight
             && self
                 .next_resnap_retry_at
@@ -75,21 +75,7 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         // 3b. Optional VenueStore eth_call polling (for RpcPoll / Hybrid / NeedsRpcRefresh pools).
-        if !self.venue_poll_in_flight
-            && let Some(venues) = self.world.venues.as_ref()
-        {
-            let now_ms = self.world.now_unix_ns / 1_000_000;
-            let reqs = venues.pools_due_for_rpc_poll(head.block_number, now_ms);
-            if !reqs.is_empty() {
-                self.venue_poll_in_flight = true;
-                cmds.push(Command::PollVenues {
-                    block_number: head.block_number,
-                    block_tag: head.block_tag(),
-                    proposal_key: self.world.chain.active_key(),
-                    requests: reqs,
-                });
-            }
-        }
+        self.emit_venue_poll_if_due(&head, cmds);
 
         // 4. Moose liquidity-depth refresh.
         if self.world.cfg.taker.enabled
@@ -212,6 +198,31 @@ impl<S: Strategy> EngineCore<S> {
                 eff_spread_bps = format!("{spread_bps:.2}"),
                 "[SHADOW-LOCAL] simulated Maker quote"
             );
+        }
+    }
+
+    pub(super) fn emit_venue_poll_if_due(
+        &mut self,
+        head: &ChainBlockHead,
+        cmds: &mut Vec<Command>,
+    ) {
+        if self.venue_poll_in_flight {
+            return;
+        }
+        let Some(venues) = self.world.venues.as_ref() else {
+            return;
+        };
+        let now_ms = self.world.now_unix_ns / 1_000_000;
+        let reqs = venues.pools_due_for_rpc_poll(head.block_number, now_ms);
+        if !reqs.is_empty() {
+            self.venue_poll_in_flight = true;
+            cmds.push(Command::PollVenues {
+                block_number: head.block_number,
+                block_hash: head.block_hash,
+                block_tag: head.block_tag(),
+                proposal_key: self.world.chain.active_key(),
+                requests: reqs,
+            });
         }
     }
 

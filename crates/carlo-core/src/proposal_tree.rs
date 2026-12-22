@@ -381,6 +381,31 @@ impl ProposalTree {
             };
         }
 
+        // Incremental update (`snapshot == None`): apply `PropAMM` logs along strict ancestry.
+        self.apply_incremental_block(Some(prop_amm), head, logs)
+    }
+
+    /// Advances `ProposalTree` for a block without requiring an authoritative `PropAMM` snapshot
+    /// or `PropAMM` log scanning (used when `PropAMM` bootstrap is disabled).
+    ///
+    /// Preserves exact `parent_hash` ancestry, sibling isolation, stale lower-height protection,
+    /// gap detection, and per-proposal sender overlays while carrying an empty placeholder pool
+    /// snapshot.
+    pub fn apply_head_only_block(&mut self, head: ChainBlockHead) -> BlockApplyOutcome {
+        let key = ProposalKey::from_head(&head);
+        if self.is_rejected(key, head.block_hash) {
+            return BlockApplyOutcome::IgnoredStale;
+        }
+        self.apply_incremental_block(None, head, &[])
+    }
+
+    fn apply_incremental_block(
+        &mut self,
+        prop_amm: Option<[u8; 20]>,
+        head: ChainBlockHead,
+        logs: &[ChainLog],
+    ) -> BlockApplyOutcome {
+        let key = ProposalKey::from_head(&head);
         // Incremental update (`snapshot == None`): refuse to advance while unsynced!
         if !self.synced {
             return BlockApplyOutcome::NeedsResnapshot {
@@ -400,10 +425,12 @@ impl ProposalTree {
         if let Some(existing) = self.nodes.get(&key).cloned() {
             let mut pool_arc = Arc::clone(&existing.pool);
             let mut applied_logs = 0usize;
-            if !logs.is_empty() {
+            if let Some(prop_amm_addr) = prop_amm
+                && !logs.is_empty()
+            {
                 let pool_mut = Arc::make_mut(&mut pool_arc);
                 for log in logs {
-                    match apply_prop_amm_log(pool_mut, prop_amm, log) {
+                    match apply_prop_amm_log(pool_mut, prop_amm_addr, log) {
                         PoolDeltaOutcome::Applied => applied_logs += 1,
                         PoolDeltaOutcome::Ignored => {}
                         PoolDeltaOutcome::NeedsResnapshot(reason) => {
@@ -499,26 +526,35 @@ impl ProposalTree {
             pool_mut.block_number = head.block_number;
             pool_mut.base_fee_per_gas = head.base_fee_wei;
             pool_mut.parent_block_hash = head.parent_hash.unwrap_or(parent.head.block_hash);
-            for log in logs {
-                match apply_prop_amm_log(pool_mut, prop_amm, log) {
-                    PoolDeltaOutcome::Applied => applied_logs += 1,
-                    PoolDeltaOutcome::Ignored => {}
-                    PoolDeltaOutcome::NeedsResnapshot(reason) => {
-                        self.synced = false;
-                        self.bump_epoch();
-                        return BlockApplyOutcome::NeedsResnapshot {
-                            reason,
-                            reorg_detected,
-                        };
+            if let Some(prop_amm_addr) = prop_amm {
+                for log in logs {
+                    match apply_prop_amm_log(pool_mut, prop_amm_addr, log) {
+                        PoolDeltaOutcome::Applied => applied_logs += 1,
+                        PoolDeltaOutcome::Ignored => {}
+                        PoolDeltaOutcome::NeedsResnapshot(reason) => {
+                            self.synced = false;
+                            self.bump_epoch();
+                            return BlockApplyOutcome::NeedsResnapshot {
+                                reason,
+                                reorg_detected,
+                            };
+                        }
                     }
                 }
             }
         }
 
-        if reorg_detected {
+        // Advance active tip ONLY if this proposal is >= active height (delayed lower siblings are
+        // cached cleanly without hijacking active_key or bumping the epoch).
+        let should_activate = self
+            .active()
+            .is_none_or(|cur| head.block_number >= cur.head.block_number);
+        let active_reorg = reorg_detected && should_activate;
+        if active_reorg {
             self.bump_epoch();
         }
-        let highest_seq = merge_canonical_seq(parent.highest_applied_price_seq, pool_arc.price_sequence);
+        let highest_seq =
+            merge_canonical_seq(parent.highest_applied_price_seq, pool_arc.price_sequence);
         let seq = self.alloc_seq();
         let mut node = ProposalNode {
             key,
@@ -533,10 +569,6 @@ impl ProposalTree {
         };
         let drained_accounts = self.drain_buffered_receipts_into(&mut node);
         self.insert_node(node);
-        // Advance active tip if this proposal is >= active height OR replaces the active branch.
-        let should_activate = self
-            .active()
-            .is_none_or(|cur| self.nodes[&key].head.block_number >= cur.head.block_number);
         let head_changed = should_activate && self.active_key != Some(key);
         if should_activate {
             self.active_key = Some(key);
@@ -545,7 +577,7 @@ impl ProposalTree {
         BlockApplyOutcome::Applied {
             key,
             head_changed,
-            reorg_detected,
+            reorg_detected: active_reorg,
             applied_logs,
             drained_accounts: if should_activate {
                 drained_accounts

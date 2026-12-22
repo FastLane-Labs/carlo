@@ -135,7 +135,8 @@ impl PropAmmVenuePool {
         if b >= MAX_TOKENS || a == b {
             return 0;
         }
-        let pair_id = a * (2 * MAX_TOKENS - a - 1) / 2 + (b - a - 1);
+        // Matches `PropAMMPoolData.pairLocation(a, b)`: `idx = b * (b - 1) / 2 + a` for `a < b`.
+        let pair_id = b * (b - 1) / 2 + a;
         let word_idx = usize::from(SLOT_PAIR_SPREAD) + pair_id / PAIR_SPREAD_PER_WORD;
         let bit_off = (pair_id % PAIR_SPREAD_PER_WORD) * 16;
         self.snap
@@ -187,10 +188,18 @@ impl PropAmmVenuePool {
         } else {
             snap.block_number
         };
-        let block_age = block_num.saturating_sub(u64::from(snap.posted_block));
-        if snap.max_age > 0 && block_age > u64::from(snap.max_age) {
-            bail!("PropAMM quote expired (age {block_age} > max_age {})", snap.max_age);
+        let posted_block = u64::from(snap.posted_block);
+        let max_age = u64::from(snap.max_age);
+        if posted_block == 0
+            || max_age == 0
+            || block_num < posted_block
+            || block_num - posted_block > max_age
+        {
+            bail!(
+                "PropAMM quote expired or invalid (block={block_num}, posted_block={posted_block}, max_age={max_age})"
+            );
         }
+        let block_age = block_num - posted_block;
         let p_in = tok_in
             .price_usd
             .filter(|p| p.is_finite() && *p > 0.0)
@@ -297,8 +306,8 @@ impl PropAmmVenuePool {
             }
             _ => (0.0, 0.0),
         };
-        let exit_mult = match tok_out.wrapper_kind {
-            1 => 1.0 / (1.0 + (tok_out.wrapper_coeff_wad as f64 / WAD_F64)),
+        let exit_curve = match tok_out.wrapper_kind {
+            1 => ExitCurve::Linear(1.0 / (1.0 + (tok_out.wrapper_coeff_wad as f64 / WAD_F64))),
             2 => {
                 let target_usd = snap
                     .categories
@@ -306,19 +315,27 @@ impl PropAmmVenuePool {
                     .map(|c| c.wrapper_target_micro_usd as f64 / 1e6)
                     .unwrap_or(0.0);
                 if target_usd > 0.0 {
-                    let slope = (tok_out.wrapper_coeff_wad as f64 / WAD_F64)
+                    let k = (tok_out.wrapper_coeff_wad as f64 / WAD_F64)
                         * (f64::from(tok_out.wrapper_refund_permille) / 1000.0)
                         / target_usd;
-                    let denom = 1.0 - slope * out_inv_usd;
-                    if denom <= 0.0 {
-                        bail!("PropAMM nonpositive wrapper exit value");
+                    if k > 0.0 {
+                        let b = 1.0 - k * out_inv_usd;
+                        if b <= 0.0 {
+                            bail!("PropAMM nonpositive wrapper exit value");
+                        }
+                        ExitCurve::Quadratic {
+                            k,
+                            inventory_usd: out_inv_usd,
+                            b,
+                        }
+                    } else {
+                        ExitCurve::Linear(1.0)
                     }
-                    1.0 / denom
                 } else {
-                    1.0
+                    ExitCurve::Linear(1.0)
                 }
             }
-            _ => 1.0,
+            _ => ExitCurve::Linear(1.0),
         };
 
         // Optional onchain execution defense friction for auction-route swaps.
@@ -344,10 +361,13 @@ impl PropAmmVenuePool {
         let rem_in_cap_raw = tok_in_cap.saturating_sub(tok_in.physical_balance);
         let avail_out_raw = tok_out.physical_balance;
         let lin_cost = base_spread_frac + kelly_lin + wrap_lin;
-        let spot_eff_ratio = ((1.0 - lin_cost).max(0.0)) * (1.0 - defense_frac) * exit_mult;
-        let spot_rate = (p_in / p_out) * spot_eff_ratio;
-        let max_in_from_out_raw = if spot_rate > 0.0 {
-            (((avail_out_raw as f64) / out_scale) / spot_rate * in_scale)
+        let net_in_frac = (1.0 - lin_cost).max(0.0);
+        let net_def = (1.0 - defense_frac).max(0.0);
+        let max_in_from_out_raw = if net_in_frac > 0.0 && net_def > 0.0 {
+            let target_out_usd = ((avail_out_raw as f64) / out_scale) * p_out / net_def;
+            let budget_needed = exit_curve.budget_for_output(target_out_usd);
+            let max_in_human = (budget_needed / net_in_frac) / p_in;
+            (max_in_human * in_scale)
                 .floor()
                 .clamp(0.0, u128::MAX as f64) as u128
         } else {
@@ -362,11 +382,92 @@ impl PropAmmVenuePool {
             p_out,
             lin_cost,
             quad_cost_per_usd: kelly_quad + vol_quad + wrap_quad,
-            exit_mult,
+            exit_curve,
             defense_frac,
             avail_out_raw,
             max_input_raw,
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExitCurve {
+    Linear(f64),
+    /// Exact inverse of `PropAMMRoutingMath.outputForBudget` for `wrapper_kind == 2`:
+    /// `budget(Y) = (1 - k * I) * Y + 0.5 * k * Y^2` for `Y <= I`, capped at `full_credit = 0.5 * k * I^2`.
+    Quadratic {
+        k: f64,
+        inventory_usd: f64,
+        /// `b = 1 - k * inventory_usd > 0`.
+        b: f64,
+    },
+}
+
+impl ExitCurve {
+    #[inline]
+    fn output_and_deriv(self, budget_usd: f64) -> (f64, f64) {
+        if budget_usd <= 0.0 {
+            return (0.0, self.deriv_at_zero().0);
+        }
+        match self {
+            Self::Linear(m) => (budget_usd * m, m),
+            Self::Quadratic {
+                k,
+                inventory_usd,
+                b,
+            } => {
+                let full_credit = 0.5 * k * inventory_usd * inventory_usd;
+                if budget_usd >= inventory_usd - full_credit {
+                    (budget_usd + full_credit, 1.0)
+                } else {
+                    let disc = (b * b + 2.0 * k * budget_usd).sqrt();
+                    let out = (2.0 * budget_usd) / (b + disc);
+                    (out, 1.0 / disc)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn budget_for_output(self, output_usd: f64) -> f64 {
+        if output_usd <= 0.0 {
+            return 0.0;
+        }
+        match self {
+            Self::Linear(m) => {
+                if m > 0.0 {
+                    output_usd / m
+                } else {
+                    0.0
+                }
+            }
+            Self::Quadratic {
+                k,
+                inventory_usd,
+                b,
+            } => {
+                if output_usd <= inventory_usd {
+                    b * output_usd + 0.5 * k * output_usd * output_usd
+                } else {
+                    (output_usd - 0.5 * k * inventory_usd * inventory_usd).max(0.0)
+                }
+            }
+        }
+    }
+
+    /// Returns `(F'(0), F''(0), F'''(0))` for `F(B) = outputForBudget(B)` at `B = 0`.
+    #[inline]
+    fn deriv_at_zero(self) -> (f64, f64, f64) {
+        match self {
+            Self::Linear(m) => (m, 0.0, 0.0),
+            Self::Quadratic { k, b, .. } => {
+                let inv_b = 1.0 / b;
+                let inv_b2 = inv_b * inv_b;
+                let inv_b3 = inv_b2 * inv_b;
+                let inv_b5 = inv_b3 * inv_b2;
+                (inv_b, -k * inv_b3, 3.0 * k * k * inv_b5)
+            }
+        }
     }
 }
 
@@ -377,7 +478,7 @@ struct PropAmmPairParams {
     p_out: f64,
     lin_cost: f64,
     quad_cost_per_usd: f64,
-    exit_mult: f64,
+    exit_curve: ExitCurve,
     defense_frac: f64,
     avail_out_raw: u128,
     max_input_raw: u128,
@@ -415,18 +516,18 @@ impl VenuePool for PropAmmVenuePool {
         let x_h = (consumed as f64) / in_scale;
         let v_usd = x_h * p.p_in;
         let budget_usd = (v_usd * (1.0 - p.lin_cost) - v_usd * v_usd * p.quad_cost_per_usd).max(0.0);
-        let out_usd = budget_usd * p.exit_mult * (1.0 - p.defense_frac);
+        let (out_usd_pre_def, exit_deriv) = p.exit_curve.output_and_deriv(budget_usd);
+        let out_usd = out_usd_pre_def * (1.0 - p.defense_frac);
         let out_h = out_usd / p.p_out;
         let amount_out_raw = (out_h * out_scale)
             .floor()
             .clamp(0.0, p.avail_out_raw as f64) as u128;
 
         // Instantaneous marginal rate dy/dx at x_h:
-        //   y(x) = (p_in / p_out) * exit_mult * (1 - defense) * (x*(1 - lin_cost) - quad*p_in*x^2)
-        //   y'(x) = (p_in / p_out) * exit_mult * (1 - defense) * ((1 - lin_cost) - 2*quad*p_in*x)
-        let scale_mult = (p.p_in / p.p_out) * p.exit_mult * (1.0 - p.defense_frac);
-        let marginal = (scale_mult * ((1.0 - p.lin_cost) - 2.0 * p.quad_cost_per_usd * v_usd))
-            .max(0.0);
+        //   y(x) = ((1 - defense) / p_out) * F(B(x))
+        //   y'(x) = ((1 - defense) / p_out) * F'(B(x)) * p_in * ((1 - lin_cost) - 2 * quad * v_usd)
+        let db_dx = p.p_in * ((1.0 - p.lin_cost) - 2.0 * p.quad_cost_per_usd * v_usd);
+        let marginal = (((1.0 - p.defense_frac) / p.p_out) * exit_deriv * db_dx).max(0.0);
         let fee_bps = (p.lin_cost + p.defense_frac + p.quad_cost_per_usd * v_usd) * 10_000.0;
 
         Ok(VenueQuote {
@@ -454,18 +555,23 @@ impl VenuePool for PropAmmVenuePool {
     ) -> Result<PoolCurve> {
         let p = self.eval_quote_params(token_in, token_out, ctx)?;
         let in_scale = pow10_f64(p.dec_in);
-        let scale_mult = (p.p_in / p.p_out) * p.exit_mult * (1.0 - p.defense_frac);
-        // Exact analytical derivatives of y(x) = scale_mult * ((1 - lin_cost)*x - quad*p_in*x^2):
-        //   m(x)   = y'(x)  = scale_mult * ((1 - lin_cost) - 2*quad*p_in*x)
-        //   r0     = m(0)   = scale_mult * (1 - lin_cost)
-        //   r1     = m'(0)  = -2 * scale_mult * quad * p_in
-        //   r2     = m''(0) = 0
-        let r0 = (scale_mult * (1.0 - p.lin_cost)).max(0.0);
-        let r1 = -2.0 * scale_mult * p.quad_cost_per_usd * p.p_in;
+        // Composed analytical derivatives of y(x) = C * F(B(x)) at x = 0:
+        //   C      = (1 - defense) / p_out
+        //   B'(0)  = p_in * (1 - lin_cost),  B''(0) = -2 * quad * p_in^2,  B'''(0) = 0
+        //   r0 = C * F'(0) * B'(0)
+        //   r1 = C * (F''(0) * B'(0)^2 + F'(0) * B''(0))
+        //   r2 = C * (F'''(0) * B'(0)^3 + 3 * F''(0) * B'(0) * B''(0))
+        let c = (1.0 - p.defense_frac) / p.p_out;
+        let b1 = (p.p_in * (1.0 - p.lin_cost)).max(0.0);
+        let b2 = -2.0 * p.quad_cost_per_usd * p.p_in * p.p_in;
+        let (f1, f2, f3) = p.exit_curve.deriv_at_zero();
+        let r0 = (c * f1 * b1).max(0.0);
+        let r1 = c * (f2 * b1 * b1 + f1 * b2);
+        let r2 = c * (f3 * b1 * b1 * b1 + 3.0 * f2 * b1 * b2);
         Ok(PoolCurve {
             r0,
             r1,
-            r2: 0.0,
+            r2,
             max_input_raw: p.max_input_raw,
             max_input_human: (p.max_input_raw as f64) / in_scale,
             max_output_raw: p.avail_out_raw,
@@ -485,8 +591,8 @@ impl VenuePool for PropAmmVenuePool {
         let p = self.eval_quote_params(token_in, token_out, ctx)?;
         let in_scale = pow10_f64(p.dec_in);
         let out_scale = pow10_f64(p.dec_out);
-        let scale_mult = (p.p_in / p.p_out) * p.exit_mult * (1.0 - p.defense_frac);
-        let r0 = (scale_mult * (1.0 - p.lin_cost)).max(0.0);
+        let (f1, _, _) = p.exit_curve.deriv_at_zero();
+        let r0 = (((1.0 - p.defense_frac) / p.p_out) * f1 * p.p_in * (1.0 - p.lin_cost)).max(0.0);
         let max_in_h = (p.max_input_raw as f64) / in_scale;
         let max_out_h = (p.avail_out_raw as f64) / out_scale;
         Ok(PoolCapacity {

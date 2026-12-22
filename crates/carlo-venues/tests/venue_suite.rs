@@ -1315,3 +1315,456 @@ fn custom_venue_pool_and_concurrent_snapshot_reader_stress() {
     let total_reads: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(total_reads > 0, "readers should observe coherent snapshots");
 }
+
+const REG_VENUE: [u8; 20] = [0x42; 20];
+const REG_KEY: PoolKey = PoolKey::Address(REG_VENUE);
+
+fn seeded_v2_store() -> VenueStore {
+    let mut s = VenueStore::default();
+    s.register_pool(Box::new(
+        ConstantProductV2Pool::new(
+            REG_VENUE,
+            "v2",
+            TokenInfo::new(TOK_USDC, 6),
+            TokenInfo::new(TOK_USDT, 6),
+            0,
+            UpdateMode::default(),
+        )
+        .with_reserves(1000, 1000, 100),
+    ))
+    .unwrap();
+    s.seed_canonical(&head_at(100, 1, None));
+    s
+}
+
+fn v2_sync_log(reserve1: u128) -> ChainLog {
+    ChainLog {
+        address: REG_VENUE,
+        topics: vec![*TOPIC_V2_SYNC],
+        data: [u256_word(1000), u256_word(reserve1)].concat(),
+    }
+}
+
+fn apply_v2_poll(s: &mut VenueStore, height: u64, key: u8, reserve1: u128) -> bool {
+    s.apply_rpc_responses(
+        REG_KEY,
+        &BlockContext {
+            block_number: height,
+            proposal_key: Some(ProposalKey([key; 32])),
+            ..Default::default()
+        },
+        &[(RPC_TAG_GET_RESERVES, v2_sync_log(reserve1).data)],
+        1000,
+    )
+    .unwrap()
+}
+
+#[test]
+fn late_sibling_rpc_cannot_overwrite_active_fork() {
+    let mut s = seeded_v2_store();
+    s.apply_block(&head_at(101, 2, Some(1)), &[]);
+    s.apply_block(&head_at(101, 3, Some(1)), &[v2_sync_log(2000)]);
+    assert!(!apply_v2_poll(&mut s, 101, 2, 9999));
+    assert_eq!(
+        s.get_as::<ConstantProductV2Pool>(REG_KEY).unwrap().reserves(),
+        (1000, 2000)
+    );
+}
+
+#[test]
+fn late_pruned_descendant_rpc_is_rejected() {
+    let mut s = seeded_v2_store();
+    s.apply_block(&head_at(101, 2, Some(1)), &[]);
+    s.apply_block(&head_at(102, 3, Some(2)), &[]);
+    s.reject_proposal(ProposalKey([2; 32]));
+    assert!(!apply_v2_poll(&mut s, 102, 3, 9999));
+    assert_eq!(
+        s.get_as::<ConstantProductV2Pool>(REG_KEY).unwrap().reserves(),
+        (1000, 1000)
+    );
+}
+
+#[test]
+fn older_bootstrap_rpc_cannot_overwrite_newer_block_log() {
+    let mut s = seeded_v2_store();
+    s.mark_needs_rpc_refresh(REG_KEY);
+    s.apply_block(&head_at(101, 2, Some(1)), &[v2_sync_log(2000)]);
+    assert!(!apply_v2_poll(&mut s, 100, 1, 9999));
+    assert_eq!(
+        s.get_as::<ConstantProductV2Pool>(REG_KEY).unwrap().reserves(),
+        (1000, 2000)
+    );
+}
+
+#[test]
+fn active_ancestor_rpc_poll_applies_when_pool_untouched_in_child_block() {
+    let mut s = seeded_v2_store();
+    // Advance 101 (polled) -> 102 (no logs touching REG_KEY); late RPC for 101 applies cleanly
+    // because 101 is on active lineage and pool's last_updated_block is still 100 <= 101.
+    s.apply_block(&head_at(101, 2, Some(1)), &[]);
+    s.apply_block(&head_at(102, 3, Some(2)), &[]);
+    assert!(apply_v2_poll(&mut s, 101, 2, 2500));
+    assert_eq!(
+        s.get_as::<ConstantProductV2Pool>(REG_KEY).unwrap().reserves(),
+        (1000, 2500)
+    );
+    // Rolling back 102 retains the refreshed state on ancestor 101 too.
+    s.reject_proposal(ProposalKey([3; 32]));
+    assert_eq!(
+        s.get_as::<ConstantProductV2Pool>(REG_KEY).unwrap().reserves(),
+        (1000, 2500)
+    );
+}
+
+#[test]
+fn fixed_input_cap_evaluates_exact_nonlinear_quote_at_cap() {
+    let mut s = seeded_v2_store();
+    s.add_override_rule(QuoteOverrideRule::new(
+        "cap",
+        PoolMatcher::AllPools,
+        ContextMatcher::AnyContext,
+        QuoteAdjustment::FixedInputCapRaw(100),
+    ));
+    let quote = |amount| {
+        s.quote(
+            REG_KEY,
+            &QuoteRequest::new(TOK_USDC, TOK_USDT, amount, QuoteContext::direct()),
+        )
+        .unwrap()
+    };
+    let q_big = quote(1000);
+    let q_cap = quote(100);
+    assert_eq!(q_big.amount_out_raw, q_cap.amount_out_raw);
+    assert_eq!(q_big.consumed_in_raw, 100);
+    assert_eq!(q_big.amount_in_raw, 1000);
+    assert!(q_big.partial_fill);
+}
+
+#[test]
+fn orphaned_rejection_publishes_empty_active_snapshot_and_fails_closed() {
+    let mut s = seeded_v2_store();
+    let reader = s.snapshot_reader();
+    assert!(matches!(
+        s.reject_proposal(ProposalKey([1; 32])),
+        VenueRollbackOutcome::NoSurvivingAncestor { .. }
+    ));
+    let snap = reader.load();
+    assert_eq!(snap.proposal_key, s.active_proposal());
+    assert!(snap.proposal_key.is_none());
+    assert!(
+        snap.best_quote_for_pair(TOK_USDC, TOK_USDT, 100, &QuoteContext::direct())
+            .is_none()
+    );
+}
+
+#[test]
+fn unkeyed_storage_update_persists_into_subsequent_child_block() {
+    let mut s = seeded_v2_store();
+    let custom_key = PoolKey::Address([9; 20]);
+    s.register_pool(Box::new(CustomLinearFeePool {
+        meta: PoolMetadata::new(
+            custom_key,
+            VenueKind::Custom("custom".into()),
+            "custom",
+            vec![TokenInfo::new(TOK_USDC, 6), TokenInfo::new(TOK_USDT, 6)],
+        ),
+        rate: 1.0,
+        slippage_per_unit: 0.0,
+        max_in_raw: 10000,
+        last_block: 100,
+    }))
+    .unwrap();
+    s.apply_storage_update(
+        100,
+        None,
+        StorageUpdate {
+            address: [9; 20],
+            slot: u256_word(1),
+            value: u256_word(20000),
+            tx_index: None,
+        },
+    );
+    assert_eq!(
+        s.get_as::<CustomLinearFeePool>(custom_key).unwrap().rate,
+        2.0
+    );
+    s.apply_block(&head_at(101, 2, Some(1)), &[]);
+    assert_eq!(
+        s.get_as::<CustomLinearFeePool>(custom_key).unwrap().rate,
+        2.0
+    );
+}
+
+#[test]
+fn prop_amm_expires_against_store_active_block_height() {
+    let mut s = VenueStore::default();
+    s.register_pool(Box::new(PropAmmVenuePool::from_snapshot(
+        REG_VENUE,
+        "p",
+        Arc::new(sample_prop_amm_snap(100)),
+        UpdateMode::default(),
+    )))
+    .unwrap();
+    s.seed_canonical(&head_at(100, 100, None));
+    for n in 101..=121 {
+        s.apply_block(&head_at(n, n as u8, Some((n - 1) as u8)), &[]);
+    }
+    assert!(
+        s.best_quote_for_pair(TOK_USDC, TOK_WMON, 1_000_000, &QuoteContext::direct())
+            .is_none()
+    );
+}
+
+#[test]
+fn prop_amm_packed_pair_spread_matches_solidity_triangular_index() {
+    use carlo_core::wire::SLOT_PAIR_SPREAD;
+    let mut snap = sample_prop_amm_snap(100);
+    let mut token = snap.tokens[1].clone();
+    token.address = TOK_DAI;
+    token.index = 2;
+    snap.tokens.push(token);
+    snap.token_count = 3;
+    snap.sides_mask = 63;
+    snap.token_enabled_mask = 7;
+    snap.token_risk_ready_mask = 7;
+    snap.token_wrapper_ready_mask = 7;
+    // PropAMMPoolData.pairLocation(1, 2) => index = 2 * 1 / 2 + 1 = 2, bit offset = 32.
+    snap.page_words[usize::from(SLOT_PAIR_SPREAD)]
+        .or_bits(32, 16, 10_000)
+        .unwrap();
+    let p = PropAmmVenuePool::from_snapshot(REG_VENUE, "p", Arc::new(snap), UpdateMode::default());
+    let r = p
+        .curve(TOK_WMON, TOK_DAI, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r - 0.9896).abs() < 1e-9, "rate {r}, expected 0.9896");
+}
+
+#[test]
+fn stableswap_curve_amplification_matches_curve_3pool_exact_output() {
+    let mut p = StableSwapPool::new(
+        REG_VENUE,
+        "three",
+        vec![
+            TokenInfo::new(TOK_DAI, 18),
+            TokenInfo::new(TOK_USDC, 6),
+            TokenInfo::new(TOK_USDT, 6),
+        ],
+        200,
+        4_000_000,
+        UpdateMode::default(),
+    )
+    .unwrap();
+    p.apply_rpc_responses(
+        &[
+            (RPC_TAG_AMP, u256_word(200).to_vec()),
+            (
+                RPC_TAG_BALANCE_BASE,
+                u256_word(1_000_000 * WAD_U128).to_vec(),
+            ),
+            (
+                RPC_TAG_BALANCE_BASE + 1,
+                u256_word(1_000_000_000_000).to_vec(),
+            ),
+            (
+                RPC_TAG_BALANCE_BASE + 2,
+                u256_word(1_000_000_000_000).to_vec(),
+            ),
+        ],
+        &BlockContext {
+            block_number: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q = p
+        .quote(&QuoteRequest::new(
+            TOK_USDC,
+            TOK_DAI,
+            500_000_000_000,
+            QuoteContext::direct(),
+        ))
+        .unwrap();
+    // Balanced 3pool, D = 3e24, Ann = A * n = 600 in Curve's StableSwap3Pool.get_y.
+    assert_eq!(q.amount_out_raw, 498_155_850_119_905_811_304_847);
+    assert_curve_matches_quote(
+        &p,
+        TOK_USDC,
+        TOK_DAI,
+        6,
+        18,
+        1_000_000_000,
+        QuoteContext::direct(),
+        1e-5,
+        1e-3,
+        5e-2,
+    );
+}
+
+#[test]
+fn sibling_replacement_notifies_opted_in_rollback_hooks() {
+    let mut s = seeded_v2_store();
+    s.register_hook(
+        HookConfig::new("rollback", Some(REG_KEY), TriggerCondition::AnyStateChange)
+            .with_notify_on_rollback(true),
+    );
+    s.apply_block(&head_at(101, 2, Some(1)), &[v2_sync_log(2000)]);
+    s.drain_triggers_into(&mut vec![]);
+    s.apply_block(&head_at(101, 3, Some(1)), &[]);
+    let mut events = vec![];
+    s.drain_triggers_into(&mut events);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0].cause, TriggerCause::BranchSwitch));
+}
+
+#[test]
+fn prop_amm_kind2_quadratic_exit_refund_matches_exact_budget_and_derivatives() {
+    let mut snap = sample_prop_amm_snap(100);
+    snap.tokens[0].bid_spread_units = 0;
+    snap.tokens[0].volume_rate_units = 0;
+    snap.tokens[1].ask_spread_units = 0;
+    snap.tokens[1].price_usd = Some(1.0);
+    snap.tokens[1].packed_price = encode_price_usd(1.0).unwrap();
+    snap.tokens[1].physical_balance = 500_000 * WAD_U128;
+    snap.tokens[1].accounted_units = 500_000 * WAD_U128;
+    snap.tokens[1].wrapper_kind = 2;
+    snap.tokens[1].wrapper_coeff_wad = 100_000_000_000_000_000;
+    snap.tokens[1].wrapper_refund_permille = 1000;
+    snap.categories[1].wrapper_target_micro_usd = 500_000_000_000;
+    let p = PropAmmVenuePool::from_snapshot(REG_VENUE, "p", Arc::new(snap), UpdateMode::default());
+    let q = p
+        .quote(&QuoteRequest::new(
+            TOK_USDC,
+            TOK_WMON,
+            91_000_000_000,
+            QuoteContext::direct(),
+        ))
+        .unwrap();
+    // Exact budget(100_000) = 0.9 * 100_000 + 0.5 * 2e-7 * 100_000^2 = 91_000.
+    assert!(
+        q.amount_out_raw <= 100_000 * WAD_U128,
+        "output {} exceeded exact quadratic refund ceiling",
+        q.amount_out_raw
+    );
+    assert!(
+        q.amount_out_raw >= 99_999 * WAD_U128,
+        "output {} unexpectedly far below 100,000",
+        q.amount_out_raw
+    );
+    // Analytical composed curve derivatives (r0, r1, r2) must match numerical quotes too.
+    assert_curve_matches_quote(
+        &p,
+        TOK_USDC,
+        TOK_WMON,
+        6,
+        18,
+        1_000_000_000,
+        QuoteContext::direct(),
+        1e-6,
+        1e-3,
+        5e-2,
+    );
+}
+
+#[test]
+fn dynamic_registry_replacement_updates_pair_routing_index() {
+    let mut s = VenueStore::default();
+    let decoder: PoolStateDecoder = Arc::new(|_| {
+        let mut next = sample_prop_amm_snap(101);
+        next.registry_generation += 1;
+        next.tokens[1].address = TOK_DAI;
+        Ok(next)
+    });
+    let pool = PropAmmVenuePool::from_snapshot(
+        REG_VENUE,
+        "p",
+        Arc::new(sample_prop_amm_snap(100)),
+        UpdateMode::default(),
+    )
+    .with_decoder(decoder);
+    s.register_pool(Box::new(pool)).unwrap();
+    s.seed_canonical(&head_at(100, 1, None));
+    s.apply_block(&head_at(101, 2, Some(1)), &[]);
+    let b = BlockContext {
+        block_number: 101,
+        proposal_key: s.active_proposal(),
+        ..Default::default()
+    };
+    s.apply_rpc_responses(REG_KEY, &b, &[(RPC_TAG_GET_POOL_DATA, vec![])], 1000)
+        .unwrap();
+    let req = QuoteRequest::new(TOK_USDC, TOK_DAI, 1_000_000, QuoteContext::direct());
+    assert!(s.quote(REG_KEY, &req).unwrap().amount_out_raw > 0);
+    assert!(
+        s.best_quote_for_pair(TOK_USDC, TOK_DAI, 1_000_000, &req.context)
+            .is_some()
+    );
+}
+
+#[test]
+fn singleton_log_routing_clones_only_matching_pool() {
+    #[derive(Clone)]
+    struct Counted(ConcentratedLiquidityPool, Arc<AtomicUsize>);
+    impl VenuePool for Counted {
+        fn metadata(&self) -> &PoolMetadata {
+            self.0.metadata()
+        }
+        fn is_ready(&self) -> bool {
+            self.0.is_ready()
+        }
+        fn last_updated_block(&self) -> u64 {
+            self.0.last_updated_block()
+        }
+        fn clone_box(&self) -> Box<dyn VenuePool> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn quote(&self, req: &QuoteRequest) -> Result<VenueQuote> {
+            self.0.quote(req)
+        }
+        fn capacity(&self, i: [u8; 20], o: [u8; 20], ctx: &QuoteContext) -> Result<PoolCapacity> {
+            self.0.capacity(i, o, ctx)
+        }
+        fn apply_log(&mut self, log: &ChainLog, b: &BlockContext) -> VenueDeltaOutcome {
+            self.0.apply_log(log, b)
+        }
+    }
+    let mut store = VenueStore::default();
+    let clones = Arc::new(AtomicUsize::new(0));
+    for id in 1..=128u8 {
+        let p = ConcentratedLiquidityPool::new_v4(
+            REG_VENUE,
+            [id; 32],
+            "pool",
+            TokenInfo::new(TOK_USDC, 6),
+            TokenInfo::new(TOK_USDT, 6),
+            3000,
+            60,
+            UpdateMode::EventsOnly,
+        )
+        .with_state(U256::Q96, 0, 1_000_000, 100)
+        .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+        store
+            .register_pool(Box::new(Counted(p, Arc::clone(&clones))))
+            .unwrap();
+    }
+    store.seed_canonical(&head_at(100, 1, None));
+    let log = ChainLog {
+        address: REG_VENUE,
+        topics: vec![*TOPIC_V4_SWAP, [1; 32], addr_word([3; 20])],
+        data: [
+            i256_word(10),
+            i256_word(-10),
+            U256::Q96.to_be_bytes(),
+            u256_word(1_000_000),
+            i256_word(0),
+            u256_word(1000),
+        ]
+        .concat(),
+    };
+    let out = store.apply_block(&head_at(101, 2, Some(1)), &[log]);
+    assert_eq!(out.updated_pools.len(), 1);
+    assert_eq!(clones.load(Ordering::Relaxed), 1);
+}

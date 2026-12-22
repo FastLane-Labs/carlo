@@ -503,6 +503,14 @@ pub trait VenuePool: Send + Sync + 'static {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    /// Returns `true` if a log with decoded `event_tag` conveys complete authoritative pool state
+    /// (e.g., a Uniswap V2 `Sync` setting full reserves) and therefore clears post-gap staleness
+    /// without requiring an `eth_call` refresh. Incremental delta events (e.g., `Swap`, `Mint`,
+    /// `Burn`) return `false` so stale pools remain non-quotable until refreshed.
+    fn is_authoritative_log_event(&self, event_tag: Option<PoolEventTag>) -> bool {
+        matches!(event_tag, Some(PoolEventTag::Sync))
+    }
 }
 
 /// Numerical 3-point curve derivative fallback for custom pools that only implement `quote()` and

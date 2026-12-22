@@ -3,10 +3,10 @@
 //! Provides an ultra-low-latency, modular in-memory venue registry and execution-curve engine:
 //! - **Fork-safe Copy-on-Write DAG ([`VenueStore`]):** Tracks speculative proposals in lockstep
 //!   with `ProposalTree`, cloning only pools touched by a block's logs or storage writes and
-//!   rolling back in O(1) on `ProposalRejected`.
-//! - **Lock-free concurrent readers ([`VenueSnapshotReader`]):** Serves coherent immutable
-//!   [`VenueBranchSnapshot`]s to async workers, signal threads, or telemetry tasks with zero locks
-//!   held during quoting or curve calculations.
+//!   restoring cached ancestors via an O(1) `Arc` swap on `ProposalRejected`.
+//! - **Concurrent snapshot readers ([`VenueSnapshotReader`]):** Serves coherent immutable
+//!   [`VenueBranchSnapshot`]s to async workers, signal threads, or telemetry tasks with lock-free
+//!   atomic generation checks and zero locks held during quoting or curve calculations.
 //! - **Dual update model:** Supports both zero-RPC event/storage deltas (`apply_block`,
 //!   `apply_storage_update`) and declarative `eth_call` RPC polling (`rpc_poll_specs` /
 //!   `apply_rpc_responses`), configurable per pool via [`UpdateMode`].

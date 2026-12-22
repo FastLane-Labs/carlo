@@ -46,6 +46,20 @@ impl VenueRpcPoller {
         block_tag: &str,
         requests: Vec<PoolPollRequest>,
     ) -> Vec<VenuePollOutput> {
+        self.poll_batch_at_hash(rpc, [0u8; 32], block_tag, requests)
+            .await
+    }
+
+    /// Executes all `requests` concurrently pinned to EIP-1898 `block_hash` when non-zero (falling
+    /// back to `fallback_block_tag` only if the endpoint does not support EIP-1898), preventing
+    /// fork ambiguity when a numeric height maps to a different block on the RPC node.
+    pub async fn poll_batch_at_hash(
+        &self,
+        rpc: &RpcClient,
+        block_hash: [u8; 32],
+        fallback_block_tag: &str,
+        requests: Vec<PoolPollRequest>,
+    ) -> Vec<VenuePollOutput> {
         if requests.is_empty() {
             return Vec::new();
         }
@@ -53,13 +67,16 @@ impl VenueRpcPoller {
         let mut join_set = JoinSet::new();
         for req in requests {
             let rpc_c = rpc.clone();
-            let tag_str = block_tag.to_owned();
+            let tag_str = fallback_block_tag.to_owned();
             let sem_c = Arc::clone(&sem);
             join_set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok()?;
                 let mut responses = Vec::with_capacity(req.calls.len());
                 for call in req.calls {
-                    match rpc_c.eth_call_at(call.to, &call.calldata, &tag_str).await {
+                    match rpc_c
+                        .eth_call_at_block_hash(call.to, &call.calldata, block_hash, &tag_str)
+                        .await
+                    {
                         Ok(bytes) => responses.push((call.tag, bytes)),
                         Err(err) => {
                             warn!(

@@ -541,6 +541,7 @@ pub enum Command {
     /// Poll declarative `eth_call` specifications for pools inside `WorldState.venues`.
     PollVenues {
         block_number: u64,
+        block_hash: [u8; 32],
         block_tag: String,
         proposal_key: Option<ProposalKey>,
         requests: Vec<PoolPollRequest>,

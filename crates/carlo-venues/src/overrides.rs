@@ -168,6 +168,43 @@ impl OverridePipeline {
         &self.rules
     }
 
+    /// Evaluates pre-quote rules (`Disable` and `FixedInputCapRaw`) BEFORE invoking `pool.quote`.
+    ///
+    /// Returns `Err` if a matching `Disable` rule forbids quoting, or `Ok(Some(cap))` with the
+    /// tightest matching `FixedInputCapRaw` ceiling so the pool evaluates nonlinear pricing math
+    /// directly at the capped input volume.
+    pub fn resolve_pre_quote(
+        &self,
+        meta: &PoolMetadata,
+        req: &QuoteRequest,
+    ) -> anyhow::Result<Option<u128>> {
+        if self.rules.is_empty() {
+            return Ok(None);
+        }
+        let mut cap: Option<u128> = None;
+        for rule in &self.rules {
+            if !rule.pool.matches(meta, req.token_in, req.token_out)
+                || !rule.context.matches(&req.context)
+            {
+                continue;
+            }
+            match rule.adjustment {
+                QuoteAdjustment::Disable => {
+                    bail!(
+                        "pool '{}' disabled by quote override '{}'",
+                        meta.label,
+                        rule.name
+                    );
+                }
+                QuoteAdjustment::FixedInputCapRaw(limit) => {
+                    cap = Some(cap.map_or(limit, |prev| prev.min(limit)));
+                }
+                _ => {}
+            }
+        }
+        Ok(cap)
+    }
+
     pub fn apply_to_quote(
         &self,
         meta: &PoolMetadata,
