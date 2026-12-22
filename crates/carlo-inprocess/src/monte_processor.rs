@@ -86,6 +86,11 @@ impl DirectPacketSender {
 
     /// Enqueues a packet without blocking or heap-boxing (e.g. from a direct CEX WebSocket reader
     /// thread). Only sends an `Event::Wake` signal when Core is actively sleeping in `recv_timeout`.
+    ///
+    /// Returns `false` and increments [`Self::dropped_count`] if the bounded ring is full (or the
+    /// receiver has closed). Producers feeding incremental order-book deltas must handle `false`
+    /// by triggering feed-appropriate recovery (e.g. marking the feed stale or requesting a fresh
+    /// book snapshot).
     #[inline]
     pub fn try_send(&self, msg: DirectMarketPacket) -> bool {
         match self.direct_tx.try_send(msg) {
