@@ -8,7 +8,7 @@ use crate::protocol::{
 use crate::strategy::Strategy;
 use crate::tracker::{LANE_PRICES, PendingPriceTx};
 use crate::world::InFlightTx;
-use carlo_core::config::ShadowMode;
+use carlo_core::config::{BorrowsMode, ShadowMode};
 use carlo_core::execution::{ActionRejectReason, TxKind, TxRouteIntent};
 use carlo_core::sender_pool::{ExclusivePairLegReq, SenderAcquireError};
 use carlo_core::taker::TakerPayment;
@@ -82,14 +82,31 @@ impl<S: Strategy> EngineCore<S> {
                 }
             }
             Action::RefreshLendingExposures => {
+                let epoch = self.world.chain.chain_epoch();
+                if !matches!(
+                    self.world.cfg.risk.borrows_mode,
+                    BorrowsMode::Onchain | BorrowsMode::Both
+                ) {
+                    let fail_ev = Event::LendingExposuresFailed {
+                        epoch,
+                        error: "onchain borrows disabled (risk.borrows_mode is not onchain/both)"
+                            .to_owned(),
+                    };
+                    let mut ignored = ActionBuf::default();
+                    self.strategy.on_event(&self.world, &fail_ev, &mut ignored);
+                    return;
+                }
                 if let (Some(head), Some(snap)) =
                     (self.world.head().cloned(), self.world.pool().cloned())
                 {
-                    cmds.push(Command::RefreshLendingExposures {
-                        epoch: self.world.chain.chain_epoch(),
-                        head,
-                        snap,
-                    });
+                    cmds.push(Command::RefreshLendingExposures { epoch, head, snap });
+                } else {
+                    let fail_ev = Event::LendingExposuresFailed {
+                        epoch,
+                        error: "pool snapshot not loaded yet".to_owned(),
+                    };
+                    let mut ignored = ActionBuf::default();
+                    self.strategy.on_event(&self.world, &fail_ev, &mut ignored);
                 }
             }
             Action::CustomEffect(payload) => cmds.push(Command::Custom(payload)),

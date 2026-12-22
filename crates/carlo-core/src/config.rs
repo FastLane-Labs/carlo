@@ -505,6 +505,10 @@ pub struct RiskConfig {
     /// Interval in seconds to check xStock issuer multipliers and call syncMultipliers if changed.
     #[serde(default = "default_xstock_sync_interval_secs")]
     pub xstock_sync_interval_secs: u64,
+    /// When `true`, Lane 2 `pushRiskParams` quantizes `lambda`, `widen_per_block_bps`, and spreads
+    /// conservatively upward (`ceil`) instead of nearest-tick rounding (default: `false`).
+    #[serde(default)]
+    pub round_up_spreads: bool,
 }
 
 impl Default for RiskConfig {
@@ -520,6 +524,7 @@ impl Default for RiskConfig {
             stale_valuation_ms: default_stale_valuation_ms(),
             stale_position_ms: default_stale_position_ms(),
             xstock_sync_interval_secs: default_xstock_sync_interval_secs(),
+            round_up_spreads: false,
         }
     }
 }

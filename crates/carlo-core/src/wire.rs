@@ -601,13 +601,28 @@ pub fn bps_to_u16_units(bps: f64) -> Result<u16> {
     Ok(units as u16)
 }
 
+/// Small tolerance absorbing IEEE-754 representation noise (e.g. `1.10 * 100.0 = 110.00000000000001`)
+/// so exact representable values never overshoot by +1 unit under conservative upward rounding.
+const FP_CEIL_EPS: f64 = 1e-9;
+
+#[inline]
+fn ceil_with_fp_eps(scaled: f64) -> f64 {
+    let nearest = scaled.round();
+    if (scaled - nearest).abs() <= FP_CEIL_EPS {
+        nearest
+    } else {
+        scaled.ceil()
+    }
+}
+
 /// Conservative upward quantization (`ceil`) into `0.01 bps` `uint16` wire units, guaranteeing
-/// protective spreads and widen rates never round downward.
+/// protective spreads and widen rates never round downward while keeping exact `0.01 bp` values
+/// unaffected by IEEE-754 representation noise.
 pub fn bps_to_u16_units_ceil(bps: f64) -> Result<u16> {
     if !bps.is_finite() || bps < 0.0 {
         bail!("invalid bps {bps}");
     }
-    let units = (bps * SPREAD_UNITS_PER_BPS).ceil();
+    let units = ceil_with_fp_eps(bps * SPREAD_UNITS_PER_BPS);
     if units > f64::from(u16::MAX) {
         bail!("bps {bps} overflows uint16 0.01bp units");
     }
@@ -655,7 +670,7 @@ pub fn pack_risk_params_payload_with_rounding(
 
     let lambda_scaled = input.lambda * LAMBDA_SCALE;
     let lambda_q = if round_up {
-        lambda_scaled.ceil()
+        ceil_with_fp_eps(lambda_scaled)
     } else {
         lambda_scaled.round()
     };
@@ -1729,6 +1744,22 @@ mod tests {
         assert_eq!(bps_to_u16_units(1.004).unwrap(), 100);
         assert_eq!(bps_to_u16_units_ceil(1.004).unwrap(), 101);
         assert_eq!(bps_to_u16_units_ceil(1.00).unwrap(), 100);
+        // IEEE-754 representation noise (e.g. 1.10 * 100.0 == 110.00000000000001) must NOT overshoot
+        // any exact 0.01 bp value, while any genuinely fractional surplus still rounds upward.
+        for units in 0u16..=10_000 {
+            let exact_bps = f64::from(units) / 100.0;
+            assert_eq!(
+                bps_to_u16_units_ceil(exact_bps).unwrap(),
+                units,
+                "exact {exact_bps} bps overshot"
+            );
+            assert_eq!(
+                bps_to_u16_units_ceil(exact_bps + 1e-4).unwrap(),
+                units + 1,
+                "fractional {} bps failed to round up",
+                exact_bps + 1e-4
+            );
+        }
 
         let input = RiskParamsInput {
             token_count: 2,

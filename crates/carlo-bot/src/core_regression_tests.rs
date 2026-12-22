@@ -6287,28 +6287,112 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
 
 #[test]
 fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
-    struct RefreshOnce(bool);
-    impl Strategy for RefreshOnce {
+    use carlo_core::config::BorrowsMode;
+    use std::sync::Mutex;
+
+    struct RefreshTracker {
+        sent: bool,
+        failed_errors: Arc<Mutex<Vec<String>>>,
+    }
+    impl Strategy for RefreshTracker {
         fn name(&self) -> &'static str {
-            "refresh-once"
+            "refresh-tracker"
         }
         fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
-            if !self.0 && matches!(event, Event::TimerTick) {
-                self.0 = true;
-                out.push(Action::RefreshLendingExposures);
+            match event {
+                Event::TimerTick if !self.sent => {
+                    self.sent = true;
+                    out.push(Action::RefreshLendingExposures);
+                }
+                Event::LendingExposuresFailed { error, .. } => {
+                    self.failed_errors.lock().unwrap().push(error.clone());
+                }
+                _ => {}
             }
         }
     }
 
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
+
+    // 1. Default borrows_mode = Offchain -> LendingExposuresFailed (never silent empty "no debt").
+    let cfg_off = base_config();
+    let errs_off = Arc::new(Mutex::new(Vec::new()));
+    let world_off = WorldState::new(
+        Arc::new(cfg_off),
+        ShadowMode::Off,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core_off = EngineCore::new(
+        world_off,
+        RefreshTracker {
+            sent: false,
+            failed_errors: Arc::clone(&errs_off),
+        },
+    );
+    core_off
+        .seed_initial_state(
+            head_id(100, 0x10, 0x09, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+    let cmds_off = core_off.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        !cmds_off
+            .iter()
+            .any(|c| matches!(c, Command::RefreshLendingExposures { .. })),
+        "disabled borrows_mode must not dispatch RefreshLendingExposures"
+    );
+    assert_eq!(errs_off.lock().unwrap().len(), 1);
+    assert!(errs_off.lock().unwrap()[0].contains("borrows_mode"));
+
+    // 2. Enabled borrows_mode BEFORE initial pool snapshot -> LendingExposuresFailed.
+    let mut cfg_unseeded = base_config();
+    cfg_unseeded.risk.borrows_mode = BorrowsMode::Onchain;
+    let errs_unseeded = Arc::new(Mutex::new(Vec::new()));
+    let world_unseeded = WorldState::new(
+        Arc::new(cfg_unseeded),
+        ShadowMode::Off,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core_unseeded = EngineCore::new(
+        world_unseeded,
+        RefreshTracker {
+            sent: false,
+            failed_errors: Arc::clone(&errs_unseeded),
+        },
+    );
+    let cmds_unseeded = core_unseeded.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        !cmds_unseeded
+            .iter()
+            .any(|c| matches!(c, Command::RefreshLendingExposures { .. }))
+    );
+    assert_eq!(errs_unseeded.lock().unwrap().len(), 1);
+    assert!(errs_unseeded.lock().unwrap()[0].contains("snapshot"));
+
+    // 3. Standalone capital_manager_enabled without Neverland/Euler passes validation; enabled
+    //    borrows_mode + seeded snapshot dispatches RefreshLendingExposures and RunCapitalCycle.
     let mut cfg = base_config();
     cfg.lending.enabled = false;
     cfg.lending.capital_manager_enabled = true;
     cfg.lending.check_interval_secs = 5;
     cfg.validate_with_options(true)
         .expect("capital_manager_enabled without Neverland/Euler must pass validation");
+    cfg.risk.borrows_mode = BorrowsMode::Onchain;
+    cfg.risk.neverland_enabled = true;
 
+    let errs_ok = Arc::new(Mutex::new(Vec::new()));
     let world = WorldState::new(
         Arc::new(cfg),
         ShadowMode::Off,
@@ -6319,7 +6403,13 @@ fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
         now_ns,
     )
     .unwrap();
-    let mut core = EngineCore::new(world, RefreshOnce(false));
+    let mut core = EngineCore::new(
+        world,
+        RefreshTracker {
+            sent: false,
+            failed_errors: Arc::clone(&errs_ok),
+        },
+    );
     core.seed_initial_state(
         head_id(100, 0x10, 0x09, t0),
         Arc::new(two_token_snap(100, 1)),
@@ -6327,6 +6417,7 @@ fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
     .unwrap();
 
     let cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(errs_ok.lock().unwrap().is_empty());
     assert!(
         cmds.iter()
             .any(|c| matches!(c, Command::RefreshLendingExposures { .. })),
@@ -6337,4 +6428,53 @@ fn refresh_lending_exposures_and_standalone_capital_manager_schedule_cleanly() {
             .any(|c| matches!(c, Command::RunCapitalCycle { .. })),
         "lending.capital_manager_enabled must schedule RunCapitalCycle independently of lending.enabled"
     );
+}
+
+#[test]
+fn standard_strategy_respects_risk_round_up_spreads_config_toggle() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let build_risk_payload = |round_up: bool| -> Vec<u8> {
+        let mut cfg = base_config();
+        cfg.risk.round_up_spreads = round_up;
+        cfg.risk.widen_per_block_bps = 0.011; // 1.1 units -> round=1, ceil=2
+        cfg.monte.tokens[0].bid_spread_bps = 1.001; // 100.1 units -> round=100, ceil=101
+        let world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Off,
+            None,
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut snap = two_token_snap(100, 1);
+        snap.risk_ready = false; // forces immediate sync Lane 2 risk push
+        let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(snap))
+            .unwrap();
+        let mut strat = StandardStrategy::defaults(&cfg);
+        let mut out = ActionBuf::default();
+        strat.on_event(&core.world, &Event::TimerTick, &mut out);
+        out.drain()
+            .find_map(|a| match a {
+                Action::PushRisk(r) => Some(r.payload),
+                _ => None,
+            })
+            .expect("expected sync Action::PushRisk")
+    };
+    let p_round = build_risk_payload(false);
+    let p_ceil = build_risk_payload(true);
+    assert_ne!(
+        p_round, p_ceil,
+        "risk.round_up_spreads=true must change quantized Lane 2 risk payload"
+    );
+    // Word 0 bits [64..80) hold widen_per_block_bps in 0.01 bp units.
+    let read_widen = |buf: &[u8]| -> u16 {
+        let low = u128::from_be_bytes(buf[16..32].try_into().unwrap());
+        ((low >> 64) & 0xffff) as u16
+    };
+    assert_eq!(read_widen(&p_round), 1);
+    assert_eq!(read_widen(&p_ceil), 2);
 }

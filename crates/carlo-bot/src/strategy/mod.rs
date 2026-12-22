@@ -30,7 +30,8 @@ use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxRouteIntent};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::wire::{
-    pack_risk_params_payload, pack_wrapper_params_payload, price_push_access_list_keys,
+    pack_risk_params_payload_with_rounding, pack_wrapper_params_payload,
+    price_push_access_list_keys,
 };
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -360,7 +361,10 @@ impl StandardStrategy {
         }
 
         match self.risk.build_risk_input_sync(world, risk_seq) {
-            Ok(input) => match pack_risk_params_payload(&input) {
+            Ok(input) => match pack_risk_params_payload_with_rounding(
+                &input,
+                world.cfg.risk.round_up_spreads,
+            ) {
                 Ok(payload) => {
                     let scaled = world.gas_scaler.compute(
                         snap.registry_generation,
