@@ -128,6 +128,13 @@ pub struct RuntimeTuningConfig {
     /// Maximum directed pairs probed per shadow-mode swap probe interval (default: 6).
     #[serde(default = "default_shadow_max_probe_pairs")]
     pub shadow_max_probe_pairs: usize,
+    /// Fallback Core idle wakeup interval (ms) when no event or timer deadline arrives (default: 100).
+    #[serde(default = "default_idle_tick_ms")]
+    pub idle_tick_ms: u64,
+    /// Periodic wakeup interval (ms) while at least one transaction is in flight so overdue RPC
+    /// receipt fallback sweeps run promptly (default: 250).
+    #[serde(default = "default_in_flight_tick_ms")]
+    pub in_flight_tick_ms: u64,
 }
 
 impl Default for RuntimeTuningConfig {
@@ -159,6 +166,8 @@ impl Default for RuntimeTuningConfig {
             maintenance_low_balance_warn_mon: default_maintenance_low_balance_warn_mon(),
             lending_max_phases_per_cycle: default_lending_max_phases_per_cycle(),
             shadow_max_probe_pairs: default_shadow_max_probe_pairs(),
+            idle_tick_ms: default_idle_tick_ms(),
+            in_flight_tick_ms: default_in_flight_tick_ms(),
         }
     }
 }
@@ -185,6 +194,8 @@ fn default_moose_fallback_exec_gas() -> u64 { 10_000_000 }
 fn default_maintenance_low_balance_warn_mon() -> f64 { 0.5 }
 fn default_lending_max_phases_per_cycle() -> usize { 4 }
 fn default_shadow_max_probe_pairs() -> usize { 6 }
+fn default_idle_tick_ms() -> u64 { 100 }
+fn default_in_flight_tick_ms() -> u64 { 250 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -869,6 +880,9 @@ pub struct TakerConfig {
     /// Expected MooseAggregator proxy address verified against `/v1/config` & `/v1/quote`.
     #[serde(default = "default_moose_aggregator")]
     pub moose_aggregator_address: String,
+    /// Per-request HTTP timeout in ms for Moose `/v1/config` and `/v1/quote` calls (default: 2500).
+    #[serde(default = "default_moose_timeout_ms")]
+    pub moose_timeout_ms: u64,
     /// Wide slippage bps requested on Moose `/v1/quote` so Moose's stale-simulation floor does
     /// not block swaps that pass our live onchain `minAmountOut` (default: 1000 = 10%, max 5000).
     #[serde(default = "default_moose_slippage_bps")]
@@ -942,6 +956,9 @@ pub struct TakerConfig {
     /// Direct NATS JSON subjects supplying onchain market rates (default: ["prop_amm.taker_rate.*"]).
     #[serde(default = "default_taker_rate_subjects")]
     pub rate_subjects: Vec<String>,
+    /// Maximum concurrent in-flight Moose `/v1/quote` requests across distinct pairs (default: 1).
+    #[serde(default = "default_taker_max_concurrent_quotes")]
+    pub max_concurrent_quotes: usize,
     /// Directed pairs eligible for taker execution.
     #[serde(default)]
     pub pairs: Vec<TakerPairConfig>,
@@ -953,6 +970,7 @@ impl Default for TakerConfig {
             enabled: true,
             moose_api_url: default_moose_api_url(),
             moose_aggregator_address: default_moose_aggregator(),
+            moose_timeout_ms: default_moose_timeout_ms(),
             moose_slippage_bps: default_moose_slippage_bps(),
             taker_volume_buffer: default_taker_volume_buffer(),
             required_surplus_gas_multiplier: default_required_surplus_gas_multiplier(),
@@ -975,6 +993,7 @@ impl Default for TakerConfig {
             stale_market_rate_ms: default_stale_valuation_ms(),
             mon_valuation_key: None,
             rate_subjects: default_taker_rate_subjects(),
+            max_concurrent_quotes: default_taker_max_concurrent_quotes(),
             pairs: Vec::new(),
         }
     }
@@ -1654,6 +1673,9 @@ fn default_moose_api_url() -> String {
 fn default_moose_aggregator() -> String {
     MONAD_DEFAULT_MOOSE_AGGREGATOR.to_owned()
 }
+fn default_moose_timeout_ms() -> u64 {
+    2_500
+}
 fn default_moose_slippage_bps() -> u16 {
     1000
 }
@@ -1689,6 +1711,9 @@ fn default_taker_depth_refresh_secs() -> u64 {
 }
 fn default_taker_depth_probe_usd() -> f64 {
     1_000.0
+}
+fn default_taker_max_concurrent_quotes() -> usize {
+    1
 }
 fn default_taker_min_trade_usd() -> f64 {
     50.0

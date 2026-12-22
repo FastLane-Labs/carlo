@@ -14,6 +14,7 @@ use carlo_core::wire::{
     encode_single_bytes_call, encode_sync_multipliers_call, next_price_sequence,
     pack_prices_payload,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tracing::info;
@@ -21,23 +22,19 @@ use tracing::info;
 impl<S: Strategy> EngineCore<S> {
     pub(super) fn handle_push_prices(&mut self, act: MakerPriceAction, cmds: &mut Vec<Command>) {
         if !self.world.is_chain_ready() {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         };
         if snap.paused {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::PoolPaused);
+            self.reject_action(act.client_tag, ActionRejectReason::PoolPaused);
             return;
         }
         if act.valid_until_block < head.block_number {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::ExpiredValidUntilBlock);
+            self.reject_action(act.client_tag, ActionRejectReason::ExpiredValidUntilBlock);
             return;
         }
 
@@ -82,8 +79,7 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         let Some(seq) = self.world.publications.next_price_sequence_for(&snap) else {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::SequenceExhausted);
+            self.reject_action(act.client_tag, ActionRejectReason::SequenceExhausted);
             return;
         };
         let Ok(packed) = pack_prices_payload(
@@ -94,8 +90,7 @@ impl<S: Strategy> EngineCore<S> {
             act.valid_until_block.min(u64::from(u32::MAX)) as u32,
             &act.plan.packed_prices,
         ) else {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::EncodingFailed);
+            self.reject_action(act.client_tag, ActionRejectReason::EncodingFailed);
             return;
         };
         let calldata = encode_single_bytes_call("pushPrices(bytes)", &packed);
@@ -108,8 +103,7 @@ impl<S: Strategy> EngineCore<S> {
             _ => 0,
         };
         let Some(pool) = self.world.senders.as_mut() else {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::SenderUnavailable);
+            self.reject_action(act.client_tag, ActionRejectReason::SenderUnavailable);
             return;
         };
         let assignment = match pool.acquire_for_tx_tiered_typed(
@@ -122,8 +116,7 @@ impl<S: Strategy> EngineCore<S> {
         ) {
             Ok(a) => a,
             Err(err) => {
-                self.strategy
-                    .on_action_rejected(act.client_tag, map_sender_err(err));
+                self.reject_action(act.client_tag, map_sender_err(err));
                 return;
             }
         };
@@ -182,12 +175,21 @@ impl<S: Strategy> EngineCore<S> {
             act.plan.sides_mask,
             false,
         );
+        let dispatch_label = match act.lane_name {
+            "fastlane" => Cow::Borrowed("maker-prices-fastlane"),
+            "pga_fallback" => Cow::Borrowed("maker-prices-pga_fallback"),
+            "regular" => Cow::Borrowed("maker-prices-regular"),
+            "urgent_fastlane" => Cow::Borrowed("maker-prices-urgent_fastlane"),
+            "urgent_pga" => Cow::Borrowed("maker-prices-urgent_pga"),
+            "bundled" => Cow::Borrowed("maker-prices-bundled"),
+            other => Cow::Owned(format!("maker-prices-{other}")),
+        };
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
             client_tag: act.client_tag,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::MakerPrices,
-            label: format!("maker-prices-{}", act.lane_name),
+            label: dispatch_label,
             assignment,
             chain_id: self.world.cfg.chain.chain_id,
             to: self.world.prop_amm,
@@ -227,7 +229,7 @@ impl<S: Strategy> EngineCore<S> {
         ) {
             Ok(a) => a,
             Err(err) => {
-                self.strategy.on_action_rejected(0, map_sender_err(err));
+                self.reject_action(0, map_sender_err(err));
                 return;
             }
         };
@@ -280,7 +282,7 @@ impl<S: Strategy> EngineCore<S> {
             client_tag: 0,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::MakerRisk,
-            label: "maker-risk".to_owned(),
+            label: Cow::Borrowed("maker-risk"),
             assignment,
             chain_id: self.world.cfg.chain.chain_id,
             to: self.world.prop_amm,
@@ -320,7 +322,7 @@ impl<S: Strategy> EngineCore<S> {
         ) {
             Ok(a) => a,
             Err(err) => {
-                self.strategy.on_action_rejected(0, map_sender_err(err));
+                self.reject_action(0, map_sender_err(err));
                 return;
             }
         };
@@ -368,7 +370,7 @@ impl<S: Strategy> EngineCore<S> {
             client_tag: 0,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::MakerWrappers,
-            label: "maker-wrappers".to_owned(),
+            label: Cow::Borrowed("maker-wrappers"),
             assignment,
             chain_id: self.world.cfg.chain.chain_id,
             to: self.world.prop_amm,
@@ -414,7 +416,7 @@ impl<S: Strategy> EngineCore<S> {
         ) {
             Ok(a) => a,
             Err(err) => {
-                self.strategy.on_action_rejected(0, map_sender_err(err));
+                self.reject_action(0, map_sender_err(err));
                 return;
             }
         };
@@ -452,7 +454,7 @@ impl<S: Strategy> EngineCore<S> {
             client_tag: 0,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::XStockMultiplierSync,
-            label: "sync-xstocks".to_owned(),
+            label: Cow::Borrowed("sync-xstocks"),
             assignment,
             chain_id: self.world.cfg.chain.chain_id,
             to: self.world.prop_amm,

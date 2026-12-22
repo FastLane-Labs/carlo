@@ -52,11 +52,13 @@ impl<S: Strategy> EngineCore<S> {
             .attach_broadcast(dispatch_id, tx_hash, sent_at)
             .cloned()
         {
-            self.strategy.on_tx_broadcast(
+            self.strategy.on_tx_broadcast_with_actions(
+                &self.world,
                 tx_hash,
                 meta.target_block,
                 sent_at,
                 meta.is_fastlane,
+                &mut self.followup_buf,
             );
         } else {
             // Inclusion already arrived and reconciled by (sender, nonce) before TxBroadcast!
@@ -239,8 +241,14 @@ impl<S: Strategy> EngineCore<S> {
 
         // Fire speculative feed-order observation once for every non-rejected execution-event tx
         // (tracked and third-party on the same timeline) before buffering or reconciliation.
+        // Any emitted follow-ups are queued and executed after event reconciliation settles.
         if !from_rpc_receipt && !replayed_from_buffer {
-            self.strategy.on_tx_observed(inc, self.world.now);
+            self.strategy.on_tx_observed_with_actions(
+                &self.world,
+                inc,
+                self.world.now,
+                &mut self.followup_buf,
+            );
         }
 
         // Single-probe lookup distinguishes exact/unhashed match, same-nonce conflict (e.g.
@@ -305,7 +313,6 @@ impl<S: Strategy> EngineCore<S> {
         let billed_gas = inc.billed_gas();
         let mut balance_after = None;
         if !already_recorded_nonce {
-            self.strategy.on_tx_included(inc, self.world.now);
             let gas_spent = u128::from(billed_gas).saturating_mul(inc.effective_gas_price);
             if let Some(pool) = self.world.senders.as_mut() {
                 pool.mark_mined_for_proposal(
@@ -398,6 +405,13 @@ impl<S: Strategy> EngineCore<S> {
                     timed_out: false,
                 });
             }
+            // EOA nonce is now released and siblings cancelled; notify strategy and queue follow-ups.
+            self.strategy.on_tx_included_with_actions(
+                &self.world,
+                inc,
+                self.world.now,
+                &mut self.followup_buf,
+            );
             return;
         }
 
@@ -439,6 +453,14 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         let Some(meta) = taken else {
+            if !already_recorded_nonce {
+                self.strategy.on_tx_included_with_actions(
+                    &self.world,
+                    inc,
+                    self.world.now,
+                    &mut self.followup_buf,
+                );
+            }
             return;
         };
         let (telemetry_gas, telemetry_price) = match meta.early_booking {
@@ -505,6 +527,15 @@ impl<S: Strategy> EngineCore<S> {
                 filled,
                 telemetry_gas,
                 telemetry_price,
+            );
+        }
+
+        if !already_recorded_nonce {
+            self.strategy.on_tx_included_with_actions(
+                &self.world,
+                inc,
+                self.world.now,
+                &mut self.followup_buf,
             );
         }
     }

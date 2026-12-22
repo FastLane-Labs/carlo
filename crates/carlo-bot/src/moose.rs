@@ -199,13 +199,28 @@ pub struct MooseQuoteData {
 
 impl MooseClient {
     pub fn new(base_url: String, expected_aggregator: [u8; 20], expected_chain_id: u64) -> Result<Self> {
+        Self::with_timeout(
+            base_url,
+            expected_aggregator,
+            expected_chain_id,
+            Duration::from_millis(2500),
+        )
+    }
+
+    /// Creates a `MooseClient` with an explicit per-request HTTP timeout.
+    pub fn with_timeout(
+        base_url: String,
+        expected_aggregator: [u8; 20],
+        expected_chain_id: u64,
+        timeout: Duration,
+    ) -> Result<Self> {
         let trimmed = base_url.trim().trim_end_matches('/').to_owned();
         if trimmed.is_empty() {
             bail!("taker.moose_api_url cannot be empty");
         }
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
-            .timeout(Duration::from_millis(2500))
+            .timeout(timeout)
             .build()?;
         Ok(Self {
             base_url: trimmed,

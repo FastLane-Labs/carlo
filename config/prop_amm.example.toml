@@ -1655,6 +1655,15 @@ moose_api_url = "https://api.moose.trade"
 #   Default: "0xD1B844a2443704BCB2f737A7434513437438B65e" (Monad mainnet).
 moose_aggregator_address = "0xD1B844a2443704BCB2f737A7434513437438B65e"
 
+# moose_timeout_ms — Per-request HTTP timeout (ms) for Moose `/v1/config` and `/v1/quote` calls.
+#   Default: 2500. Range: min 50 (runtime clamp `.max(50)`).
+moose_timeout_ms = 2500
+
+# max_concurrent_quotes — Maximum concurrent in-flight Moose `/v1/quote` requests across distinct
+#   directed pairs in the default `MooseTakerPlanner`.
+#   Default: 1 (single-pair serial quoting; raise to enable parallel multi-pair quote fetches).
+max_concurrent_quotes = 1
+
 # moose_slippage_bps — Wide slippage requested on Moose `/v1/quote` so Moose's stale-simulation
 #   `trade.minAmountOut` does not block trades that pass our live onchain `PropAMMMooseTaker`
 #   `minAmountOut` check (Moose surplus fees are measured against quotedOutput, not minAmountOut).
@@ -1809,6 +1818,14 @@ bind_addr = "127.0.0.1:9108"
 # busy_poll — Spin-poll Core's ingress event channel (and NATS socket in `carlo-inprocess`) for
 #   sub-microsecond wakeups at the cost of one dedicated CPU core. CLI `--busy-poll` overrides.
 busy_poll = false
+
+# idle_tick_ms — Core fallback timer cadence (ms) when no strategy timer or pending tx deadline
+#   is earlier (default: 100 ms; runtime clamp `.max(1)`).
+idle_tick_ms = 100
+
+# in_flight_tick_ms — Core wakeup cadence (ms) while at least one transaction is in flight for
+#   overdue receipt fallback sweeps (default: 250 ms; runtime clamp `.max(1)`).
+in_flight_tick_ms = 250
 
 # event_queue_capacity — Bounded capacity of Core's ingress event queue (default: 8192).
 event_queue_capacity = 8192
