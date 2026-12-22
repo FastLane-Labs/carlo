@@ -1277,6 +1277,8 @@ fn event_driven_xstock_listener_holds_quotes_and_submits_expected_multiplier_syn
     let mut snap0 = two_token_snapshot(100, false, 1);
     snap0.tokens[1].is_rebasing = true;
     snap0.tokens[1].stored_multiplier = m_old;
+    snap0.tokens[1].packed_price = encode_price_usd(500.0).unwrap();
+    snap0.tokens[1].price_usd = Some(500.0);
     snap0.sides_mask = 0b1111;
 
     let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
@@ -1479,21 +1481,11 @@ fn event_driven_xstock_listener_holds_quotes_and_submits_expected_multiplier_syn
     );
     mine_cmds(&mut core, &cmds103, 103, t0 + Duration::from_secs(10), 1_700_000_110 * 1_000_000_000);
 
-    // Refresh post-split valuation ($125) and land MakerMultiplierUpdated(spyx, m_new) on Block 104!
-    let val104 = core.step(
-        Event::SignalDelta(SignalDelta::Valuation {
-            key: "mon_fair_usd".to_owned(),
-            price_usd: 125.0,
-            valid: true,
-            source_timestamp_ns: Some(1_700_000_111 * 1_000_000_000),
-        }),
-        t0 + Duration::from_secs(11),
-        1_700_000_111 * 1_000_000_000,
-    );
-    mine_cmds(&mut core, &val104, 103, t0 + Duration::from_secs(11), 1_700_000_111 * 1_000_000_000);
-
     // 4. Block 104: MakerMultiplierUpdated(spyx, m_new) lands onchain -> stored_multiplier updates,
-    //    side bits clear in snapshot, hold releases, and Maker pushPrices re-enables spyx!
+    //    stored price rescales ($500 -> $125), price_sequence jumps +16, side bits clear, AND the
+    //    cached pre-split valuation ($500) is invalidated so Maker MUST NOT reopen spyx until a
+    //    fresh post-split valuation arrives!
+    let seq_before_sync = core.world.pool().unwrap().price_sequence;
     let mut topic_token = [0u8; 32];
     topic_token[12..32].copy_from_slice(&spyx_addr);
     let mult_log = ChainLog {
@@ -1517,12 +1509,40 @@ fn event_driven_xstock_listener_holds_quotes_and_submits_expected_multiplier_syn
     );
     let snap104 = core.world.pool().unwrap();
     assert_eq!(snap104.tokens[1].stored_multiplier, m_new);
+    assert_eq!(
+        snap104.price_sequence,
+        carlo_core::wire::advance_price_sequence_epoch(seq_before_sync),
+        "MakerMultiplierUpdated must jump price_sequence by +16 to invalidate stale pending pushPrices"
+    );
+    assert!(
+        (snap104.tokens[1].price_usd.unwrap() - 125.0).abs() < 1e-4,
+        "stored price must rescale proportionally on sync"
+    );
     assert!(!core.world.is_xstock_held(snap104, 1));
     assert!(core.world.pending_xstock_syncs().is_empty());
+    // Stale pre-split valuation was invalidated on sync, so spyx MUST stay OFF until a fresh post-split valuation!
     assert!(
-        cmds104
+        core.world.live_token_prices_usd(snap104)[1].is_none(),
+        "pre-sync valuation must be invalidated when multiplier changes"
+    );
+    mine_cmds(&mut core, &cmds104, 104, t0 + Duration::from_secs(11), 1_700_000_111 * 1_000_000_000);
+
+    // 5. Fresh post-split valuation ($125) arrives AFTER sync -> Strategy immediately submits
+    //    pushPrices using the post-jump sequence to re-enable spyx!
+    let cmds105 = core.step(
+        Event::SignalDelta(SignalDelta::Valuation {
+            key: "mon_fair_usd".to_owned(),
+            price_usd: 125.0,
+            valid: true,
+            source_timestamp_ns: Some(1_700_000_112 * 1_000_000_000),
+        }),
+        t0 + Duration::from_secs(12),
+        1_700_000_112 * 1_000_000_000,
+    );
+    assert!(
+        cmds105
             .iter()
             .any(|c| matches!(c, Command::SubmitTx(d) if d.kind == TxKind::MakerPrices)),
-        "after MakerMultiplierUpdated confirms sync, Strategy must push fresh prices to re-enable spyx"
+        "fresh post-split valuation after MakerMultiplierUpdated must immediately re-enable spyx"
     );
 }

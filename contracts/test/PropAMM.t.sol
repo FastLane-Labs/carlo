@@ -10,6 +10,7 @@ import {IPropAMMRegistry} from "../src/interfaces/IPropAMMRegistry.sol";
 import {IERC_LiquidityInterface} from "../src/interfaces/IERC7815.sol";
 import {PropAMMStorage as S} from "../src/libraries/PropAMMStorage.sol";
 import {PropAMMPoolData as P} from "../src/libraries/PropAMMPoolData.sol";
+import {PropAMMInventory as I} from "../src/libraries/PropAMMInventory.sol";
 import {PropAMMRoutingMath as M} from "../src/libraries/PropAMMRoutingMath.sol";
 import {PropAMMQuoteCache} from "../src/libraries/PropAMMQuoteCache.sol";
 import {
@@ -929,12 +930,25 @@ contract PropAMMTest is Test {
         assertEq(amm.storedMultiplier(address(spyx)), 1.05e18, "mismatch must not update stored multiplier");
         assertFalse(amm.isPairReady(address(usdc), address(spyx)));
 
-        // Updater calls syncMultipliers with matching backend view -> updates stored multiplier AND clears spyx's side bits!
+        // Updater calls syncMultipliers with matching backend view -> updates stored multiplier,
+        // clears spyx's side bits, rescales spyx's stored price, and jumps CONTROL.sequence by +16!
+        uint64[] memory preRebasePrices = new uint64[](3);
+        preRebasePrices[0] = P.encodePrice(1e18);
+        preRebasePrices[1] = P.encodePrice(2000e18);
+        preRebasePrices[2] = P.encodePrice(500e18);
+        bytes memory stalePendingPayload = _packPrices(priceSeq + 1, true, 0x3f, preRebasePrices);
+
         vm.prank(updater1);
         amm.syncMultipliers(syncList, expectedList);
         assertEq(amm.storedMultiplier(address(spyx)), 1.2e18);
         assertFalse(amm.isPairReady(address(usdc), address(spyx)));
         assertTrue(amm.isPairReady(address(usdc), address(weth)), "unrelated pair sides must remain on");
+
+        // Stale already-prepared pre-rebase pushPrices MUST revert because sequence jumped +16!
+        vm.prank(updater1);
+        vm.expectRevert("maker: stale prices");
+        amm.pushPrices(stalePendingPayload);
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
 
         // Swapping spyx right after syncMultipliers (before fresh pushPrices) MUST revert with side off!
         vm.prank(trader);
@@ -945,7 +959,8 @@ contract PropAMMTest is Test {
         vm.prank(trader);
         assertGt(amm.makerSwapExactInput(address(usdc), address(weth), 500e6, 1, trader, block.number), 0);
 
-        // Fresh pushPrices with post-rebase price re-enables spyx sides cleanly!
+        // Fresh pushPrices with post-rebase price and post-jump sequence re-enables spyx sides cleanly!
+        priceSeq = I.advancePriceSequenceEpoch(priceSeq);
         uint64[] memory newPrices = new uint64[](3);
         newPrices[0] = P.encodePrice(1e18);
         newPrices[1] = P.encodePrice(2000e18);
@@ -1000,16 +1015,45 @@ contract PropAMMTest is Test {
         assertEq(amm.getPoolData(0, 20).words[0].value, controlBefore);
         assertFalse(amm.isPairReady(address(usdc), address(spyx)));
 
+        // Prepare a stale pre-split payload from a second rotating EOA (seq = priceSeq + 2)
+        uint64[] memory stalePreSplit = new uint64[](3);
+        stalePreSplit[0] = P.encodePrice(1e18);
+        stalePreSplit[1] = P.encodePrice(2000e18);
+        stalePreSplit[2] = P.encodePrice(500e18);
+        bytes memory staleSeqPlus2 = _packPrices(priceSeq + 2, true, 0x3f, stalePreSplit);
+
         // Matching backend multiplier atomically syncs S.MULTIPLIER AND re-enables spyx at post-split prices!
         vm.prank(updater1);
         amm.syncMultipliersAndPushPrices(syncList, rightExpected, postPayload);
         assertEq(amm.storedMultiplier(address(spyx)), 2.1e18);
         assertTrue(amm.isPairReady(address(usdc), address(spyx)));
 
+        // Stale pre-split pushPrices with seq+2 from another EOA MUST revert ("maker: stale prices")!
+        vm.prank(updater1);
+        vm.expectRevert("maker: stale prices");
+        amm.pushPrices(staleSeqPlus2);
+
         vm.prank(trader);
         uint256 usdcOut = amm.makerSwapExactInput(address(spyx), address(usdc), 10e18, 1, trader, block.number);
         assertLt(usdcOut, 2_550e6, "atomic sync+push must price at ~$250 post-split");
         assertGt(usdcOut, 2_300e6, "atomic sync+push must execute normally");
+    }
+
+    function testXStockIsPairReadyNonRevertingOnMalformedMultiplierReturn() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(0);
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
+
+        // Empty successful response from getCurrentMultiplier() must return false, NOT revert!
+        vm.mockCall(address(spyx), abi.encodeWithSignature("getCurrentMultiplier()"), "");
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+        assertFalse(amm.isPairReady(address(spyx), address(usdc)));
+
+        // Short malformed 32-byte response (missing 2nd/3rd tuple words) must also return false!
+        vm.mockCall(address(spyx), abi.encodeWithSignature("getCurrentMultiplier()"), abi.encode(uint256(1.05e18)));
+        assertFalse(amm.isPairReady(address(usdc), address(spyx)));
+        vm.clearMockedCalls();
+        assertTrue(amm.isPairReady(address(usdc), address(spyx)));
     }
 
     function _setupTwoXStocksWithRisk() internal returns (MockXStock qqqx, uint64[] memory prices) {
@@ -1169,6 +1213,7 @@ contract PropAMMTest is Test {
         amm.makerSwapExactInput(address(spyx), address(usdc), 400e18, 1, trader, block.number);
 
         // Re-enable with post-split $125 price -> succeeds and pays ~$125/token, not $500!
+        priceSeq = I.advancePriceSequenceEpoch(priceSeq);
         uint64[] memory postSplitPrices = new uint64[](3);
         postSplitPrices[0] = P.encodePrice(1e18);
         postSplitPrices[1] = P.encodePrice(2000e18);
@@ -1200,7 +1245,8 @@ contract PropAMMTest is Test {
         vm.expectRevert("xstock: multiplier stale");
         amm.makerSwapExactInput(address(usdc), address(spyx), 1_000e6, 1, trader, block.number);
 
-        // Updater sync clears spyx sides so stale $500 price still cannot be traded.
+        // Updater sync clears spyx sides AND proportionally rescales S.PRICE[spyx] ($500 -> $5,000)
+        // so both takerPricingContext AND shared-category exposure stay accurate immediately!
         address[] memory syncList = new address[](1);
         syncList[0] = address(spyx);
         uint256[] memory expectedList = new uint256[](1);
@@ -1211,21 +1257,149 @@ contract PropAMMTest is Test {
         vm.prank(trader);
         vm.expectRevert("maker: side off");
         amm.makerSwapExactInput(address(usdc), address(spyx), 1_000e6, 1, trader, block.number);
+
+        // takerPricingContext immediately reflects post-reverse-split ~$5,000 valuation (NOT stale $500!)
+        PropAMMQuoteCache.TakerPricingContext memory tctx = amm.takerPricingContext(address(spyx), address(usdc));
+        assertApproxEqRel(tctx.curve.priceOutWad, 5000e18, 1e14, "taker priceOutWad must rescale to ~$5,000");
+        assertEq(tctx.availableTokenIn, 105e18, "availableTokenIn must reflect 1000 shares * 0.105");
+    }
+
+    function testXStockSharedCategoryExposurePreservedAcrossSync() public {
+        _bootstrapTwoTokenPool();
+        _addSpyxAndPublish3Tokens(50_000);
+
+        // Add a second token in SPYx's SAME category (category 2) to test shared-category settleCaps.otherUsd!
+        MockERC20 wSpyx = new MockERC20("Wrapped SPYx", "wSPYx", 18);
+        {
+            vm.startPrank(admin);
+            amm.addNewToken(
+                IPropAMMRegistry.NewToken({
+                    token: address(wSpyx),
+                    decimals: 18,
+                    category: 2,
+                    tokenBidSpread: 500,
+                    tokenAskSpread: 500,
+                    volumeRate: 0,
+                    price: P.encodePrice(500e18),
+                    inventory: 0,
+                    categorySpread: 0,
+                    covariance: new int16[](0),
+                    pairSpreads: new uint16[](3)
+                })
+            );
+            amm.setTokenEnabled(address(wSpyx), true);
+            amm.setPairEnabled(address(usdc), address(wSpyx), true);
+            amm.setPairEnabled(address(wSpyx), address(usdc), true);
+            address[] memory capToks = new address[](1);
+            capToks[0] = address(wSpyx);
+            uint256[] memory tokCaps = new uint256[](1);
+            tokCaps[0] = 10_000e18;
+            uint8[] memory capCats = new uint8[](1);
+            capCats[0] = 2;
+            uint256[] memory catCaps = new uint256[](1);
+            catCaps[0] = 2_000_000e18;
+            amm.setInventoryCaps(capToks, tokCaps, capCats, catCaps);
+            wSpyx.mint(admin, 100e18);
+            wSpyx.approve(address(amm), type(uint256).max);
+            amm.depositToken(address(wSpyx), 100e18);
+            vm.stopPrank();
+        }
+
+        // Publish risk, wrappers, and prices for 4 tokens (0=USDC, 1=WETH, 2=SPYx cat2, 3=wSPYx cat2).
+        {
+            RiskPackInput memory r;
+            r.lambda = 50_000;
+            r.maxAge = 20;
+            r.widenPerBlock = 0;
+            r.offsets = new int64[](3);
+            r.catSpreads = new uint16[](3);
+            r.anchors = new uint8[](3);
+            r.anchors[0] = 0;
+            r.anchors[1] = 1;
+            r.anchors[2] = 2;
+            r.covTriangle = new int16[](6);
+            r.covTriangle[2] = 400;
+            r.covTriangle[5] = 500;
+            r.bidSpreads = new uint16[](4);
+            r.askSpreads = new uint16[](4);
+            r.volumeRates = new uint16[](4);
+            for (uint256 i; i < 4; ++i) {
+                r.bidSpreads[i] = 500;
+                r.askSpreads[i] = 500;
+            }
+            r.pairSpreads = new uint16[](6);
+            bytes memory riskPayload = _packRisk(r);
+            bytes memory wrapPayload = _packWrappers(new uint64[](4), new uint8[](4), new uint16[](4), new uint64[](3));
+            uint64[] memory prices = new uint64[](4);
+            prices[0] = P.encodePrice(1e18);
+            prices[1] = P.encodePrice(2000e18);
+            prices[2] = P.encodePrice(500e18);
+            prices[3] = P.encodePrice(500e18);
+            bytes memory pricePayload = _packPrices(++priceSeq, true, 0xff, prices);
+            vm.startPrank(updater1);
+            amm.pushRiskParams(riskPayload);
+            amm.pushWrapperParams(wrapPayload);
+            amm.pushPrices(pricePayload);
+            vm.stopPrank();
+        }
+
+        // Sync SPYx's Page 0 inventory ledger (1000 shares * 1.05 * $500 = $525,000).
+        address[] memory syncInv = new address[](1);
+        syncInv[0] = address(spyx);
+        vm.prank(updater1);
+        amm.syncInventory(syncInv);
+
+        uint256 otherUsdBefore = amm.takerPricingContext(address(usdc), address(wSpyx)).settleCaps.otherUsd;
+        assertEq(otherUsdBefore, 525_000e18, "1000 shares * 1.05 * $500 = $525,000");
+
+        // 1-for-10 reverse split on SPYx + standalone syncMultipliers -> otherUsd MUST stay $525,000!
+        spyx.setMultiplier(0.105e18);
+        address[] memory syncList = new address[](1);
+        syncList[0] = address(spyx);
+        uint256[] memory expectedList = new uint256[](1);
+        expectedList[0] = 0.105e18;
+        vm.prank(updater1);
+        amm.syncMultipliers(syncList, expectedList);
+
+        uint256 otherUsdAfter = amm.takerPricingContext(address(usdc), address(wSpyx)).settleCaps.otherUsd;
+        assertApproxEqRel(
+            otherUsdAfter, otherUsdBefore, 1e14, "shared-category exposure must NOT collapse after syncMultipliers"
+        );
     }
 
     function testXStockTransferDustToleranceExtraAndMissingSharesKeepsExactLedger() public {
         _bootstrapTwoTokenPool();
         _addSpyxAndPublish3Tokens(0);
+        bytes32 poolId = amm.PROP_AMM_POOL_ID();
 
-        // Test extra (+1, +2) and missing (-1, -2) share rounding dust on both buy (push) and sell (pull)!
+        // Test extra (+1, +2) and missing (-1, -2) share rounding dust on BOTH makerSwapExactInput
+        // AND ERC-7815 exact-output swap, verifying recipient ALWAYS receives >= promised output!
+        // Disable execution defenses so makerQuoteExactInput == swap amountOut == tightest minAmountOut.
+        S.DefenseConfig memory noDef = amm.getDefenseConfig();
+        noDef.enabled = false;
+        vm.prank(admin);
+        amm.setDefenseConfig(noDef);
+
         int256[4] memory biases = [int256(1), int256(-1), int256(2), int256(-2)];
         for (uint256 b; b < biases.length; ++b) {
             spyx.setShareBias(biases[b]);
 
+            // 1. Exact-input buy of SPYx: recipient nominal balance increase MUST be >= quoted minAmountOut!
+            (uint256 quotedOut,) = amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
+            uint256 balBefore = spyx.balanceOf(trader);
             vm.prank(trader);
-            assertGt(amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number), 0);
+            uint256 actualOut = amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, quotedOut, trader, block.number);
+            assertGe(spyx.balanceOf(trader) - balBefore, actualOut, "exact-in recipient must receive >= minAmountOut");
             _assertSpyxLedgerMatchesPhysical();
 
+            // 2. ERC-7815 exact-output buy of 1e18 SPYx: recipient nominal balance increase MUST be >= 1e18!
+            balBefore = spyx.balanceOf(trader);
+            vm.prank(trader);
+            amm.swap(poolId, address(usdc), address(spyx), IERC_LiquidityInterface.OrderSide.Buy, 1e18);
+            assertGe(spyx.balanceOf(trader) - balBefore, 1e18, "ERC-7815 exact-out recipient must receive >= specifiedAmount");
+            _assertSpyxLedgerMatchesPhysical();
+
+            // 3. Exact-input sell of SPYx: succeeds and ledger matches physical shares!
             vm.prank(trader);
             assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number), 0);
             _assertSpyxLedgerMatchesPhysical();
@@ -1242,7 +1416,8 @@ contract PropAMMTest is Test {
         vm.expectRevert("xstock: multiplier stale");
         amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number);
 
-        // At reverse-split multiplier 0.105e18 (shareDust == 20 shares = 2 nominal wei), ±10 shares succeeds!
+        // At reverse-split multiplier 0.105e18 (shareDust == 20 shares), ±10 shares succeeds AND
+        // recipient still receives >= minAmountOut / exact-out!
         spyx.setShareBias(0);
         spyx.setMultiplier(0.105e18);
         address[] memory syncList = new address[](1);
@@ -1257,12 +1432,15 @@ contract PropAMMTest is Test {
         vm.prank(updater1);
         amm.syncMultipliersAndPushPrices(syncList, expectedList, revPayload);
 
-        spyx.setShareBias(10);
+        spyx.setShareBias(-10);
+        (uint256 revQuoted,) = amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
+        uint256 revBalBefore = spyx.balanceOf(trader);
         vm.prank(trader);
-        assertGt(amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number), 0);
+        uint256 revOut = amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, revQuoted, trader, block.number);
+        assertGe(spyx.balanceOf(trader) - revBalBefore, revOut, "reverse-split exact-in must deliver >= minAmountOut");
         _assertSpyxLedgerMatchesPhysical();
 
-        spyx.setShareBias(-10);
+        spyx.setShareBias(10);
         vm.prank(trader);
         assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), 0.1e18, 1, trader, block.number), 0);
         _assertSpyxLedgerMatchesPhysical();

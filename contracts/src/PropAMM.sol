@@ -1368,19 +1368,24 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     ///         each issuer's live onchain `getCurrentMultiplier()`.
     /// @dev Restricted to updaters/admin. Reverts with `"xstock: multiplier mismatch"` if any
     ///      backend view differs from onchain, leaving the token disabled/fail-closed. Whenever a
-    ///      token's stored multiplier changes, its bid/ask side bits in `CONTROL` are cleared so
-    ///      trading only reopens after a fresh `pushPrices`.
+    ///      token's stored multiplier changes, this clears its bid/ask side bits in `CONTROL`,
+    ///      proportionally rescales its stored `S.PRICE` by `oldMultiplier / newMultiplier` (keeping
+    ///      taker reservation pricing, shared-category caps, and Kelly covariance consistent across
+    ///      the transition), and jumps `CONTROL.sequence` by +16 so already-pending pre-rebase
+    ///      `pushPrices` transactions cannot reopen stale quotes.
     function syncMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers)
         external
         onlyUpdater
         nonReentrant
     {
         S.requireInitialized();
-        _syncExpectedMultipliers(tokens, expectedMultipliers);
+        _syncExpectedMultipliers(tokens, expectedMultipliers, true);
     }
 
     /// @notice Atomically verifies backend `expectedMultipliers` against each issuer's live onchain
-    ///         multiplier, updates `S.MULTIPLIER`, and publishes fresh post-rebase prices/sides.
+    ///         multiplier, updates `S.MULTIPLIER`, publishes fresh post-rebase prices/sides, and
+    ///         jumps `CONTROL.sequence` by +16 when any multiplier changed so stale pre-rebase
+    ///         in-flight `pushPrices` transactions cannot overwrite the new prices.
     /// @dev If ANY token's expected multiplier differs from onchain, the entire tx reverts so
     ///      neither multipliers nor sides are updated.
     function syncMultipliersAndPushPrices(
@@ -1389,17 +1394,36 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         bytes calldata packedPrices
     ) external onlyUpdater nonReentrant {
         S.requireInitialized();
-        _syncExpectedMultipliers(tokens, expectedMultipliers);
-        Publication.pushPrices(packedPrices);
+        bool anyChanged = _syncExpectedMultipliers(tokens, expectedMultipliers, false);
+        Publication.pushPricesWithEpochJump(packedPrices, anyChanged);
     }
 
-    function _syncExpectedMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers) private {
+    function _syncExpectedMultipliers(address[] calldata tokens, uint256[] calldata expectedMultipliers, bool standalone)
+        private
+        returns (bool anyChanged)
+    {
         require(tokens.length == expectedMultipliers.length, "xstock: length mismatch");
         for (uint256 j; j < tokens.length; ++j) {
             (P.TokenInfo memory info, bool known) = P.resolve(tokens[j]);
             require(known, "maker: unknown token");
-            I.syncExpectedMultiplierByIndex(info.index, tokens[j], expectedMultipliers[j]);
+            (bool changed, uint256 oldM, uint256 newM) =
+                I.syncExpectedMultiplierByIndex(info.index, tokens[j], expectedMultipliers[j], standalone);
+            if (changed) {
+                anyChanged = true;
+                if (standalone) {
+                    _rescaleStoredPrice(info.index, oldM, newM);
+                }
+            }
         }
+    }
+
+    function _rescaleStoredPrice(uint8 index, uint256 oldM, uint256 newM) private {
+        if (oldM == 0 || newM == 0) return;
+        uint256 oldPriceWad = P.price(index, false);
+        if (oldPriceWad == 0) return;
+        uint256 rescaledWad = Math.mulDiv(oldPriceWad, oldM, newM);
+        (uint64 encoded, bool ok) = P.tryEncodePrice(rescaledWad);
+        S.setField(S.PRICE, index, 64, 4, ok ? encoded : 0);
     }
 
     function storedMultiplier(address token) external view returns (uint256) {

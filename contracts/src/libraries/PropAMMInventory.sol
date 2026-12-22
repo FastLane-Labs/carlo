@@ -52,25 +52,47 @@ library PropAMMInventory {
         emit MakerMultiplierUpdated(token, value);
     }
 
+    /// @notice Jumps `CONTROL.sequence` past the 15-step `sequenceAdvances` window (skipping 0)
+    ///         so stale pre-rebase in-flight `pushPrices` transactions revert with `"maker: stale prices"`.
+    function advancePriceSequenceEpoch(uint16 previous) internal pure returns (uint16 next) {
+        unchecked {
+            next = previous + 16;
+        }
+        if (next == 0) next = 1;
+    }
+
     /// @notice Verifies that the backend's `expectedMultiplier` equals the issuer's live onchain
     ///         `getCurrentMultiplier()` before updating `S.MULTIPLIER`. Reverts on mismatch so
     ///         the token stays fail-closed/disabled until both views agree.
     /// @dev Whenever `S.MULTIPLIER` actually changes, clears this token's bid/ask side bits in
-    ///      `CONTROL` so trading cannot reopen on stale pre-rebase prices without a fresh `pushPrices`.
-    function syncExpectedMultiplierByIndex(uint8 index, address token, uint256 expectedMultiplier) internal {
+    ///      `CONTROL` and (when `advanceSeq` is true) advances `CONTROL.sequence` by +16 so
+    ///      already-pending pre-rebase `pushPrices` transactions cannot reopen stale quotes.
+    function syncExpectedMultiplierByIndex(uint8 index, address token, uint256 expectedMultiplier, bool advanceSeq)
+        internal
+        returns (bool changed, uint256 oldMultiplier, uint256 newMultiplier)
+    {
         require(isRebasingIndex(index), "xstock: not rebasing");
         require(expectedMultiplier != 0 && expectedMultiplier <= MAX_MULTIPLIER, "xstock: multiplier range");
         (uint256 live,,) = IXStockMultiplier(token).getCurrentMultiplier();
         require(live != 0 && live <= MAX_MULTIPLIER, "xstock: multiplier range");
         require(live == expectedMultiplier, "xstock: multiplier mismatch");
-        if (S.field(S.MULTIPLIER, index, 128, 2) == live) return;
+        oldMultiplier = S.field(S.MULTIPLIER, index, 128, 2);
+        newMultiplier = live;
+        if (oldMultiplier == live) return (false, oldMultiplier, live);
         S.setField(S.MULTIPLIER, index, 128, 2, live);
         uint256 sideMask = uint256(3) << (S.SIDES_SHIFT + uint256(index) * 2);
         uint256 control = S.read(S.CONTROL);
-        if ((control & sideMask) != 0) {
-            S.write(S.CONTROL, control & ~sideMask);
+        uint256 nextControl = control & ~sideMask;
+        if (advanceSeq) {
+            uint16 jumped = advancePriceSequenceEpoch(uint16(control >> S.SEQUENCE_SHIFT));
+            nextControl = (nextControl & ~(uint256(type(uint16).max) << S.SEQUENCE_SHIFT))
+                | (uint256(jumped) << S.SEQUENCE_SHIFT);
+        }
+        if (nextControl != control) {
+            S.write(S.CONTROL, nextControl);
         }
         emit MakerMultiplierUpdated(token, live);
+        return (true, oldMultiplier, live);
     }
 
     /// @notice Verifies that a rebasing token's live issuer multiplier matches `stored`, caching
@@ -98,31 +120,50 @@ library PropAMMInventory {
 
     /// @notice Non-reverting view check for `isPairReady`: returns true for non-rebasing tokens and
     ///         for rebasing tokens whose stored multiplier is non-zero and equals the issuer's live value.
+    /// @dev Uses raw `staticcall` with an explicit 96-byte return-data length check (matching
+    ///      `(uint256,uint256,uint256)`) so empty or malformed return payloads return `false` instead of reverting.
     function isLiveMultiplierSyncedView(uint8 index, address token, bool rebasing) internal view returns (bool) {
         if (!rebasing) return true;
         uint256 stored = S.field(S.MULTIPLIER, index, 128, 2);
         if (stored == 0) return false;
         uint256 bit = uint256(1) << index;
         if ((S.readTransient(S.T_XSTOCK_MULT_VERIFIED) & bit) != 0) return true;
-        try IXStockMultiplier(token).getCurrentMultiplier() returns (uint256 live, uint256, uint256) {
-            return live == stored;
-        } catch {
-            return false;
+        bytes4 sel = IXStockMultiplier.getCurrentMultiplier.selector;
+        bool ok;
+        uint256 live;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, sel)
+            ok := staticcall(gas(), token, ptr, 4, ptr, 32)
+            if lt(returndatasize(), 96) {
+                ok := 0
+            }
+            if ok {
+                live := mload(ptr)
+            }
         }
+        return ok && live == stored;
     }
 
-    function transferDust(uint256 m) internal pure returns (uint256) {
-        if (m == 0) return 0;
+    function _baseTransferDust(uint256 m) private pure returns (uint256) {
         uint256 dust = (m - 1) / 1e18 + 1;
         return dust < 2 ? 2 : dust;
     }
 
     /// @notice Maximum share-level rounding tolerance (in shares) around a single xStock transfer:
-    ///         equivalent to `transferDust(m)` nominal wei converted to shares, with a 2-share floor.
+    ///         equivalent to `max(2, ceil(m / 1e18))` nominal wei converted to shares, with a 2-share floor.
     function shareDust(uint256 m) internal pure returns (uint256) {
         if (m == 0) return 0;
-        uint256 dust = Math.mulDiv(transferDust(m), 1e18, m, Math.Rounding.Ceil);
+        uint256 dust = Math.mulDiv(_baseTransferDust(m), 1e18, m, Math.Rounding.Ceil);
         return dust < 2 ? 2 : dust;
+    }
+
+    /// @notice Nominal wei dust buffer covering transfer `floor` rounding PLUS the full tolerated
+    ///         `-shareDust(m)` share shortfall so `transfer(amountOut + transferDust(m))` always
+    ///         delivers at least `amountOut` (preserving `minAmountOut` and ERC-7815 exact-out).
+    function transferDust(uint256 m) internal pure returns (uint256) {
+        if (m == 0) return 0;
+        return Math.mulDiv(shareDust(m) + 1, m, 1e18, Math.Rounding.Ceil);
     }
 
     function amountAtMultiplier(uint256 value, uint256 m) internal pure returns (uint256) {

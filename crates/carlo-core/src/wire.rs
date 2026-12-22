@@ -445,9 +445,51 @@ pub fn decode_price_usd(packed: u64) -> Result<f64> {
     Ok((mantissa as f64) / 10f64.powi(i32::from(exponent)))
 }
 
+/// Encode a 1e18-scaled WAD `u128` price into packed `uint64` (`mantissa:56 | exponent:8`),
+/// matching `PropAMMPoolData.tryEncodePrice` (returns `None` if outside representable bounds).
+#[inline]
+pub fn encode_price_wad(mut wad: u128) -> Option<u64> {
+    let max_m = u128::from(MAX_PRICE_MANTISSA);
+    let mut exponent: u8 = 18;
+    while wad > max_m && exponent > 0 {
+        wad /= 10;
+        exponent -= 1;
+    }
+    let mantissa = u64::try_from(wad).ok()?;
+    if !(MIN_PRICE_MANTISSA..=MAX_PRICE_MANTISSA).contains(&mantissa) {
+        return None;
+    }
+    Some(mantissa | (u64::from(exponent) << 56))
+}
+
+/// Proportionally rescales a packed `uint64` price by `old_mult / new_mult`, matching
+/// `PropAMM._rescaleStoredPrice` (returns `0` if the rescaled price falls outside encodable bounds).
+#[inline]
+pub fn rescale_packed_price_for_multiplier(packed: u64, old_mult: u128, new_mult: u128) -> u64 {
+    if old_mult == 0 || new_mult == 0 {
+        return packed;
+    }
+    let Ok(old_wad) = decode_price_wad(packed, false) else {
+        return 0;
+    };
+    if old_wad == 0 {
+        return 0;
+    }
+    let rescaled = mul_div_u128(old_wad, old_mult, new_mult);
+    encode_price_wad(rescaled).unwrap_or(0)
+}
+
 /// Exact next sequence number in the 16-bit non-zero wrap-around ring (1..=65535).
 pub fn next_price_sequence(current: u16) -> u16 {
     if current == u16::MAX { 1 } else { current + 1 }
+}
+
+/// Advances `CONTROL.sequence` past the 15-step `sequence_advances` window (skipping `0`),
+/// matching `PropAMMInventory.advancePriceSequenceEpoch`.
+#[inline]
+pub fn advance_price_sequence_epoch(previous: u16) -> u16 {
+    let next = previous.wrapping_add(16);
+    if next == 0 { 1 } else { next }
 }
 
 pub fn sequence_advances(previous: u16, next: u16) -> bool {
@@ -1790,5 +1832,39 @@ mod tests {
         assert_eq!(combined[259], 5);
         assert_eq!(&combined[260..265], &packed);
         assert_eq!(combined.len(), 4 + 9 * 32);
+    }
+
+    #[test]
+    fn advance_price_sequence_epoch_invalidates_every_pending_sequence_and_rescales_price() {
+        for prev in [0u16, 1, 100, 65519, 65520, 65521, 65522, 65534, 65535] {
+            let jumped = advance_price_sequence_epoch(prev);
+            assert_ne!(jumped, 0);
+            for step in 1..16u16 {
+                let pending = prev.wrapping_add(step);
+                if pending != 0 {
+                    assert!(
+                        !sequence_advances(jumped, pending),
+                        "pending seq {pending} (prev={prev}+{step}) must be rejected after jump to {jumped}"
+                    );
+                }
+            }
+            assert!(sequence_advances(jumped, next_price_sequence(jumped)));
+        }
+
+        // Verify exact proportional rescaling on 4:1 forward split and 1:10 reverse split.
+        let p500 = encode_price_usd(500.0).unwrap();
+        let p_fwd = rescale_packed_price_for_multiplier(
+            p500,
+            1_050_000_000_000_000_000,
+            4_200_000_000_000_000_000,
+        );
+        assert!((decode_price_usd(p_fwd).unwrap() - 125.0).abs() < 1e-6);
+
+        let p_rev = rescale_packed_price_for_multiplier(
+            p500,
+            1_050_000_000_000_000_000,
+            105_000_000_000_000_000,
+        );
+        assert!((decode_price_usd(p_rev).unwrap() - 5000.0).abs() < 1e-6);
     }
 }

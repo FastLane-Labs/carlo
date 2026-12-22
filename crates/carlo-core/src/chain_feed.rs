@@ -18,7 +18,8 @@ use crate::wire::{
     SLOT_CONTROL, SLOT_COVARIANCE, SLOT_DEFENSE_CONFIG, SLOT_EULER_EVC, SLOT_INVENTORY,
     SLOT_INVENTORY_ZERO, SLOT_METADATA, SLOT_MULTIPLIER, SLOT_PAIR_ENABLED, SLOT_PAIR_SPREAD,
     SLOT_PRICE, SLOT_TAKER_AND_FLAGS, SLOT_TARGET, SLOT_TOKEN, SLOT_TOKEN_CAP, SLOT_WRAPPER,
-    WIRE_VERSION, Word, decode_price_usd, mul_div_u128, topics,
+    WIRE_VERSION, Word, advance_price_sequence_epoch, decode_price_usd, mul_div_u128,
+    rescale_packed_price_for_multiplier, topics,
 };
 use std::time::Instant;
 
@@ -377,6 +378,7 @@ pub fn apply_prop_amm_log(
             .enumerate()
             .find(|(_, t)| t.address == token)
         {
+            let old_mult = tok.stored_multiplier;
             tok.stored_multiplier = mult;
             if tok.is_rebasing && mult > 0 {
                 tok.physical_balance =
@@ -384,11 +386,25 @@ pub fn apply_prop_amm_log(
             }
             let mult_slot = usize::from(SLOT_MULTIPLIER) + (idx >> 1);
             snap.page_words[mult_slot].set_u128_half(idx & 1, mult);
-            // Onchain `syncMultiplierByIndex` clears this token's bid/ask side bits in CONTROL
-            // whenever the stored multiplier changes so trading only reopens on a fresh `pushPrices`.
-            let side_clear_mask = 3u64 << (idx * 2);
-            snap.sides_mask &= !side_clear_mask;
-            snap.page_words[usize::from(SLOT_CONTROL)].set_bits(68 + idx * 2, 2, 0);
+            if mult != old_mult {
+                // Mirror `PropAMM.syncMultipliers`: proportionally rescale stored price, clear
+                // this token's bid/ask side bits, and jump `CONTROL.sequence` by +16 (if this
+                // log came from `syncMultipliersAndPushPrices`, the immediately following
+                // `MakerPageUpdated(1, ...)` overwrites prices, sides, and control atomically).
+                let rescaled = rescale_packed_price_for_multiplier(tok.packed_price, old_mult, mult);
+                tok.packed_price = rescaled;
+                tok.price_usd = decode_price_usd(rescaled).ok();
+                let price_slot = usize::from(SLOT_PRICE) + (idx >> 2);
+                snap.page_words[price_slot].set_bits((idx & 3) * 64, 64, rescaled);
+
+                let side_clear_mask = 3u64 << (idx * 2);
+                snap.sides_mask &= !side_clear_mask;
+                snap.page_words[usize::from(SLOT_CONTROL)].set_bits(68 + idx * 2, 2, 0);
+
+                let jumped_seq = advance_price_sequence_epoch(snap.price_sequence);
+                snap.price_sequence = jumped_seq;
+                snap.page_words[usize::from(SLOT_CONTROL)].set_bits(20, 16, u64::from(jumped_seq));
+            }
             return PoolDeltaOutcome::Applied;
         }
         return PoolDeltaOutcome::NeedsResnapshot("MakerMultiplierUpdated unknown token");

@@ -335,6 +335,17 @@ impl<S: Strategy> EngineCore<S> {
                     .chain
                     .active()
                     .map(|n| Arc::clone(&n.senders));
+                let prev_xstock_mults: Vec<([u8; 20], u128)> = self
+                    .world
+                    .pool()
+                    .map(|s| {
+                        s.tokens
+                            .iter()
+                            .filter(|t| t.is_rebasing)
+                            .map(|t| (t.address, t.stored_multiplier))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 match self
                     .world
                     .chain
@@ -431,6 +442,22 @@ impl<S: Strategy> EngineCore<S> {
                                 error!(error = %err, "fail-closed shadow mode turned off live");
                                 self.fatal_error = Some(err.to_string());
                                 return false;
+                            }
+                            // If any rebasing xStock's stored multiplier changed on this block
+                            // (via MakerMultiplierUpdated or snapshot diff), invalidate any cached
+                            // pre-rebase valuation in SignalState so a fresh post-rebase valuation
+                            // is required before reopening Maker sides.
+                            for tok in &snap.tokens {
+                                if !tok.is_rebasing {
+                                    continue;
+                                }
+                                if prev_xstock_mults
+                                    .iter()
+                                    .find(|(a, _)| *a == tok.address)
+                                    .is_some_and(|(_, prev)| *prev != 0 && *prev != tok.stored_multiplier)
+                                {
+                                    self.world.invalidate_token_valuation(tok.address);
+                                }
                             }
                             self.world.xstock_multipliers.seed_from_snapshot(&snap);
                             self.world.xstock_multipliers.on_block_applied();

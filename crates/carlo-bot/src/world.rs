@@ -897,6 +897,31 @@ impl WorldState {
             .pending_syncs(snap, self.current_block_timestamp_secs())
     }
 
+    /// Invalidates any pre-rebase valuation cached in `self.signals` for `token` after an
+    /// onchain multiplier change so Maker quoting cannot immediately reopen on a stale pre-split
+    /// price that happened to remain within `stale_valuation_ms`.
+    pub fn invalidate_token_valuation(&mut self, token: [u8; 20]) {
+        if self.signal_bindings.matches_store(&self.signals)
+            && let Some(binding) = self.signal_bindings.token_binding(&token)
+            && let Some(slot) = binding.val_slot()
+        {
+            self.signals
+                .set_valuation_slot(slot, 0.0, false, self.now, None);
+            return;
+        }
+        if let Some(ct) = self.cfg.find_token_by_address(&token)
+            && ct.fixed_price_usd.is_none()
+            && let Some(key) = ct
+                .monte_valuation_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+        {
+            let scoped = crate::signals::scoped_key(ct.monte_strategy_id.as_deref(), key);
+            self.signals
+                .set_valuation(&scoped, 0.0, false, self.now, None);
+        }
+    }
+
     /// Resolves whether FastLane is enabled on `target_block` using `leader` freshness rules.
     #[inline]
     pub fn is_fastlane_enabled(&self, target_block: u64) -> Option<bool> {
