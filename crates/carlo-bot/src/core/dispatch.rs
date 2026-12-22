@@ -15,6 +15,7 @@ use carlo_core::taker::TakerPayment;
 use carlo_core::wire::{
     encode_execute_taker_call, encode_execute_taker_with_prices_call, pack_prices_payload,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
@@ -98,13 +99,8 @@ impl<S: Strategy> EngineCore<S> {
                         epoch,
                         error: reason.to_owned(),
                     };
-                    let mut followup = ActionBuf::default();
-                    self.strategy.on_event(&self.world, &fail_ev, &mut followup);
-                    for act in followup.drain() {
-                        if !matches!(act, Action::RefreshLendingExposures) {
-                            self.translate_action(act, cmds);
-                        }
-                    }
+                    self.strategy
+                        .on_event(&self.world, &fail_ev, &mut self.followup_buf);
                     return;
                 }
                 if let (Some(head), Some(snap)) =
@@ -123,22 +119,19 @@ impl<S: Strategy> EngineCore<S> {
         }
         if !self.world.is_chain_ready() {
             for act in batch {
-                self.strategy
-                    .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+                self.reject_action(act.client_tag, ActionRejectReason::ChainNotReady);
             }
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {
             for act in batch {
-                self.strategy
-                    .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+                self.reject_action(act.client_tag, ActionRejectReason::ChainNotReady);
             }
             return;
         };
         if snap.paused {
             for act in batch {
-                self.strategy
-                    .on_action_rejected(act.client_tag, ActionRejectReason::PoolPaused);
+                self.reject_action(act.client_tag, ActionRejectReason::PoolPaused);
             }
             return;
         }
@@ -152,15 +145,11 @@ impl<S: Strategy> EngineCore<S> {
                 || act.tokens_touched.is_empty()
                 || act.taker_calldata.is_empty()
             {
-                self.strategy
-                    .on_action_rejected(act.client_tag, ActionRejectReason::InvalidAction);
+                self.reject_action(act.client_tag, ActionRejectReason::InvalidAction);
                 continue;
             }
             if act.valid_until_block < head.block_number {
-                self.strategy.on_action_rejected(
-                    act.client_tag,
-                    ActionRejectReason::ExpiredValidUntilBlock,
-                );
+                self.reject_action(act.client_tag, ActionRejectReason::ExpiredValidUntilBlock);
                 continue;
             }
             let route_label = match act.decision.payment {
@@ -204,8 +193,7 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             if snap.taker_contract == [0u8; 20] {
-                self.strategy
-                    .on_action_rejected(act.client_tag, ActionRejectReason::NoTakerContract);
+                self.reject_action(act.client_tag, ActionRejectReason::NoTakerContract);
                 continue;
             }
 
@@ -222,7 +210,7 @@ impl<S: Strategy> EngineCore<S> {
                                 act.valid_until_block.min(u64::from(u32::MAX)) as u32,
                                 &plan.packed_prices,
                             ) else {
-                                self.strategy.on_action_rejected(
+                                self.reject_action(
                                     act.client_tag,
                                     ActionRejectReason::EncodingFailed,
                                 );
@@ -241,7 +229,7 @@ impl<S: Strategy> EngineCore<S> {
                         }
                         None => {
                             if act.requires_bundled_prices {
-                                self.strategy.on_action_rejected(
+                                self.reject_action(
                                     act.client_tag,
                                     ActionRejectReason::SequenceExhausted,
                                 );
@@ -256,7 +244,7 @@ impl<S: Strategy> EngineCore<S> {
                     }
                 } else {
                     if act.requires_bundled_prices {
-                        self.strategy.on_action_rejected(
+                        self.reject_action(
                             act.client_tag,
                             ActionRejectReason::BundledPricesRequired,
                         );
@@ -294,8 +282,7 @@ impl<S: Strategy> EngineCore<S> {
                 tip_wei,
             );
             let Some(pool) = self.world.senders.as_mut() else {
-                self.strategy
-                    .on_action_rejected(act.client_tag, ActionRejectReason::SenderUnavailable);
+                self.reject_action(act.client_tag, ActionRejectReason::SenderUnavailable);
                 continue;
             };
             let assignment = match pool.acquire_for_tx_tiered_typed(
@@ -308,8 +295,7 @@ impl<S: Strategy> EngineCore<S> {
             ) {
                 Ok(a) => a,
                 Err(err) => {
-                    self.strategy
-                        .on_action_rejected(act.client_tag, map_sender_err(err));
+                    self.reject_action(act.client_tag, map_sender_err(err));
                     continue;
                 }
             };
@@ -376,7 +362,7 @@ impl<S: Strategy> EngineCore<S> {
                 client_tag: act.client_tag,
                 epoch: self.world.chain.chain_epoch(),
                 kind: TxKind::TakerSwap,
-                label: format!("taker-{}", act.pair_label),
+                label: Cow::Owned(format!("taker-{}", act.pair_label)),
                 assignment,
                 chain_id: self.world.cfg.chain.chain_id,
                 to: self.world.prop_amm,
@@ -404,24 +390,20 @@ impl<S: Strategy> EngineCore<S> {
 
     fn handle_raw_tx(&mut self, act: RawTxAction, cmds: &mut Vec<Command>) {
         if self.world.shadow_mode != ShadowMode::Off {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::ShadowModeBlocked);
+            self.reject_action(act.client_tag, ActionRejectReason::ShadowModeBlocked);
             return;
         }
         if !self.world.is_chain_ready() {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         }
         let Some(head) = self.world.head().cloned() else {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(act.client_tag, ActionRejectReason::ChainNotReady);
             return;
         };
         let value_needed = raw_tx_value_needed(&act);
         let Some(pool) = self.world.senders.as_mut() else {
-            self.strategy
-                .on_action_rejected(act.client_tag, ActionRejectReason::SenderUnavailable);
+            self.reject_action(act.client_tag, ActionRejectReason::SenderUnavailable);
             return;
         };
         let assignment = match pool.acquire_for_tx_tiered_typed(
@@ -434,8 +416,7 @@ impl<S: Strategy> EngineCore<S> {
         ) {
             Ok(a) => a,
             Err(err) => {
-                self.strategy
-                    .on_action_rejected(act.client_tag, map_sender_err(err));
+                self.reject_action(act.client_tag, map_sender_err(err));
                 return;
             }
         };
@@ -476,7 +457,7 @@ impl<S: Strategy> EngineCore<S> {
             client_tag: act.client_tag,
             epoch: self.world.chain.chain_epoch(),
             kind: TxKind::Custom,
-            label: act.label.to_owned(),
+            label: Cow::Borrowed(act.label),
             assignment,
             chain_id: self.world.cfg.chain.chain_id,
             to: act.to,
@@ -500,31 +481,23 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) {
         if self.world.shadow_mode != ShadowMode::Off {
-            self.strategy
-                .on_action_rejected(primary.client_tag, ActionRejectReason::ShadowModeBlocked);
-            self.strategy
-                .on_action_rejected(fallback.client_tag, ActionRejectReason::ShadowModeBlocked);
+            self.reject_action(primary.client_tag, ActionRejectReason::ShadowModeBlocked);
+            self.reject_action(fallback.client_tag, ActionRejectReason::ShadowModeBlocked);
             return;
         }
         if !self.world.is_chain_ready() {
-            self.strategy
-                .on_action_rejected(primary.client_tag, ActionRejectReason::ChainNotReady);
-            self.strategy
-                .on_action_rejected(fallback.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(primary.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(fallback.client_tag, ActionRejectReason::ChainNotReady);
             return;
         }
         let Some(head) = self.world.head().cloned() else {
-            self.strategy
-                .on_action_rejected(primary.client_tag, ActionRejectReason::ChainNotReady);
-            self.strategy
-                .on_action_rejected(fallback.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(primary.client_tag, ActionRejectReason::ChainNotReady);
+            self.reject_action(fallback.client_tag, ActionRejectReason::ChainNotReady);
             return;
         };
         let Some(pool) = self.world.senders.as_mut() else {
-            self.strategy
-                .on_action_rejected(primary.client_tag, ActionRejectReason::SenderUnavailable);
-            self.strategy
-                .on_action_rejected(fallback.client_tag, ActionRejectReason::SenderUnavailable);
+            self.reject_action(primary.client_tag, ActionRejectReason::SenderUnavailable);
+            self.reject_action(fallback.client_tag, ActionRejectReason::SenderUnavailable);
             return;
         };
         let req_primary = ExclusivePairLegReq {
@@ -548,9 +521,8 @@ impl<S: Strategy> EngineCore<S> {
                 Ok(pair) => pair,
                 Err(err) => {
                     let reason = map_sender_err(err);
-                    self.strategy.on_action_rejected(primary.client_tag, reason);
-                    self.strategy
-                        .on_action_rejected(fallback.client_tag, reason);
+                    self.reject_action(primary.client_tag, reason);
+                    self.reject_action(fallback.client_tag, reason);
                     return;
                 }
             };
@@ -597,7 +569,7 @@ impl<S: Strategy> EngineCore<S> {
                 client_tag: leg.client_tag,
                 epoch,
                 kind: TxKind::Custom,
-                label: leg.label.to_owned(),
+                label: Cow::Borrowed(leg.label),
                 assignment: leg_assign,
                 chain_id,
                 to: leg.to,

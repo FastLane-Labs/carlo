@@ -25,6 +25,9 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         // 1. Overdue receipt fallback sweeper (runs even during quiet windows so stuck txs clear).
+        if !self.world.in_flight.is_empty() {
+            self.in_flight_tick_anchor = Some(self.world.now);
+        }
         let defer = if self.world.feed_caps.provides_tx_receipts && !self.world.using_fallback_rpc {
             Duration::from_millis(self.world.cfg.runtime.receipt_rpc_defer_ms)
         } else {

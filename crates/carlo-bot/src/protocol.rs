@@ -12,6 +12,7 @@ use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerFireDecision;
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -249,6 +250,11 @@ impl ActionBuf {
     }
 
     #[inline]
+    pub fn clear(&mut self) {
+        self.actions.clear();
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &[Action] {
         &self.actions
     }
@@ -401,7 +407,7 @@ pub struct TxDispatch {
     pub client_tag: u64,
     pub epoch: u64,
     pub kind: TxKind,
-    pub label: String,
+    pub label: Cow<'static, str>,
     pub assignment: SenderAssignment,
     pub chain_id: u64,
     pub to: [u8; 20],
@@ -426,7 +432,7 @@ pub struct SignedTxEnvelope {
     pub dispatch_id: u64,
     pub client_tag: u64,
     pub kind: TxKind,
-    pub label: String,
+    pub label: Cow<'static, str>,
     pub sender: [u8; 20],
     pub nonce: u64,
     pub tx_hash: [u8; 32],

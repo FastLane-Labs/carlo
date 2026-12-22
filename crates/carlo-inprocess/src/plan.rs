@@ -10,6 +10,7 @@ use carlo_bot::signals::scoped_key;
 use carlo_core::config::BotConfig;
 use monte_config::{FeedConfig, OnchainBlocks, RuntimeConfig, SignalConfig, StrategyConfig};
 use monte_core::{InstrumentId, SignalId};
+#[cfg(feature = "nats-market-data")]
 use monte_market_data::live_consume::market_data_subject_for_instrument;
 use monte_signals::{BuildError, SignalGraph, SignalRegistry};
 use serde_json::Value;
@@ -249,10 +250,13 @@ impl MontePlan {
                 _ => "default".to_owned(),
             }
         });
+        #[cfg(feature = "nats-market-data")]
         let nats_subjects: Vec<String> = feed_instruments
             .iter()
             .map(|inst| market_data_subject_for_instrument(inst, &channel))
             .collect();
+        #[cfg(not(feature = "nats-market-data"))]
+        let nats_subjects: Vec<String> = Vec::new();
         let default_silence_secs = self
             .max_feed_silence_override
             .unwrap_or(self.cfg.monte.max_feed_silence_secs);
@@ -405,7 +409,10 @@ impl ValidatedMontePlan {
         Ok(())
     }
 
-    pub(crate) fn into_processor_config(
+    /// Converts this validated plan into `(nats_subjects, MonteProcessorConfig)` so custom
+    /// embedders can build [`crate::MonteSignalProcessor`] directly (e.g. on a dedicated signal
+    /// thread). When compiled without `nats-market-data`, `nats_subjects` is empty.
+    pub fn into_processor_config(
         self,
         cfg: &BotConfig,
         signal_observer: Option<SignalObserver>,

@@ -98,6 +98,60 @@ pub trait Strategy: 'static {
     /// Invoked synchronously by Core whenever an emitted `Action` is rejected before broadcast
     /// (EOA exhaustion, tip cap exceeded, insufficient funds, expired block, unsynced chain, etc.).
     fn on_action_rejected(&mut self, _client_tag: u64, _reason: ActionRejectReason) {}
+
+    /// Same-turn action-emitting variant of [`Self::on_tx_broadcast`].
+    fn on_tx_broadcast_with_actions(
+        &mut self,
+        _world: &WorldState,
+        tx_hash: [u8; 32],
+        target_block: u64,
+        sent_at: Instant,
+        is_fastlane: bool,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_tx_broadcast(tx_hash, target_block, sent_at, is_fastlane);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_tx_observed`].
+    fn on_tx_observed_with_actions(
+        &mut self,
+        _world: &WorldState,
+        inc: &ChainTxInclusion,
+        observed_at: Instant,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_tx_observed(inc, observed_at);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_tx_included`].
+    fn on_tx_included_with_actions(
+        &mut self,
+        _world: &WorldState,
+        inc: &ChainTxInclusion,
+        observed_at: Instant,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_tx_included(inc, observed_at);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_proposal_rejected`].
+    fn on_proposal_rejected_with_actions(
+        &mut self,
+        _world: &WorldState,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_proposal_rejected(block_number, block_hash, proposal_id);
+    }
+    /// Same-turn action-emitting variant of [`Self::on_action_rejected`].
+    fn on_action_rejected_with_actions(
+        &mut self,
+        _world: &WorldState,
+        client_tag: u64,
+        reason: ActionRejectReason,
+        _out: &mut ActionBuf,
+    ) {
+        self.on_action_rejected(client_tag, reason);
+    }
 }
 
 /// Composable default Maker + Taker strategy combining four clean pure sub-traits:
@@ -595,5 +649,9 @@ impl Strategy for StandardStrategy {
 
     fn on_wrappers_confirmed(&mut self, wrapper_seq: u32, block_number: u64) {
         self.risk.on_wrappers_confirmed(wrapper_seq, block_number);
+    }
+
+    fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
+        self.scheduler.on_action_rejected(client_tag, reason);
     }
 }

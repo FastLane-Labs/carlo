@@ -3,7 +3,8 @@
 use crate::world::WorldState;
 use carlo_core::cadence::UpdateRoute;
 use carlo_core::execution::{
-    MaintenanceTxKind, MakerExecutionPrice, TxFeeQuote, compute_fee_cap, compute_priority_fee,
+    MaintenanceTxKind, MakerExecutionPrice, SenderTier, TxFeeQuote, compute_fee_cap,
+    compute_priority_fee,
 };
 use carlo_core::refill::mon_to_wei;
 use carlo_core::taker::{TakerFireDecision, TakerFireInputs, evaluate_taker_fire};
@@ -37,6 +38,27 @@ pub trait ExecutionPricer: 'static {
         target_block: u64,
         inputs: TakerFireInputs,
     ) -> TakerFireDecision;
+
+    /// Selects the EOA tier used for a taker transaction (defaults to [`SenderTier::Any`]).
+    fn taker_sender_tier(
+        &self,
+        _world: &WorldState,
+        _pair_label: &str,
+        _decision: &TakerFireDecision,
+    ) -> SenderTier {
+        SenderTier::Any
+    }
+
+    /// Whether a taker FastLane bid is funded by the contract rather than the sender EOA
+    /// (defaults to `false`).
+    fn taker_bid_funded_by_contract(
+        &self,
+        _world: &WorldState,
+        _pair_label: &str,
+        _decision: &TakerFireDecision,
+    ) -> bool {
+        false
+    }
 }
 
 /// Default config-driven execution pricer (percentage-of-baseFee PGA tip, configured FastLane bid,

@@ -27,6 +27,7 @@ use monte_engine::{
     ClockTick, EventLoopClockConfig, EventLoopHandler, MarketDataEngine, MarketDataPacket,
     VenueEventLoop,
 };
+#[cfg(feature = "nats-market-data")]
 use monte_market_data::live_consume::{NatsClient, ParsedEnvelope, parse_market_data_envelope};
 use monte_signals::{SignalNotification, SignalRegistry, SignalSnapshot};
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +35,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(feature = "nats-market-data")]
 use tracing::{info, warn};
 
 /// Callback invoked inline on Core's OS thread whenever a watched or dirty signal updates.
@@ -84,6 +86,11 @@ impl DirectPacketSender {
 
     /// Enqueues a packet without blocking or heap-boxing (e.g. from a direct CEX WebSocket reader
     /// thread). Only sends an `Event::Wake` signal when Core is actively sleeping in `recv_timeout`.
+    ///
+    /// Returns `false` and increments [`Self::dropped_count`] if the bounded ring is full (or the
+    /// receiver has closed). Producers feeding incremental order-book deltas must handle `false`
+    /// by triggering feed-appropriate recovery (e.g. marking the feed stale or requesting a fresh
+    /// book snapshot).
     #[inline]
     pub fn try_send(&self, msg: DirectMarketPacket) -> bool {
         match self.direct_tx.try_send(msg) {
@@ -118,9 +125,14 @@ impl DirectPacketSender {
 }
 
 /// Internal NATS message envelope carried over Core's `Event::Custom` channel.
+/// Always heap-allocated once via `Event::Custom(Box::new(...))`; keeping `ParsedEnvelope` inline
+/// avoids a redundant second allocation on every market-data envelope while `Disconnected` and
+/// `Reconnected` are rare.
+#[cfg(feature = "nats-market-data")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MonteInbound {
     Envelope {
-        env: Box<ParsedEnvelope>,
+        env: ParsedEnvelope,
         received_ns: u64,
     },
     Disconnected,
@@ -145,8 +157,9 @@ pub(crate) enum ResolvedSlot {
     Aux(AuxSlot),
 }
 
+/// Specification binding one Monte `SignalId` to one or more keys in `WorldState.signals`.
 #[derive(Clone, Debug)]
-pub(crate) struct WatchedOutputSpec {
+pub struct WatchedOutputSpec {
     pub signal_id: SignalId,
     /// Primary store key registered in `WorldState.signals`.
     pub store_key: String,
@@ -173,7 +186,7 @@ struct ResolvedOutput {
 }
 
 /// Configuration constructing [`MonteSignalProcessor`] directly inside Core's owning OS thread.
-pub(crate) struct MonteProcessorConfig {
+pub struct MonteProcessorConfig {
     pub strategy: StrategyConfig,
     pub registry: SignalRegistry,
     pub feed_instruments: Vec<InstrumentId>,
@@ -279,7 +292,7 @@ fn collect_dirty_indices(
 }
 
 /// Inline Monte engine owned directly by Core's single OS thread.
-pub(crate) struct MonteSignalProcessor {
+pub struct MonteSignalProcessor {
     engine: MarketDataEngine,
     event_loop: VenueEventLoop,
     sequences: FeedSequences,
@@ -304,7 +317,7 @@ pub(crate) struct MonteSignalProcessor {
 }
 
 impl MonteSignalProcessor {
-    pub(crate) fn build(cfg: MonteProcessorConfig, world: &mut WorldState) -> Result<Self> {
+    pub fn build(cfg: MonteProcessorConfig, world: &mut WorldState) -> Result<Self> {
         let engine = MarketDataEngine::from_signal_configs_and_feeds(
             &cfg.strategy.signals,
             &cfg.strategy.feeds,
@@ -434,9 +447,15 @@ impl MonteSignalProcessor {
         Ok(processor)
     }
 
+    /// Read-only access to the underlying inline Monte [`MarketDataEngine`].
+    #[inline]
+    pub fn engine(&self) -> &MarketDataEngine {
+        &self.engine
+    }
+
     /// Evaluates feed health and every watched output's readiness (distinguishing never-updated,
     /// invalid, stale, and ready, with exact unhealthy upstream feed dependencies).
-    pub(crate) fn evaluate_readiness(
+    pub fn evaluate_readiness(
         &self,
         world: &WorldState,
         default_val_max_age: Duration,
@@ -541,7 +560,7 @@ impl MonteSignalProcessor {
     /// Ingests an iterator of [`DirectMarketPacket`]s inline and flushes dirty (or all, on validity
     /// transition / heartbeat) outputs into `world.signals` in one coherent batch. Shared by both
     /// live `poll_direct` and deterministic [`crate::InProcessReplayRunner`].
-    pub(crate) fn ingest_and_flush_direct(
+    pub fn ingest_and_flush_direct(
         &mut self,
         world: &mut WorldState,
         packets: impl IntoIterator<Item = DirectMarketPacket>,
@@ -630,6 +649,7 @@ impl MonteSignalProcessor {
         (validity_changed, now_ns)
     }
 
+    #[cfg(feature = "nats-market-data")]
     fn apply_nats_envelope(
         &mut self,
         world: &mut WorldState,
@@ -821,7 +841,7 @@ impl MonteSignalProcessor {
 
     /// Full freshness & validity sync across all watched signals (updates monotonic timestamps for
     /// quiet healthy signals independently of partial dirty traffic!).
-    pub(crate) fn sync_all(&mut self, world: &mut WorldState, now_ns: u64) -> usize {
+    pub fn sync_all(&mut self, world: &mut WorldState, now_ns: u64) -> usize {
         self.last_full_refresh = world.now;
         let now = world.now;
         let mut changed = 0usize;
@@ -855,6 +875,7 @@ impl MonteSignalProcessor {
 }
 
 impl InlineEventProcessor for MonteSignalProcessor {
+    #[cfg(feature = "nats-market-data")]
     fn preprocess(&mut self, world: &mut WorldState, event: Event) -> Option<Event> {
         let Event::Custom(payload) = event else {
             return Some(event);
@@ -866,7 +887,7 @@ impl InlineEventProcessor for MonteSignalProcessor {
 
         let dirty = match inbound {
             MonteInbound::Envelope { env, received_ns } => {
-                self.apply_nats_envelope(world, *env, received_ns)
+                self.apply_nats_envelope(world, env, received_ns)
             }
             MonteInbound::Disconnected => {
                 for inst in &self.feed_instruments {
@@ -901,6 +922,11 @@ impl InlineEventProcessor for MonteSignalProcessor {
         } else {
             None
         }
+    }
+
+    #[cfg(not(feature = "nats-market-data"))]
+    fn preprocess(&mut self, _world: &mut WorldState, event: Event) -> Option<Event> {
+        Some(event)
     }
 
     fn poll_direct(&mut self, world: &mut WorldState, max_coalesce: usize) -> DirectPollResult {
@@ -988,6 +1014,7 @@ impl InlineEventProcessor for MonteSignalProcessor {
 
 /// Spawns a thin dedicated OS thread reading Monte `md.*` NATS subjects and pushing parsed
 /// envelopes straight into Core's single ingress channel (skipped when `disable_nats_market_data`).
+#[cfg(feature = "nats-market-data")]
 pub(crate) fn spawn_monte_nats_reader(
     nats_addr: String,
     subjects: Vec<String>,
@@ -1024,10 +1051,7 @@ pub(crate) fn spawn_monte_nats_reader(
                                     if let Ok(Some(env)) = parse_market_data_envelope(&msg.payload)
                                     {
                                         let _ = event_tx.try_send(Event::Custom(Box::new(
-                                            MonteInbound::Envelope {
-                                                env: Box::new(env),
-                                                received_ns,
-                                            },
+                                            MonteInbound::Envelope { env, received_ns },
                                         )));
                                     }
                                 }
