@@ -7461,3 +7461,752 @@ fn standard_strategy_respects_risk_round_up_spreads_config_toggle() {
     assert_eq!(read_widen(&p_round), 1);
     assert_eq!(read_widen(&p_ceil), 2);
 }
+
+#[test]
+fn without_prop_amm_bootstrap_advances_heads_and_gaps_without_resnapshot() {
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities {
+            provides_heads: true,
+            provides_pool_events: false, // heads-only feed
+            provides_tx_receipts: false,
+            provides_account_updates: false,
+        },
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world.prop_amm_bootstrap = false;
+
+    let seen_blocks = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    struct HeadWatcher(Arc<std::sync::Mutex<Vec<u64>>>);
+    impl Strategy for HeadWatcher {
+        fn name(&self) -> &'static str {
+            "head-watcher"
+        }
+        fn on_event(&mut self, world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            if let Some(h) = world.head() {
+                self.0.lock().unwrap().push(h.block_number);
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, HeadWatcher(Arc::clone(&seen_blocks)));
+    core.seed_initial_state(
+        head_id(100, 0x01, 0x00, t0),
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+
+    // Contiguous head-only block (no snapshot, no PropAMM logs) advances without Resnapshot!
+    let cmds1 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x02, 0x01, t0),
+                logs: Vec::new(),
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(300),
+        now_ns + 300_000_000,
+    );
+    assert!(
+        !cmds1.iter().any(|c| matches!(c, Command::Resnapshot { .. })),
+        "without_prop_amm_bootstrap must NOT stall on getPoolData Resnapshot"
+    );
+    assert_eq!(core.world.head().unwrap().block_number, 101);
+    assert!(core.world.is_chain_ready());
+
+    // Multi-block gap re-seeds cleanly without issuing Command::Resnapshot!
+    let cmds2 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(105, 0x06, 0x05, t0),
+                logs: Vec::new(),
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(600),
+        now_ns + 600_000_000,
+    );
+    assert!(!cmds2.iter().any(|c| matches!(c, Command::Resnapshot { .. })));
+    assert_eq!(core.world.head().unwrap().block_number, 105);
+    assert!(core.world.is_chain_ready());
+    assert_eq!(*seen_blocks.lock().unwrap(), vec![101, 105]);
+}
+
+#[test]
+fn engine_core_syncs_venue_store_across_blocks_rollbacks_rpc_and_same_turn_triggers() {
+    use carlo_venues::models::v2::{RPC_TAG_GET_RESERVES, TOPIC_V2_SYNC};
+    use carlo_venues::{
+        ConstantProductV2Pool, HookConfig, PoolKey, QuoteContext, TokenInfo, TriggerCondition,
+        U256, UpdateMode, VenueStore,
+    };
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let tok_a = [0x01; 20];
+    let tok_b = [0x02; 20];
+    let pool_addr = [0xab; 20];
+    let pool_key = PoolKey::Address(pool_addr);
+
+    let mut venues = VenueStore::default();
+    venues
+        .register_pool(Box::new(
+            ConstantProductV2Pool::new(
+                pool_addr,
+                "v2-test",
+                TokenInfo::new(tok_a, 6),
+                TokenInfo::new(tok_b, 18),
+                0,
+                UpdateMode::rpc_every_blocks(1),
+            )
+            .with_reserves(1_000_000_000_000, 10_000_000u128 * 1_000_000_000_000_000_000, 100),
+        ))
+        .unwrap();
+    venues.register_hook(HookConfig::new(
+        "rate-above-14",
+        Some(pool_key),
+        TriggerCondition::RateAbove {
+            token_in: tok_a,
+            token_out: tok_b,
+            threshold: 14.0,
+            context: QuoteContext::direct(),
+        },
+    ));
+
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world.prop_amm_bootstrap = false;
+    world.venues = Some(venues);
+
+    let seen_triggers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    struct TriggerSpy(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Strategy for TriggerSpy {
+        fn name(&self) -> &'static str {
+            "trigger-spy"
+        }
+        fn on_event(&mut self, world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            for trig in world.venue_triggers() {
+                self.0.lock().unwrap().push(trig.hook_name.clone());
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, TriggerSpy(Arc::clone(&seen_triggers)));
+    let h100 = head_id(100, 0x10, 0x09, t0);
+    core.seed_initial_state(
+        h100,
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+
+    // Block 101 emits Sync moving rate from 10.0 -> 15.0 -> Strategy sees trigger on SAME turn!
+    let h101 = head_id(101, 0x11, 0x10, t0);
+    let mut sync_data = Vec::with_capacity(64);
+    sync_data.extend_from_slice(&U256::from_u128(1_000_000_000_000).to_be_bytes());
+    sync_data.extend_from_slice(
+        &U256::from_u128(15_000_000u128 * 1_000_000_000_000_000_000).to_be_bytes(),
+    );
+    let cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h101.clone(),
+                logs: vec![ChainLog {
+                    address: pool_addr,
+                    topics: vec![*TOPIC_V2_SYNC],
+                    data: sync_data,
+                }],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(300),
+        now_ns + 300_000_000,
+    );
+    assert_eq!(*seen_triggers.lock().unwrap(), vec!["rate-above-14"]);
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::PollVenues { .. })),
+        "RpcPoll pool should schedule Command::PollVenues during maintenance"
+    );
+    let r_101 = core
+        .world
+        .venues()
+        .unwrap()
+        .curve(pool_key, tok_a, tok_b, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r_101 - 15.0).abs() < 1e-6);
+
+    // Reject block 101 -> VenueStore rolls back in lockstep with ProposalTree back to 10.0!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: h101.block_hash,
+                proposal_id: h101.proposal_id,
+                reason: "rejected".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    let r_back = core
+        .world
+        .venues()
+        .unwrap()
+        .curve(pool_key, tok_a, tok_b, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r_back - 10.0).abs() < 1e-6);
+
+    // Event::VenueRpcUpdated applies eth_call response batch and fires trigger on same turn!
+    let mut rpc_bytes = Vec::with_capacity(96);
+    rpc_bytes.extend_from_slice(&U256::from_u128(1_000_000_000_000).to_be_bytes());
+    rpc_bytes.extend_from_slice(
+        &U256::from_u128(18_000_000u128 * 1_000_000_000_000_000_000).to_be_bytes(),
+    );
+    rpc_bytes.extend_from_slice(&U256::from_u128(0).to_be_bytes());
+    let _ = core.step(
+        Event::VenueRpcUpdated(Box::new(crate::protocol::VenueRpcUpdate {
+            pool_key,
+            block_number: 102,
+            block_timestamp: 0,
+            proposal_key: None,
+            responses: vec![(RPC_TAG_GET_RESERVES, rpc_bytes)],
+        })),
+        t0 + Duration::from_millis(500),
+        now_ns + 500_000_000,
+    );
+    let r_rpc = core
+        .world
+        .venues()
+        .unwrap()
+        .curve(pool_key, tok_a, tok_b, &QuoteContext::direct())
+        .unwrap()
+        .r0;
+    assert!((r_rpc - 18.0).abs() < 1e-6);
+    assert_eq!(seen_triggers.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn rpc_client_custom_pool_state_decoder_overrides_default_abi() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let decoder: crate::rpc::PoolStateDecoder = Arc::new(|raw| {
+            assert_eq!(raw, &[0xde, 0xad, 0xbe, 0xef]);
+            let mut snap = DecodedPoolSnapshot::empty_placeholder(777);
+            snap.schema_version = 42;
+            Ok(snap)
+        });
+        let client = crate::rpc::RpcClient::new(vec![format!("http://{addr}")])
+            .unwrap()
+            .with_pool_state_decoder(decoder);
+        let decoded = client
+            .read_prop_amm_state_at([0x11; 20], "0x309")
+            .await
+            .unwrap();
+        assert_eq!(decoded.block_number, 777);
+        assert_eq!(decoded.schema_version, 42);
+        let _ = server.await;
+    });
+}
+
+mod venue_sync_regression_tests {
+    use super::*;
+    use carlo_venues::models::v2::TOPIC_V2_SYNC;
+    use carlo_venues::{
+        ConstantProductV2Pool, PoolKey, QuoteContext, TokenInfo, U256, UpdateMode, VenueStore,
+    };
+
+    const VENUE: [u8; 20] = [0xab; 20];
+    const KEY: PoolKey = PoolKey::Address(VENUE);
+
+    struct Observer;
+    impl Strategy for Observer {
+        fn name(&self) -> &'static str {
+            "observer"
+        }
+        fn on_event(&mut self, _: &WorldState, _: &Event, _: &mut ActionBuf) {}
+    }
+
+    fn setup(t: Instant, bootstrap: bool) -> EngineCore<Observer> {
+        let mut world = WorldState::new(
+            Arc::new(base_config()),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t,
+            100_000_000_000,
+        )
+        .unwrap();
+        let mut s = VenueStore::default();
+        s.register_pool(Box::new(
+            ConstantProductV2Pool::new(
+                VENUE,
+                "v2",
+                TokenInfo::new([1; 20], 6),
+                TokenInfo::new([2; 20], 6),
+                0,
+                UpdateMode::default(),
+            )
+            .with_reserves(1000, 1000, 100),
+        ))
+        .unwrap();
+        world.prop_amm_bootstrap = bootstrap;
+        world.venues = Some(s);
+        let mut core = EngineCore::new(world, Observer);
+        let initial = if bootstrap {
+            two_token_snap(100, 1)
+        } else {
+            DecodedPoolSnapshot::empty_placeholder(100)
+        };
+        core.seed_initial_state(head_id(100, 1, 0, t), Arc::new(initial))
+            .unwrap();
+        core
+    }
+
+    fn send(core: &mut EngineCore<Observer>, event: ChainEvent) -> Vec<Command> {
+        core.step(
+            Event::Chain {
+                event,
+                from_fallback: false,
+            },
+            Instant::now(),
+            101_000_000_000,
+        )
+    }
+
+    fn block(n: u64, hash: u8, pid: u8, parent: u8, res: u128) -> ChainEvent {
+        let mut head = head_id(n, hash, parent, Instant::now());
+        head.proposal_id = Some([pid; 32]);
+        let logs = if res == 0 {
+            vec![]
+        } else {
+            vec![ChainLog {
+                address: VENUE,
+                topics: vec![*TOPIC_V2_SYNC],
+                data: [
+                    U256::from_u128(1000).to_be_bytes(),
+                    U256::from_u128(res).to_be_bytes(),
+                ]
+                .concat(),
+            }]
+        };
+        ChainEvent::Block {
+            head,
+            logs,
+            snapshot: None,
+        }
+    }
+
+    fn reserves(c: &EngineCore<Observer>) -> (u128, u128) {
+        c.world
+            .venues()
+            .unwrap()
+            .get_as::<ConstantProductV2Pool>(KEY)
+            .unwrap()
+            .reserves()
+    }
+
+    #[test]
+    fn hash_only_rejection_rolls_back_proposal_tree_and_venue_store_together() {
+        let mut c = setup(Instant::now(), false);
+        send(&mut c, block(101, 2, 12, 1, 2000));
+        send(
+            &mut c,
+            ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: [2; 32],
+                proposal_id: None,
+                reason: "rejected".into(),
+            },
+        );
+        assert_eq!(c.world.head().unwrap().block_number, 100);
+        assert_eq!(reserves(&c), (1000, 1000));
+    }
+
+    #[test]
+    fn hash_only_finalization_switches_proposal_tree_and_venue_store_together() {
+        let mut c = setup(Instant::now(), true);
+        send(&mut c, block(101, 2, 12, 1, 2000));
+        send(&mut c, block(101, 3, 13, 1, 3000));
+        send(
+            &mut c,
+            ChainEvent::BlockFinalized {
+                block_number: 101,
+                block_hash: [2; 32],
+                proposal_id: None,
+            },
+        );
+        assert_eq!(c.world.head().unwrap().block_hash, [2; 32]);
+        assert_eq!(reserves(&c), (1000, 2000));
+    }
+
+    #[test]
+    fn delayed_lower_sibling_without_bootstrap_keeps_core_and_venues_aligned() {
+        let mut c = setup(Instant::now(), false);
+        send(&mut c, block(101, 2, 12, 1, 2000));
+        send(&mut c, block(102, 3, 13, 2, 3000));
+        send(&mut c, block(101, 4, 14, 1, 4000));
+        assert_eq!(c.world.head().unwrap().block_number, 102);
+        assert_eq!(
+            c.world.head().unwrap().block_number,
+            c.world.venues().unwrap().active_block_number()
+        );
+        assert_eq!(reserves(&c), (1000, 3000));
+    }
+
+    #[test]
+    fn block_gap_without_bootstrap_invalidates_stale_venues_and_schedules_poll() {
+        let mut c = setup(Instant::now(), false);
+        let cmds = send(&mut c, block(105, 6, 16, 5, 0));
+        assert!(cmds.iter().any(|cmd| matches!(cmd, Command::PollVenues { .. })));
+        assert!(
+            c.world
+                .venues()
+                .unwrap()
+                .best_quote_for_pair([1; 20], [2; 20], 100, &QuoteContext::direct())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resnapshot_loaded_invalidates_stale_venues_and_schedules_poll() {
+        let mut c = setup(Instant::now(), true);
+        let cmds = send(&mut c, block(105, 6, 16, 5, 0));
+        assert!(cmds.iter().any(|cmd| matches!(cmd, Command::Resnapshot { .. })));
+        let cmds = c.step(
+            Event::ResnapshotLoaded {
+                epoch: c.world.chain.chain_epoch(),
+                head: head_id(105, 6, 5, Instant::now()),
+                snap: Arc::new(two_token_snap(105, 1)),
+                from_fallback: false,
+                refresh_senders: false,
+                allow_lower_height: false,
+            },
+            Instant::now(),
+            102_000_000_000,
+        );
+        assert!(c.world.is_chain_ready());
+        assert!(cmds.iter().any(|cmd| matches!(cmd, Command::PollVenues { .. })));
+        assert!(
+            c.world
+                .venues()
+                .unwrap()
+                .best_quote_for_pair([1; 20], [2; 20], 100, &QuoteContext::direct())
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn onchain_shadow_mode_rejects_live_embedded_snapshot_even_without_bootstrap() {
+    let t = Instant::now();
+    let cfg = base_config();
+    let mut w = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Onchain,
+        Some(sender_pool(4, 0, 100).0),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t,
+        100_000_000_000,
+    )
+    .unwrap();
+    w.prop_amm_bootstrap = false;
+    let mut c = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+    c.seed_initial_state(
+        head_id(100, 1, 0, t),
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+    let s = two_token_snap(101, 1);
+    assert!(!s.shadow_mode);
+    let cmds = c.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 2, 1, t),
+                logs: vec![],
+                snapshot: Some(Box::new(s)),
+            },
+            from_fallback: false,
+        },
+        t,
+        101_000_000_000,
+    );
+    let sent_maker = cmds.iter().any(|cmd| {
+        matches!(cmd, Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices)
+    });
+    assert!(
+        !sent_maker,
+        "Core must refuse MakerPrices for a live snapshot in onchain shadow mode"
+    );
+    assert!(c.fatal_error().is_some());
+}
+
+#[test]
+fn resync_required_suspends_raw_tx_dispatch_even_without_bootstrap() {
+    struct Tick;
+    impl Strategy for Tick {
+        fn name(&self) -> &'static str {
+            "tick"
+        }
+        fn on_event(&mut self, _: &WorldState, e: &Event, out: &mut ActionBuf) {
+            if matches!(e, Event::TimerTick) {
+                out.push(Action::RawTx(crate::protocol::RawTxAction {
+                    client_tag: 0,
+                    label: "test",
+                    to: [7; 20],
+                    calldata: vec![],
+                    value_wei: 0,
+                    gas_limit: 100_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_fee_per_gas_wei: 60_000_000_000,
+                    max_effective_tip_cap: None,
+                    route: carlo_core::execution::TxRouteIntent::DirectPga,
+                    access_list: vec![],
+                    sender_tier: carlo_core::execution::SenderTier::Any,
+                    send_at: None,
+                    target_block: 101,
+                    cancel: None,
+                }));
+            }
+        }
+    }
+    let t = Instant::now();
+    let mut w = WorldState::new(
+        Arc::new(base_config()),
+        ShadowMode::Off,
+        Some(sender_pool(1, 0, 100).0),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t,
+        100_000_000_000,
+    )
+    .unwrap();
+    w.prop_amm_bootstrap = false;
+    let mut c = EngineCore::new(w, Tick);
+    c.seed_initial_state(
+        head_id(100, 1, 0, t),
+        Arc::new(DecodedPoolSnapshot::empty_placeholder(100)),
+    )
+    .unwrap();
+    let resync_cmds = c.step(
+        Event::Chain {
+            event: ChainEvent::ResyncRequired {
+                reason: "gap".into(),
+            },
+            from_fallback: false,
+        },
+        t,
+        101_000_000_000,
+    );
+    assert!(!c.world.is_chain_ready());
+    assert!(
+        resync_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Resnapshot { .. }))
+    );
+    let cmds = c.step(Event::TimerTick, t, 102_000_000_000);
+    assert!(
+        !cmds.iter().any(|cmd| matches!(cmd, Command::SubmitTx(_))),
+        "Core must not emit SubmitTx during resync"
+    );
+    // Recovering via ResnapshotLoaded restores chain readiness and re-enables dispatch.
+    let _ = c.step(
+        Event::ResnapshotLoaded {
+            epoch: c.world.chain.chain_epoch(),
+            head: head_id(105, 6, 5, t),
+            snap: Arc::new(DecodedPoolSnapshot::empty_placeholder(105)),
+            from_fallback: false,
+            refresh_senders: true,
+            allow_lower_height: true,
+        },
+        t,
+        103_000_000_000,
+    );
+    assert!(c.world.is_chain_ready());
+    let recovered_cmds = c.step(Event::TimerTick, t, 104_000_000_000);
+    assert!(
+        recovered_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SubmitTx(_))),
+        "Core should resume dispatch after resnapshot recovery"
+    );
+}
+
+#[test]
+fn eth_call_at_block_hash_pins_eip1898_and_refuses_fallback_on_missing_block() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = match i {
+                    // Request 0: verifies EIP-1898 {"blockHash": "0x..."} succeeds directly.
+                    0 => {
+                        assert!(req.contains("\"blockHash\""), "expected EIP-1898 blockHash: {req}");
+                        r#"{"jsonrpc":"2.0","id":1,"result":"0xcafe"}"#
+                    }
+                    // Request 1: RPC rejects unknown blockHash -> must NOT fall back to numeric tag!
+                    1 => {
+                        assert!(req.contains("\"blockHash\""), "expected EIP-1898 blockHash: {req}");
+                        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"block not found"}}"#
+                    }
+                    // Request 2: unsupported param (-32602) -> triggers numeric fallback (not reached here if only 2 requests, keep for fallback test below).
+                    _ => r#"{"jsonrpc":"2.0","id":3,"result":"0xbeef"}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                if i == 1 {
+                    break;
+                }
+            }
+        });
+
+        let client = crate::rpc::RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        let ok = client
+            .eth_call_at_block_hash([0x11; 20], &[0xaa], [0x22; 32], "0x65")
+            .await
+            .unwrap();
+        assert_eq!(ok, vec![0xca, 0xfe]);
+
+        let err = client
+            .eth_call_at_block_hash([0x11; 20], &[0xaa], [0x33; 32], "0x65")
+            .await;
+        assert!(
+            err.is_err(),
+            "missing blockHash must fail rather than falling back to ambiguous numeric height"
+        );
+        let _ = server.await;
+    });
+}
+
+#[test]
+fn eth_call_at_block_hash_refuses_unverified_numeric_fallback_on_eip1898_rejection() {
+    use carlo_venues::{PoolIdx, PoolKey, PoolPollRequest, RpcCallSpec};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wrong_block_hash = format!("0x{}", "bb".repeat(32));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = [0u8; 4096];
+                let n = socket.read(&mut raw).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&raw[..n]);
+                // Provider rejects EIP-1898 blockHash (-32602) and maps numeric height 0x65 to block B.
+                let body = if text.contains("blockHash") {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32602, "message": "invalid params, expected string"}
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": wrong_block_hash
+                    })
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = crate::rpc::RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        // Direct hash-pinned call must fail rather than returning unverified bytes from block B.
+        let direct = client
+            .eth_call_at_block_hash([6; 20], &[1, 2, 3, 4], [0xaa; 32], "0x65")
+            .await;
+        assert!(
+            direct.is_err(),
+            "EIP-1898 rejection must fail closed rather than substituting numeric height"
+        );
+
+        // VenueRpcPoller::poll_batch_at_hash must return empty rather than attributing block B to A.
+        let requests = vec![PoolPollRequest {
+            pool_idx: PoolIdx(0),
+            pool_key: PoolKey::Address([6; 20]),
+            calls: vec![RpcCallSpec {
+                tag: 1,
+                to: [6; 20],
+                calldata: vec![1, 2, 3, 4],
+            }],
+        }];
+        let poller = crate::venues::VenueRpcPoller::default();
+        let out = poller
+            .poll_batch_at_hash(&client, [0xaa; 32], "0x65", requests)
+            .await;
+        assert!(
+            out.is_empty(),
+            "unverified numeric fallback data must never be accepted for a hash-pinned poll"
+        );
+        server.abort();
+    });
+}

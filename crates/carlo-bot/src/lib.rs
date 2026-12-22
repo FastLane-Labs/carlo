@@ -35,14 +35,17 @@ pub mod signals;
 pub mod strategy;
 pub mod telemetry;
 pub mod tracker;
+pub mod venues;
 pub mod world;
 
 pub use carlo_core;
+pub use carlo_venues;
+pub use carlo_venues::{PoolStateDecoder, VenueSnapshotReader, VenueStore, VenueTriggerEvent};
 pub use core::EngineCore;
 pub use leader::LeaderBlockInfo;
 pub use moose::{MooseClient, MooseDepthSnapshot, MooseRoute, MooseRouteHop, MooseRoutePool};
 pub use protocol::{
-    Action, ActionBuf, CancelSelector, Command, Event, SignedTxEnvelope, TxDispatch,
+    Action, ActionBuf, CancelSelector, Command, Event, SignedTxEnvelope, TxDispatch, VenueRpcUpdate,
 };
 pub use replay::ReplayRunner;
 pub use rpc::{RpcBatchRequest, RpcClient, RpcClientConfig};

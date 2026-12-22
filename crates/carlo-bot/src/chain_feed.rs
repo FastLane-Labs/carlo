@@ -307,11 +307,23 @@ impl XStockRpcLogFilter {
 pub struct RpcPollingChainFeed {
     rpc: RpcClient,
     head_poll_ms: u64,
+    prop_amm_bootstrap: bool,
 }
 
 impl RpcPollingChainFeed {
     pub fn new(rpc: RpcClient, head_poll_ms: u64) -> Self {
-        Self { rpc, head_poll_ms }
+        Self {
+            rpc,
+            head_poll_ms,
+            prop_amm_bootstrap: true,
+        }
+    }
+
+    /// Configures whether this poller fetches `PropAMM.getPoolData(0, 20)` on every new block
+    /// (`true`, default) or emits heads-only blocks (`false`, for non-`PropAMM` deployments).
+    pub fn with_prop_amm_bootstrap(mut self, enabled: bool) -> Self {
+        self.prop_amm_bootstrap = enabled;
+        self
     }
 }
 
@@ -332,6 +344,7 @@ impl ChainFeed for RpcPollingChainFeed {
         let (tx, rx) = mpsc::channel(64);
         let rpc = self.rpc;
         let poll_ms = self.head_poll_ms.max(25);
+        let prop_amm_bootstrap = self.prop_amm_bootstrap;
 
         tokio::spawn(async move {
             let mut last_block = ctx.initial_head.block_number;
@@ -373,7 +386,7 @@ impl ChainFeed for RpcPollingChainFeed {
                                     next.base_fee_wei,
                                 );
                                 head.timestamp = next.timestamp;
-                                if ctx.synthetic_local {
+                                if ctx.synthetic_local || !prop_amm_bootstrap {
                                     last_block = next.block_number;
                                     if tx.send(ChainEvent::Block { head, logs: Vec::new(), snapshot: None }).await.is_err() {
                                         break;

@@ -13,11 +13,13 @@ use crate::moose::{
 use crate::planning::{build_risk_input_from_slices, token_symbol_for_addr};
 use crate::protocol::{
     BoxFuture, Command, Event, MooseQuoteData, MooseQuoteRequest, MooseQuoteResponse,
+    VenueRpcUpdate,
 };
 use crate::refill_worker::run_refill_cycle;
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
 use crate::runtime::{EventSender, RuntimeContext};
 use crate::telemetry::TelemetrySink;
+use crate::venues::VenueRpcPoller;
 use anyhow::{Context, Result, anyhow};
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog, ChainTxInclusion};
 use carlo_core::config::{BorrowsMode, BotConfig, ShadowMode};
@@ -167,6 +169,7 @@ pub struct AsyncWorkers {
     pub rpc: RpcClient,
     pub moose: Option<MooseClient>,
     pub prop_amm: [u8; 20],
+    pub prop_amm_bootstrap: bool,
     pub wmon: [u8; 20],
     pub gas_refiller: Option<LocalSigner>,
     pub updater_addrs: Vec<[u8; 20]>,
@@ -196,6 +199,11 @@ impl AsyncWorkers {
                             Some(h) => h,
                             None => w.rpc.latest_block_head().await?.into(),
                         };
+                        if !w.prop_amm_bootstrap {
+                            let placeholder =
+                                DecodedPoolSnapshot::empty_placeholder(head.block_number);
+                            return Ok::<_, anyhow::Error>((head, placeholder, Vec::new()));
+                        }
                         let snap = w
                             .rpc
                             .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
@@ -558,6 +566,34 @@ impl AsyncWorkers {
                 self.rt_handle.spawn(async move {
                     let resp = execute_moose_quote_request(&w, req).await;
                     let _ = w.event_tx.send(Event::MooseQuoteReady(resp));
+                });
+            }
+
+            Command::PollVenues {
+                block_number,
+                block_timestamp,
+                block_hash,
+                block_tag,
+                proposal_key,
+                requests,
+            } => {
+                self.rt_handle.spawn(async move {
+                    let poller = VenueRpcPoller::default();
+                    let outputs = poller
+                        .poll_batch_at_hash(&w.rpc, block_hash, &block_tag, requests)
+                        .await;
+                    for item in outputs {
+                        let _ = w.event_tx.send(Event::VenueRpcUpdated(Box::new(
+                            VenueRpcUpdate {
+                                pool_key: item.pool_key,
+                                block_number,
+                                block_timestamp,
+                                proposal_key,
+                                responses: item.responses,
+                            },
+                        )));
+                    }
+                    let _ = w.event_tx.send(Event::VenuePollDone);
                 });
             }
 
@@ -1217,6 +1253,7 @@ mod tests {
                     rpc,
                     moose: Some(moose),
                     prop_amm: [0x11; 20],
+                    prop_amm_bootstrap: true,
                     wmon: [0x22; 20],
                     gas_refiller: None,
                     updater_addrs: vec![],
@@ -1338,6 +1375,7 @@ mod tests {
                 rpc,
                 moose: Some(moose),
                 prop_amm: [0x11; 20],
+                prop_amm_bootstrap: true,
                 wmon: [0x22; 20],
                 gas_refiller: None,
                 updater_addrs: vec![],
@@ -1483,6 +1521,7 @@ mod tests {
                 rpc,
                 moose: Some(moose),
                 prop_amm: [0x11; 20],
+                prop_amm_bootstrap: true,
                 wmon: [0x22; 20],
                 gas_refiller: None,
                 updater_addrs: vec![],

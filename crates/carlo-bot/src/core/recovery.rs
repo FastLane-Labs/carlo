@@ -163,6 +163,9 @@ impl<S: Strategy> EngineCore<S> {
         self.world
             .chain
             .seed_canonical(head.clone(), Arc::clone(&snap), sender_overlays, true)?;
+        if let Some(venues) = self.world.venues.as_mut() {
+            venues.seed_canonical(&head);
+        }
         self.world.xstock_multipliers.seed_from_snapshot(&snap);
         self.on_canonical_head_accepted(&head, &snap, false);
         Ok(())
@@ -193,12 +196,14 @@ impl<S: Strategy> EngineCore<S> {
             self.flush_queued_resnap(cmds);
             return false;
         }
-        if let Err(err) = validate_shadow_mode_snapshot(
-            self.world.shadow_mode,
-            self.world.prop_amm,
-            snap,
-            &self.world.cfg.chain.rpc_urls,
-        ) {
+        if (self.world.prop_amm_bootstrap || is_real_prop_amm_snapshot(snap))
+            && let Err(err) = validate_shadow_mode_snapshot(
+                self.world.shadow_mode,
+                self.world.prop_amm,
+                snap,
+                &self.world.cfg.chain.rpc_urls,
+            )
+        {
             error!(error = %err, "fail-closed shadow mode violation on resnapshot");
             self.fatal_error = Some(err.to_string());
             return false;
@@ -218,6 +223,9 @@ impl<S: Strategy> EngineCore<S> {
             self.flush_queued_resnap(cmds);
             return false;
         }
+        if let Some(venues) = self.world.venues.as_mut() {
+            venues.seed_canonical(head);
+        }
         self.retry_resnap = None;
         self.next_resnap_retry_at = None;
         self.resnap_failures = 0;
@@ -229,6 +237,7 @@ impl<S: Strategy> EngineCore<S> {
         if refresh_senders {
             self.emit_sender_poll(head.block_number, true, false, cmds);
         }
+        self.emit_venue_poll_if_due(head, cmds);
         self.flush_queued_resnap(cmds);
         true
     }
@@ -276,10 +285,12 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             ChainEvent::StorageUpdated {
+                block_number,
+                proposal_id,
+                tx_index,
                 address,
                 slot,
                 value,
-                ..
             } => {
                 // Tracked Backed xStock multiplier storage writes (0x106 / 0x10b / 0x10c) update
                 // the event-driven schedule tracker immediately (marked pending_block_commit until
@@ -291,6 +302,16 @@ impl<S: Strategy> EngineCore<S> {
                     *value,
                     snap.as_deref(),
                 );
+                if let Some(venues) = self.world.venues.as_mut() {
+                    let upd = carlo_venues::StorageUpdate {
+                        address: *address,
+                        slot: *slot,
+                        value: *value,
+                        tx_index: *tx_index,
+                    };
+                    venues.apply_storage_update(*block_number, *proposal_id, upd);
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
+                }
                 true
             }
 
@@ -302,6 +323,7 @@ impl<S: Strategy> EngineCore<S> {
                 self.world.using_fallback_rpc = from_fallback;
                 let snap_arc = snapshot.as_ref().map(|b| Arc::new((**b).clone()));
                 if let Some(s) = &snap_arc
+                    && (self.world.prop_amm_bootstrap || is_real_prop_amm_snapshot(s))
                     && let Err(err) = validate_shadow_mode_snapshot(
                         self.world.shadow_mode,
                         self.world.prop_amm,
@@ -313,9 +335,12 @@ impl<S: Strategy> EngineCore<S> {
                     self.fatal_error = Some(err.to_string());
                     return false;
                 }
-                // Partial heads-only feed (no pool events and no embedded snapshot): suspend
-                // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
-                if snap_arc.is_none() && !self.world.feed_caps.provides_pool_events {
+                if self.world.prop_amm_bootstrap
+                    && snap_arc.is_none()
+                    && !self.world.feed_caps.provides_pool_events
+                {
+                    // Partial heads-only feed (no pool events and no embedded snapshot): suspend
+                    // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
                     let epoch = self.world.chain.mark_unsynced();
                     cmds.push(Command::BumpEpoch(epoch));
                     self.request_resnapshot(
@@ -346,11 +371,14 @@ impl<S: Strategy> EngineCore<S> {
                         }
                     }
                 }
-                match self
-                    .world
-                    .chain
-                    .apply_block(self.world.prop_amm, head.clone(), logs, snap_arc)
-                {
+                let apply_outcome = if !self.world.prop_amm_bootstrap && snap_arc.is_none() {
+                    self.world.chain.apply_head_only_block(head.clone())
+                } else {
+                    self.world
+                        .chain
+                        .apply_block(self.world.prop_amm, head.clone(), logs, snap_arc)
+                };
+                match apply_outcome {
                     BlockApplyOutcome::Applied {
                         key,
                         reorg_detected,
@@ -432,13 +460,33 @@ impl<S: Strategy> EngineCore<S> {
                                 self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
                             }
                         }
+                        let mut venues_need_poll = false;
+                        if let Some(venues) = self.world.venues.as_mut() {
+                            // ProposalTree is the single authority for active branch selection.
+                            let activate = self.world.chain.active_key() == Some(key);
+                            let vo = venues.apply_block_with_activation(head, logs, activate);
+                            if let Some(tree_active) = self.world.chain.active_key()
+                                && venues.active_proposal() != Some(tree_active)
+                            {
+                                venues.activate_proposal(tree_active);
+                            }
+                            venues.drain_triggers_into(&mut self.world.venue_triggers);
+                            venues_need_poll = !vo.rpc_refresh_needed.is_empty();
+                        }
+                        if venues_need_poll
+                            && let Some(active_head) = self.world.head().cloned()
+                        {
+                            self.emit_venue_poll_if_due(&active_head, cmds);
+                        }
                         if let Some(snap) = self.world.pool().cloned() {
-                            if let Err(err) = validate_shadow_mode_snapshot(
-                                self.world.shadow_mode,
-                                self.world.prop_amm,
-                                &snap,
-                                &self.world.cfg.chain.rpc_urls,
-                            ) {
+                            if (self.world.prop_amm_bootstrap || is_real_prop_amm_snapshot(&snap))
+                                && let Err(err) = validate_shadow_mode_snapshot(
+                                    self.world.shadow_mode,
+                                    self.world.prop_amm,
+                                    &snap,
+                                    &self.world.cfg.chain.rpc_urls,
+                                )
+                            {
                                 error!(error = %err, "fail-closed shadow mode turned off live");
                                 self.fatal_error = Some(err.to_string());
                                 return false;
@@ -470,7 +518,9 @@ impl<S: Strategy> EngineCore<S> {
                                 head.timestamp,
                                 Some(&snap),
                             );
-                            self.on_canonical_head_accepted(head, &snap, from_fallback);
+                            if self.world.chain.active_key() == Some(key) {
+                                self.on_canonical_head_accepted(head, &snap, from_fallback);
+                            }
                         }
                         true
                     }
@@ -481,6 +531,37 @@ impl<S: Strategy> EngineCore<S> {
                     } => {
                         let epoch = self.world.chain.chain_epoch();
                         cmds.push(Command::BumpEpoch(epoch));
+                        if !self.world.prop_amm_bootstrap
+                            && reason != "tree_unsynced_needs_resnapshot"
+                        {
+                            let placeholder = Arc::new(DecodedPoolSnapshot::empty_placeholder(
+                                head.block_number,
+                            ));
+                            let sender_overlays = self
+                                .world
+                                .senders
+                                .as_ref()
+                                .map(|p| p.overlay_snapshot());
+                            let _ = self.world.chain.seed_canonical(
+                                head.clone(),
+                                Arc::clone(&placeholder),
+                                sender_overlays,
+                                reorg_detected,
+                            );
+                            if let Some(venues) = self.world.venues.as_mut() {
+                                // Reseed marks pre-gap pools stale fail-closed; applying this
+                                // block's logs clears staleness only for pools with authoritative
+                                // full-state logs (e.g. V2 Sync) while scheduling RPC polls for
+                                // all remaining stale pools.
+                                venues.seed_canonical(head);
+                                venues.apply_block_with_activation(head, logs, true);
+                                venues.drain_triggers_into(&mut self.world.venue_triggers);
+                            }
+                            self.emit_venue_poll_if_due(head, cmds);
+                            self.emit_sender_poll(head.block_number, true, false, cmds);
+                            self.on_canonical_head_accepted(head, &placeholder, from_fallback);
+                            return true;
+                        }
                         self.request_resnapshot(
                             QueuedResnap {
                                 target_head: Some(head.clone()),
@@ -552,8 +633,21 @@ impl<S: Strategy> EngineCore<S> {
                         false
                     }
                 };
+                if let Some(venues) = self.world.venues.as_mut() {
+                    venues.reject_proposal_by_ref(*block_number, *block_hash, *proposal_id);
+                    match self.world.chain.active_key() {
+                        Some(tree_active) if venues.active_proposal() != Some(tree_active) => {
+                            venues.activate_proposal(tree_active);
+                        }
+                        None => {
+                            venues.invalidate_all_pools();
+                        }
+                        _ => {}
+                    }
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
+                }
                 // Notify AFTER rollback/epoch bump so the strategy sees restored nonces, pool
-                // state, and the new chain epoch; follow-ups drain immediately after apply_event.
+                // state, venues, and the new chain epoch; follow-ups drain immediately after apply_event.
                 self.strategy.on_proposal_rejected_with_actions(
                     &self.world,
                     *block_number,
@@ -580,7 +674,7 @@ impl<S: Strategy> EngineCore<S> {
                         let fin = self.world.chain.finalized_senders().clone();
                         (parent, fin)
                     });
-                match self
+                let notify = match self
                     .world
                     .chain
                     .mark_finalized(*block_number, *block_hash, *proposal_id)
@@ -631,7 +725,21 @@ impl<S: Strategy> EngineCore<S> {
                         );
                         false
                     }
+                };
+                if let Some(venues) = self.world.venues.as_mut() {
+                    venues.finalize_proposal_by_ref(*block_number, *block_hash, *proposal_id);
+                    match self.world.chain.active_key() {
+                        Some(tree_active) if venues.active_proposal() != Some(tree_active) => {
+                            venues.activate_proposal(tree_active);
+                        }
+                        None => {
+                            venues.invalidate_all_pools();
+                        }
+                        _ => {}
+                    }
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
                 }
+                notify
             }
 
             ChainEvent::TxIncluded(inc) => {
@@ -655,6 +763,9 @@ impl<S: Strategy> EngineCore<S> {
 
             ChainEvent::ResyncRequired { reason } => {
                 warn!(reason = %reason, "chain feed requested full resync");
+                if let Some(venues) = self.world.venues.as_mut() {
+                    venues.invalidate_all_pools();
+                }
                 let epoch = self.world.chain.mark_unsynced();
                 cmds.push(Command::BumpEpoch(epoch));
                 self.request_resnapshot(
@@ -851,6 +962,13 @@ impl<S: Strategy> EngineCore<S> {
             self.request_resnapshot(next, cmds);
         }
     }
+}
+
+/// Returns `true` when `snap` represents real onchain `PropAMM` state rather than Carlo's
+/// synthetic empty placeholder (`DecodedPoolSnapshot::empty_placeholder`).
+#[inline]
+fn is_real_prop_amm_snapshot(snap: &DecodedPoolSnapshot) -> bool {
+    !snap.tokens.is_empty() || snap.enabled || !snap.paused
 }
 
 fn diff_sender_overlays(

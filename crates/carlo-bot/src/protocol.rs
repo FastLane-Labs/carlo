@@ -7,11 +7,13 @@ use crate::planning::PricePlan;
 use crate::signals::SignalDelta;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::execution::{SenderTier, TxFeeQuote, TxKind, TxRouteIntent};
+use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::sender_pool::{SenderAccountSnapshot, SenderAssignment};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::TakerFireDecision;
 use carlo_core::xstock::XStockTokenSchedule;
+use carlo_venues::{PoolKey, PoolPollRequest};
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -24,6 +26,16 @@ use std::time::Instant;
 /// Heap-boxed `Send` future alias used only by async edge adapters (zero proc-macro deps; NEVER
 /// used on the synchronous deterministic Core hot path).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Completed `eth_call` response batch for one pool inside [`carlo_venues::VenueStore`].
+#[derive(Clone, Debug)]
+pub struct VenueRpcUpdate {
+    pub pool_key: PoolKey,
+    pub block_number: u64,
+    pub block_timestamp: u64,
+    pub proposal_key: Option<ProposalKey>,
+    pub responses: Vec<(u32, Vec<u8>)>,
+}
 
 /// Inputs fed into [`crate::core::EngineCore::step`] from chain feeds, market-data / signal
 /// producers, the parallel `TxBroadcaster` pool, background async workers, timers, or custom
@@ -149,6 +161,11 @@ pub enum Event {
     ShadowProbesDone,
     /// Background Moose exact quote + optional `estimateIdealVolume` call completed.
     MooseQuoteReady(MooseQuoteResponse),
+    /// Background `eth_call` poll response batch for one pool in `WorldState.venues` (boxed to keep
+    /// `size_of::<Event>()` unchanged).
+    VenueRpcUpdated(Box<VenueRpcUpdate>),
+    /// Background venue RPC poll batch finished (clears in-flight guard even if calls failed).
+    VenuePollDone,
     /// Periodic / strategy-requested timer wakeup.
     TimerTick,
     /// Internal zero-payload wakeup used by direct lock-free inline rings to wake a sleeping Core
@@ -522,6 +539,15 @@ pub enum Command {
     },
     /// Fetch exact Moose quote + optional `estimateIdealVolume` off-loop.
     FetchMooseQuote(MooseQuoteRequest),
+    /// Poll declarative `eth_call` specifications for pools inside `WorldState.venues`.
+    PollVenues {
+        block_number: u64,
+        block_timestamp: u64,
+        block_hash: [u8; 32],
+        block_tag: String,
+        proposal_key: Option<ProposalKey>,
+        requests: Vec<PoolPollRequest>,
+    },
     /// Custom downstream async effect handled by an optional `EffectHandler`.
     Custom(Box<dyn Any + Send>),
 }

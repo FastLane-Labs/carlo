@@ -10,6 +10,7 @@ use carlo_core::chain_feed::ChainLog;
 use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
+pub use carlo_venues::PoolStateDecoder;
 use carlo_core::wire::{
     MAX_TOKENS, SLOT_NATIVE, ShadowSwapResult, Word, decode_address_return, decode_bool_return,
     decode_shadow_simulate_swap_result, encode_address_arg_call, encode_get_pool_data_call,
@@ -270,6 +271,7 @@ pub struct RpcClient {
     high_gas_threshold: u64,
     quiet_window: Option<Arc<AtomicBool>>,
     max_quiet_defer: Duration,
+    pool_state_decoder: Option<PoolStateDecoder>,
 }
 
 impl RpcClient {
@@ -297,7 +299,15 @@ impl RpcClient {
             high_gas_threshold: cfg.high_gas_threshold,
             quiet_window: cfg.quiet_window,
             max_quiet_defer: cfg.max_quiet_defer,
+            pool_state_decoder: None,
         })
+    }
+
+    /// Attaches a custom [`PoolStateDecoder`] overriding the default Wire-v9
+    /// [`decode_pool_data_return`] ABI decoder in [`Self::read_prop_amm_state_at`].
+    pub fn with_pool_state_decoder(mut self, decoder: PoolStateDecoder) -> Self {
+        self.pool_state_decoder = Some(decoder);
+        self
     }
 
     /// Returns a clone of this client's configured URL list.
@@ -633,6 +643,32 @@ impl RpcClient {
                 }, block_tag]),
             )
             .await?;
+        parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
+    }
+
+    /// Executes `eth_call` pinned strictly to an EIP-1898 `blockHash` object (`{"blockHash": "0x..."}`)
+    /// when `block_hash` is non-zero. Never silently falls back to an unverified numeric height tag
+    /// when a hash was requested, preventing data from a competing block at the same height from
+    /// being attributed to the pinned proposal.
+    pub async fn eth_call_at_block_hash(
+        &self,
+        to: [u8; 20],
+        data: &[u8],
+        block_hash: [u8; 32],
+        fallback_block_tag: &str,
+    ) -> Result<Vec<u8>> {
+        if block_hash == [0u8; 32] {
+            return self.eth_call_at(to, data, fallback_block_tag).await;
+        }
+        let call_obj = json!({
+            "to": format_address(&to),
+            "data": format!("0x{}", hex::encode(data)),
+            "gasPrice": "0x1",
+        });
+        let hash_param = json!({
+            "blockHash": format!("0x{}", hex::encode(block_hash)),
+        });
+        let res = self.call("eth_call", json!([call_obj, hash_param])).await?;
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
@@ -1097,7 +1133,8 @@ impl RpcClient {
     }
 
     /// Atomically reads the complete PropAMM MIP-8 Page 0 state at `block_tag` via a SINGLE
-    /// `getPoolData(0, 20)` `eth_call` (1 RPC call per block on the hot loop!).
+    /// `getPoolData(0, 20)` `eth_call` (1 RPC call per block on the hot loop!), decoding with the
+    /// configured [`PoolStateDecoder`] or the default Wire-v9 [`decode_pool_data_return`].
     pub async fn read_prop_amm_state_at(
         &self,
         prop_amm: [u8; 20],
@@ -1105,7 +1142,10 @@ impl RpcClient {
     ) -> Result<DecodedPoolSnapshot> {
         let call_data = encode_get_pool_data_call(0, MAX_TOKENS as u8);
         let pool_ret = self.eth_call_at(prop_amm, &call_data, block_tag).await?;
-        decode_pool_data_return(&pool_ret)
+        match &self.pool_state_decoder {
+            Some(dec) => dec(&pool_ret),
+            None => decode_pool_data_return(&pool_ret),
+        }
     }
 
     /// Reads `(nativeBidReserveFloor, nativeBidReserveTarget)` from `SLOT_NATIVE` at `block_tag`.

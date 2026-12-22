@@ -4,6 +4,7 @@ use super::EngineCore;
 use crate::planning::token_symbol_for_addr;
 use crate::protocol::Command;
 use crate::strategy::Strategy;
+use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::ShadowMode;
 use carlo_core::execution::SenderStatusMetric;
 use std::sync::Arc;
@@ -72,6 +73,9 @@ impl<S: Strategy> EngineCore<S> {
             self.last_sender_metrics_emit = Some(now);
             self.emit_sender_metrics();
         }
+
+        // 3b. Optional VenueStore eth_call polling (for RpcPoll / Hybrid / NeedsRpcRefresh pools).
+        self.emit_venue_poll_if_due(&head, cmds);
 
         // 4. Moose liquidity-depth refresh.
         if self.world.cfg.taker.enabled
@@ -149,8 +153,8 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        // 7. Dual shadow-mode swap probes.
-        if self.world.shadow_mode != ShadowMode::Off {
+        // 7. Dual shadow-mode swap probes (PropAMM bootstrap only).
+        if self.world.prop_amm_bootstrap && self.world.shadow_mode != ShadowMode::Off {
             let probe_interval =
                 Duration::from_secs(self.world.cfg.shadow.probe_interval_secs.max(1));
             if self
@@ -194,6 +198,32 @@ impl<S: Strategy> EngineCore<S> {
                 eff_spread_bps = format!("{spread_bps:.2}"),
                 "[SHADOW-LOCAL] simulated Maker quote"
             );
+        }
+    }
+
+    pub(super) fn emit_venue_poll_if_due(
+        &mut self,
+        head: &ChainBlockHead,
+        cmds: &mut Vec<Command>,
+    ) {
+        if self.venue_poll_in_flight {
+            return;
+        }
+        let Some(venues) = self.world.venues.as_ref() else {
+            return;
+        };
+        let now_ms = self.world.now_unix_ns / 1_000_000;
+        let reqs = venues.pools_due_for_rpc_poll(head.block_number, now_ms);
+        if !reqs.is_empty() {
+            self.venue_poll_in_flight = true;
+            cmds.push(Command::PollVenues {
+                block_number: head.block_number,
+                block_timestamp: head.timestamp.unwrap_or(0),
+                block_hash: head.block_hash,
+                block_tag: head.block_tag(),
+                proposal_key: self.world.chain.active_key(),
+                requests: reqs,
+            });
         }
     }
 
