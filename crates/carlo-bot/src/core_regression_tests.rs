@@ -7083,4 +7083,173 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
             "concurrent quotes sharing USDC must not reserve {total_reserved} > 100_000_000 balance"
         );
     }
+
+    // 7. Rejected default-planner swap MUST NOT wedge future quoting on unchanged chain_epoch.
+    {
+        let mut cfg = base_config();
+        cfg.taker.enabled = true;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.use_onchain_sizing_call = false;
+        cfg.taker.cooldown_ms = 0;
+        let pair = TakerPairConfig {
+            token_in: "USDC".to_owned(),
+            token_out: "WMON".to_owned(),
+            monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+            monte_onchain_price_in_key: None,
+            monte_onchain_price_out_key: None,
+            invert_rate: false,
+            monte_strategy_id: None,
+            taker_volume_buffer: Some(0.0),
+            min_trade_usd: Some(25.0),
+            max_trade_usd: Some(100.0),
+            depth_probe_usd: None,
+        };
+        // No sender pool -> Core rejects ExecuteTaker as SenderUnavailable; actual balance stays 100 USDC!
+        let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+        w.senders = None;
+        let mut snap = (**w.pool().unwrap()).clone();
+        snap.tokens[0].physical_balance = 100_000_000;
+        snap.tokens[0].accounted_units = 100_000_000;
+        let _ = w
+            .chain
+            .apply_block(w.prop_amm, head_id(101, 0x22, 0x10, t0), &[], Some(Arc::new(snap)));
+        let epoch_before = w.chain.chain_epoch();
+        w.moose_depths.insert(
+            pair_key,
+            crate::world::CachedPairDepth {
+                epoch: epoch_before,
+                depth: Arc::new(crate::moose::MooseDepthSnapshot {
+                    lanes: vec![MooseLaneDepth {
+                        max_input_raw: 100_000_000,
+                        start_offset_wad: 0,
+                        slope_wad_per_input: 0,
+                        quad_wad_per_input2: 0,
+                    }],
+                    routes: vec![],
+                    simulation_block: 0,
+                    est_tx_gas: 250_000,
+                    est_execution_gas: 180_000,
+                }),
+                updated_at: t0,
+            },
+        );
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let req1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::FetchMooseQuote(r) => Some(r.clone()),
+                _ => None,
+            })
+            .expect("first quote must launch");
+        let _ = core.step(
+            Event::MooseQuoteReady(MooseQuoteResponse {
+                request_id: req1.request_id,
+                epoch: req1.epoch,
+                pair_label: req1.pair_label,
+                pair_key,
+                in_idx: 0,
+                out_idx: 1,
+                result: Ok(MooseQuoteData {
+                    amount_in_raw: 100_000_000,
+                    planned_min_amount_out_raw: 1_000,
+                    expected_gross_out_human: 2_200.0,
+                    expected_net_out_human: 2_199.0,
+                    protocol_fee_usd: 0.01,
+                    taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
+                    est_tx_gas: 250_000,
+                    est_execution_gas: 180_000,
+                    used_onchain_sizing: false,
+                    depth: None,
+                }),
+            }),
+            t0 + Duration::from_millis(5),
+            now_ns + 5_000_000,
+        );
+        // Ordinary next block arrives with unchanged chain_epoch and unchanged 100 USDC balance!
+        let mut snap2 = (**core.world.pool().unwrap()).clone();
+        snap2.block_number = 102;
+        let c_next = core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(102, 0x23, 0x22, t0 + Duration::from_millis(300)),
+                    snapshot: Some(Box::new(snap2)),
+                    logs: vec![],
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(300),
+            now_ns + 300_000_000,
+        );
+        assert_eq!(core.world.chain.chain_epoch(), epoch_before);
+        assert!(
+            c_next.iter().any(|c| matches!(c, Command::FetchMooseQuote(_))),
+            "default planner must keep quoting after a rejected swap on unchanged chain_epoch"
+        );
+    }
+
+    // 8. in_flight_tick_ms deadline stays anchored when world.now advances between maintenance passes.
+    {
+        struct NoopStrat;
+        impl Strategy for NoopStrat {
+            fn name(&self) -> &'static str {
+                "noop"
+            }
+            fn on_event(&mut self, _: &WorldState, _: &Event, _: &mut ActionBuf) {}
+        }
+        let mut cfg = base_config();
+        cfg.runtime.in_flight_tick_ms = 25;
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            None,
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        world.in_flight.insert(crate::world::InFlightTx {
+            dispatch_id: 1,
+            client_tag: 1,
+            kind: carlo_core::execution::TxKind::Custom,
+            sender: [0x11; 20],
+            nonce: 0,
+            tx_hash: Some([0x22; 32]),
+            created_at: t0,
+            broadcast_at: Some(t0),
+            target_block: 101,
+            effective_fee_cap: 50_000_000_000,
+            effective_tip_cap: 1_000_000_000,
+            is_fastlane: false,
+            publication_lane: None,
+            publication_seq: None,
+            publication_lane_seq: None,
+            publication_registry_generation: None,
+            publication_valid_until_block: None,
+            publication_sides_mask: None,
+            risk_meta: None,
+            taker_pair: None,
+            receipt_poll_in_flight: false,
+            early_booking: None,
+            cancel: None,
+        });
+        let mut core = EngineCore::new(world, NoopStrat);
+        let dl0 = core.next_deadline().expect("in-flight deadline");
+        assert_eq!(dl0, t0 + Duration::from_millis(25));
+        // Simulate inline processor refreshing world.now before polling empty ring!
+        core.world.now = t0 + Duration::from_millis(20);
+        assert_eq!(
+            core.next_deadline(),
+            Some(dl0),
+            "in_flight_tick_ms deadline must stay anchored when world.now advances"
+        );
+        // Once TimerTick runs maintenance at t0 + 25ms, anchor advances to t0 + 25ms -> next = t0 + 50ms.
+        let _ = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(25),
+            now_ns + 25_000_000,
+        );
+        assert_eq!(core.next_deadline(), Some(t0 + Duration::from_millis(50)));
+    }
 }

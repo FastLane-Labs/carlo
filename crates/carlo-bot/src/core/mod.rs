@@ -65,6 +65,9 @@ pub struct EngineCore<S: Strategy> {
     last_shadow_probe: Option<Instant>,
     last_moose_depth_refresh: Option<Instant>,
     last_sender_metrics_emit: Option<Instant>,
+    /// Anchor timestamp for `runtime.in_flight_tick_ms` deadlines so inline clock refreshes
+    /// between maintenance passes do not push the pending-tx wake deadline forward indefinitely.
+    in_flight_tick_anchor: Option<Instant>,
     fatal_error: Option<String>,
 }
 
@@ -87,6 +90,7 @@ impl<S: Strategy> EngineCore<S> {
                 }
             }
         }
+        let in_flight_tick_anchor = (!world.in_flight.is_empty()).then_some(world.now);
         Self {
             world,
             strategy,
@@ -112,6 +116,7 @@ impl<S: Strategy> EngineCore<S> {
             last_shadow_probe: None,
             last_moose_depth_refresh: None,
             last_sender_metrics_emit: None,
+            in_flight_tick_anchor,
             fatal_error: None,
         }
     }
@@ -133,10 +138,11 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(retry_at) = self.next_resnap_retry_at {
             earliest = Some(earliest.map_or(retry_at, |e| e.min(retry_at)));
         }
-        // If any tx is pending, wake before its RPC receipt fallback defer threshold.
+        // If any tx is pending, wake on the anchored in-flight tick cadence.
         if !self.world.in_flight.is_empty() {
             let poll_wait = Duration::from_millis(self.world.cfg.runtime.in_flight_tick_ms.max(1));
-            let candidate = self.world.now + poll_wait;
+            let anchor = self.in_flight_tick_anchor.unwrap_or(self.world.now);
+            let candidate = anchor + poll_wait;
             earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));
         }
         earliest
@@ -208,6 +214,13 @@ impl<S: Strategy> EngineCore<S> {
                 | Event::TimerTick
         ) {
             self.schedule_maintenance(cmds);
+        }
+
+        // Maintain anchored in-flight wake timestamp across idle <-> pending transitions.
+        if self.world.in_flight.is_empty() {
+            self.in_flight_tick_anchor = None;
+        } else if self.in_flight_tick_anchor.is_none() {
+            self.in_flight_tick_anchor = Some(self.world.now);
         }
     }
 
