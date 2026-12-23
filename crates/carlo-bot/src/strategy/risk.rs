@@ -206,8 +206,24 @@ pub trait RiskPolicy: 'static {
 
 /// Clears Maker bid/ask side bits and active flags for any rebasing xStock held out by an
 /// imminent or unsynced issuer multiplier change.
+///
+/// Custom price-plan builders (for example strategies constructing a [`PricePlan`] via
+/// [`crate::planning::build_price_plan_bound`] or custom logic) should call this helper after
+/// finalizing per-token side choices and before submitting the plan:
+///
+/// ```no_run
+/// # use carlo_bot::planning::PricePlan;
+/// # use carlo_bot::world::WorldState;
+/// # use carlo_core::snapshot::DecodedPoolSnapshot;
+/// # fn apply(world: &WorldState, snap: &DecodedPoolSnapshot, mut plan: PricePlan) -> PricePlan {
+/// use carlo_bot::strategy::risk::apply_xstock_holds_to_plan;
+///
+/// apply_xstock_holds_to_plan(world, snap, &mut plan);
+/// # plan
+/// # }
+/// ```
 #[inline]
-pub(crate) fn apply_xstock_holds_to_plan(
+pub fn apply_xstock_holds_to_plan(
     world: &WorldState,
     snap: &DecodedPoolSnapshot,
     plan: &mut PricePlan,

@@ -230,6 +230,23 @@ pub fn build_price_plan_with_compromised(
 
 /// Fast slot-bound version of [`build_price_plan_with_compromised`] using pre-resolved
 /// [`SignalBindings`] (zero string allocations, zero hash lookups, zero hex parsing).
+///
+/// Custom plan builders that manage their own side-selection pass should call
+/// [`crate::strategy::risk::apply_xstock_holds_to_plan`] after finalizing side choices and before
+/// submitting the [`PricePlan`] so held rebasing xStocks never quote through imminent or unsynced
+/// multiplier updates:
+///
+/// ```no_run
+/// # use carlo_bot::planning::PricePlan;
+/// # use carlo_bot::world::WorldState;
+/// # use carlo_core::snapshot::DecodedPoolSnapshot;
+/// # fn finalize(world: &WorldState, snap: &DecodedPoolSnapshot, mut plan: PricePlan) -> PricePlan {
+/// use carlo_bot::strategy::risk::apply_xstock_holds_to_plan;
+///
+/// apply_xstock_holds_to_plan(world, snap, &mut plan);
+/// # plan
+/// # }
+/// ```
 pub fn build_price_plan_bound(
     cfg: &BotConfig,
     bindings: &SignalBindings,
