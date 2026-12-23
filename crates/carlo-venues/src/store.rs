@@ -1990,7 +1990,7 @@ impl VenueStore {
                 // Respect a tiny min_interval guard only if already polled recently.
                 ps.last_polled_ms == 0 || now_ms.saturating_sub(ps.last_polled_ms) >= 150
             } else {
-                match meta.update_mode {
+                match pool.metadata().update_mode {
                     UpdateMode::EventsOnly => false,
                     UpdateMode::RpcPoll {
                         interval_blocks,

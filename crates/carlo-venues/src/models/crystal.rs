@@ -170,6 +170,10 @@ impl CrystalEventBookConfig {
     }
 }
 
+/// Identity key for same-block deferred `OrdersUpdated` `Place` reconciliation:
+/// `(is_bid, price_raw, owner_topic, order_id)`.
+type PendingOrderKey = (bool, u128, [u8; 32], u64);
+
 #[derive(Clone, Debug)]
 struct CrystalEventBook {
     cfg: CrystalEventBookConfig,
@@ -185,10 +189,11 @@ struct CrystalEventBook {
     /// Block number owning `pending_deficits` / `pending_min_levels` (same-tx buffered `OrdersUpdated`
     /// `Place` following `Fill`).
     pending_block: u64,
-    /// Temporary same-block fill deficits awaiting a deferred `OrdersUpdated` `Place`.
-    pending_deficits: BTreeMap<(bool, u128), u128>,
-    /// Temporary same-block minimum resting level required by a partial `Fill`'s `remainingSize`.
-    pending_min_levels: BTreeMap<(bool, u128), u128>,
+    /// Temporary same-block fill deficits keyed by exact order identity `(is_bid, price, owner, order_id)`.
+    pending_deficits: BTreeMap<PendingOrderKey, u128>,
+    /// Temporary same-block minimum resting level required by a partial `Fill`'s `remainingSize`,
+    /// keyed by exact order identity `(is_bid, price, owner, order_id)`.
+    pending_min_levels: BTreeMap<PendingOrderKey, u128>,
 }
 
 impl CrystalEventBook {
@@ -235,15 +240,24 @@ impl CrystalEventBook {
         Ok(())
     }
 
-    fn apply_place(&mut self, is_bid: bool, price_raw: u128, size_raw: u128) -> Result<()> {
+    fn apply_place(
+        &mut self,
+        is_bid: bool,
+        price_raw: u128,
+        owner: [u8; 32],
+        order_id: u64,
+        size_raw: u128,
+    ) -> Result<()> {
         self.validate_price(price_raw)?;
         ensure!(
             size_raw > 0 && size_raw < MAX_LEVEL_SIZE_RAW,
             "invalid Crystal place size {size_raw}"
         );
-        let key = (is_bid, price_raw);
+        let key = (is_bid, price_raw, owner, order_id);
         let mut add = size_raw;
-        if let Some(deficit) = self.pending_deficits.get_mut(&key) {
+        if !self.pending_deficits.is_empty()
+            && let Some(deficit) = self.pending_deficits.get_mut(&key)
+        {
             if add >= *deficit {
                 add -= *deficit;
                 self.pending_deficits.remove(&key);
@@ -257,20 +271,28 @@ impl CrystalEventBook {
         } else {
             &mut self.raw_asks
         };
-        let next = levels
-            .get(&price_raw)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(add)
-            .ok_or_else(|| anyhow::anyhow!("Crystal level overflow at price {price_raw}"))?;
-        ensure!(
-            next < MAX_LEVEL_SIZE_RAW,
-            "Crystal level {next} exceeds uint112 at price {price_raw}"
-        );
-        if next > 0 {
-            levels.insert(price_raw, next);
-        }
-        if !self.pending_deficits.contains_key(&key)
+        let next = if let Some(slot) = levels.get_mut(&price_raw) {
+            let v = slot
+                .checked_add(add)
+                .ok_or_else(|| anyhow::anyhow!("Crystal level overflow at price {price_raw}"))?;
+            ensure!(
+                v < MAX_LEVEL_SIZE_RAW,
+                "Crystal level {v} exceeds uint112 at price {price_raw}"
+            );
+            *slot = v;
+            v
+        } else {
+            ensure!(
+                add < MAX_LEVEL_SIZE_RAW,
+                "Crystal level {add} exceeds uint112 at price {price_raw}"
+            );
+            if add > 0 {
+                levels.insert(price_raw, add);
+            }
+            add
+        };
+        if !self.pending_min_levels.is_empty()
+            && !self.pending_deficits.contains_key(&key)
             && let Some(&min_req) = self.pending_min_levels.get(&key)
             && next >= min_req
         {
@@ -279,15 +301,22 @@ impl CrystalEventBook {
         Ok(())
     }
 
-    fn apply_removal(&mut self, is_bid: bool, price_raw: u128, removed_raw: u128) -> Result<()> {
+    fn apply_removal(
+        &mut self,
+        is_bid: bool,
+        price_raw: u128,
+        owner: [u8; 32],
+        order_id: u64,
+        removed_raw: u128,
+    ) -> Result<()> {
         self.validate_price(price_raw)?;
         ensure!(
             removed_raw > 0 && removed_raw < MAX_LEVEL_SIZE_RAW,
             "invalid Crystal removal size {removed_raw}"
         );
-        let key = (is_bid, price_raw);
+        let key = (is_bid, price_raw, owner, order_id);
         ensure!(
-            !self.pending_deficits.contains_key(&key),
+            self.pending_deficits.is_empty() || !self.pending_deficits.contains_key(&key),
             "Crystal removal at price {price_raw} while fill deficit is unresolved"
         );
         let levels = if is_bid {
@@ -303,16 +332,19 @@ impl CrystalEventBook {
         let next = cur - removed_raw;
         if next == 0 {
             levels.remove(&price_raw);
-        } else {
-            levels.insert(price_raw, next);
+        } else if let Some(slot) = levels.get_mut(&price_raw) {
+            *slot = next;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_fill(
         &mut self,
         is_bid: bool,
         price_raw: u128,
+        owner: [u8; 32],
+        order_id: u64,
         fill_raw: u128,
         remaining_raw: u128,
         block_number: u64,
@@ -324,7 +356,7 @@ impl CrystalEventBook {
                 && remaining_raw < MAX_LEVEL_SIZE_RAW,
             "Crystal fill/remaining out of range"
         );
-        let key = (is_bid, price_raw);
+        let key = (is_bid, price_raw, owner, order_id);
         let levels = if is_bid {
             &mut self.raw_bids
         } else {
@@ -344,8 +376,8 @@ impl CrystalEventBook {
         };
         if next == 0 {
             levels.remove(&price_raw);
-        } else {
-            levels.insert(price_raw, next);
+        } else if let Some(slot) = levels.get_mut(&price_raw) {
+            *slot = next;
         }
         if remaining_raw > 0
             && (next < remaining_raw || self.pending_deficits.contains_key(&key))
@@ -964,26 +996,33 @@ fn decode_topic_address(topic: &[u8; 32]) -> Option<[u8; 20]> {
     Some(addr)
 }
 
+fn read_be_u64_7(slice: &[u8]) -> u64 {
+    slice.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum DecodedOrderAction {
     Place {
         is_bid: bool,
         price_raw: u128,
+        order_id: u64,
         size_raw: u128,
     },
     Cancel {
         is_bid: bool,
         price_raw: u128,
+        order_id: u64,
         size_raw: u128,
     },
     Decrease {
         is_bid: bool,
         price_raw: u128,
+        order_id: u64,
         removed_raw: u128,
     },
 }
 
-fn decode_orders_updated_payload(data: &[u8]) -> Result<Vec<DecodedOrderAction>> {
+fn orders_updated_words(data: &[u8]) -> Result<&[[u8; 32]]> {
     ensure!(
         data.len() >= 64 && read_be_u128(&data[..32])? == 32,
         "invalid Crystal OrdersUpdated ABI offset"
@@ -993,44 +1032,47 @@ fn decode_orders_updated_payload(data: &[u8]) -> Result<Vec<DecodedOrderAction>>
         len.is_multiple_of(32) && len == data.len() - 64,
         "invalid Crystal OrdersUpdated ABI length"
     );
-    let mut out = Vec::with_capacity(len / 32);
-    for word in data[64..].as_chunks::<32>().0 {
-        let flag = word[0] >> 4;
-        ensure!(
-            (word[0] & 0x0f) == 0 && flag <= 5,
-            "invalid Crystal OrdersUpdated flag byte 0x{:02x}",
-            word[0]
-        );
-        let is_bid = flag.is_multiple_of(2);
-        let price_raw = read_be_u128(&word[1..11])?;
-        let _order_id = read_be_u128(&word[11..18])?;
-        let size_raw = read_be_u128(&word[18..32])?;
-        let action = match flag {
-            2 | 3 => DecodedOrderAction::Place {
-                is_bid,
-                price_raw,
-                size_raw,
-            },
-            0 | 1 => DecodedOrderAction::Cancel {
-                is_bid,
-                price_raw,
-                size_raw,
-            },
-            _ => DecodedOrderAction::Decrease {
-                is_bid,
-                price_raw,
-                removed_raw: size_raw,
-            },
-        };
-        out.push(action);
-    }
-    Ok(out)
+    Ok(data[64..].as_chunks::<32>().0)
+}
+
+fn decode_order_word(word: &[u8; 32]) -> Result<DecodedOrderAction> {
+    let flag = word[0] >> 4;
+    ensure!(
+        (word[0] & 0x0f) == 0 && flag <= 5,
+        "invalid Crystal OrdersUpdated flag byte 0x{:02x}",
+        word[0]
+    );
+    let is_bid = flag.is_multiple_of(2);
+    let price_raw = read_be_u128(&word[1..11])?;
+    let order_id = read_be_u64_7(&word[11..18]);
+    let size_raw = read_be_u128(&word[18..32])?;
+    Ok(match flag {
+        2 | 3 => DecodedOrderAction::Place {
+            is_bid,
+            price_raw,
+            order_id,
+            size_raw,
+        },
+        0 | 1 => DecodedOrderAction::Cancel {
+            is_bid,
+            price_raw,
+            order_id,
+            size_raw,
+        },
+        _ => DecodedOrderAction::Decrease {
+            is_bid,
+            price_raw,
+            order_id,
+            removed_raw: size_raw,
+        },
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
 struct DecodedFill {
     maker_is_bid: bool,
     price_raw: u128,
+    order_id: u64,
     remaining_raw: u128,
     fill_raw: u128,
 }
@@ -1043,13 +1085,14 @@ fn decode_fill_payload(data: &[u8]) -> Result<DecodedFill> {
     // Flag encodes taker side (0 = taker buy -> maker ask; 1 = taker sell -> maker bid).
     let maker_is_bid = (data[0] >> 4) == 1;
     let price_raw = read_be_u128(&data[1..11])?;
-    let _order_id = read_be_u128(&data[11..18])?;
+    let order_id = read_be_u64_7(&data[11..18]);
     let remaining_raw = read_be_u128(&data[18..32])?;
     let _received_raw = read_be_u128(&data[32..48])?;
     let fill_raw = read_be_u128(&data[48..64])?;
     Ok(DecodedFill {
         maker_is_bid,
         price_raw,
+        order_id,
         remaining_raw,
         fill_raw,
     })
@@ -1469,57 +1512,79 @@ impl VenuePool for CrystalPool {
             return VenueDeltaOutcome::NeedsRpcRefresh("crystal_unresolved_fill_deficit");
         }
 
-        // Work on a cloned staging copy so malformed final entries or impossible removals never
-        // leave half-applied state behind; on any error, invalidate fail-closed immediately.
-        let mut staged = eb.clone();
-
+        // Mutate the block's CoW working book in place (zero per-log book cloning). On any error,
+        // `invalidate_event_book` clears the entire book and fails closed immediately.
         if is_orders {
             if log.topics.len() < 3 {
                 self.invalidate_event_book(block.block_number);
                 return VenueDeltaOutcome::NeedsRpcRefresh("crystal_malformed_orders_updated");
             }
-            let actions = match decode_orders_updated_payload(&log.data) {
-                Ok(a) => a,
+            let words = match orders_updated_words(&log.data) {
+                Ok(w) => w,
                 Err(_) => {
                     self.invalidate_event_book(block.block_number);
                     return VenueDeltaOutcome::NeedsRpcRefresh("crystal_malformed_orders_updated");
                 }
             };
-            if actions.is_empty() {
+            if words.is_empty() {
                 return VenueDeltaOutcome::Ignored;
             }
-            for action in actions {
-                let res = match action {
-                    DecodedOrderAction::Place {
-                        is_bid,
-                        price_raw,
-                        size_raw,
-                    } => staged.apply_place(is_bid, price_raw, size_raw),
-                    DecodedOrderAction::Cancel {
-                        is_bid,
-                        price_raw,
-                        size_raw,
-                    } => staged.apply_removal(is_bid, price_raw, size_raw),
-                    DecodedOrderAction::Decrease {
-                        is_bid,
-                        price_raw,
-                        removed_raw,
-                    } => staged.apply_removal(is_bid, price_raw, removed_raw),
-                };
-                if res.is_err() {
+            // Zero-allocation pre-validation pass over every word before touching book levels.
+            for word in words {
+                if decode_order_word(word).is_err() {
                     self.invalidate_event_book(block.block_number);
-                    return VenueDeltaOutcome::NeedsRpcRefresh("crystal_invalid_order_update");
+                    return VenueDeltaOutcome::NeedsRpcRefresh("crystal_malformed_orders_updated");
                 }
             }
-            if staged.pending_deficits.is_empty()
-                && staged.pending_min_levels.is_empty()
-                && staged.check_uncrossed().is_err()
-            {
+            let owner = log.topics[2];
+            let apply_res = {
+                let CrystalBookMode::EventOrderbook(eb) = &mut self.mode else {
+                    unreachable!();
+                };
+                let mut res = Ok(());
+                for word in words {
+                    let action = decode_order_word(word).expect("pre-validated word");
+                    res = match action {
+                        DecodedOrderAction::Place {
+                            is_bid,
+                            price_raw,
+                            order_id,
+                            size_raw,
+                        } => eb.apply_place(is_bid, price_raw, owner, order_id, size_raw),
+                        DecodedOrderAction::Cancel {
+                            is_bid,
+                            price_raw,
+                            order_id,
+                            size_raw,
+                        } => eb.apply_removal(is_bid, price_raw, owner, order_id, size_raw),
+                        DecodedOrderAction::Decrease {
+                            is_bid,
+                            price_raw,
+                            order_id,
+                            removed_raw,
+                        } => eb.apply_removal(is_bid, price_raw, owner, order_id, removed_raw),
+                    };
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                if res.is_ok()
+                    && eb.pending_deficits.is_empty()
+                    && eb.pending_min_levels.is_empty()
+                    && eb.check_uncrossed().is_err()
+                {
+                    Err("crystal_crossed_orderbook")
+                } else if res.is_err() {
+                    Err("crystal_invalid_order_update")
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(reason) = apply_res {
                 self.invalidate_event_book(block.block_number);
-                return VenueDeltaOutcome::NeedsRpcRefresh("crystal_crossed_orderbook");
+                return VenueDeltaOutcome::NeedsRpcRefresh(reason);
             }
             self.ready = true;
-            self.mode = CrystalBookMode::EventOrderbook(staged);
             self.last_block = block.block_number;
             return VenueDeltaOutcome::Updated {
                 event_tag: Some(PoolEventTag::OrderBookUpdate),
@@ -1538,28 +1603,38 @@ impl VenuePool for CrystalPool {
                     return VenueDeltaOutcome::NeedsRpcRefresh("crystal_malformed_fill");
                 }
             };
-            if staged
-                .apply_fill(
-                    decoded.maker_is_bid,
-                    decoded.price_raw,
-                    decoded.fill_raw,
-                    decoded.remaining_raw,
-                    block.block_number,
-                )
-                .is_err()
-            {
+            let owner = log.topics[2];
+            let apply_res = {
+                let CrystalBookMode::EventOrderbook(eb) = &mut self.mode else {
+                    unreachable!();
+                };
+                if eb
+                    .apply_fill(
+                        decoded.maker_is_bid,
+                        decoded.price_raw,
+                        owner,
+                        decoded.order_id,
+                        decoded.fill_raw,
+                        decoded.remaining_raw,
+                        block.block_number,
+                    )
+                    .is_err()
+                {
+                    Err("crystal_invalid_fill")
+                } else if eb.pending_deficits.is_empty()
+                    && eb.pending_min_levels.is_empty()
+                    && eb.check_uncrossed().is_err()
+                {
+                    Err("crystal_crossed_orderbook")
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(reason) = apply_res {
                 self.invalidate_event_book(block.block_number);
-                return VenueDeltaOutcome::NeedsRpcRefresh("crystal_invalid_fill");
-            }
-            if staged.pending_deficits.is_empty()
-                && staged.pending_min_levels.is_empty()
-                && staged.check_uncrossed().is_err()
-            {
-                self.invalidate_event_book(block.block_number);
-                return VenueDeltaOutcome::NeedsRpcRefresh("crystal_crossed_orderbook");
+                return VenueDeltaOutcome::NeedsRpcRefresh(reason);
             }
             self.ready = true;
-            self.mode = CrystalBookMode::EventOrderbook(staged);
             self.last_block = block.block_number;
             return VenueDeltaOutcome::Updated {
                 event_tag: Some(PoolEventTag::OrderBookUpdate),
@@ -1575,15 +1650,26 @@ impl VenuePool for CrystalPool {
                 return VenueDeltaOutcome::NeedsRpcRefresh("crystal_malformed_market_params");
             }
         };
-        if params.is_amm_enabled != staged.cfg.is_amm_enabled {
+        let amm_changed = {
+            let CrystalBookMode::EventOrderbook(eb) = &self.mode else {
+                unreachable!();
+            };
+            params.is_amm_enabled != eb.cfg.is_amm_enabled
+        };
+        if amm_changed {
             self.invalidate_event_book(block.block_number);
             return VenueDeltaOutcome::NeedsRpcRefresh("crystal_amm_mode_changed");
         }
-        staged.cfg.min_size = params.min_size;
-        staged.cfg.taker_fee_1e5 = params.taker_fee_1e5;
-        staged.cfg.maker_rebate_1e5 = params.maker_rebate_1e5;
-        self.taker_fee_bps = staged.cfg.effective_taker_fee_bps();
-        self.mode = CrystalBookMode::EventOrderbook(staged);
+        let next_fee_bps = {
+            let CrystalBookMode::EventOrderbook(eb) = &mut self.mode else {
+                unreachable!();
+            };
+            eb.cfg.min_size = params.min_size;
+            eb.cfg.taker_fee_1e5 = params.taker_fee_1e5;
+            eb.cfg.maker_rebate_1e5 = params.maker_rebate_1e5;
+            eb.cfg.effective_taker_fee_bps()
+        };
+        self.taker_fee_bps = next_fee_bps;
         self.last_block = block.block_number;
         VenueDeltaOutcome::Updated {
             event_tag: Some(PoolEventTag::RiskUpdate),
@@ -1717,5 +1803,26 @@ impl VenuePool for CrystalPool {
                 && (*tag - RPC_TAG_CRYSTAL_BUY_BASE) < self.buy_probe_amounts.len() as u32
         });
         (!need_sell || has_sell) && (!need_buy || has_buy)
+    }
+
+    fn has_branch_state(&self) -> bool {
+        match &self.mode {
+            CrystalBookMode::EventOrderbook(eb) => {
+                self.ready
+                    || self.last_block != 0
+                    || eb.seeded
+                    || eb.broken
+                    || !eb.raw_bids.is_empty()
+                    || !eb.raw_asks.is_empty()
+            }
+            CrystalBookMode::Legacy => {
+                self.ready
+                    || self.last_block != 0
+                    || !self.bids.is_empty()
+                    || !self.asks.is_empty()
+                    || !self.sell_ladder.is_empty()
+                    || !self.buy_ladder.is_empty()
+            }
+        }
     }
 }
