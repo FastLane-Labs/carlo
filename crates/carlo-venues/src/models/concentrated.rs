@@ -836,6 +836,10 @@ impl VenuePool for ConcentratedLiquidityPool {
         // (`VenueStore::update_pool_snapshot`).
         false
     }
+
+    fn has_branch_state(&self) -> bool {
+        self.ready || self.last_block != 0 || !self.ticks.is_empty()
+    }
 }
 
 #[inline]

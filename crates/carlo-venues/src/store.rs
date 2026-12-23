@@ -383,6 +383,8 @@ impl VenueSnapshotReader {
 struct VenueProposalNode {
     key: ProposalKey,
     parent: Option<ProposalKey>,
+    /// `true` iff `parent` is a verified contiguous predecessor (not an unlinked post-gap fallback).
+    linked_to_parent: bool,
     block_number: u64,
     block_hash: [u8; 32],
     block_timestamp: u64,
@@ -524,10 +526,59 @@ impl VenueStore {
     ///
     /// Rejects duplicate [`PoolKey`]s. Automatically indexes all subscribed contract addresses and
     /// directed token pairs `(token_i, token_j)` for O(1) routing and querying.
+    ///
+    /// # Proposal isolation
+    ///
+    /// A pool is considered to carry state when [`VenuePool::has_branch_state`] returns `true`
+    /// (by default `pool.is_ready() || pool.last_updated_block() != 0`, plus partial model state
+    /// such as populated V3 tick maps).
+    /// Because registration appends the new slot across all cached proposal nodes to preserve dense
+    /// [`PoolIdx`] alignment, stateful pools are accepted only:
+    /// - before the first proposal is seeded or applied (startup registration), or
+    /// - when only the active proposal is cached and `pool.last_updated_block() <= active_block_number`.
+    ///
+    /// When multiple proposals are cached (e.g. speculative descendants or siblings) or when no
+    /// surviving active tip remains after chain use, callers must register a branch-neutral,
+    /// uninitialized model (`!has_branch_state()`) first and then hydrate it
+    /// for a specific proposal via [`Self::update_pool_snapshot`] with an exact
+    /// [`BlockContext::proposal_key`]. Newly registered uninitialized pools start marked stale so
+    /// non-authoritative partial RPC polls cannot enable quoting before an authoritative refresh or
+    /// complete keyed snapshot arrives. Rejecting an invalid registration leaves all indices, hooks,
+    /// poll state, generation, and published snapshots unchanged.
     pub fn register_pool(&mut self, pool: Box<dyn VenuePool>) -> Result<PoolIdx> {
         let meta = pool.metadata().clone();
         if self.key_to_idx.contains_key(&meta.key) {
             bail!("duplicate pool key {:?}", meta.key);
+        }
+        let carries_state = pool.has_branch_state();
+        if carries_state {
+            let before_first_proposal =
+                self.node_seq == 0 && self.nodes.is_empty() && self.active_key.is_none();
+            if !before_first_proposal {
+                if self.nodes.len() == 1
+                    && let Some(active_key) = self.active_key
+                    && let Some(active_node) = self.nodes.get(&active_key)
+                {
+                    let pool_block = pool.last_updated_block();
+                    if pool_block > active_node.block_number {
+                        bail!(
+                            "cannot register stateful pool {:?} at block {} above active tip block {}; \
+                             register an uninitialized model and apply a keyed snapshot via update_pool_snapshot",
+                            meta.key,
+                            pool_block,
+                            active_node.block_number,
+                        );
+                    }
+                } else {
+                    bail!(
+                        "cannot register stateful pool {:?} with {} cached proposals (active_proposal={:?}); \
+                         register an uninitialized model and apply a keyed snapshot via update_pool_snapshot",
+                        meta.key,
+                        self.nodes.len(),
+                        self.active_key,
+                    );
+                }
+            }
         }
         let idx = PoolIdx(self.metas.len() as u32);
         let pool_arc: Arc<dyn VenuePool> = Arc::from(pool);
@@ -592,12 +643,15 @@ impl VenueStore {
         });
 
         // Append the new pool slot across active baseline and all cached proposals so dense
-        // `PoolIdx` alignment holds across rollbacks.
+        // `PoolIdx` alignment holds across rollbacks. Uninitialized pools start marked stale so
+        // non-authoritative partial polls (e.g. V3 `slot0()` + `liquidity()` without tick maps)
+        // cannot enable quoting before an authoritative refresh or keyed snapshot arrives.
+        let initial_stale = !pool_arc.is_ready();
         Arc::make_mut(&mut self.active_pools).push(Arc::clone(&pool_arc));
-        Arc::make_mut(&mut self.active_stale).push(false);
+        Arc::make_mut(&mut self.active_stale).push(initial_stale);
         for node in self.nodes.values_mut() {
             Arc::make_mut(&mut node.pools).push(Arc::clone(&pool_arc));
-            Arc::make_mut(&mut node.stale_flags).push(false);
+            Arc::make_mut(&mut node.stale_flags).push(initial_stale);
         }
 
         self.bump_and_publish();
@@ -870,6 +924,7 @@ impl VenueStore {
             VenueProposalNode {
                 key,
                 parent: None,
+                linked_to_parent: false,
                 block_number: head.block_number,
                 block_hash: head.block_hash,
                 block_timestamp: ts,
@@ -996,6 +1051,7 @@ impl VenueStore {
         // and skip duplicate log replay once completed.
         let (
             parent_key,
+            linked_to_parent,
             gap_detected,
             base_pools,
             base_stale,
@@ -1014,6 +1070,7 @@ impl VenueStore {
                 existing.logs_applied || !logs.is_empty() || head.block_hash != [0u8; 32];
             (
                 existing.parent,
+                existing.linked_to_parent,
                 false,
                 existing.pools,
                 existing.stale_flags,
@@ -1030,7 +1087,17 @@ impl VenueStore {
                 .unwrap_or_else(|| (Arc::clone(&self.active_pools), Arc::clone(&self.active_stale)));
             let ts = head.timestamp.unwrap_or(0);
             let applied = !logs.is_empty() || head.block_hash != [0u8; 32];
-            (pk, gap, bp, bs, false, head.block_hash, ts, applied)
+            (
+                pk,
+                pk.is_some() && !gap,
+                gap,
+                bp,
+                bs,
+                false,
+                head.block_hash,
+                ts,
+                applied,
+            )
         };
 
         let prev_active = Arc::clone(&self.active_pools);
@@ -1208,6 +1275,7 @@ impl VenueStore {
             VenueProposalNode {
                 key,
                 parent: parent_key,
+                linked_to_parent,
                 block_number: head.block_number,
                 block_hash: next_block_hash,
                 block_timestamp: next_timestamp,
@@ -1439,7 +1507,7 @@ impl VenueStore {
             let Some(active_k) = self.active_key else {
                 return Ok(false);
             };
-            if !self.nodes.contains_key(&pk) || !self.is_descendant(active_k, pk) {
+            if !self.nodes.contains_key(&pk) || !self.is_contiguous_descendant(active_k, pk) {
                 return Ok(false);
             }
         }
@@ -1585,7 +1653,7 @@ impl VenueStore {
             let Some(active_k) = self.active_key else {
                 return Ok(false);
             };
-            if !self.nodes.contains_key(&pk) || !self.is_descendant(active_k, pk) {
+            if !self.nodes.contains_key(&pk) || !self.is_contiguous_descendant(active_k, pk) {
                 return Ok(false);
             }
         }
@@ -1593,6 +1661,7 @@ impl VenueStore {
             .index_of(pool_key)
             .ok_or_else(|| anyhow!("unknown pool key {pool_key:?}"))?;
         let prev_pool = Arc::clone(&self.active_pools[idx.0 as usize]);
+        let was_stale = self.is_pool_stale(idx);
         let prev_updated = prev_pool.last_updated_block();
         if prev_updated > 0 && block.block_number < prev_updated {
             return Ok(false);
@@ -1600,6 +1669,13 @@ impl VenueStore {
         if let Some(pk) = block.proposal_key
             && let Some(origin) = self.nodes.get(&pk)
             && !Arc::ptr_eq(&origin.pools[idx.0 as usize], &prev_pool)
+        {
+            return Ok(false);
+        }
+        if was_stale
+            && block.proposal_key.is_none()
+            && block.block_number > 0
+            && block.block_number < self.active_block_number
         {
             return Ok(false);
         }
@@ -2089,6 +2165,29 @@ impl VenueStore {
             let Some(node) = self.nodes.get(&cursor) else {
                 return false;
             };
+            let Some(p) = node.parent else {
+                return false;
+            };
+            cursor = p;
+            hops += 1;
+        }
+        false
+    }
+
+    /// Like [`Self::is_descendant`], but refuses to traverse across an unlinked post-gap edge
+    /// (`!node.linked_to_parent`) so pre-gap snapshots or RPC responses cannot bridge missed blocks.
+    fn is_contiguous_descendant(&self, mut cursor: ProposalKey, ancestor: ProposalKey) -> bool {
+        let mut hops = 0usize;
+        while hops <= self.nodes.len() {
+            if cursor == ancestor {
+                return true;
+            }
+            let Some(node) = self.nodes.get(&cursor) else {
+                return false;
+            };
+            if !node.linked_to_parent {
+                return false;
+            }
             let Some(p) = node.parent else {
                 return false;
             };
