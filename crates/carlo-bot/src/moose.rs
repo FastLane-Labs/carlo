@@ -114,6 +114,10 @@ struct RawMooseRoute {
 #[serde(rename_all = "camelCase")]
 struct RawMooseHop {
     #[serde(default)]
+    token_in: Value,
+    #[serde(default)]
+    token_out: Value,
+    #[serde(default)]
     pools: Vec<RawMoosePool>,
 }
 
@@ -122,6 +126,10 @@ struct RawMooseHop {
 struct RawMoosePool {
     pool: String,
     curve: RawMooseCurve,
+    #[serde(default)]
+    dex: Value,
+    #[serde(default)]
+    input_target: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,14 +144,26 @@ struct RawMooseCurve {
     max_input: Value,
 }
 
+/// Single pool entry inside a [`MooseRouteHop`].
+///
+/// `dex` and `input_target` are optional informational metadata annotations decoded from the
+/// Moose quote payload (`None` when omitted, null, or malformed); they carry no routing authority.
 #[derive(Clone, Debug)]
 pub struct MooseRoutePool {
     pub pool: [u8; 20],
     pub curve: MooseCurveRaw,
+    pub dex: Option<[u8; 20]>,
+    pub input_target: Option<[u8; 20]>,
 }
 
+/// Single hop inside a [`MooseRoute`].
+///
+/// `token_in` and `token_out` are optional informational metadata annotations decoded from the
+/// Moose quote payload (`None` when omitted, null, or malformed); they carry no routing authority.
 #[derive(Clone, Debug)]
 pub struct MooseRouteHop {
+    pub token_in: Option<[u8; 20]>,
+    pub token_out: Option<[u8; 20]>,
     pub pools: Vec<MooseRoutePool>,
 }
 
@@ -411,6 +431,8 @@ pub fn parse_and_verify_quote_json(
         let r_curve = parse_curve(&r.curve)?;
         let mut hops = Vec::with_capacity(r.hops.len());
         for h in r.hops {
+            let hop_token_in = parse_optional_address(&h.token_in);
+            let hop_token_out = parse_optional_address(&h.token_out);
             let mut pools = Vec::with_capacity(h.pools.len());
             for p in h.pools {
                 // Skip the entire route if any hop pool fails address/curve decoding so an
@@ -419,9 +441,18 @@ pub fn parse_and_verify_quote_json(
                 let (Ok(addr), Ok(c)) = (parse_address(&p.pool), parse_curve(&p.curve)) else {
                     continue 'route_loop;
                 };
-                pools.push(MooseRoutePool { pool: addr, curve: c });
+                pools.push(MooseRoutePool {
+                    pool: addr,
+                    curve: c,
+                    dex: parse_optional_address(&p.dex),
+                    input_target: parse_optional_address(&p.input_target),
+                });
             }
-            hops.push(MooseRouteHop { pools });
+            hops.push(MooseRouteHop {
+                token_in: hop_token_in,
+                token_out: hop_token_out,
+                pools,
+            });
         }
         routes.push(MooseRoute { curve: r_curve, hops });
     }
@@ -632,6 +663,10 @@ fn swap_direct_selector() -> [u8; 4] {
     *SEL
 }
 
+fn parse_optional_address(v: &Value) -> Option<[u8; 20]> {
+    v.as_str().and_then(|s| parse_address(s).ok())
+}
+
 fn parse_curve(raw: &RawMooseCurve) -> Result<MooseCurveRaw> {
     let output_scale = raw
         .output_scale
@@ -798,6 +833,8 @@ mod tests {
                 r2_wad: 0.0,
             },
             hops: vec![MooseRouteHop {
+                token_in: None,
+                token_out: None,
                 pools: vec![
                     MooseRoutePool {
                         pool: [0x11; 20],
@@ -809,6 +846,8 @@ mod tests {
                             r1_wad: 0.0,
                             r2_wad: 0.0,
                         },
+                        dex: None,
+                        input_target: None,
                     },
                     MooseRoutePool {
                         pool: [0x22; 20],
@@ -820,6 +859,8 @@ mod tests {
                             r1_wad: 0.0,
                             r2_wad: 0.0,
                         },
+                        dex: None,
+                        input_target: None,
                     },
                 ],
             }],
@@ -911,5 +952,210 @@ mod tests {
             "route with an undecodable hop pool must be dropped completely"
         );
         assert!(extract_depth_lanes(&q.routes, 18, [0x11; 20]).is_empty());
+    }
+
+    #[test]
+    fn optional_route_addresses_decode_cleanly_tolerate_malformed_and_preserve_routing_outputs() {
+        let fake_data = format!("0x6bfef1b7{}", "ab".repeat(160));
+        let agg_str = "0xd1b844a2443704bcb2f737a7434513437438b65e";
+        let usdc_str = "0x754704bc059f8c67012fed69bc8a327a5aafb603";
+        let mid_str = "0x4444444444444444444444444444444444444444";
+        let wmon_str = "0x3bd359c1119da7da1d913d1c4d2b7c461115433a";
+        let dex_a = "0x5555555555555555555555555555555555555555";
+        let target_a = "0x6666666666666666666666666666666666666666";
+        let dex_b = "0x7777777777777777777777777777777777777777";
+        let target_b = "0x8888888888888888888888888888888888888888";
+
+        let annotated = format!(
+            r#"{{
+                "spender": "{agg_str}",
+                "simulationBlock": {{ "blockNumber": 131709425 }},
+                "trade": {{
+                    "tokenIn": "{usdc_str}",
+                    "tokenOut": "{wmon_str}",
+                    "amountIn": "1000000000",
+                    "minAmountOut": "120000000000000000000000",
+                    "deadline": 1797548743,
+                    "executionGas": 9808197,
+                    "routes": [
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123593537699060843312","r1Wad":"-1000000","r2Wad":"0","maxInput":"83517562068"}},
+                            "hops": [{{
+                                "tokenIn": "{usdc_str}",
+                                "tokenOut": "{wmon_str}",
+                                "pools": [
+                                    {{
+                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                        "dex": "{dex_a}",
+                                        "inputTarget": "{target_a}",
+                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
+                                    }},
+                                    {{
+                                        "pool": "0x942644106b073e30d72c2c5d7529d5c296ea91ab",
+                                        "dex": "not-an-address",
+                                        "inputTarget": 12345,
+                                        "curve": {{"inputScale":"1000000","r0Wad":"123500000000000000000","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"5000000000"}}
+                                    }}
+                                ]
+                            }}]
+                        }},
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
+                            "hops": [
+                                {{
+                                    "tokenIn": ["wrong-type"],
+                                    "tokenOut": "{mid_str}",
+                                    "pools": [{{
+                                        "pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44",
+                                        "dex": null,
+                                        "inputTarget": {{"nested": true}},
+                                        "curve": {{"inputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}
+                                    }}]
+                                }},
+                                {{
+                                    "tokenIn": "{mid_str}",
+                                    "tokenOut": "{wmon_str}",
+                                    "pools": [{{
+                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                        "dex": "{dex_b}",
+                                        "inputTarget": "{target_b}",
+                                        "curve": {{"inputScale":"1000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}
+                                    }}]
+                                }}
+                            ]
+                        }},
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"100000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"1000000000"}},
+                            "hops": [{{
+                                "tokenIn": "{usdc_str}",
+                                "tokenOut": "{wmon_str}",
+                                "pools": [{{
+                                    "pool": "bad-required-pool-addr",
+                                    "dex": "{dex_a}",
+                                    "inputTarget": "{target_a}",
+                                    "curve": {{"inputScale":"1000000","r0Wad":"100000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"1000000000"}}
+                                }}]
+                            }}]
+                        }}
+                    ]
+                }},
+                "transaction": {{
+                    "chainId": 143,
+                    "to": "{agg_str}",
+                    "data": "{fake_data}",
+                    "value": "0x0",
+                    "gas": "0xaee50e"
+                }}
+            }}"#
+        );
+
+        // Identical legacy response without any optional hop/pool annotations (and without the malformed third route).
+        let unannotated = format!(
+            r#"{{
+                "spender": "{agg_str}",
+                "simulationBlock": {{ "blockNumber": 131709425 }},
+                "trade": {{
+                    "tokenIn": "{usdc_str}",
+                    "tokenOut": "{wmon_str}",
+                    "amountIn": "1000000000",
+                    "minAmountOut": "120000000000000000000000",
+                    "deadline": 1797548743,
+                    "executionGas": 9808197,
+                    "routes": [
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123593537699060843312","r1Wad":"-1000000","r2Wad":"0","maxInput":"83517562068"}},
+                            "hops": [{{
+                                "pools": [
+                                    {{
+                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
+                                    }},
+                                    {{
+                                        "pool": "0x942644106b073e30d72c2c5d7529d5c296ea91ab",
+                                        "curve": {{"inputScale":"1000000","r0Wad":"123500000000000000000","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"5000000000"}}
+                                    }}
+                                ]
+                            }}]
+                        }},
+                        {{
+                            "curve": {{"inputScale":"1000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
+                            "hops": [
+                                {{"pools": [{{"pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44", "curve": {{"inputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}}}]}},
+                                {{"pools": [{{"pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210", "curve": {{"inputScale":"1000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}}}]}}
+                            ]
+                        }}
+                    ]
+                }},
+                "transaction": {{
+                    "chainId": 143,
+                    "to": "{agg_str}",
+                    "data": "{fake_data}",
+                    "value": "0x0",
+                    "gas": "0xaee50e"
+                }}
+            }}"#
+        );
+
+        let agg = parse_address(agg_str).unwrap();
+        let usdc = parse_address(usdc_str).unwrap();
+        let mid = parse_address(mid_str).unwrap();
+        let wmon = parse_address(wmon_str).unwrap();
+
+        let q_ann = parse_and_verify_quote_json(&annotated, 143, agg, usdc, wmon, 1_000_000_000).unwrap();
+        let q_leg = parse_and_verify_quote_json(&unannotated, 143, agg, usdc, wmon, 1_000_000_000).unwrap();
+
+        // Malformed required pool address still drops route 2; valid routes 0 and 1 survive.
+        assert_eq!(q_ann.routes.len(), 2);
+        assert_eq!(q_leg.routes.len(), 2);
+
+        // Route 0 hop 0 annotations
+        let r0h0 = &q_ann.routes[0].hops[0];
+        assert_eq!(r0h0.token_in, Some(usdc));
+        assert_eq!(r0h0.token_out, Some(wmon));
+        assert_eq!(r0h0.pools[0].dex, Some(parse_address(dex_a).unwrap()));
+        assert_eq!(r0h0.pools[0].input_target, Some(parse_address(target_a).unwrap()));
+        // Invalid optional string & wrong JSON type yield None while sibling pool survives.
+        assert_eq!(r0h0.pools[1].dex, None);
+        assert_eq!(r0h0.pools[1].input_target, None);
+
+        // Route 1 hop 0 & hop 1 annotations (array/null/object yield None; valid siblings survive).
+        let r1h0 = &q_ann.routes[1].hops[0];
+        assert_eq!(r1h0.token_in, None);
+        assert_eq!(r1h0.token_out, Some(mid));
+        assert_eq!(r1h0.pools[0].dex, None);
+        assert_eq!(r1h0.pools[0].input_target, None);
+        let r1h1 = &q_ann.routes[1].hops[1];
+        assert_eq!(r1h1.token_in, Some(mid));
+        assert_eq!(r1h1.token_out, Some(wmon));
+        assert_eq!(r1h1.pools[0].dex, Some(parse_address(dex_b).unwrap()));
+        assert_eq!(r1h1.pools[0].input_target, Some(parse_address(target_b).unwrap()));
+
+        // Legacy unannotated response yields None everywhere.
+        for r in &q_leg.routes {
+            for h in &r.hops {
+                assert_eq!(h.token_in, None);
+                assert_eq!(h.token_out, None);
+                for p in &h.pools {
+                    assert_eq!(p.dex, None);
+                    assert_eq!(p.input_target, None);
+                }
+            }
+        }
+
+        // Exact invariance of lanes, gas, simulation_block, min_amount_out, baseline, and tx_data.
+        let self_amm = [0xaa; 20];
+        assert_eq!(
+            extract_depth_lanes(&q_ann.routes, 6, self_amm),
+            extract_depth_lanes(&q_leg.routes, 6, self_amm)
+        );
+        assert_eq!(
+            estimate_signed_baseline_human(&q_ann.routes, 18, 1_000_000_000),
+            estimate_signed_baseline_human(&q_leg.routes, 18, 1_000_000_000)
+        );
+        assert_eq!(q_ann.tx_gas, q_leg.tx_gas);
+        assert_eq!(q_ann.execution_gas, q_leg.execution_gas);
+        assert_eq!(q_ann.simulation_block, q_leg.simulation_block);
+        assert_eq!(q_ann.min_amount_out_raw, q_leg.min_amount_out_raw);
+        assert_eq!(q_ann.tx_data, q_leg.tx_data);
     }
 }
