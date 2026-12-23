@@ -1853,3 +1853,99 @@ fn block_end_preserves_same_proposal_storage_and_skips_duplicate_log_replay() {
         "duplicate BlockEnd redelivery must not double-apply incremental Mint logs"
     );
 }
+
+#[test]
+fn failed_stateful_registration_preserves_duplicate_error_hooks_and_polls() {
+    let mut store = VenueStore::default();
+    let existing = ConstantProductV2Pool::new(
+        [0x71; 20],
+        "v2-existing",
+        TokenInfo::new(TOK_USDC, 6),
+        TokenInfo::new(TOK_USDT, 6),
+        30,
+        UpdateMode::RpcPoll {
+            interval_blocks: 1,
+            min_interval_ms: 0,
+        },
+    )
+    .with_reserves(1_000, 1_000, 100);
+    store.register_pool(Box::new(existing.clone())).unwrap();
+    store.seed_canonical(&head_at(100, 1, None));
+    store.apply_block(&head_at(101, 2, Some(1)), &[]);
+
+    // Duplicate-key error takes precedence over multi-proposal stateful guard.
+    let dup_err = store.register_pool(Box::new(existing)).unwrap_err();
+    assert!(
+        dup_err.to_string().contains("duplicate pool key"),
+        "unexpected error: {dup_err}"
+    );
+
+    // Pre-bound hook and poll state remain untouched when a new stateful pool is rejected.
+    let new_addr = [0x72; 20];
+    let new_key = PoolKey::Address(new_addr);
+    store.register_hook(HookConfig::new(
+        "watch-new",
+        Some(new_key),
+        TriggerCondition::AnyStateChange,
+    ));
+    let polls_before = store.pools_due_for_rpc_poll(101, 10_000).len();
+    let gen_before = store.generation();
+    let candidate = ConstantProductV2Pool::new(
+        new_addr,
+        "v2-new",
+        TokenInfo::new(TOK_USDC, 6),
+        TokenInfo::new(TOK_USDT, 6),
+        30,
+        UpdateMode::RpcPoll {
+            interval_blocks: 1,
+            min_interval_ms: 0,
+        },
+    )
+    .with_reserves(1_000, 2_000, 101);
+    assert!(store.register_pool(Box::new(candidate.clone())).is_err());
+    assert_eq!(store.generation(), gen_before);
+    assert_eq!(store.index_of(new_key), None);
+    assert_eq!(store.pools_due_for_rpc_poll(101, 10_000).len(), polls_before);
+    assert!(!store.has_pending_triggers());
+
+    // Subsequent empty registration still binds the pending hook and triggers upon hydration.
+    let empty_new = ConstantProductV2Pool::new(
+        new_addr,
+        "v2-new",
+        TokenInfo::new(TOK_USDC, 6),
+        TokenInfo::new(TOK_USDT, 6),
+        30,
+        UpdateMode::EventsOnly,
+    );
+    store.register_pool(Box::new(empty_new)).unwrap();
+    let ctx = BlockContext {
+        block_number: 101,
+        proposal_key: store.active_proposal(),
+        ..Default::default()
+    };
+    assert!(
+        store
+            .update_pool_snapshot(new_key, Box::new(candidate), &ctx, 1_000)
+            .unwrap()
+    );
+    assert!(store.has_pending_triggers());
+}
+
+#[test]
+fn non_active_sole_proposal_rejects_stateful_registration() {
+    let mut store = VenueStore::default();
+    store.apply_block_with_activation(&head_at(100, 1, None), &[], false);
+    assert_eq!(store.proposal_count(), 1);
+    assert!(store.active_proposal().is_none());
+    let pool = ConstantProductV2Pool::new(
+        [0x73; 20],
+        "v2-inactive",
+        TokenInfo::new(TOK_USDC, 6),
+        TokenInfo::new(TOK_USDT, 6),
+        0,
+        UpdateMode::EventsOnly,
+    )
+    .with_reserves(1_000, 2_000, 100);
+    assert!(store.register_pool(Box::new(pool)).is_err());
+    assert!(store.is_empty());
+}

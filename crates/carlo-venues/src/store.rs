@@ -524,10 +524,55 @@ impl VenueStore {
     ///
     /// Rejects duplicate [`PoolKey`]s. Automatically indexes all subscribed contract addresses and
     /// directed token pairs `(token_i, token_j)` for O(1) routing and querying.
+    ///
+    /// # Proposal isolation
+    ///
+    /// A pool is considered to carry state when `pool.is_ready() || pool.last_updated_block() != 0`.
+    /// Because registration appends the new slot across all cached proposal nodes to preserve dense
+    /// [`PoolIdx`] alignment, stateful pools are accepted only:
+    /// - before the first proposal is seeded or applied (startup registration), or
+    /// - when only the active proposal is cached and `pool.last_updated_block() <= active_block_number`.
+    ///
+    /// When multiple proposals are cached (e.g. speculative descendants or siblings) or when no
+    /// surviving active tip remains after chain use, callers must register a branch-neutral,
+    /// uninitialized model (`!is_ready() && last_updated_block() == 0`) first and then hydrate it
+    /// for a specific proposal via [`Self::update_pool_snapshot`] with an exact
+    /// [`BlockContext::proposal_key`]. Rejecting an invalid registration leaves all indices, hooks,
+    /// poll state, generation, and published snapshots unchanged.
     pub fn register_pool(&mut self, pool: Box<dyn VenuePool>) -> Result<PoolIdx> {
         let meta = pool.metadata().clone();
         if self.key_to_idx.contains_key(&meta.key) {
             bail!("duplicate pool key {:?}", meta.key);
+        }
+        let carries_state = pool.is_ready() || pool.last_updated_block() != 0;
+        if carries_state {
+            let before_first_proposal =
+                self.node_seq == 0 && self.nodes.is_empty() && self.active_key.is_none();
+            if !before_first_proposal {
+                if self.nodes.len() == 1
+                    && let Some(active_key) = self.active_key
+                    && let Some(active_node) = self.nodes.get(&active_key)
+                {
+                    let pool_block = pool.last_updated_block();
+                    if pool_block > active_node.block_number {
+                        bail!(
+                            "cannot register stateful pool {:?} at block {} above active tip block {}; \
+                             register an uninitialized model and apply a keyed snapshot via update_pool_snapshot",
+                            meta.key,
+                            pool_block,
+                            active_node.block_number,
+                        );
+                    }
+                } else {
+                    bail!(
+                        "cannot register stateful pool {:?} with {} cached proposals (active_proposal={:?}); \
+                         register an uninitialized model and apply a keyed snapshot via update_pool_snapshot",
+                        meta.key,
+                        self.nodes.len(),
+                        self.active_key,
+                    );
+                }
+            }
         }
         let idx = PoolIdx(self.metas.len() as u32);
         let pool_arc: Arc<dyn VenuePool> = Arc::from(pool);
