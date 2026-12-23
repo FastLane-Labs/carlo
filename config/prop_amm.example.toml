@@ -77,6 +77,9 @@ rpc_tcp_nodelay = true
 max_concurrent_rpc_calls = 32
 max_concurrent_high_gas_calls = 2
 high_gas_eth_call_threshold = 8100000
+# Maximum `eth_call`s packed into one JSON-RPC 2.0 HTTP batch per polled venue pool
+# (default: 1 = direct unbatched calls; set > 1 to opt into per-pool batching; 0 is rejected).
+venue_rpc_batch_size = 1
 
 # block_time_ms — Expected nominal block interval in milliseconds (informational / timing
 #   reference; actual quote expiration and cadence count onchain block numbers directly).
