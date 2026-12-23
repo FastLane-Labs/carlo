@@ -1335,7 +1335,7 @@ mod tests {
                     } else {
                         let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
                         format!(
-                            r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","simulationBlock":{{"blockNumber":42123}},"trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"100000000","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"pools":[{{"pool":"0x9999999999999999999999999999999999999999","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
+                            r#"{{"spender":"0xd1b844a2443704bcb2f737a7434513437438b65e","simulationBlock":{{"blockNumber":42123}},"trade":{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","amountIn":"100000000","minAmountOut":"1900000000000000000000","executionGas":200000,"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}},"hops":[{{"tokenIn":"0x754704bc059f8c67012fed69bc8a327a5aafb603","tokenOut":"0x3bd359c1119da7da1d913d1c4d2b7c461115433a","pools":[{{"pool":"0x9999999999999999999999999999999999999999","dex":"0x8888888888888888888888888888888888888888","inputTarget":"0x7777777777777777777777777777777777777777","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"21000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"500000000"}}}}]}}]}}]}},"transaction":{{"chainId":143,"to":"0xd1b844a2443704bcb2f737a7434513437438b65e","data":"{fake_data}","value":"0x0","gas":"0x50000"}}}}"#
                         )
                     };
                     let resp = format!(
@@ -1412,7 +1412,12 @@ mod tests {
                         assert!(!depth.lanes.is_empty());
                         assert_eq!(depth.simulation_block, 42_123);
                         assert_eq!(depth.routes.len(), 1);
-                        assert_eq!(depth.routes[0].hops[0].pools[0].pool, [0x99; 20]);
+                        let hop = &depth.routes[0].hops[0];
+                        assert_eq!(hop.token_in, Some(snap.tokens[0].address));
+                        assert_eq!(hop.token_out, Some(snap.tokens[1].address));
+                        assert_eq!(hop.pools[0].pool, [0x99; 20]);
+                        assert_eq!(hop.pools[0].dex, Some([0x88; 20]));
+                        assert_eq!(hop.pools[0].input_target, Some([0x77; 20]));
                         got_depth = true;
                     }
                     Event::MooseDepthRefreshDone => {}
@@ -1448,7 +1453,12 @@ mod tests {
             let d = q.depth.expect("quote must include coherent depth snapshot");
             assert_eq!(d.simulation_block, 42_123);
             assert_eq!(d.routes.len(), 1);
-            assert_eq!(d.routes[0].hops[0].pools[0].pool, [0x99; 20]);
+            let qhop = &d.routes[0].hops[0];
+            assert_eq!(qhop.token_in, Some(snap.tokens[0].address));
+            assert_eq!(qhop.token_out, Some(snap.tokens[1].address));
+            assert_eq!(qhop.pools[0].pool, [0x99; 20]);
+            assert_eq!(qhop.pools[0].dex, Some([0x88; 20]));
+            assert_eq!(qhop.pools[0].input_target, Some([0x77; 20]));
 
             srv.abort();
         });

@@ -5092,15 +5092,23 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         curve: dummy_curve.clone(),
         hops: vec![
             MooseRouteHop {
+                token_in: None,
+                token_out: None,
                 pools: vec![MooseRoutePool {
                     pool: pool_a,
                     curve: dummy_curve.clone(),
+                    dex: None,
+                    input_target: None,
                 }],
             },
             MooseRouteHop {
+                token_in: None,
+                token_out: None,
                 pools: vec![MooseRoutePool {
                     pool: pool_b,
                     curve: dummy_curve.clone(),
+                    dex: None,
+                    input_target: None,
                 }],
             },
         ],
@@ -5139,9 +5147,13 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
     let routes_v2 = vec![MooseRoute {
         curve: dummy_curve.clone(),
         hops: vec![MooseRouteHop {
+            token_in: None,
+            token_out: None,
             pools: vec![MooseRoutePool {
                 pool: pool_c,
                 curve: dummy_curve,
+                dex: None,
+                input_target: None,
             }],
         }],
     }];
