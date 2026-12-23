@@ -21,7 +21,7 @@ This reference covers Carlo's CLI commands, local diagnostics, configuration val
 
 | Command | Purpose | Signing Keys? | Live RPC? |
 | --- | --- | --- | --- |
-| `check-config` | Validates TOML bounds, PSD covariance, and prints auto-scaled gas limits | No | No |
+| `check-config` | Validates TOML/JSON bounds, PSD covariance, reports ignored unknown keys to stderr (`--strict` fails on ignored keys), and prints auto-scaled gas limits | No | No |
 | `plan-setup` | Prints copy-paste cold-admin `cast send` commands (`--offline` works without RPC) | Public addrs only | Optional |
 | `init-keys` | Generates hot `.env` keys (`chmod 0600`) and prints only public addresses | Writes `.env` | No |
 | `doctor` | Checks RPC, Factory validity, Page 0 parity, `.env` updater balances, FastLane, Moose `/v1/config`, and **externally published** Monte NATS subjects | Public addrs only | Yes |
@@ -42,9 +42,10 @@ The two binaries run **different** readiness checks:
 ### Offline Validation & Local Sandbox Commands
 
 ```sh
-# Validate the starter or blank-slate config offline (zero RPC, zero keys)
-cargo run -p carlo-bot -- check-config --config config/quickstart.toml --allow-template
-cargo run -p carlo-bot -- check-config --config config/prop_amm.example.toml --allow-template
+# Validate the starter or blank-slate config offline (zero RPC, zero keys).
+# Add `--strict` (recommended in CI) to fail with a nonzero exit code if any unknown keys are ignored.
+cargo run -p carlo-bot -- check-config --strict --config config/quickstart.toml --allow-template
+cargo run -p carlo-bot -- check-config --strict --config config/prop_amm.example.toml --allow-template
 
 # Preview offline admin setup commands for a template config
 cargo run -p carlo-bot -- plan-setup --config config/quickstart.toml --offline --allow-template

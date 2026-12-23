@@ -32,7 +32,9 @@ use carlo_bot::runtime::{
 use carlo_bot::signals::unix_now_ns;
 use carlo_bot::strategy::{StandardStrategy, Strategy};
 use carlo_bot::world::WorldState;
-use carlo_bot::{load_config_for_run, load_dotenv_file};
+use carlo_bot::{
+    load_config_for_run_with_diagnostics, load_dotenv_file, warn_ignored_config_keys,
+};
 use carlo_core::chain_feed::ChainFeedCapabilities;
 use carlo_core::config::{BotConfig, ShadowMode};
 use clap::Parser;
@@ -751,7 +753,8 @@ impl<S: Strategy> InProcessApp<S> {
         } else {
             cli.shadow_mode
         };
-        let cfg = load_config_for_run(&cli.config, effective_shadow)?;
+        let (cfg, ignored) = load_config_for_run_with_diagnostics(&cli.config, effective_shadow)?;
+        warn_ignored_config_keys(&cli.config, &ignored);
         let shadow_mode = cli.shadow_mode.unwrap_or(cfg.shadow.mode);
 
         if let Some(ch) = cli.channel {

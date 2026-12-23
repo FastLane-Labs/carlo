@@ -119,7 +119,8 @@ fn resolve_pair_market_rate_from_state(
 // -----------------------------------------------------------------------------
 
 pub async fn cmd_inspect(config: &Path) -> Result<()> {
-    let cfg = BotConfig::load(config)?;
+    let (cfg, ignored) = BotConfig::load_with_diagnostics(config, false)?;
+    crate::warn_ignored_config_keys(config, &ignored);
     let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
     let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
     let head = rpc.latest_block_head().await?;
@@ -367,8 +368,8 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
     println!("=== PropAMM Pre-Flight Doctor ({}) ===", config.display());
     let mut rep = DoctorReport::default();
 
-    let cfg = match BotConfig::load_with_options(config, allow_template) {
-        Ok(c) => {
+    let cfg = match BotConfig::load_with_diagnostics(config, allow_template) {
+        Ok((c, ignored)) => {
             rep.pass(format!(
                 "Config valid ({} tokens, {} categories, taker={}, lending={})",
                 c.monte.tokens.len(),
@@ -376,6 +377,12 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                 c.taker.enabled,
                 c.lending.enabled
             ));
+            for key in &ignored {
+                rep.warn(format!(
+                    "Ignored unknown config key in {}: {key}",
+                    config.display()
+                ));
+            }
             c
         }
         Err(err) => {
@@ -887,7 +894,8 @@ pub async fn cmd_shadow_swap(config: &Path, token_in: &str, token_out: &str, amo
     if !amount_human.is_finite() || amount_human <= 0.0 {
         bail!("--amount must be positive and finite");
     }
-    let cfg = BotConfig::load(config)?;
+    let (cfg, ignored) = BotConfig::load_with_diagnostics(config, false)?;
+    crate::warn_ignored_config_keys(config, &ignored);
     let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
     let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
     let head = rpc.latest_block_head().await?;
@@ -1076,7 +1084,8 @@ pub struct SetupPlanOptions {
 }
 
 pub async fn cmd_plan_setup(config: &Path, opts: SetupPlanOptions) -> Result<()> {
-    let cfg = BotConfig::load_with_options(config, opts.allow_template)?;
+    let (cfg, ignored) = BotConfig::load_with_diagnostics(config, opts.allow_template)?;
+    crate::warn_ignored_config_keys(config, &ignored);
     let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
 
     let env_updaters = load_env_public_addresses(&cfg.senders.updater_keys_env, true);
@@ -1608,7 +1617,8 @@ pub fn render_setup_plan(
 // -----------------------------------------------------------------------------
 
 pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> Result<()> {
-    let cfg = BotConfig::load(config)?;
+    let (cfg, ignored) = BotConfig::load_with_diagnostics(config, false)?;
+    crate::warn_ignored_config_keys(config, &ignored);
     let factory_str = factory_override
         .or(cfg.contract.factory_address.as_deref())
         .ok_or_else(|| anyhow::anyhow!("set contract.factory_address in config or pass --factory <0x...>"))?;
