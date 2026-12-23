@@ -8,7 +8,7 @@
 
 ## 1. Architecture Overview
 
-- **Dense indexing & CoW fork isolation (`VenueStore`):** Registered pools receive a dense `PoolIdx(u32)` and live in `Arc<Vec<Arc<dyn VenuePool>>>` per speculative proposal. Applying a block clones **only** the pools touched by a matching log or storage write; untouched pools share their `Arc` across proposals. Rejecting a proposal or switching branches restores cached ancestor state via an O(1) `Arc` swap with zero RPC calls.
+- **Dense indexing & CoW fork isolation (`VenueStore`):** Registered pools receive a dense `PoolIdx(u32)` and live in `Arc<Vec<Arc<dyn VenuePool>>>` per speculative proposal. Applying a block clones **only** the pools touched by a matching log or storage write; untouched pools share their `Arc` across proposals. Rejecting a proposal or switching branches restores cached ancestor pool vectors via an O(1) `Arc` swap with zero RPC calls (pruning rejected descendants and syncing dynamic token metadata still scan the small bounded node/pool tables).
 - **Single-authority branch selection:** When attached to `EngineCore`, `ProposalTree` remains the sole authority for active head selection (`apply_block_with_activation` + `activate_proposal`).
 - **Dual query surfaces (`VenueStore` & `VenueBranchSnapshot`):** Both surfaces share a single zero-`Arc`-clone borrowed read path for `best_quote_for_pair`, `curves_for_pair`, `curves_for_pair_into`, and `moose_lanes_for_pair`. Concurrent background workers read immutable `Arc<VenueBranchSnapshot>`s through `VenueSnapshotReader` with lock-free atomic generation checks.
 - **Zero cost when unused:** `WorldState.venues` is `None` unless attached, `VenueSnapshotReader` publishing is opt-in, and `HookRegistry` incurs zero work when empty.
@@ -29,19 +29,19 @@
 | --- | --- | --- | --- | --- |
 | **`ConstantProductV2Pool`** | `with_reserves(r0, r1, block)` | `Sync(uint112,uint112)` (emits `PoolEventTag::Sync`) | `getReserves()` | `Sync` log, `getReserves()` RPC, or `update_pool_snapshot` |
 | **`ConcentratedLiquidityPool`** (V3 / V4) | `with_state(sqrt_p, tick, liq, block)` + `with_ticks(...)` | V3: `Initialize`, `Swap`, Pancake `Swap`, `Mint`, `Burn`; V4 (`Singleton`): `Initialize`, `Swap`, `ModifyLiquidity` | V3: `slot0()`, `liquidity()`; V4: none | **`update_pool_snapshot` only** (`slot0`/`liquidity` cannot certify tick bitmaps) |
-| **`V4ConversionPool`** | `with_rates(...)` (multiplier, fee/period, vault rate) | None | `getCurrentMultiplier()`, `feePerPeriod()`, `previewRedeem(uint256)` | All 3 RPC responses or `update_pool_snapshot` |
-| **`StableSwapPool`** | `with_state(a, balances, block)` | `TokenExchange` (`int128` and `uint256` variants) | `A()`, `balances(i)` for each token `i` | Complete `balances(i)` RPC set or `update_pool_snapshot` |
-| **`CryptoSwapPool`** | `with_state(a, gamma, fees, balances, price_scales, block)` | `TokenExchange` (5-arg and 7-arg variants) | `A()`, `gamma()`, `mid_fee()`, `out_fee()`, `fee_gamma()`, `balances(i)`, `price_scale()` / `price_scale(k)` | Complete `balances(i)` + `price_scale` RPC set or `update_pool_snapshot` |
+| **`V4ConversionPool`** | `with_multiplier(multiplier_wad, block)` | None | `getCurrentMultiplier()`, `feePerPeriod()`, `previewRedeem(uint256)` | All 3 RPC responses or `update_pool_snapshot` |
+| **`StableSwapPool`** | Pass `amplification` & `fee_1e10` to `new(...)`, then `with_balances(balances, block)` | `TokenExchange` (`int128` and `uint256` variants) | `A()`, `balances(i)` for each token `i` | Complete `balances(i)` RPC set or `update_pool_snapshot` |
+| **`CryptoSwapPool`** | Pass curve & fee params to `new(...)`, then `with_state(balances, price_scales_wad, block)` | `TokenExchange` (5-arg and 7-arg variants) | `A()`, `gamma()`, `mid_fee()`, `out_fee()`, `fee_gamma()`, `balances(i)`, `price_scale()` / `price_scale(k)` | Complete `balances(i)` + `price_scale` RPC set or `update_pool_snapshot` |
 | **`WeightedPool`** (Balancer V2 `Singleton`) | `with_balances(balances, block)` | `Swap`, `PoolBalanceChanged` (Vault `poolId`) | `getPoolTokens(bytes32)` | `getPoolTokens` RPC or `update_pool_snapshot` |
-| **`BalancerV3Pool`** (Weighted / Stable / Gyro E-CLP) | `with_state(balances, swap_fee_wad, wrap_rates, block)` | `Swap`, `LiquidityAdded`, `LiquidityRemoved` | `getCurrentLiveBalances(address)`, `getStaticSwapFeePercentage(address)`, optional ERC-4626 `previewRedeem(uint256)` per wrapper | `getCurrentLiveBalances` + all configured wrapper `previewRedeem` RPC responses, or `update_pool_snapshot` |
-| **`WoofiPool`** | `with_state(quote_reserve, token_states, block)` | `WooSwap` | `tokenInfos(addr)` for quote & each base, plus oracle `state(addr)` / `woState(addr)` per base | Quote `tokenInfos` + every base's `tokenInfos` & oracle state RPC responses, or `update_pool_snapshot` |
-| **`PendleMarketPool`** | `with_state(PendleMarketState, expired, sy_rate, block)` | `Swap`, `Mint`, `Burn` | `readState(address)`, `isExpired()`, `exchangeRate()` | All 3 RPC responses or `update_pool_snapshot` |
-| **`NativeLstMintPool`** | `with_rate(...)` / `with_preview_deposit(...)` | None | `previewDeposit(uint256)` + optional `maxDeposit(address)`, or `totalAssets()` + `totalSupply()` | `previewDeposit` (or both `totalAssets` + `totalSupply`) RPC responses, or `update_pool_snapshot` |
+| **`BalancerV3Pool`** (Weighted / Stable / Gyro E-CLP) | `new_weighted` / `new_stable` / `new_gyro_eclp`, optional `with_erc4626_wrapper` / `with_token_rates`, then `with_balances(balances, block)` | `Swap`, `LiquidityAdded`, `LiquidityRemoved` | `getCurrentLiveBalances(address)`, `getStaticSwapFeePercentage(address)`, optional ERC-4626 `previewRedeem(uint256)` per wrapper | `getCurrentLiveBalances` + all configured wrapper `previewRedeem` RPC responses, or `update_pool_snapshot` |
+| **`WoofiPool`** | Optional `with_oracle(oracle)`, then `set_token_state(WoofiTokenState, block)` per token | `WooSwap` | `tokenInfos(addr)` for quote & each base, plus oracle `state(addr)` / `woState(addr)` per base | Quote `tokenInfos` + every base's `tokenInfos` & oracle state RPC responses, or `update_pool_snapshot` |
+| **`PendleMarketPool`** | `with_state(PendleMarketState, current_timestamp, block)` (optional `with_sy_token_rates`) | `Swap`, `Mint`, `Burn` | `readState(address)`, `isExpired()`, `exchangeRate()` | All 3 RPC responses or `update_pool_snapshot` |
+| **`NativeLstMintPool`** | `with_shares_per_wad(shares_per_wad, block)` or `set_rate(num, den, block)` | None | `previewDeposit(uint256)` + optional `maxDeposit(address)`, or `totalAssets()` + `totalSupply()` | `previewDeposit` (or both `totalAssets` + `totalSupply`) RPC responses, or `update_pool_snapshot` |
 | **`NadFunV2Pool`** | `with_curve_state(NadFunCurveState, block)` | `CurveBuy`, `CurveSell`, `CurveGraduate` (`NeedsRpcRefresh` / invalidates on graduation) | `getCurve(address)` | `getCurve` RPC (when ready/ungraduated) or `update_pool_snapshot` |
-| **`LfjPoePool`** | `with_tranches(...)` or `with_probe_ladders(...)` | None | `getQuote(bool,uint256)` per configured probe amount | Configured probe ladder RPC responses (`SampledCurveLadder`) or `update_pool_snapshot` |
-| **`MetricPool`** (Legacy / V2) | `with_immutables(...)` + `with_bins(...)` + oracle price | None | `getImmutables()` (static metadata only) | **`update_pool_snapshot` only** (`getImmutables()` never refreshes reserves or oracle price) |
+| **`LfjPoePool`** | `set_oracle_state(...)` or `with_quote_probe_ladders(...)` | None | `getQuote(bool,uint256)` per configured probe amount | Configured probe ladder RPC responses (`SampledCurveLadder`) or `update_pool_snapshot` |
+| **`MetricPool`** (Legacy / V2) | `new_legacy` / `new_v2`, then `set_bin_state(oracle_price_x64, bins, block)` or `set_sampled_ladders(...)` | None | `getImmutables()` (static metadata only) | **`update_pool_snapshot` only** (`getImmutables()` never refreshes reserves or oracle price) |
 | **`OrderBookPool`** | `replace_book(bids, asks, block)` / `apply_level_delta(...)` | None | None | **`update_pool_snapshot` only** |
-| **`KuruV2Pool`** | `set_snapshot(...)` (params, FIFO orders, passive bands) | `MarketStateUpdated`, `BookUpdatesPacked`, `TradesPacked`, `PassiveBandUpdated`, fee/freeze/upgrade events | `getMarketParams()`, `marketState()`, `getL2Book(uint256)` | **`update_pool_snapshot` only** (aggregate L2 cannot reconstruct FIFO order IDs or passive bands) |
+| **`KuruV2Pool`** | Pass `KuruMarketParams` to `new(...)`, then `set_snapshot(orders, bands, market_state, last_trade_id, block)` | `MarketStateUpdated`, `BookUpdatesPacked`, `TradesPacked`, `PassiveBandUpdated`, fee/freeze/upgrade events | `getMarketParams()`, `marketState()`, `getL2Book(uint256)` | **`update_pool_snapshot` only** (aggregate L2 cannot reconstruct FIFO order IDs or passive bands) |
 | **`HanjiPool`** | `set_book(bids, asks, asks_truncated, block)` | None | `getConfig()` + (when `FastQuoterHelper` is configured) bid & ask `assembleOrderbookFromOrders` | Both bid and ask `assembleOrderbookFromOrders` RPC responses (`getConfig()` alone does not clear staleness) or `update_pool_snapshot` |
 | **`CrystalPool`** | `replace_book(bids, asks, block)` or `with_quote_probe_ladders(...)` | None | `ICrystalExchange.getQuote(...)` per configured sell/buy probe amount | Configured sell/buy `getQuote` probe RPC responses (`SampledCurveLadder`) or `update_pool_snapshot` |
 | **`PropAmmVenuePool`** | `PropAmmVenuePool::from_snapshot(addr, label, snap, mode)` | `apply_prop_amm_log` (Wire v9 lanes; structural mutations emit `NeedsRpcRefresh`) | `getPoolData(0, 20)` | `getPoolData` RPC (using default or custom `PoolStateDecoder`) or `update_pool_snapshot` |
@@ -52,11 +52,11 @@
 
 ## 3. Runtime Pool Registration & Two-Step Hydration
 
-Because `VenueStore::register_pool` appends a new slot to every cached proposal node to keep `PoolIdx` aligned across rollbacks, attaching a **stateful** pool (`pool.is_ready() || pool.last_updated_block() != 0`) while multiple proposals exist would leak child or sibling reserves into cached ancestors.
+Because `VenueStore::register_pool` appends a new slot to every cached proposal node to keep `PoolIdx` aligned across rollbacks, attaching a **stateful** pool (`pool.has_branch_state()`, defaulting to `pool.is_ready() || pool.last_updated_block() != 0` and overridden for partial branch state such as V3 tick maps) while multiple proposals exist would leak child or sibling state into cached ancestors.
 
 `VenueStore::register_pool` therefore enforces proposal isolation before mutating any index, hook binding, poll entry, generation counter, or snapshot reader:
 
-| Store state | Stateful pool (`is_ready() \|\| last_updated_block() != 0`) | Uninitialized model (`!is_ready() && last_updated_block() == 0`) |
+| Store state | Stateful pool (`has_branch_state()`) | Uninitialized model (`!has_branch_state()`) |
 | --- | --- | --- |
 | Before first proposal (`node_seq == 0`, no nodes, no active tip) | Accepted (startup registration & seeding) | Accepted |
 | Only the active proposal is cached (`proposal_count() == 1` and active) | Accepted iff `pool.last_updated_block() <= active_block_number`; future heights rejected | Accepted |
@@ -66,9 +66,9 @@ Because `VenueStore::register_pool` appends a new slot to every cached proposal 
 
 When discovering or adding a pool after chain proposals are already cached:
 
-1. **Register an empty, branch-neutral model once** (`!is_ready() && last_updated_block() == 0`). This assigns a stable dense `PoolIdx` across all cached nodes without quoting unverified data.
+1. **Register an empty, branch-neutral model once** (`!has_branch_state()`). This assigns a stable dense `PoolIdx` across all cached nodes and initializes the slot as stale (`!is_ready()`) so non-authoritative partial polls (such as V3 `slot0()` + `liquidity()` without tick maps) cannot quote unverified data.
 2. **Hydrate a specific proposal via `update_pool_snapshot`** passing the full model and a `BlockContext` carrying the exact source `block_number` and `proposal_key: Some(exact_key)` (never substitute the current tip when an async bootstrap finishes late).
-3. If that proposal is later rejected, the restored parent keeps the uninitialized slot (`last_updated_block() == 0`), allowing the parent branch to hydrate cleanly from its own snapshot while late replies from the rejected child are discarded.
+3. If that proposal is later rejected, the restored parent keeps the uninitialized stale slot (`last_updated_block() == 0`), allowing the parent branch to hydrate cleanly from its own snapshot while late replies from the rejected child are discarded.
 
 ---
 
@@ -97,7 +97,7 @@ let pool = ConstantProductV2Pool::new(
     "v2-usdc-wmon",
     TokenInfo::new(usdc, 6),
     TokenInfo::new(wmon, 6),
-    30, // 30 bps fee
+    3_000, // 30 bps fee (3_000 ppm; or use ConstantProductV2Pool::uniswap_v2)
     UpdateMode::EventsOnly,
 )
 .with_reserves(1_000_000, 2_000_000, 100);
@@ -265,14 +265,14 @@ Each cached `VenueProposalNode` tracks `logs_applied`:
 ### Staleness & Snapshot Recovery
 
 Pools are marked stale fail-closed (returning errors from `quote`/`curve`/`capacity` and skipped by pair queries) on:
-- unlinked block gaps (`parent_hash` missing or non-contiguous height),
+- unlinked block gaps (non-zero `parent_hash` not found in cached nodes, or non-contiguous height when `parent_hash` is absent/zero and no cached predecessor exists at `block_number - 1`),
 - `seed_canonical` resetting to a different head after chain use,
 - `NeedsRpcRefresh` returned by a log or storage reducer,
 - `invalidate_all_pools()` or `apply_rpc_responses()` decoding errors, or
 - `reject_proposal()` pruning the active branch with no surviving cached ancestor (`NoSurvivingAncestor`).
 
-Recovery enforces active-lineage provenance (`is_descendant`), monotonic `last_updated_block()`, and intervening-mutation detection (`Arc::ptr_eq(&origin.pools[idx], &prev_pool)`):
-- Late `apply_rpc_responses` / `update_pool_snapshot` replies from rejected proposals, inactive siblings, or pruned descendants return `Ok(false)` without touching active state.
+Recovery enforces contiguous active-lineage provenance (`is_contiguous_descendant`, refusing to cross an unlinked post-gap edge), monotonic `last_updated_block()`, and intervening-mutation detection (`Arc::ptr_eq(&origin.pools[idx], &prev_pool)`):
+- Late `apply_rpc_responses` / `update_pool_snapshot` replies from rejected proposals, inactive siblings, pruned descendants, or pre-gap ancestors return `Ok(false)` without touching active state.
 - For models whose `is_authoritative_rpc_refresh` returns `false` (`ConcentratedLiquidityPool`, `KuruV2Pool`, `MetricPool`, `OrderBookPool`), recover stale pools via an out-of-band `VenueStore::update_pool_snapshot` keyed to the source proposal.
 
 ### Limits of the Default HTTP RPC Feed (`RpcPollingChainFeed`)

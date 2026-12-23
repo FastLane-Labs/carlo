@@ -138,7 +138,7 @@ fn standalone_v2_example_quotes_and_rolls_back() {
         "v2-usdc-wmon",
         TokenInfo::new(USDC, 6),
         TokenInfo::new(WMON, 6),
-        30,
+        3_000, // 30 bps = 3_000 ppm
         UpdateMode::EventsOnly,
     )
     .with_reserves(1_000_000, 2_000_000, 100);
@@ -158,6 +158,7 @@ fn standalone_v2_example_quotes_and_rolls_back() {
 
     let best_101 = store.best_quote_for_pair(USDC, WMON, 10_000, &ctx).unwrap();
     assert_eq!(best_101.pool_key, pool_key);
+    assert_eq!(best_101.quote.amount_out_raw, 39_486);
 
     store.reject_proposal(ProposalKey::from_head(&head_101));
     let restored = store
