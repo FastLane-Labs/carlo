@@ -751,6 +751,41 @@ impl VenueStore {
         self.metas.get(idx.0 as usize)
     }
 
+    /// Returns metadata for every registered pool in dense [`PoolIdx`] order (`&self.metas`).
+    ///
+    /// Zero allocations, locks, or mutation. Feeds constructing an owned pre-allocation log filter
+    /// during startup (before moving the store into `RuntimeBuilder::with_venue_store`) should
+    /// inspect each entry's [`PoolMetadata::subscribed_addresses`] (defaulting to
+    /// `[meta.key.primary_address()]` when empty), [`PoolMetadata::subscribed_topics`] (preserving
+    /// per-address wildcards when empty), and [`PoolMetadata::key`]. This slice describes the
+    /// registry at a point in time; if pools are registered later, refresh the feed filter and
+    /// reconcile missed blocks before relying on quotes.
+    #[inline]
+    pub fn all_metadata(&self) -> &[PoolMetadata] {
+        &self.metas
+    }
+
+    /// Iterates every contract address subscribed by at least one registered pool (including
+    /// auxiliary contracts and primary addresses when `subscribed_addresses` is empty).
+    ///
+    /// Iterates the store's address index keys directly with zero allocations, locks, or mutation;
+    /// hash iteration order is unspecified.
+    #[inline]
+    pub fn subscribed_addresses(&self) -> impl Iterator<Item = &[u8; 20]> {
+        self.addr_to_pools.keys()
+    }
+
+    /// Iterates every `(manager, pool_id)` pair registered for singleton-manager pools.
+    ///
+    /// Iterates the store's singleton index keys directly with zero allocations, locks, or
+    /// mutation; hash iteration order is unspecified. Feeds filtering logs with fewer than two
+    /// topics must preserve the store's address-based fallback (a missing `topics[1]` alone
+    /// cannot rule a log out).
+    #[inline]
+    pub fn singleton_subscriptions(&self) -> impl Iterator<Item = &([u8; 20], [u8; 32])> {
+        self.singleton_to_pools.keys()
+    }
+
     #[inline]
     pub fn get_by_idx(&self, idx: PoolIdx) -> Option<&dyn VenuePool> {
         self.active_pools.get(idx.0 as usize).map(|p| p.as_ref())

@@ -53,6 +53,14 @@ pub struct ChainFeedContext {
 ///
 /// Implement this trait (or wrap a channel with [`ChannelChainFeed`]) to plug any execution-events
 /// listener into `carlo-bot` or `carlo-inprocess`.
+///
+/// When attaching a [`carlo_venues::VenueStore`] via
+/// [`crate::runtime::RuntimeBuilder::with_venue_store`], feeds can inspect
+/// [`carlo_venues::VenueStore::all_metadata`],
+/// [`carlo_venues::VenueStore::subscribed_addresses`], and
+/// [`carlo_venues::VenueStore::singleton_subscriptions`] during startup setup to build an owned
+/// pre-allocation log filter (while retaining unrelated streams such as `PropAMM` events, tracked
+/// receipts, and storage updates) before moving the store into the builder.
 pub trait ChainFeed: Send + 'static {
     /// Human-readable backend name for startup telemetry.
     fn name(&self) -> &'static str;
