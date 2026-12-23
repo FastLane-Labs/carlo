@@ -321,6 +321,18 @@ impl VenuePool for StableSwapPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        let mut blank = self.clone();
+        blank.balances.fill(0);
+        blank.ready = false;
+        blank.last_block = 0;
+        Some(Box::new(blank))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

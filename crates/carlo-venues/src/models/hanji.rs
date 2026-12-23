@@ -251,6 +251,30 @@ impl VenuePool for HanjiPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            token_x: self.token_x,
+            token_y: self.token_y,
+            lot_x: self.lot_x,
+            lot_y: self.lot_y,
+            fee_rate_1e18: self.fee_rate_1e18,
+            fast_quoter_helper: self.fast_quoter_helper,
+            depth_limit: self.depth_limit,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            asks_truncated: false,
+            base_gas: self.base_gas,
+            gas_per_level: self.gas_per_level,
+            ready: false,
+            last_block: 0,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        self.fast_quoter_helper.is_some()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

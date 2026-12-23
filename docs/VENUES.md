@@ -70,6 +70,11 @@ When discovering or adding a pool after chain proposals are already cached:
 2. **Hydrate a specific proposal via `update_pool_snapshot`** passing the full model and a `BlockContext` carrying the exact source `block_number` and `proposal_key: Some(exact_key)` (never substitute the current tip when an async bootstrap finishes late).
 3. If that proposal is later rejected, the restored parent keeps the uninitialized stale slot (`last_updated_block() == 0`), allowing the parent branch to hydrate cleanly from its own snapshot while late replies from the rejected child are discarded.
 
+**Single-call convenience (`register_and_hydrate_pool`):** All 18 built-in venue models implement `VenuePool::clone_uninitialized()` (returning a branch-neutral shell without cloning dynamic orderbooks or tick maps). Off-thread hydrators can therefore construct and pass a **single** hydrated `Box<dyn VenuePool>` to `VenueStore::register_and_hydrate_pool(pool, &block_ctx, now_ms) -> Result<(PoolIdx, bool)>`:
+- If the pool is not yet registered, `VenueStore` derives the blank shell via `clone_uninitialized()`, registers it safely across all cached proposals, and immediately applies the hydrated snapshot to `block_ctx`'s lineage.
+- If `block_ctx.proposal_key` shifted or was rejected while the RPC was in flight, it returns `Ok((idx, false))` — the newly registered slot remains safely marked stale so the caller can detect and re-hydrate it via `stale_pools()` / `pools_needing_snapshot_recovery()`.
+- Custom stateful `VenuePool` implementations may override `clone_uninitialized()` to opt into `register_and_hydrate_pool`, or continue using explicit `register_pool(blank)` + `update_pool_snapshot(...)`.
+
 ---
 
 ## 4. Standalone V2 Example (Compiled & Tested)
@@ -274,6 +279,7 @@ Pools are marked stale fail-closed (returning errors from `quote`/`curve`/`capac
 Recovery enforces contiguous active-lineage provenance (`is_contiguous_descendant`, refusing to cross an unlinked post-gap edge), monotonic `last_updated_block()`, and intervening-mutation detection (`Arc::ptr_eq(&origin.pools[idx], &prev_pool)`):
 - Late `apply_rpc_responses` / `update_pool_snapshot` replies from rejected proposals, inactive siblings, pruned descendants, or pre-gap ancestors return `Ok(false)` without touching active state.
 - For models whose `is_authoritative_rpc_refresh` returns `false` (`ConcentratedLiquidityPool`, `KuruV2Pool`, `MetricPool`, `OrderBookPool`, and `CrystalPool` in opt-in event-replay orderbook mode), recover stale pools via an out-of-band `VenueStore::update_pool_snapshot` keyed to the source proposal.
+- Callers can inspect `store.stale_pools()` / `snapshot.stale_pools()` or `store.pools_needing_snapshot_recovery()` / `snapshot.pools_needing_snapshot_recovery()` (zero-allocation iterators backed by `VenuePool::supports_authoritative_rpc_recovery()`) to discover stale or unhydrated slots that `VenueRpcPoller` cannot self-recover — including slots where an in-flight `update_pool_snapshot` or `register_and_hydrate_pool` returned `Ok(false)` after a proposal shift.
 
 ### Crystal Opt-In Event-Replay Orderbook Mode & Rollback
 
