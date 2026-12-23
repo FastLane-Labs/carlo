@@ -301,6 +301,10 @@ pub struct ChainConfig {
     /// (default: 8_100_000).
     #[serde(default = "default_high_gas_eth_call_threshold")]
     pub high_gas_eth_call_threshold: u64,
+    /// Maximum `eth_call`s packed into a single JSON-RPC 2.0 HTTP batch per polled venue pool
+    /// (default: 1 = direct individual calls; must be >= 1).
+    #[serde(default = "default_venue_rpc_batch_size")]
+    pub venue_rpc_batch_size: usize,
     /// Block time in milliseconds (Monad = 300ms).
     #[serde(default = "default_block_time_ms")]
     pub block_time_ms: u64,
@@ -1107,6 +1111,9 @@ impl BotConfig {
         if self.chain.rpc_urls.is_empty() {
             bail!("chain.rpc_urls must contain at least one RPC endpoint");
         }
+        if self.chain.venue_rpc_batch_size == 0 {
+            bail!("chain.venue_rpc_batch_size must be >= 1");
+        }
         if self.chain.exec_events.enabled && self.chain.exec_events.subjects.is_empty() {
             bail!("chain.exec_events.enabled=true requires at least one subject in chain.exec_events.subjects");
         }
@@ -1575,6 +1582,9 @@ fn default_max_concurrent_high_gas_calls() -> usize {
 fn default_high_gas_eth_call_threshold() -> u64 {
     8_100_000
 }
+fn default_venue_rpc_batch_size() -> usize {
+    1
+}
 fn default_leader_api_url() -> String {
     MONAD_DEFAULT_LEADER_API.to_owned()
 }
@@ -1778,6 +1788,13 @@ mod tests {
         cfg.contract.prop_amm_address = "0x1111111111111111111111111111111111111111".to_owned();
         assert!(cfg.validate().is_ok());
 
+        // Zero venue_rpc_batch_size must be rejected; positive values accepted.
+        let mut bad_batch = cfg.clone();
+        bad_batch.chain.venue_rpc_batch_size = 0;
+        assert!(bad_batch.validate().is_err());
+        bad_batch.chain.venue_rpc_batch_size = 4;
+        assert!(bad_batch.validate().is_ok());
+
         // Malformed token address rejected
         let mut bad_addr = cfg.clone();
         bad_addr.monte.tokens[0].address = "not-an-address".to_owned();
@@ -1930,6 +1947,10 @@ mod tests {
         assert_eq!(
             cfg.chain.high_gas_eth_call_threshold,
             default_high_gas_eth_call_threshold()
+        );
+        assert_eq!(
+            cfg.chain.venue_rpc_batch_size,
+            default_venue_rpc_batch_size()
         );
         assert_eq!(cfg.chain.head_poll_ms, default_head_poll_ms());
 

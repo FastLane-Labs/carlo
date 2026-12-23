@@ -478,7 +478,7 @@ impl RpcClient {
             match self.http.post(url).json(&batch).send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    if status.as_u16() == 429 || status.is_server_error() {
+                    if !status.is_success() {
                         last_err = Some(anyhow!("{url} HTTP {status} for batch"));
                         continue;
                     }
@@ -496,7 +496,7 @@ impl RpcClient {
                         else {
                             continue;
                         };
-                        if let Some(err_obj) = item.get("error") {
+                        if let Some(err_obj) = item.get("error").filter(|v| !v.is_null()) {
                             let msg = err_obj
                                 .get("message")
                                 .and_then(|v| v.as_str())
@@ -646,6 +646,29 @@ impl RpcClient {
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
+    /// Constructs `eth_call` JSON-RPC parameters pinned strictly to an EIP-1898 `blockHash` object
+    /// when `block_hash` is non-zero, falling back to `fallback_block_tag` only for a zero hash.
+    pub(crate) fn eth_call_params_at_block_hash(
+        to: [u8; 20],
+        data: &[u8],
+        block_hash: [u8; 32],
+        fallback_block_tag: &str,
+    ) -> Value {
+        let call_obj = json!({
+            "to": format_address(&to),
+            "data": format!("0x{}", hex::encode(data)),
+            "gasPrice": "0x1",
+        });
+        let block_param = if block_hash == [0u8; 32] {
+            json!(fallback_block_tag)
+        } else {
+            json!({
+                "blockHash": format!("0x{}", hex::encode(block_hash)),
+            })
+        };
+        json!([call_obj, block_param])
+    }
+
     /// Executes `eth_call` pinned strictly to an EIP-1898 `blockHash` object (`{"blockHash": "0x..."}`)
     /// when `block_hash` is non-zero. Never silently falls back to an unverified numeric height tag
     /// when a hash was requested, preventing data from a competing block at the same height from
@@ -657,19 +680,46 @@ impl RpcClient {
         block_hash: [u8; 32],
         fallback_block_tag: &str,
     ) -> Result<Vec<u8>> {
-        if block_hash == [0u8; 32] {
-            return self.eth_call_at(to, data, fallback_block_tag).await;
-        }
-        let call_obj = json!({
-            "to": format_address(&to),
-            "data": format!("0x{}", hex::encode(data)),
-            "gasPrice": "0x1",
-        });
-        let hash_param = json!({
-            "blockHash": format!("0x{}", hex::encode(block_hash)),
-        });
-        let res = self.call("eth_call", json!([call_obj, hash_param])).await?;
+        let params = Self::eth_call_params_at_block_hash(to, data, block_hash, fallback_block_tag);
+        let res = self.call("eth_call", params).await?;
         parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
+    }
+
+    /// Executes a batch of `eth_call`s in one JSON-RPC 2.0 HTTP request using the exact same
+    /// EIP-1898 `blockHash` / fallback-tag parameter construction as [`Self::eth_call_at_block_hash`].
+    ///
+    /// Preserves quiet-window and read concurrency gates, reassembles out-of-order batch replies
+    /// by JSON-RPC request ID, and never retries an unavailable block hash at a different height
+    /// or `"latest"`.
+    pub async fn eth_call_batch_at_block_hash(
+        &self,
+        calls: &[([u8; 20], &[u8])],
+        block_hash: [u8; 32],
+        fallback_block_tag: &str,
+    ) -> Result<Vec<Result<Vec<u8>>>> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reqs: Vec<RpcBatchRequest> = calls
+            .iter()
+            .map(|&(to, data)| {
+                RpcBatchRequest::new(
+                    "eth_call",
+                    Self::eth_call_params_at_block_hash(to, data, block_hash, fallback_block_tag),
+                )
+            })
+            .collect();
+        let raw_results = self.call_batch(&reqs).await?;
+        Ok(raw_results
+            .into_iter()
+            .map(|res| {
+                let val = res?;
+                parse_hex_bytes(
+                    val.as_str()
+                        .ok_or_else(|| anyhow!("bad eth_call batch result"))?,
+                )
+            })
+            .collect())
     }
 
     /// Runs `eth_call` with explicit `from`, `value`, and optional `gas` for transaction preflight

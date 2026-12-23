@@ -578,7 +578,8 @@ impl AsyncWorkers {
                 requests,
             } => {
                 self.rt_handle.spawn(async move {
-                    let poller = VenueRpcPoller::default();
+                    let poller = VenueRpcPoller::default()
+                        .with_batch_size(w.cfg.chain.venue_rpc_batch_size);
                     let outputs = poller
                         .poll_batch_at_hash(&w.rpc, block_hash, &block_tag, requests)
                         .await;
@@ -1572,6 +1573,220 @@ mod tests {
                 "expected no-external-liquidity error, got: {err}"
             );
             assert_eq!(quote_hits.load(Ordering::SeqCst), 2);
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn poll_venues_worker_uses_configured_batch_size_emits_poll_done_on_failure_and_keeps_provenance() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let batch_hits = Arc::new(AtomicUsize::new(0));
+            let batch_hits_srv = Arc::clone(&batch_hits);
+            let fail_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail_all_srv = Arc::clone(&fail_all);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let bh = Arc::clone(&batch_hits_srv);
+                    let fa = Arc::clone(&fail_all_srv);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+                        if parsed.is_array() {
+                            bh.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let resp_body = if fa.load(Ordering::SeqCst) {
+                            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch rejected"}}"#.to_owned()
+                        } else if let Some(items) = parsed.as_array() {
+                            let arr: Vec<serde_json::Value> = items
+                                .iter()
+                                .map(|it| {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": it["id"],
+                                        "result": format!("0x{:064x}{:064x}{:064x}", 1_000u64, 5_000u64, 101u64),
+                                    })
+                                })
+                                .collect();
+                            serde_json::Value::Array(arr).to_string()
+                        } else {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": parsed["id"],
+                                "result": format!("0x{:064x}{:064x}{:064x}", 1_000u64, 5_000u64, 101u64),
+                            })
+                            .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base_url = format!("http://{addr}");
+            let mut cfg = sample_cfg(base_url.clone(), base_url);
+            cfg.chain.venue_rpc_batch_size = 2;
+            let cfg = Arc::new(cfg);
+            let rpc = RpcClient::new(cfg.chain.rpc_urls.clone()).unwrap();
+            let (ev_tx, mut ev_rx) = event_channel(16);
+            let workers = AsyncWorkers {
+                cfg,
+                rpc,
+                moose: None,
+                prop_amm: [0x11; 20],
+                prop_amm_bootstrap: false,
+                wmon: [0x22; 20],
+                gas_refiller: None,
+                updater_addrs: vec![],
+                capital: Arc::new(NoopCapitalManager),
+                telemetry: Arc::new(NoopTelemetry),
+                custom_effects: Arc::new(NoopEffectHandler),
+                event_tx: ev_tx,
+                rt_handle: tokio::runtime::Handle::current(),
+            };
+
+            let pool_addr = [0x55; 20];
+            let pool_key = carlo_venues::PoolKey::Address(pool_addr);
+            let req = carlo_venues::PoolPollRequest {
+                pool_idx: carlo_venues::PoolIdx(0),
+                pool_key,
+                calls: vec![
+                    carlo_venues::RpcCallSpec {
+                        tag: carlo_venues::models::v2::RPC_TAG_GET_RESERVES,
+                        to: pool_addr,
+                        calldata: vec![0x01; 4],
+                    },
+                    carlo_venues::RpcCallSpec {
+                        tag: 99,
+                        to: pool_addr,
+                        calldata: vec![0x02; 4],
+                    },
+                ],
+            };
+            let mut head_100 = ChainBlockHead::new(100, [0x01; 32], None, 1);
+            head_100.proposal_id = Some([0x01; 32]);
+            let mut head_101 = ChainBlockHead::new(101, [0xaa; 32], Some([0x01; 32]), 1);
+            head_101.proposal_id = Some([0xaa; 32]);
+            let pkey = carlo_core::proposal_tree::ProposalKey::from_head(&head_101);
+
+            // 1. Success path batches both calls into one HTTP batch and preserves proposal_key.
+            workers.dispatch(Command::PollVenues {
+                block_number: 101,
+                block_timestamp: 1_234,
+                block_hash: [0xaa; 32],
+                block_tag: "0x65".to_owned(),
+                proposal_key: Some(pkey),
+                requests: vec![req.clone()],
+            });
+            let mut received_upd = None;
+            let mut saw_done = false;
+            for _ in 0..2 {
+                let (rx2, ev) = tokio::task::spawn_blocking(move || {
+                    let r = ev_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    (ev_rx, r)
+                })
+                .await
+                .unwrap();
+                ev_rx = rx2;
+                match ev.unwrap() {
+                    Event::VenueRpcUpdated(upd) => {
+                        assert_eq!(upd.pool_key, pool_key);
+                        assert_eq!(upd.block_number, 101);
+                        assert_eq!(upd.block_timestamp, 1_234);
+                        assert_eq!(upd.proposal_key, Some(pkey));
+                        assert_eq!(upd.responses.len(), 2);
+                        received_upd = Some(upd);
+                    }
+                    Event::VenuePollDone => saw_done = true,
+                    _ => panic!("unexpected event from PollVenues"),
+                }
+            }
+            assert!(saw_done);
+            let upd = received_upd.expect("expected VenueRpcUpdated");
+            assert_eq!(batch_hits.load(Ordering::SeqCst), 1);
+
+            // Verify a late batched update from a rejected branch remains ineffective in VenueStore.
+            let mut store = carlo_venues::VenueStore::default();
+            let v2 = carlo_venues::ConstantProductV2Pool::new(
+                pool_addr,
+                "v2-batch",
+                carlo_venues::TokenInfo::new([0x01; 20], 6),
+                carlo_venues::TokenInfo::new([0x02; 20], 6),
+                0,
+                carlo_venues::UpdateMode::EventsOnly,
+            )
+            .with_reserves(1_000, 2_000, 100);
+            store.register_pool(Box::new(v2)).unwrap();
+            store.seed_canonical(&head_100);
+            store.apply_block(&head_101, &[]);
+            store.reject_proposal(pkey);
+            let applied = store
+                .apply_rpc_responses(
+                    upd.pool_key,
+                    &carlo_venues::BlockContext {
+                        block_number: upd.block_number,
+                        proposal_key: upd.proposal_key,
+                        timestamp: upd.block_timestamp,
+                        base_fee_wei: 0,
+                    },
+                    &upd.responses,
+                    2_000,
+                )
+                .unwrap();
+            assert!(!applied, "late batched update from rejected branch must be ignored");
+            assert_eq!(
+                store
+                    .quote(
+                        pool_key,
+                        &carlo_venues::QuoteRequest::new(
+                            [0x01; 20],
+                            [0x02; 20],
+                            100,
+                            carlo_venues::QuoteContext::direct()
+                        )
+                    )
+                    .unwrap()
+                    .amount_out_raw,
+                181
+            );
+
+            // 2. Failure path (all reads fail) still emits VenuePollDone exactly once!
+            fail_all.store(true, Ordering::SeqCst);
+            workers.dispatch(Command::PollVenues {
+                block_number: 102,
+                block_timestamp: 1_235,
+                block_hash: [0xbb; 32],
+                block_tag: "0x66".to_owned(),
+                proposal_key: Some(carlo_core::proposal_tree::ProposalKey([0xbb; 32])),
+                requests: vec![req],
+            });
+            let (_, ev) = tokio::task::spawn_blocking(move || {
+                let r = ev_rx.recv_timeout(std::time::Duration::from_secs(2));
+                (ev_rx, r)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(ev.unwrap(), Event::VenuePollDone));
+
             srv.abort();
         });
     }
