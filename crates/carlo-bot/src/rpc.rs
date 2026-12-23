@@ -496,16 +496,27 @@ impl RpcClient {
                         else {
                             continue;
                         };
-                        if let Some(err_obj) = item.get("error").filter(|v| !v.is_null()) {
+                        let item_res = if let Some(err_obj) =
+                            item.get("error").filter(|v| !v.is_null())
+                        {
                             let msg = err_obj
                                 .get("message")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("unknown rpc error");
-                            by_id.insert(id, Err(anyhow!("rpc batch error: {msg}")));
+                            Err(anyhow!("rpc batch error: {msg}"))
                         } else if let Some(res) = item.get("result") {
-                            by_id.insert(id, Ok(res.clone()));
+                            Ok(res.clone())
                         } else {
-                            by_id.insert(id, Err(anyhow!("missing result in rpc batch item")));
+                            Err(anyhow!("missing result in rpc batch item"))
+                        };
+                        match by_id.entry(id) {
+                            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                                *occ.get_mut() =
+                                    Err(anyhow!("duplicate id {id} in rpc batch response"));
+                            }
+                            std::collections::hash_map::Entry::Vacant(vac) => {
+                                vac.insert(item_res);
+                            }
                         }
                     }
                     let out = ids
@@ -682,7 +693,7 @@ impl RpcClient {
     ) -> Result<Vec<u8>> {
         let params = Self::eth_call_params_at_block_hash(to, data, block_hash, fallback_block_tag);
         let res = self.call("eth_call", params).await?;
-        parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
+        parse_hex_data_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_call result"))?)
     }
 
     /// Executes a batch of `eth_call`s in one JSON-RPC 2.0 HTTP request using the exact same
@@ -714,7 +725,7 @@ impl RpcClient {
             .into_iter()
             .map(|res| {
                 let val = res?;
-                parse_hex_bytes(
+                parse_hex_data_bytes(
                     val.as_str()
                         .ok_or_else(|| anyhow!("bad eth_call batch result"))?,
                 )
@@ -1576,6 +1587,20 @@ fn parse_hex_u128(s: &str) -> Result<u128> {
         return Ok(0);
     }
     u128::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u128: {s}"))
+}
+
+fn parse_hex_data_bytes(s: &str) -> Result<Vec<u8>> {
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| anyhow!("missing 0x prefix in hex data: {s}"))?;
+    if stripped.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !stripped.len().is_multiple_of(2) {
+        bail!("odd-length hex data ({} hex digits): {s}", stripped.len());
+    }
+    hex::decode(stripped).with_context(|| format!("invalid hex data: {s}"))
 }
 
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {

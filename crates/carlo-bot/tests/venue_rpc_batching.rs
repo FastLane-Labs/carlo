@@ -17,6 +17,10 @@ enum MockMode {
     FailMiddleOnPool([u8; 20]),
     OmitLastIdOnPool([u8; 20]),
     MalformedHexOnPool([u8; 20]),
+    OddDataOnPool([u8; 20]),
+    DuplicateErrorThenSuccessOnPool([u8; 20]),
+    DuplicateSuccessThenErrorOnPool([u8; 20]),
+    EmptyDataOnPool([u8; 20]),
     RejectBatchRequests,
     RejectBlockHash,
 }
@@ -168,6 +172,41 @@ async fn spawn_mock_rpc(
                                     {
                                         out.push(json!({"jsonrpc":"2.0","id":it["id"],"result":"0xZZZZ_NOT_HEX"}));
                                     }
+                                    MockMode::OddDataOnPool(target)
+                                        if to_str.eq_ignore_ascii_case(&format!(
+                                            "0x{}",
+                                            hex::encode(target)
+                                        )) && idx == 0 =>
+                                    {
+                                        let odd = format!("0x{}", "1".repeat(63));
+                                        out.push(json!({"jsonrpc":"2.0","id":it["id"],"result":odd}));
+                                    }
+                                    MockMode::DuplicateErrorThenSuccessOnPool(target)
+                                        if to_str.eq_ignore_ascii_case(&format!(
+                                            "0x{}",
+                                            hex::encode(target)
+                                        )) && idx == 0 =>
+                                    {
+                                        out.push(json!({"jsonrpc":"2.0","id":it["id"],"error":{"code":-32000,"message":"reverted"}}));
+                                        out.push(json!({"jsonrpc":"2.0","id":it["id"],"result":result_for_call(it)}));
+                                    }
+                                    MockMode::DuplicateSuccessThenErrorOnPool(target)
+                                        if to_str.eq_ignore_ascii_case(&format!(
+                                            "0x{}",
+                                            hex::encode(target)
+                                        )) && idx == 0 =>
+                                    {
+                                        out.push(json!({"jsonrpc":"2.0","id":it["id"],"result":result_for_call(it)}));
+                                        out.push(json!({"jsonrpc":"2.0","id":it["id"],"error":{"code":-32000,"message":"reverted"}}));
+                                    }
+                                    MockMode::EmptyDataOnPool(target)
+                                        if to_str.eq_ignore_ascii_case(&format!(
+                                            "0x{}",
+                                            hex::encode(target)
+                                        )) && idx == 0 =>
+                                    {
+                                        out.push(json!({"jsonrpc":"2.0","id":it["id"],"result":"0x"}));
+                                    }
                                     _ => {
                                         out.push(json!({"jsonrpc":"2.0","id":it["id"],"result":result_for_call(it)}));
                                     }
@@ -186,9 +225,16 @@ async fn spawn_mock_rpc(
                     {
                         stats_c.saw_non_hash_param.fetch_add(1, Ordering::SeqCst);
                     }
+                    let to_str = parsed["params"][0]["to"].as_str().unwrap_or("");
                     let resp = match mode {
                         MockMode::RejectBlockHash => {
                             json!({"jsonrpc":"2.0","id":parsed["id"],"error":{"code":-32000,"message":"block hash not found"}})
+                        }
+                        MockMode::OddDataOnPool(target)
+                            if to_str.eq_ignore_ascii_case(&format!("0x{}", hex::encode(target))) =>
+                        {
+                            let odd = format!("0x{}", "1".repeat(63));
+                            json!({"jsonrpc":"2.0","id":parsed["id"],"result":odd})
                         }
                         _ => {
                             json!({"jsonrpc":"2.0","id":parsed["id"],"result":result_for_call(&parsed)})
@@ -304,11 +350,15 @@ async fn reversed_ids_preserve_tag_mapping_and_partial_failures_drop_only_affect
     assert_eq!(rev_out, expected);
     h_rev.abort();
 
-    // 2. Fail middle item, omit an ID, or return malformed hex on pool_a -> drop ONLY pool_a; pool_b survives!
+    // 2. Fail middle item, omit an ID, return malformed/odd-length hex, or duplicate IDs on pool_a
+    //    -> drop ONLY pool_a; pool_b survives!
     for mode in [
         MockMode::FailMiddleOnPool(pool_a),
         MockMode::OmitLastIdOnPool(pool_a),
         MockMode::MalformedHexOnPool(pool_a),
+        MockMode::OddDataOnPool(pool_a),
+        MockMode::DuplicateErrorThenSuccessOnPool(pool_a),
+        MockMode::DuplicateSuccessThenErrorOnPool(pool_a),
     ] {
         let (url, _, h) = spawn_mock_rpc(mode, Some(hash_hex.clone()), Duration::ZERO).await;
         let out = by_pool_map(
@@ -322,6 +372,40 @@ async fn reversed_ids_preserve_tag_mapping_and_partial_failures_drop_only_affect
             out.get(&PoolKey::Address(pool_b)),
             expected.get(&PoolKey::Address(pool_b))
         );
+        h.abort();
+    }
+
+    // 3. Odd-length hex is also rejected on direct single-call tails (batch_size=1),
+    //    while valid empty `0x` data is preserved for model-level decoding.
+    {
+        let (url, _, h) =
+            spawn_mock_rpc(MockMode::OddDataOnPool(pool_a), Some(hash_hex.clone()), Duration::ZERO)
+                .await;
+        let out = by_pool_map(
+            VenueRpcPoller::new(4)
+                .with_batch_size(1)
+                .poll_batch_at_hash(&RpcClient::new(vec![url]).unwrap(), block_hash, "0x64", reqs.clone())
+                .await,
+        );
+        assert!(!out.contains_key(&PoolKey::Address(pool_a)));
+        assert_eq!(
+            out.get(&PoolKey::Address(pool_b)),
+            expected.get(&PoolKey::Address(pool_b))
+        );
+        h.abort();
+    }
+    {
+        let (url, _, h) =
+            spawn_mock_rpc(MockMode::EmptyDataOnPool(pool_a), Some(hash_hex), Duration::ZERO).await;
+        let out = by_pool_map(
+            VenueRpcPoller::new(4)
+                .with_batch_size(4)
+                .poll_batch_at_hash(&RpcClient::new(vec![url]).unwrap(), block_hash, "0x64", reqs)
+                .await,
+        );
+        let a_resps = out.get(&PoolKey::Address(pool_a)).expect("empty 0x preserved");
+        assert!(a_resps[0].1.is_empty());
+        assert_eq!(a_resps.len(), 4);
         h.abort();
     }
 }
