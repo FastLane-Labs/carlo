@@ -1,6 +1,6 @@
 # Pluggable Chain Ingestion (`ChainFeed`): RPC or Execution Events
 
-[← Back to README](../README.md) · [All Docs](./README.md) · [Customizing Carlo](./CUSTOM_MODULES_GUIDE.md)
+[← Back to README](../README.md) · [All Docs](./README.md) · [Customizing Carlo](./CUSTOM_MODULES_GUIDE.md) · [Venue Models (`VENUES.md`)](./VENUES.md)
 
 Carlo works out of the box with standard HTTP JSON-RPC (`RpcPollingChainFeed`), and lets you plug in a low-latency Monad execution-events listener — either in-process in Rust or over NATS JSON — with automatic HTTP RPC failover if the feed disconnects or goes silent.
 
@@ -75,6 +75,10 @@ async fn run_with_exec_events(shutdown_rx: watch::Receiver<bool>) -> Result<()> 
 ```
 
 Pass `None` instead of `Some(ShadowMode::Local)` to use `cfg.shadow.mode`. Implement the 3-method `ChainFeed` trait directly if you want automatic startup context (`ctx.prop_amm`, `ctx.tracked_senders`, `ctx.tracked_xstocks`).
+
+### Venue Log Subscriptions & Default RPC Feed Limits
+
+Attaching a `VenueStore` via `RuntimeBuilder::with_venue_store` does **not** subscribe the default `RpcPollingChainFeed` to arbitrary venue contract logs (`RpcPollingChainFeed` only reads block heads, `PropAMM` state/receipts, and xStock multiplier logs). When running a custom `ChainFeed` alongside `VenueStore`, build an owned pre-allocation log filter from `VenueStore::all_metadata()`, `subscribed_addresses()`, and `singleton_subscriptions()` before moving the store into `RuntimeBuilder`, while retaining unrelated required streams (`PropAMM`, tracked receipts, xStocks, and storage writes). See **[`VENUES.md`](./VENUES.md)** for the full filter rules, model capability matrix, and two-step runtime hydration guide.
 
 ### Event-Driven Rebasing xStock Tracking (Zero Periodic Polling)
 
