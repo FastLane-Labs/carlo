@@ -240,6 +240,17 @@ impl VenueBranchSnapshot {
         self.capacity_idx(idx, token_in, token_out, ctx)
     }
 
+    #[inline]
+    fn pair_view(&self) -> PairQueryView<'_> {
+        PairQueryView {
+            pools: &self.pools,
+            stale_flags: &self.stale_flags,
+            pair_to_pools: &self.pair_to_pools,
+            overrides: &self.overrides,
+            active_clock: (self.block_number, self.block_timestamp),
+        }
+    }
+
     /// Evaluates every ready, non-stale pool supporting `(token_in -> token_out)` and returns the
     /// highest output quote.
     pub fn best_quote_for_pair(
@@ -249,30 +260,24 @@ impl VenueBranchSnapshot {
         amount_in_raw: u128,
         ctx: &QuoteContext,
     ) -> Option<RankedVenueQuote> {
-        let req = QuoteRequest::new(token_in, token_out, amount_in_raw, *ctx);
-        let mut best: Option<RankedVenueQuote> = None;
-        for &idx in self.pools_for_pair(token_in, token_out) {
-            if self.is_pool_stale(idx) {
-                continue;
-            }
-            let Some(pool) = self.get_by_idx(idx) else {
-                continue;
-            };
-            if !pool.is_ready() {
-                continue;
-            }
-            if let Ok(quote) = self.quote_idx(idx, &req)
-                && quote.amount_out_raw > 0
-                && best.is_none_or(|b| quote.amount_out_raw > b.quote.amount_out_raw)
-            {
-                best = Some(RankedVenueQuote {
-                    pool_idx: idx,
-                    pool_key: pool.metadata().key,
-                    quote,
-                });
-            }
-        }
-        best
+        self.pair_view()
+            .best_quote_for_pair(token_in, token_out, amount_in_raw, ctx)
+    }
+
+    /// Populates `out` with all ready, non-stale `(PoolKey, PoolCurve)` entries for
+    /// `(token_in -> token_out)` sorted by descending spot rate `r0`.
+    ///
+    /// Clears `out` on entry (including when the result is empty), retains caller capacity, and
+    /// grows only when needed.
+    pub fn curves_for_pair_into(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        self.pair_view()
+            .curves_for_pair_into(token_in, token_out, ctx, out);
     }
 
     /// Returns all ready, non-stale `(PoolKey, PoolCurve)` entries for `(token_in -> token_out)`
@@ -284,24 +289,7 @@ impl VenueBranchSnapshot {
         ctx: &QuoteContext,
     ) -> Vec<(PoolKey, PoolCurve)> {
         let mut out = Vec::new();
-        for &idx in self.pools_for_pair(token_in, token_out) {
-            if self.is_pool_stale(idx) {
-                continue;
-            }
-            let Some(pool) = self.get_by_idx(idx) else {
-                continue;
-            };
-            if !pool.is_ready() {
-                continue;
-            }
-            if let Ok(c) = self.curve_idx(idx, token_in, token_out, ctx)
-                && c.r0 > 0.0
-                && c.max_input_raw > 0
-            {
-                out.push((pool.metadata().key, c));
-            }
-        }
-        out.sort_by(|a, b| b.1.r0.total_cmp(&a.1.r0));
+        self.curves_for_pair_into(token_in, token_out, ctx, &mut out);
         out
     }
 
@@ -315,18 +303,8 @@ impl VenueBranchSnapshot {
         ctx: &QuoteContext,
         exclude_address: Option<[u8; 20]>,
     ) -> Vec<MooseLaneDepth> {
-        let curves: Vec<(PoolKey, PoolCurve)> = self
-            .curves_for_pair(token_in, token_out, ctx)
-            .into_iter()
-            .filter(|(k, _)| exclude_address.is_none_or(|ex| k.primary_address() != ex))
-            .collect();
-        let Some(best_r0) = curves.first().map(|(_, c)| c.r0) else {
-            return Vec::new();
-        };
-        curves
-            .iter()
-            .filter_map(|(_, c)| c.to_moose_lane_depth(best_r0))
-            .collect()
+        self.pair_view()
+            .moose_lanes_for_pair(token_in, token_out, ctx, exclude_address)
     }
 }
 
@@ -899,6 +877,17 @@ impl VenueStore {
         self.capacity_idx(idx, token_in, token_out, ctx)
     }
 
+    #[inline]
+    fn pair_view(&self) -> PairQueryView<'_> {
+        PairQueryView {
+            pools: &self.active_pools,
+            stale_flags: &self.active_stale,
+            pair_to_pools: &self.pair_to_pools,
+            overrides: &self.overrides,
+            active_clock: (self.active_block_number, self.active_timestamp),
+        }
+    }
+
     pub fn best_quote_for_pair(
         &self,
         token_in: [u8; 20],
@@ -906,8 +895,24 @@ impl VenueStore {
         amount_in_raw: u128,
         ctx: &QuoteContext,
     ) -> Option<RankedVenueQuote> {
-        self.snapshot()
+        self.pair_view()
             .best_quote_for_pair(token_in, token_out, amount_in_raw, ctx)
+    }
+
+    /// Populates `out` with all ready, non-stale `(PoolKey, PoolCurve)` entries for
+    /// `(token_in -> token_out)` sorted by descending spot rate `r0`.
+    ///
+    /// Clears `out` on entry (including when the result is empty), retains caller capacity, and
+    /// grows only when needed.
+    pub fn curves_for_pair_into(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        self.pair_view()
+            .curves_for_pair_into(token_in, token_out, ctx, out);
     }
 
     pub fn curves_for_pair(
@@ -916,7 +921,9 @@ impl VenueStore {
         token_out: [u8; 20],
         ctx: &QuoteContext,
     ) -> Vec<(PoolKey, PoolCurve)> {
-        self.snapshot().curves_for_pair(token_in, token_out, ctx)
+        let mut out = Vec::new();
+        self.curves_for_pair_into(token_in, token_out, ctx, &mut out);
+        out
     }
 
     pub fn moose_lanes_for_pair(
@@ -926,7 +933,7 @@ impl VenueStore {
         ctx: &QuoteContext,
         exclude_address: Option<[u8; 20]>,
     ) -> Vec<MooseLaneDepth> {
-        self.snapshot()
+        self.pair_view()
             .moose_lanes_for_pair(token_in, token_out, ctx, exclude_address)
     }
 
@@ -2296,6 +2303,156 @@ impl VenueStore {
             *guard = snap;
             bus.generation.store(self.generation, Ordering::Release);
         }
+    }
+}
+
+struct PairQueryView<'a> {
+    pools: &'a [Arc<dyn VenuePool>],
+    stale_flags: &'a [bool],
+    pair_to_pools: &'a PairPoolIndex,
+    overrides: &'a OverridePipeline,
+    active_clock: (u64, u64),
+}
+
+impl<'a> PairQueryView<'a> {
+    #[inline]
+    fn pools_for_pair(&self, token_in: [u8; 20], token_out: [u8; 20]) -> &'a [PoolIdx] {
+        self.pair_to_pools
+            .get(&(token_in, token_out))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn is_pool_stale(&self, idx: PoolIdx) -> bool {
+        self.stale_flags.get(idx.0 as usize).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    fn get_by_idx(&self, idx: PoolIdx) -> Option<&'a dyn VenuePool> {
+        self.pools.get(idx.0 as usize).map(|p| p.as_ref())
+    }
+
+    fn best_quote_for_pair(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in_raw: u128,
+        ctx: &QuoteContext,
+    ) -> Option<RankedVenueQuote> {
+        let req = QuoteRequest::new(token_in, token_out, amount_in_raw, *ctx);
+        let mut best: Option<RankedVenueQuote> = None;
+        for &idx in self.pools_for_pair(token_in, token_out) {
+            if self.is_pool_stale(idx) {
+                continue;
+            }
+            let Some(pool) = self.get_by_idx(idx) else {
+                continue;
+            };
+            if !pool.is_ready() {
+                continue;
+            }
+            if let Ok(quote) =
+                eval_quote_on(pool, false, self.active_clock, self.overrides, &req)
+                && quote.amount_out_raw > 0
+                && best.is_none_or(|b| quote.amount_out_raw > b.quote.amount_out_raw)
+            {
+                best = Some(RankedVenueQuote {
+                    pool_idx: idx,
+                    pool_key: pool.metadata().key,
+                    quote,
+                });
+            }
+        }
+        best
+    }
+
+    fn curves_for_pair_into(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        out.clear();
+        for &idx in self.pools_for_pair(token_in, token_out) {
+            if self.is_pool_stale(idx) {
+                continue;
+            }
+            let Some(pool) = self.get_by_idx(idx) else {
+                continue;
+            };
+            if !pool.is_ready() {
+                continue;
+            }
+            if let Ok(c) = eval_curve_on(
+                pool,
+                false,
+                self.active_clock,
+                self.overrides,
+                token_in,
+                token_out,
+                ctx,
+            ) && c.r0 > 0.0
+                && c.max_input_raw > 0
+            {
+                out.push((pool.metadata().key, c));
+            }
+        }
+        out.sort_by(|a, b| b.1.r0.total_cmp(&a.1.r0));
+    }
+
+    fn moose_lanes_for_pair(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        exclude_address: Option<[u8; 20]>,
+    ) -> Vec<MooseLaneDepth> {
+        let candidates = self.pools_for_pair(token_in, token_out);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut curves = Vec::new();
+        for &idx in candidates {
+            if self.is_pool_stale(idx) {
+                continue;
+            }
+            let Some(pool) = self.get_by_idx(idx) else {
+                continue;
+            };
+            if exclude_address.is_some_and(|ex| pool.metadata().key.primary_address() == ex) {
+                continue;
+            }
+            if !pool.is_ready() {
+                continue;
+            }
+            if let Ok(c) = eval_curve_on(
+                pool,
+                false,
+                self.active_clock,
+                self.overrides,
+                token_in,
+                token_out,
+                ctx,
+            ) && c.r0 > 0.0
+                && c.max_input_raw > 0
+            {
+                curves.push(c);
+            }
+        }
+        if curves.is_empty() {
+            return Vec::new();
+        }
+        curves.sort_by(|a, b| b.r0.total_cmp(&a.r0));
+        let best_r0 = curves[0].r0;
+        let mut lanes = Vec::with_capacity(curves.len());
+        for c in &curves {
+            if let Some(lane) = c.to_moose_lane_depth(best_r0) {
+                lanes.push(lane);
+            }
+        }
+        lanes
     }
 }
 
