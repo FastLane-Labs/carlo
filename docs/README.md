@@ -12,6 +12,7 @@ Start at the top if you are new to Carlo, Monte, or Moose, or jump directly to t
 | **[`RISK_MODEL.md`](./RISK_MODEL.md)** | Exactly how are swap quotes, spreads, Kelly skew, caps, and wrappers calculated? | Quantitative developer |
 | **[`MODULES.md`](./MODULES.md)** | How does `EngineCore` process events, execute txs, and expose Prometheus metrics? | Rust developer |
 | **[`CHAIN_FEED.md`](./CHAIN_FEED.md)** | How do I run on HTTP RPC vs. plug in a Monad execution-events feed? | Integrator |
+| **[`VENUES.md`](./VENUES.md)** | How do I model external DEX/CLOB pools in `VenueStore`, filter logs, and recover from rollbacks? | Strategy / integrator |
 | **[`CLI_AND_OPERATIONS.md`](./CLI_AND_OPERATIONS.md)** | How do I run diagnostics, check configs, and operate or pause a pool? | Operator *(advanced)* |
 | **[`TAKER_SECURITY.md`](./TAKER_SECURITY.md)** | What custody rules apply before setting `PropAMM.takerContract`? | Contract / security |
 | **[`CONTRACT_ARCHITECTURE.md`](./CONTRACT_ARCHITECTURE.md)** | How do `PropAMMFactory`, `PropAMMBeacon`, roles, and reentrancy guards work? | Contract / security |
