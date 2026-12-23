@@ -34,8 +34,9 @@ pub use hooks::{
 };
 pub use math::U256;
 pub use models::{
-    BalancerV3Kind, BalancerV3Pool, ConcentratedLiquidityPool, ConstantProductV2Pool,
-    CryptoSwapPool, CrystalPool, Erc4626EndpointWrapper, GyroEclpParams, HANJI_FEE_SCALE,
+    BalancerV3Kind, BalancerV3Pool, CRYSTAL_FEE_SCALE, ConcentratedLiquidityPool,
+    ConstantProductV2Pool, CryptoSwapPool, CrystalEventBookConfig, CrystalPool,
+    Erc4626EndpointWrapper, GyroEclpParams, HANJI_FEE_SCALE,
     HANJI_MAX_BUY_PRICE, HanjiLevel, HanjiPool, KURU_FEE_DENOM, KuruFeeState, KuruMarketParams,
     KuruOrder, KuruPassiveBand, KuruV2Pool, LfjPoePool, LfjPoeTranche, MAX_SIGNED_DELTA_RAW,
     MAX_UINT96_RAW, MetricBin, MetricImmutables, MetricPool, MetricVersion, NadFunCurveState,
