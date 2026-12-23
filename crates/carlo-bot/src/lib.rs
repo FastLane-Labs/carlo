@@ -70,17 +70,38 @@ pub fn load_config_for_run(
     config_path: &std::path::Path,
     shadow_mode: Option<carlo_core::config::ShadowMode>,
 ) -> anyhow::Result<carlo_core::config::BotConfig> {
+    load_config_for_run_with_diagnostics(config_path, shadow_mode).map(|(cfg, _)| cfg)
+}
+
+/// Loads a `BotConfig` for running the bot (preserving `ShadowMode::Local` fallback when
+/// `shadow_mode` is `None`) and returns sorted, deduplicated ignored key paths from the selected
+/// successful load attempt.
+pub fn load_config_for_run_with_diagnostics(
+    config_path: &std::path::Path,
+    shadow_mode: Option<carlo_core::config::ShadowMode>,
+) -> anyhow::Result<(carlo_core::config::BotConfig, Vec<String>)> {
     use carlo_core::config::{BotConfig, ShadowMode};
     let allow_zero = shadow_mode == Some(ShadowMode::Local);
-    BotConfig::load_with_options(config_path, allow_zero).or_else(|e| {
+    BotConfig::load_with_diagnostics(config_path, allow_zero).or_else(|e| {
         if shadow_mode.is_none() {
-            let tmp = BotConfig::load_with_options(config_path, true)?;
+            let (tmp, ignored) = BotConfig::load_with_diagnostics(config_path, true)?;
             if tmp.shadow.mode == ShadowMode::Local {
-                return Ok(tmp);
+                return Ok((tmp, ignored));
             }
         }
         Err(e)
     })
+}
+
+/// Emits one `tracing::warn!` per ignored configuration key path (reporting only file and key path).
+pub fn warn_ignored_config_keys(config_path: &std::path::Path, ignored: &[String]) {
+    for key in ignored {
+        tracing::warn!(
+            config = %config_path.display(),
+            key = %key,
+            "ignored unknown configuration key"
+        );
+    }
 }
 
 /// Loads `KEY=VALUE` lines from a `.env` file into the process environment if not already set.

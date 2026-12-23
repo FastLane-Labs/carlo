@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const MONAD_MAINNET_CHAIN_ID: u64 = 143;
@@ -1050,14 +1050,32 @@ impl BotConfig {
     }
 
     pub fn load_with_options(path: &Path, allow_zero_prop_amm: bool) -> Result<Self> {
+        Self::load_with_diagnostics(path, allow_zero_prop_amm).map(|(cfg, _)| cfg)
+    }
+
+    /// Loads and validates a TOML or JSON configuration file, returning the validated
+    /// [`BotConfig`] together with a sorted, deduplicated list of ignored unknown key paths.
+    pub fn load_with_diagnostics(
+        path: &Path,
+        allow_zero_prop_amm: bool,
+    ) -> Result<(Self, Vec<String>)> {
         let raw = std::fs::read_to_string(path)?;
+        let mut ignored = BTreeSet::new();
         let cfg: Self = if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            serde_json::from_str(&raw)?
+            let mut de = serde_json::Deserializer::from_str(&raw);
+            let parsed: Self = serde_ignored::deserialize(&mut de, |p| {
+                ignored.insert(p.to_string());
+            })?;
+            de.end()?;
+            parsed
         } else {
-            toml::from_str(&raw)?
+            let de = toml::de::Deserializer::parse(&raw)?;
+            serde_ignored::deserialize(de, |p| {
+                ignored.insert(p.to_string());
+            })?
         };
         cfg.validate_with_options(allow_zero_prop_amm)?;
-        Ok(cfg)
+        Ok((cfg, ignored.into_iter().collect()))
     }
 
     pub fn find_token_config(&self, symbol_or_addr: &str) -> Option<&TokenConfig> {
@@ -1931,5 +1949,179 @@ mod tests {
             cfg.cadence.fastlane.triggers.spread_move_pct,
             cadence.fastlane.triggers.spread_move_pct
         );
+    }
+
+    fn write_temp_config(name: &str, ext: &str, contents: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "carlo_cfg_diag_{}_{}_{}.{ext}",
+            std::process::id(),
+            id,
+            name
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn load_with_diagnostics_detects_ignored_keys_in_toml_and_json() {
+        let example_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let quickstart_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+
+        // Both shipped templates produce zero ignored keys.
+        let (_, ex_ignored) = BotConfig::load_with_diagnostics(&example_path, true).unwrap();
+        assert!(ex_ignored.is_empty(), "unexpected ignored keys: {ex_ignored:?}");
+        let (_, qs_ignored) = BotConfig::load_with_diagnostics(&quickstart_path, true).unwrap();
+        assert!(qs_ignored.is_empty(), "unexpected ignored keys: {qs_ignored:?}");
+
+        // TOML: top-level typo, metrics.bind_address (falls back to 127.0.0.1:9108),
+        // nested array entry, and removed key.
+        let base_toml = std::fs::read_to_string(&quickstart_path).unwrap();
+        let with_typo_metrics = base_toml.replace(
+            "bind_addr = \"127.0.0.1:9108\"",
+            "bind_address = \"0.0.0.0:9999\"",
+        );
+        let mutated_toml = format!(
+            "top_level_typo = \"secret-value-1\"\nlegacy_removed_flag = true\n\n{with_typo_metrics}\n\
+             [[monte.tokens]]\n\
+             symbol = \"DAI\"\n\
+             address = \"0x3333333333333333333333333333333333333333\"\n\
+             decimals = 18\n\
+             category = 0\n\
+             fixed_price_usd = 1.0\n\
+             nested_token_typo = 42\n"
+        );
+        let toml_path = write_temp_config("ignored", "toml", &mutated_toml);
+        let (cfg_toml, ignored_toml) = BotConfig::load_with_diagnostics(&toml_path, true).unwrap();
+        let _ = std::fs::remove_file(&toml_path);
+        assert_eq!(cfg_toml.metrics.bind_addr, "127.0.0.1:9108");
+        assert_eq!(
+            ignored_toml,
+            vec![
+                "legacy_removed_flag".to_owned(),
+                "metrics.bind_address".to_owned(),
+                "monte.tokens.2.nested_token_typo".to_owned(),
+                "top_level_typo".to_owned(),
+            ]
+        );
+
+        // JSON: same classes + duplicate ignored key deduplication + sorted order.
+        let base_cfg = BotConfig::load_with_options(&quickstart_path, true).unwrap();
+        let mut json_val = serde_json::to_value(&base_cfg).unwrap();
+        let obj = json_val.as_object_mut().unwrap();
+        obj.insert("top_level_typo".to_owned(), serde_json::json!("secret-json-val"));
+        obj.insert("legacy_removed_key".to_owned(), serde_json::json!(123));
+        let metrics_obj = obj.get_mut("metrics").unwrap().as_object_mut().unwrap();
+        metrics_obj.remove("bind_addr");
+        metrics_obj.insert("bind_address".to_owned(), serde_json::json!("0.0.0.0:9999"));
+        obj.get_mut("monte")
+            .unwrap()
+            .get_mut("tokens")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()[0]
+            .as_object_mut()
+            .unwrap()
+            .insert("nested_token_typo".to_owned(), serde_json::json!("x"));
+        let mut json_raw = serde_json::to_string(&json_val).unwrap();
+        // Inject a duplicate ignored key in raw JSON to verify deduplication.
+        json_raw.pop();
+        json_raw.push_str(",\"top_level_typo\":\"duplicate\"}");
+        let json_path = write_temp_config("ignored", "json", &json_raw);
+        let (cfg_json, ignored_json) = BotConfig::load_with_diagnostics(&json_path, true).unwrap();
+        let _ = std::fs::remove_file(&json_path);
+        assert_eq!(cfg_json.metrics.bind_addr, "127.0.0.1:9108");
+        assert_eq!(
+            ignored_json,
+            vec![
+                "legacy_removed_key".to_owned(),
+                "metrics.bind_address".to_owned(),
+                "monte.tokens.0.nested_token_typo".to_owned(),
+                "top_level_typo".to_owned(),
+            ]
+        );
+
+        // JSON end-of-input check must still reject trailing tokens.
+        let trailing_json = format!("{json_raw} trailing_garbage");
+        let trailing_path = write_temp_config("trailing", "json", &trailing_json);
+        assert!(BotConfig::load_with_diagnostics(&trailing_path, true).is_err());
+        let _ = std::fs::remove_file(&trailing_path);
+
+        // Type, syntax, and validation errors remain fatal even alongside ignored keys.
+        let bad_syntax = write_temp_config("syntax", "toml", "not valid = [toml");
+        assert!(BotConfig::load_with_diagnostics(&bad_syntax, true).is_err());
+        let _ = std::fs::remove_file(&bad_syntax);
+
+        let bad_type_toml = format!("extra_typo = 1\n{base_toml}\n[gas]\nauto_gas_headroom_pct = \"oops\"\n");
+        let bad_type_path = write_temp_config("type", "toml", &bad_type_toml);
+        assert!(BotConfig::load_with_diagnostics(&bad_type_path, true).is_err());
+        let _ = std::fs::remove_file(&bad_type_path);
+
+        // Validation error (zero prop_amm with allow_zero_prop_amm = false) remains fatal.
+        let val_path = write_temp_config("validation", "toml", &mutated_toml);
+        assert!(BotConfig::load_with_diagnostics(&val_path, false).is_err());
+        let _ = std::fs::remove_file(&val_path);
+    }
+
+    #[test]
+    fn load_with_diagnostics_accepts_legacy_aliases_and_dynamic_maps() {
+        let quickstart_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        let base_toml = std::fs::read_to_string(&quickstart_path).unwrap();
+        let aliased_toml = format!(
+            "{}\n\
+             [senders]\n\
+             admin_key_env = \"CUSTOM_REFILLER_KEY\"\n\n\
+             [lending.neverland.target_borrows_usd]\n\
+             WMON = 5000.0\n\n\
+             [lending.euler.target_borrows_usd]\n\
+             \"0x4444444444444444444444444444444444444444\" = 2500.0\n",
+            base_toml
+                .replace(
+                    "\"USDC/WMON\" = 5.0",
+                    "\"USDC/WMON\" = 12.5\n\"WMON/USDC\" = 7.5"
+                )
+                .replace(
+                    "target_mon = 44.0",
+                    "target_mon = 44.0\nowner_gas_reserve_mon = 7.5"
+                )
+        );
+        let toml_path = write_temp_config("aliases_maps", "toml", &aliased_toml);
+        let (cfg, ignored) = BotConfig::load_with_diagnostics(&toml_path, true).unwrap();
+        let _ = std::fs::remove_file(&toml_path);
+        assert!(ignored.is_empty(), "aliases/dynamic maps should not be ignored: {ignored:?}");
+        assert_eq!(cfg.senders.gas_refiller_key_env, "CUSTOM_REFILLER_KEY");
+        assert_eq!(cfg.senders.refill.refiller_gas_reserve_mon, 7.5);
+        assert_eq!(cfg.monte.pair_spreads_bps.get("USDC/WMON"), Some(&12.5));
+        assert_eq!(cfg.lending.neverland.target_borrows_usd.get("WMON"), Some(&5000.0));
+        assert_eq!(
+            cfg.lending
+                .euler
+                .target_borrows_usd
+                .get("0x4444444444444444444444444444444444444444"),
+            Some(&2500.0)
+        );
+
+        // Also test JSON with legacy aliases and dynamic maps.
+        let mut json_val = serde_json::to_value(&cfg).unwrap();
+        let senders_obj = json_val["senders"].as_object_mut().unwrap();
+        senders_obj.remove("gas_refiller_key_env");
+        senders_obj.insert("admin_key_env".to_owned(), serde_json::json!("JSON_REFILLER_KEY"));
+        let refill_obj = senders_obj["refill"].as_object_mut().unwrap();
+        refill_obj.remove("refiller_gas_reserve_mon");
+        refill_obj.insert("owner_gas_reserve_mon".to_owned(), serde_json::json!(9.0));
+        let json_path = write_temp_config(
+            "aliases_maps",
+            "json",
+            &serde_json::to_string(&json_val).unwrap(),
+        );
+        let (jcfg, jignored) = BotConfig::load_with_diagnostics(&json_path, true).unwrap();
+        let _ = std::fs::remove_file(&json_path);
+        assert!(jignored.is_empty(), "JSON aliases/maps should not be ignored: {jignored:?}");
+        assert_eq!(jcfg.senders.gas_refiller_key_env, "JSON_REFILLER_KEY");
+        assert_eq!(jcfg.senders.refill.refiller_gas_reserve_mon, 9.0);
     }
 }

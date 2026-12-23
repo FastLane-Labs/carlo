@@ -3,7 +3,10 @@ use carlo_bot::cli_tools::{
     SetupPlanOptions, cmd_doctor, cmd_init_keys, cmd_inspect, cmd_plan_setup, cmd_plan_upgrade,
     cmd_shadow_swap,
 };
-use carlo_bot::{RuntimeBuilder, load_config_for_run, load_dotenv_file};
+use carlo_bot::{
+    RuntimeBuilder, load_config_for_run_with_diagnostics, load_dotenv_file,
+    warn_ignored_config_keys,
+};
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::gas_scaler::GasScaler;
 use clap::{Parser, Subcommand};
@@ -26,6 +29,9 @@ enum Command {
         /// Permit placeholder zero PropAMM address when validating example templates.
         #[arg(long)]
         allow_template: bool,
+        /// Fail with a nonzero exit code if the file contains any ignored unknown keys.
+        #[arg(long)]
+        strict: bool,
     },
     /// Inspect onchain MIP-8 Page 0 state atomically via `getPoolData(0, 20)` plus roles, factory, caps & pairs.
     Inspect {
@@ -131,8 +137,22 @@ async fn async_main() -> Result<()> {
         Command::CheckConfig {
             config,
             allow_template,
+            strict,
         } => {
-            let cfg = BotConfig::load_with_options(&config, allow_template)?;
+            let (cfg, ignored) = BotConfig::load_with_diagnostics(&config, allow_template)?;
+            for key in &ignored {
+                eprintln!(
+                    "warning: ignored unknown config key in {}: {key}",
+                    config.display()
+                );
+            }
+            if strict && !ignored.is_empty() {
+                anyhow::bail!(
+                    "config {} contains {} ignored unknown key(s)",
+                    config.display(),
+                    ignored.len()
+                );
+            }
             let scaler = GasScaler::new(
                 cfg.gas.auto_gas_headroom_pct,
                 cfg.cadence.fastlane.gas_overhead,
@@ -232,7 +252,8 @@ async fn async_main() -> Result<()> {
             pin_cpu,
             busy_poll,
         } => {
-            let cfg = load_config_for_run(&config, shadow_mode)?;
+            let (cfg, ignored) = load_config_for_run_with_diagnostics(&config, shadow_mode)?;
+            warn_ignored_config_keys(&config, &ignored);
             let mut builder = RuntimeBuilder::standard(cfg, shadow_mode).with_pin_cpu(pin_cpu);
             if busy_poll {
                 builder = builder.with_busy_poll(Some(true));
