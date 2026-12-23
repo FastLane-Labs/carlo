@@ -982,3 +982,360 @@ fn register_and_hydrate_pool_rejects_custom_stateful_pool_without_clone_uninitia
     assert_eq!(s.generation(), before);
     assert_eq!(s.index_of(custom_key), None);
 }
+
+fn i32_topic(v: i32) -> [u8; 32] {
+    let mut out = if v < 0 { [0xff; 32] } else { [0u8; 32] };
+    out[28..32].copy_from_slice(&v.to_be_bytes());
+    out
+}
+
+fn v3_mint_log(pool_addr: [u8; 20], tick_lower: i32, tick_upper: i32, amount: u128) -> carlo_core::chain_feed::ChainLog {
+    use carlo_venues::models::concentrated::TOPIC_V3_MINT;
+    use carlo_venues::U256;
+    let mut data = vec![0u8; 128];
+    data[32..64].copy_from_slice(&U256::from_u128(amount).to_be_bytes());
+    carlo_core::chain_feed::ChainLog {
+        address: pool_addr,
+        topics: vec![*TOPIC_V3_MINT, [0u8; 32], i32_topic(tick_lower), i32_topic(tick_upper)],
+        data,
+    }
+}
+
+fn v2_sync_log(pool_addr: [u8; 20], r0: u128, r1: u128) -> carlo_core::chain_feed::ChainLog {
+    use carlo_venues::models::v2::TOPIC_V2_SYNC;
+    use carlo_venues::U256;
+    let mut data = Vec::with_capacity(64);
+    data.extend_from_slice(&U256::from_u128(r0).to_be_bytes());
+    data.extend_from_slice(&U256::from_u128(r1).to_be_bytes());
+    carlo_core::chain_feed::ChainLog {
+        address: pool_addr,
+        topics: vec![*TOPIC_V2_SYNC],
+        data,
+    }
+}
+
+#[test]
+fn unregister_pool_removes_from_all_indices_preserves_siblings_and_rebinds_hooks_on_reregister() {
+    use carlo_venues::{ConcentratedLiquidityPool, HookConfig, TriggerCondition, U256};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut s = VenueStore::default();
+    let reader = s.snapshot_reader();
+    let shared_manager = [0xaa; 20];
+    let pid_a = [0x11; 32];
+    let pid_b = [0x22; 32];
+    let key_a = PoolKey::Singleton {
+        manager: shared_manager,
+        pool_id: pid_a,
+    };
+    let key_b = PoolKey::Singleton {
+        manager: shared_manager,
+        pool_id: pid_b,
+    };
+
+    let pool_a = ConcentratedLiquidityPool::new_v4(
+        shared_manager,
+        pid_a,
+        "v4-a",
+        TokenInfo::new(BASE, 6),
+        TokenInfo::new(QUOTE, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 1_000_000, 100)
+    .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    let pool_b = ConcentratedLiquidityPool::new_v4(
+        shared_manager,
+        pid_b,
+        "v4-b",
+        TokenInfo::new(BASE, 6),
+        TokenInfo::new(QUOTE, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 2_000_000, 100)
+    .with_ticks([(-60, 2_000_000), (60, -2_000_000)]);
+
+    let idx_v2 = s.register_pool(funded(100, 2_000)).unwrap();
+    let idx_a = s.register_pool(Box::new(pool_a)).unwrap();
+    let idx_b = s.register_pool(Box::new(pool_b)).unwrap();
+    s.seed_canonical(&head(100, 1, None));
+
+    let v2_hook_fires = Arc::new(AtomicUsize::new(0));
+    let fires_cb = Arc::clone(&v2_hook_fires);
+    s.register_hook(
+        HookConfig::new("v2-any", Some(KEY), TriggerCondition::AnyStateChange)
+            .with_callback(Arc::new(move |_| {
+                fires_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+    );
+
+    let snap_before = reader.load();
+    assert_eq!(s.len(), 3);
+    assert_eq!(snap_before.len(), 3);
+
+    // Unregister V2 (`KEY`) and singleton `key_a` while keeping sibling `key_b`.
+    assert!(s.unregister_pool(KEY));
+    assert!(!s.unregister_pool(KEY)); // idempotent
+    assert!(s.unregister_pool(key_a));
+
+    assert_eq!(s.len(), 1);
+    assert_eq!(s.active_metadata().count(), 1);
+    assert_eq!(s.index_of(KEY), None);
+    assert_eq!(s.index_of(key_a), None);
+    assert_eq!(s.index_of(key_b), Some(idx_b));
+    assert!(s.get_by_idx(idx_v2).is_none());
+    assert!(s.get_by_idx(idx_a).is_none());
+    assert!(s.metadata(idx_v2).is_none());
+    assert!(s.is_pool_stale(idx_v2));
+    assert!(s.quote(KEY, &request()).is_err());
+    assert!(s.quote_idx(idx_v2, &request()).is_err());
+    assert!(s.quote(key_b, &request()).is_ok());
+
+    // Shared manager address stays subscribed for `key_b`, while `pid_a` and V2 `ADDR` are gone.
+    let sub_addrs: std::collections::HashSet<[u8; 20]> =
+        s.subscribed_addresses().copied().collect();
+    assert!(!sub_addrs.contains(&ADDR));
+    assert!(sub_addrs.contains(&shared_manager));
+    let singletons: std::collections::HashSet<([u8; 20], [u8; 32])> =
+        s.singleton_subscriptions().copied().collect();
+    assert!(!singletons.contains(&(shared_manager, pid_a)));
+    assert!(singletons.contains(&(shared_manager, pid_b)));
+    assert_eq!(s.pools_for_pair(BASE, QUOTE), &[idx_b]);
+
+    // Retired pools never appear in stale/recovery/RPC poll queries even after invalidation.
+    s.invalidate_all_pools();
+    assert_eq!(s.stale_pools().collect::<Vec<_>>(), vec![(idx_b, key_b)]);
+    assert_eq!(
+        s.pools_needing_snapshot_recovery().collect::<Vec<_>>(),
+        vec![(idx_b, key_b)]
+    );
+    assert!(s.pools_due_for_rpc_poll(100, 1_000).is_empty());
+
+    // Previously held snapshot remains immutable; newly loaded snapshot reflects unregistration.
+    assert!(snap_before.quote(KEY, &request()).is_ok());
+    let snap_after = reader.load();
+    assert_eq!(snap_after.len(), 1);
+    assert!(snap_after.quote(KEY, &request()).is_err());
+    assert_eq!(snap_after.stale_pools().collect::<Vec<_>>(), vec![(idx_b, key_b)]);
+
+    // Log for unregistered V2 does not fire its hook while unregistered.
+    let h101 = head(101, 2, Some(1));
+    s.apply_block(&h101, &[v2_sync_log(ADDR, 1_000, 4_000)]);
+    assert_eq!(v2_hook_fires.load(Ordering::Relaxed), 0);
+
+    // Re-registering `KEY` succeeds with a new PoolIdx and automatically rebinds the hook!
+    let (re_idx, applied) = s
+        .register_and_hydrate_pool(funded(101, 2_000), &context(&h101), 2_000)
+        .unwrap();
+    assert!(applied);
+    assert_ne!(re_idx, idx_v2);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s.quote(KEY, &request()).unwrap().amount_out_raw, 181);
+    assert_eq!(v2_hook_fires.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn mid_block_apply_tx_logs_accumulates_without_mutating_active_or_double_applying_on_block_end() {
+    use carlo_venues::{ConcentratedLiquidityPool, U256};
+
+    let v3_addr = [0x55; 20];
+    let v3_key = PoolKey::Address(v3_addr);
+    let mut s = VenueStore::default();
+    let reader = s.snapshot_reader();
+    let v3 = ConcentratedLiquidityPool::new_v3(
+        v3_addr,
+        "v3-inc",
+        TokenInfo::new(BASE, 6),
+        TokenInfo::new(QUOTE, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 1_000_000, 100)
+    .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    s.register_pool(Box::new(v3)).unwrap();
+    s.register_pool(funded(100, 2_000)).unwrap();
+    s.seed_canonical(&head(100, 1, None));
+
+    let gen_before = s.generation();
+    let h101 = head(101, 2, Some(1));
+    let pk101 = ProposalKey::from_head(&h101);
+    let ctx101 = BlockContext {
+        block_number: 101,
+        proposal_key: Some(pk101),
+        timestamp: 101_000,
+        base_fee_wei: 1,
+    };
+    s.begin_mid_block(&h101);
+
+    // Unrelated tx log allocates zero mid-block overlay.
+    let unrelated = carlo_core::chain_feed::ChainLog {
+        address: [0x99; 20],
+        topics: vec![[0xaa; 32]],
+        data: vec![],
+    };
+    let out_empty = s.apply_tx_logs(&ctx101, None, Some(0), &[unrelated]);
+    assert!(out_empty.updated_pools.is_empty());
+    assert!(!s.has_mid_block_overlay(pk101));
+    assert!(!s.mid_block_view_or_active(pk101).is_mid_block());
+
+    // Tx #1: V3 Mint +500_000 (incremental, non-idempotent) updates mid-block overlay ONLY.
+    let mint1 = v3_mint_log(v3_addr, -60, 60, 500_000);
+    let out1 = s.apply_tx_logs(&ctx101, None, Some(1), std::slice::from_ref(&mint1));
+    assert_eq!(out1.updated_pools.len(), 1);
+    assert!(s.has_mid_block_overlay(pk101));
+    assert_eq!(s.generation(), gen_before);
+    assert_eq!(reader.generation(), gen_before);
+
+    // Active completed-block V3 still has 1_000_000 liquidity; mid-block view sees 1_500_000.
+    let active_v3 = s
+        .active_view()
+        .get_as::<ConcentratedLiquidityPool>(v3_key)
+        .unwrap();
+    assert_eq!(active_v3.liquidity(), 1_000_000);
+    let mid_v3_1 = s
+        .mid_block_view(pk101)
+        .unwrap()
+        .get_as::<ConcentratedLiquidityPool>(v3_key)
+        .unwrap();
+    assert_eq!(mid_v3_1.liquidity(), 1_500_000);
+    assert_eq!(s.mid_block_view(pk101).unwrap().last_tx_index(), Some(1));
+
+    // Duplicate/older tx_index is ignored (never double-applies!).
+    let out_dup = s.apply_tx_logs(&ctx101, None, Some(1), std::slice::from_ref(&mint1));
+    assert!(out_dup.updated_pools.is_empty());
+    assert_eq!(
+        s.mid_block_view(pk101)
+            .unwrap()
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_500_000
+    );
+
+    // Tx #3: second V3 Mint +250_000 accumulates to 1_750_000 on the same overlay.
+    let mint2 = v3_mint_log(v3_addr, -60, 60, 250_000);
+    let out2 = s.apply_tx_logs(&ctx101, None, Some(3), std::slice::from_ref(&mint2));
+    assert_eq!(out2.updated_pools.len(), 1);
+    let mid_view = s.mid_block_view(pk101).unwrap();
+    assert_eq!(mid_view.last_tx_index(), Some(3));
+    assert_eq!(
+        mid_view
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_750_000
+    );
+    let mid_q = mid_view.quote(v3_key, &request()).unwrap();
+    let mid_snap = s.mid_block_snapshot(pk101).unwrap();
+    assert_eq!(
+        mid_snap.quote(v3_key, &request()).unwrap().amount_out_raw,
+        mid_q.amount_out_raw
+    );
+    // Completed-block active state is STILL untouched at 1_000_000.
+    assert_eq!(
+        s.get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_000_000
+    );
+
+    // BlockEnd arrives with BOTH mint logs: overlay is evicted and logs replay ONCE from block 100.
+    s.apply_block(&h101, &[mint1, mint2]);
+    assert!(!s.has_mid_block_overlay(pk101));
+    assert_eq!(
+        s.get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_750_000
+    );
+    assert_eq!(
+        s.quote(v3_key, &request()).unwrap().amount_out_raw,
+        mid_q.amount_out_raw
+    );
+    // Late TxnEnd for already-completed block is ignored.
+    let late = s.apply_tx_logs(&ctx101, None, Some(4), &[v3_mint_log(v3_addr, -60, 60, 999)]);
+    assert!(late.updated_pools.is_empty());
+    assert!(!s.has_mid_block_overlay(pk101));
+}
+
+#[test]
+fn mid_block_overlay_respects_sibling_parent_gap_staleness_and_rejection_cleanup() {
+    use carlo_venues::{ConcentratedLiquidityPool, U256};
+
+    let v3_addr = [0x55; 20];
+    let v3_key = PoolKey::Address(v3_addr);
+    let mut s = VenueStore::default();
+    let v3 = ConcentratedLiquidityPool::new_v3(
+        v3_addr,
+        "v3-fork",
+        TokenInfo::new(BASE, 6),
+        TokenInfo::new(QUOTE, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 1_000_000, 100)
+    .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    s.register_pool(Box::new(v3)).unwrap();
+    s.register_pool(funded(100, 2_000)).unwrap();
+    s.seed_canonical(&head(100, 1, None));
+
+    // Create two siblings at block 101: active sibling A (+100k liq) and inactive sibling B (+500k liq).
+    let h101_a = head(101, 2, Some(1));
+    let h101_b = head(101, 3, Some(1));
+    s.apply_block(&h101_a, &[v3_mint_log(v3_addr, -60, 60, 100_000)]);
+    s.apply_block_with_activation(&h101_b, &[v3_mint_log(v3_addr, -60, 60, 500_000)], false);
+
+    // BlockStart for 102 descending from INACTIVE sibling B (`parent_hash = [3; 32]`).
+    let h102_b = head(102, 4, Some(3));
+    let pk102_b = ProposalKey::from_head(&h102_b);
+    s.begin_mid_block(&h102_b);
+    let ctx102_b = BlockContext {
+        block_number: 102,
+        proposal_key: Some(pk102_b),
+        ..Default::default()
+    };
+    s.apply_tx_logs(&ctx102_b, None, Some(0), &[v3_mint_log(v3_addr, -60, 60, 50_000)]);
+
+    // Overlay must branch from sibling B (1_500_000 + 50_000 = 1_550_000), NOT active sibling A!
+    assert_eq!(
+        s.mid_block_view(pk102_b)
+            .unwrap()
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_550_000
+    );
+
+    // Rejecting sibling B prunes its dependent mid-block overlay automatically.
+    s.reject_proposal(ProposalKey::from_head(&h101_b));
+    assert!(!s.has_mid_block_overlay(pk102_b));
+
+    // Gap BlockStart (unknown parent at height 105) starts fail-closed stale:
+    // non-authoritative V3 Mint stays stale, while authoritative V2 Sync recovers V2 in overlay.
+    let h105_gap = head(105, 9, Some(8));
+    let pk105_gap = ProposalKey::from_head(&h105_gap);
+    s.begin_mid_block(&h105_gap);
+    let ctx105 = BlockContext {
+        block_number: 105,
+        proposal_key: Some(pk105_gap),
+        ..Default::default()
+    };
+    s.apply_tx_logs(
+        &ctx105,
+        None,
+        Some(0),
+        &[
+            v3_mint_log(v3_addr, -60, 60, 10_000),
+            v2_sync_log(ADDR, 1_000, 4_000),
+        ],
+    );
+    let gap_view = s.mid_block_view(pk105_gap).unwrap();
+    assert!(gap_view.quote(v3_key, &request()).is_err());
+    assert_eq!(gap_view.quote(KEY, &request()).unwrap().amount_out_raw, 363);
+}

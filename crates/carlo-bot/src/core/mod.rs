@@ -59,6 +59,7 @@ pub struct EngineCore<S: Strategy> {
     moose_depth_in_flight: bool,
     shadow_probe_in_flight: bool,
     venue_poll_in_flight: bool,
+    pub(super) venue_mid_block_tx_logs: bool,
     last_capital_cycle: Option<Instant>,
     last_refill_cycle: Option<Instant>,
     last_shadow_probe: Option<Instant>,
@@ -109,6 +110,7 @@ impl<S: Strategy> EngineCore<S> {
             moose_depth_in_flight: false,
             shadow_probe_in_flight: false,
             venue_poll_in_flight: false,
+            venue_mid_block_tx_logs: false,
             last_capital_cycle: None,
             last_refill_cycle: None,
             last_shadow_probe: None,
@@ -123,6 +125,22 @@ impl<S: Strategy> EngineCore<S> {
     #[inline]
     pub fn fatal_error(&self) -> Option<&str> {
         self.fatal_error.as_deref()
+    }
+
+    /// Opts into mid-block `TxnEnd` log overlays inside `WorldState.venues` (default: `false`).
+    ///
+    /// When enabled, `ChainEvent::BlockStart` anchors the proposal and successful
+    /// `ChainEvent::TxIncluded` logs update `venues.mid_block_view(proposal_key)` right before
+    /// `Strategy::on_tx_observed` without mutating completed-block state or double-applying logs
+    /// on `BlockEnd`.
+    pub fn with_venue_mid_block_tx_logs(mut self, enabled: bool) -> Self {
+        self.venue_mid_block_tx_logs = enabled;
+        self
+    }
+
+    /// Dynamically toggles mid-block `TxnEnd` log overlays inside `WorldState.venues`.
+    pub fn set_venue_mid_block_tx_logs(&mut self, enabled: bool) {
+        self.venue_mid_block_tx_logs = enabled;
     }
 
     #[cfg(test)]

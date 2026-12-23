@@ -239,6 +239,26 @@ impl<S: Strategy> EngineCore<S> {
             return;
         }
 
+        // Opt-in mid-block venue tx-log overlay: apply succeeded `TxnEnd` logs scoped to
+        // `proposal_id` before firing `on_tx_observed` so strategies can read up-to-the-tx venue
+        // quotes via `world.venues().mid_block_view(pkey)` without mutating completed-block state.
+        if self.venue_mid_block_tx_logs
+            && !from_rpc_receipt
+            && !replayed_from_buffer
+            && inc.status
+            && !inc.logs.is_empty()
+            && let Some(pkey) = non_zero_proposal
+            && let Some(venues) = self.world.venues.as_mut()
+        {
+            let block_ctx = carlo_venues::BlockContext {
+                block_number: inc.block_number,
+                proposal_key: Some(pkey),
+                timestamp: 0,
+                base_fee_wei: 0,
+            };
+            venues.apply_tx_logs(&block_ctx, None, inc.tx_index, &inc.logs);
+        }
+
         // Fire speculative feed-order observation once for every non-rejected execution-event tx
         // (tracked and third-party on the same timeline) before buffering or reconciliation.
         // Any emitted follow-ups are queued and executed after event reconciliation settles.

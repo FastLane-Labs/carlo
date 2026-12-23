@@ -74,6 +74,13 @@ When discovering or adding a pool after chain proposals are already cached:
 - If the pool is not yet registered, `VenueStore` derives the blank shell via `clone_uninitialized()`, registers it safely across all cached proposals, and immediately applies the hydrated snapshot to `block_ctx`'s lineage.
 - If `block_ctx.proposal_key` shifted or was rejected while the RPC was in flight, it returns `Ok((idx, false))` — the newly registered slot remains safely marked stale so the caller can detect and re-hydrate it via `stale_pools()` / `pools_needing_snapshot_recovery()`.
 - Custom stateful `VenuePool` implementations may override `clone_uninitialized()` to opt into `register_and_hydrate_pool`, or continue using explicit `register_pool(blank)` + `update_pool_snapshot(...)`.
+- To retire a pool at runtime without shifting existing `PoolIdx` handles across cached proposals, hooks, or snapshots, call `VenueStore::unregister_pool(key)` (or emit `Action::UnregisterVenuePool(key)` inside `EngineCore`). Use `VenueStore::active_metadata()` to iterate only currently live pools.
+
+### Runtime Registration & Unregistration Inside `EngineCore`
+
+When `VenueStore` is attached via `RuntimeBuilder::with_venue_store`, `WorldState.venues` remains read-only inside `Strategy::on_event` to preserve single-owner determinism. Strategies can mutate `world.venues` synchronously through `ActionBuf`:
+- `Action::RegisterAndHydrateVenuePool { pool, block }` — delegates to `VenueStore::register_and_hydrate_pool` (handling both dynamic discovery and snapshot-only recovery).
+- `Action::UnregisterVenuePool(pool_key)` — delegates to `VenueStore::unregister_pool`.
 
 ---
 
@@ -254,12 +261,18 @@ Each cached `VenueProposalNode` tracks `logs_applied`:
 - Applying a provisional `BlockStart` (zero `block_hash`, empty `logs`) creates the node with `logs_applied = false`. Subsequent `StorageUpdated` writes and `VenueRpcUpdated` responses on that proposal persist when the completed `BlockEnd` arrives.
 - Re-delivering an already completed block (`logs_applied == true`) preserves accumulated storage and RPC updates and **skips duplicate log replay**, preventing incremental reducers (`Mint`, `Burn`, `Swap`) from double-applying.
 
-### Pre-`Block` Buffered Storage Updates
+### Pre-`Block` Buffered Storage Updates & Opt-In Mid-Block `TxnEnd` Overlays
 
 `VenueStore::apply_storage_update(block_number, proposal_id, update)`:
 - When `proposal_id` is non-zero and not yet in `nodes` (nor rejected), the write is buffered under `buffered_storage` (bounded by `VenueStoreConfig::max_buffered_proposals` and `max_buffered_storage_per_proposal`) and replayed automatically before logs when that proposal's `Block` arrives.
 - Buffered writes for a rejected proposal are dropped on `reject_proposal`.
 - Unkeyed storage writes (`proposal_id: None`) with a non-zero `block_number != active_block_number` are ignored so they cannot corrupt the active branch.
+
+**Opt-in sub-block `apply_tx_logs` overlays (Monad `TxnEnd` + `TxnLog`):**
+- Completed-block `active_pools` always remain locked to `ProposalTree`'s completed-block head (`BlockEnd`).
+- To quote venues mid-block before `BlockEnd` arrives, call `VenueStore::begin_mid_block(&block_start_head)` (optional parent anchor for competing forks/gaps) followed by `VenueStore::apply_tx_logs(&block_ctx, parent_key, tx_index, &tx_logs)`. Non-matching logs allocate nothing, monotonic `tx_index` ignores duplicate/out-of-order redeliveries, and `VenueStore::mid_block_view(proposal_key)` / `mid_block_view_or_active(proposal_key)` return a zero-allocation `VenueQueryView<'_>` exposing the full quote/curve/capacity/Moose-lane surface.
+- When `BlockEnd` (`apply_block`), `reject_proposal`, `finalize_proposal`, or `seed_canonical` arrives, the overlay is evicted automatically and `BlockEnd`'s authoritative logs replay cleanly from the parent (zero double-application).
+- Inside `EngineCore`, enable automatic mid-block tracking on `BlockStart` + succeeded `ChainEvent::TxIncluded` (`TxnEnd`) via `RuntimeBuilder::with_venue_mid_block_tx_logs(true)` (or `EngineCore::with_venue_mid_block_tx_logs(true)`); default is `false` (zero hot-path overhead).
 
 ### `VenueSnapshotReader` Publication Costs
 

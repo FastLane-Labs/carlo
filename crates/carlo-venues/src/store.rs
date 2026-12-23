@@ -103,6 +103,7 @@ pub struct VenueBranchSnapshot {
     pub generation: u64,
     pools: Arc<Vec<Arc<dyn VenuePool>>>,
     stale_flags: Arc<Vec<bool>>,
+    retired: Arc<Vec<bool>>,
     key_to_idx: Arc<HashMap<PoolKey, PoolIdx>>,
     pair_to_pools: Arc<PairPoolIndex>,
     overrides: Arc<OverridePipeline>,
@@ -111,12 +112,12 @@ pub struct VenueBranchSnapshot {
 impl VenueBranchSnapshot {
     #[inline]
     pub fn len(&self) -> usize {
-        self.pools.len()
+        self.key_to_idx.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.pools.is_empty()
+        self.key_to_idx.is_empty()
     }
 
     #[inline]
@@ -126,23 +127,31 @@ impl VenueBranchSnapshot {
 
     #[inline]
     pub fn is_pool_stale(&self, idx: PoolIdx) -> bool {
-        self.stale_flags.get(idx.0 as usize).copied().unwrap_or(true)
+        let i = idx.0 as usize;
+        self.retired.get(i).copied().unwrap_or(false)
+            || self.stale_flags.get(i).copied().unwrap_or(true)
     }
 
-    /// Iterates `(PoolIdx, PoolKey)` for every pool in this snapshot that is currently stale or
-    /// not yet ready (zero allocations).
+    /// Iterates `(PoolIdx, PoolKey)` for every active (non-unregistered) pool in this snapshot
+    /// that is currently stale or not yet ready (zero allocations).
     pub fn stale_pools(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
         self.pools.iter().enumerate().filter_map(|(i, p)| {
+            if self.retired.get(i).copied().unwrap_or(false) {
+                return None;
+            }
             let idx = PoolIdx(i as u32);
             (self.is_pool_stale(idx) || !p.is_ready()).then(|| (idx, p.metadata().key))
         })
     }
 
-    /// Iterates `(PoolIdx, PoolKey)` for every stale/unready pool in this snapshot that cannot
-    /// self-recover via `VenueRpcPoller` (`!pool.supports_authoritative_rpc_recovery()`) and
+    /// Iterates `(PoolIdx, PoolKey)` for every active stale/unready pool in this snapshot that
+    /// cannot self-recover via `VenueRpcPoller` (`!pool.supports_authoritative_rpc_recovery()`) and
     /// therefore requires an out-of-band [`VenueStore::update_pool_snapshot`] (zero allocations).
     pub fn pools_needing_snapshot_recovery(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
         self.pools.iter().enumerate().filter_map(|(i, p)| {
+            if self.retired.get(i).copied().unwrap_or(false) {
+                return None;
+            }
             let idx = PoolIdx(i as u32);
             ((self.is_pool_stale(idx) || !p.is_ready()) && !p.supports_authoritative_rpc_recovery())
                 .then(|| (idx, p.metadata().key))
@@ -151,7 +160,11 @@ impl VenueBranchSnapshot {
 
     #[inline]
     pub fn get_by_idx(&self, idx: PoolIdx) -> Option<&dyn VenuePool> {
-        self.pools.get(idx.0 as usize).map(|p| p.as_ref())
+        let i = idx.0 as usize;
+        if self.retired.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        self.pools.get(i).map(|p| p.as_ref())
     }
 
     #[inline]
@@ -328,6 +341,248 @@ impl VenueBranchSnapshot {
     }
 }
 
+/// Zero-allocation borrowed query view over either [`VenueStore`]'s active completed-block branch
+/// or an in-progress mid-block transaction-log overlay ([`VenueStore::mid_block_view`]).
+///
+/// Shares the exact same quoting, curve, capacity, and Moose-lane evaluation path as
+/// [`VenueStore`] and [`VenueBranchSnapshot`] without cloning any `Arc` handles.
+#[derive(Clone, Copy)]
+pub struct VenueQueryView<'a> {
+    proposal_key: Option<ProposalKey>,
+    block_number: u64,
+    block_timestamp: u64,
+    last_tx_index: Option<u32>,
+    is_mid_block: bool,
+    pools: &'a [Arc<dyn VenuePool>],
+    stale_flags: &'a [bool],
+    retired: &'a [bool],
+    key_to_idx: &'a HashMap<PoolKey, PoolIdx>,
+    pair_to_pools: &'a PairPoolIndex,
+    overrides: &'a OverridePipeline,
+}
+
+impl<'a> VenueQueryView<'a> {
+    #[inline]
+    pub fn proposal_key(&self) -> Option<ProposalKey> {
+        self.proposal_key
+    }
+
+    #[inline]
+    pub fn block_number(&self) -> u64 {
+        self.block_number
+    }
+
+    #[inline]
+    pub fn block_timestamp(&self) -> u64 {
+        self.block_timestamp
+    }
+
+    /// Highest transaction index applied to this mid-block overlay (`None` for completed-block
+    /// views or when logs were applied without an explicit `tx_index`).
+    #[inline]
+    pub fn last_tx_index(&self) -> Option<u32> {
+        self.last_tx_index
+    }
+
+    /// Returns `true` when this view reflects a speculative mid-block `apply_tx_logs` overlay.
+    #[inline]
+    pub fn is_mid_block(&self) -> bool {
+        self.is_mid_block
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.key_to_idx.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.key_to_idx.is_empty()
+    }
+
+    #[inline]
+    pub fn index_of(&self, key: PoolKey) -> Option<PoolIdx> {
+        self.key_to_idx.get(&key).copied()
+    }
+
+    #[inline]
+    pub fn is_pool_stale(&self, idx: PoolIdx) -> bool {
+        let i = idx.0 as usize;
+        self.retired.get(i).copied().unwrap_or(false)
+            || self.stale_flags.get(i).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    pub fn get_by_idx(&self, idx: PoolIdx) -> Option<&'a dyn VenuePool> {
+        let i = idx.0 as usize;
+        if self.retired.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        self.pools.get(i).map(|p| p.as_ref())
+    }
+
+    #[inline]
+    pub fn get(&self, key: PoolKey) -> Option<&'a dyn VenuePool> {
+        self.index_of(key).and_then(|idx| self.get_by_idx(idx))
+    }
+
+    #[inline]
+    pub fn get_as<T: 'static>(&self, key: PoolKey) -> Option<&'a T> {
+        self.get(key)?.as_any().downcast_ref::<T>()
+    }
+
+    #[inline]
+    pub fn pools_for_pair(&self, token_in: [u8; 20], token_out: [u8; 20]) -> &'a [PoolIdx] {
+        self.pair_to_pools
+            .get(&(token_in, token_out))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn quote_idx(&self, idx: PoolIdx, req: &QuoteRequest) -> Result<VenueQuote> {
+        let pool = self
+            .get_by_idx(idx)
+            .ok_or_else(|| anyhow!("unknown pool idx {}", idx.0))?;
+        eval_quote_on(
+            pool,
+            self.is_pool_stale(idx),
+            (self.block_number, self.block_timestamp),
+            self.overrides,
+            req,
+        )
+    }
+
+    pub fn quote(&self, key: PoolKey, req: &QuoteRequest) -> Result<VenueQuote> {
+        let idx = self
+            .index_of(key)
+            .ok_or_else(|| anyhow!("unknown pool key {key:?}"))?;
+        self.quote_idx(idx, req)
+    }
+
+    pub fn curve_idx(
+        &self,
+        idx: PoolIdx,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+    ) -> Result<PoolCurve> {
+        let pool = self
+            .get_by_idx(idx)
+            .ok_or_else(|| anyhow!("unknown pool idx {}", idx.0))?;
+        eval_curve_on(
+            pool,
+            self.is_pool_stale(idx),
+            (self.block_number, self.block_timestamp),
+            self.overrides,
+            token_in,
+            token_out,
+            ctx,
+        )
+    }
+
+    pub fn curve(
+        &self,
+        key: PoolKey,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+    ) -> Result<PoolCurve> {
+        let idx = self
+            .index_of(key)
+            .ok_or_else(|| anyhow!("unknown pool key {key:?}"))?;
+        self.curve_idx(idx, token_in, token_out, ctx)
+    }
+
+    pub fn capacity_idx(
+        &self,
+        idx: PoolIdx,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+    ) -> Result<PoolCapacity> {
+        let pool = self
+            .get_by_idx(idx)
+            .ok_or_else(|| anyhow!("unknown pool idx {}", idx.0))?;
+        eval_capacity_on(
+            pool,
+            self.is_pool_stale(idx),
+            (self.block_number, self.block_timestamp),
+            self.overrides,
+            token_in,
+            token_out,
+            ctx,
+        )
+    }
+
+    pub fn capacity(
+        &self,
+        key: PoolKey,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+    ) -> Result<PoolCapacity> {
+        let idx = self
+            .index_of(key)
+            .ok_or_else(|| anyhow!("unknown pool key {key:?}"))?;
+        self.capacity_idx(idx, token_in, token_out, ctx)
+    }
+
+    #[inline]
+    fn pair_view(&self) -> PairQueryView<'a> {
+        PairQueryView {
+            pools: self.pools,
+            stale_flags: self.stale_flags,
+            pair_to_pools: self.pair_to_pools,
+            overrides: self.overrides,
+            active_clock: (self.block_number, self.block_timestamp),
+        }
+    }
+
+    pub fn best_quote_for_pair(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in_raw: u128,
+        ctx: &QuoteContext,
+    ) -> Option<RankedVenueQuote> {
+        self.pair_view()
+            .best_quote_for_pair(token_in, token_out, amount_in_raw, ctx)
+    }
+
+    pub fn curves_for_pair_into(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        self.pair_view()
+            .curves_for_pair_into(token_in, token_out, ctx, out);
+    }
+
+    pub fn curves_for_pair(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+    ) -> Vec<(PoolKey, PoolCurve)> {
+        let mut out = Vec::new();
+        self.curves_for_pair_into(token_in, token_out, ctx, &mut out);
+        out
+    }
+
+    pub fn moose_lanes_for_pair(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        exclude_address: Option<[u8; 20]>,
+    ) -> Vec<MooseLaneDepth> {
+        self.pair_view()
+            .moose_lanes_for_pair(token_in, token_out, ctx, exclude_address)
+    }
+}
+
 struct SnapshotBus {
     generation: AtomicU64,
     latest: RwLock<Arc<VenueBranchSnapshot>>,
@@ -407,6 +662,28 @@ pub struct PoolPollRequest {
     pub calls: Vec<RpcCallSpec>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProposalTxAnchor {
+    block_number: u64,
+    parent_key: Option<ProposalKey>,
+    gap_detected: bool,
+    block_timestamp: u64,
+    base_fee_wei: u128,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct ProposalTxOverlay {
+    parent: Option<ProposalKey>,
+    block_number: u64,
+    block_timestamp: u64,
+    base_fee_wei: u128,
+    last_tx_index: Option<u32>,
+    pools: Arc<Vec<Arc<dyn VenuePool>>>,
+    stale_flags: Arc<Vec<bool>>,
+    seq: u64,
+}
+
 /// Deterministic, single-owner, Copy-on-Write reorg-proof venue state store.
 ///
 /// Designed to live either inside `EngineCore`'s `WorldState` (zero locks on the hot thread) or
@@ -416,6 +693,9 @@ pub struct VenueStore {
     cfg: VenueStoreConfig,
     /// Pool metadata table indexed by `PoolIdx` (`tokens` kept synchronized on dynamic updates).
     metas: Vec<PoolMetadata>,
+    /// Tombstone flags indexed by `PoolIdx` (`true` after [`Self::unregister_pool`]). Checked only
+    /// on cold/maintenance paths so hot-path pair/log routing pays zero extra branches.
+    retired: Arc<Vec<bool>>,
     key_to_idx: Arc<HashMap<PoolKey, PoolIdx>>,
     /// Full address -> pools index used for storage writes and logs without a `topics[1]` pool ID.
     addr_to_pools: HashMap<[u8; 20], Vec<PoolIdx>>,
@@ -446,6 +726,12 @@ pub struct VenueStore {
     /// Pre-`Block` buffered storage updates keyed by unseen `ProposalKey`.
     buffered_storage: BTreeMap<ProposalKey, Vec<(u64, StorageUpdate)>>,
 
+    /// Optional `BlockStart` anchors and speculative mid-block `apply_tx_logs` overlays keyed by
+    /// in-progress `ProposalKey`. Empty when unused (zero hot-path cost).
+    mid_block_anchors: HashMap<ProposalKey, ProposalTxAnchor>,
+    mid_block: HashMap<ProposalKey, ProposalTxOverlay>,
+    mid_block_seq: u64,
+
     overrides: Arc<OverridePipeline>,
     hooks: HookRegistry,
     snapshot_bus: Option<Arc<SnapshotBus>>,
@@ -462,6 +748,7 @@ impl VenueStore {
         Self {
             cfg,
             metas: Vec::new(),
+            retired: Arc::new(Vec::new()),
             key_to_idx: Arc::new(HashMap::new()),
             addr_to_pools: HashMap::new(),
             standalone_addr_to_pools: HashMap::new(),
@@ -479,6 +766,9 @@ impl VenueStore {
             node_seq: 0,
             generation: 0,
             buffered_storage: BTreeMap::new(),
+            mid_block_anchors: HashMap::new(),
+            mid_block: HashMap::new(),
+            mid_block_seq: 0,
             overrides: Arc::new(OverridePipeline::new()),
             hooks: HookRegistry::default(),
             snapshot_bus: None,
@@ -487,12 +777,12 @@ impl VenueStore {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.metas.len()
+        self.key_to_idx.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.metas.is_empty()
+        self.key_to_idx.is_empty()
     }
 
     #[inline]
@@ -634,16 +924,18 @@ impl VenueStore {
         }
         self.hooks.bind_pool(meta.key, idx);
         self.metas.push(meta);
+        Arc::make_mut(&mut self.retired).push(false);
         self.poll_states.push(PollState {
             last_polled_block: 0,
             last_polled_ms: 0,
             needs_refresh: !pool_arc.is_ready(),
         });
 
-        // Append the new pool slot across active baseline and all cached proposals so dense
-        // `PoolIdx` alignment holds across rollbacks. Uninitialized pools start marked stale so
-        // non-authoritative partial polls (e.g. V3 `slot0()` + `liquidity()` without tick maps)
-        // cannot enable quoting before an authoritative refresh or keyed snapshot arrives.
+        // Append the new pool slot across active baseline, cached proposals, and any active
+        // mid-block overlays so dense `PoolIdx` alignment holds across rollbacks. Uninitialized
+        // pools start marked stale so non-authoritative partial polls (e.g. V3 `slot0()` +
+        // `liquidity()` without tick maps) cannot enable quoting before an authoritative refresh
+        // or keyed snapshot arrives.
         let initial_stale = !pool_arc.is_ready();
         Arc::make_mut(&mut self.active_pools).push(Arc::clone(&pool_arc));
         Arc::make_mut(&mut self.active_stale).push(initial_stale);
@@ -651,9 +943,80 @@ impl VenueStore {
             Arc::make_mut(&mut node.pools).push(Arc::clone(&pool_arc));
             Arc::make_mut(&mut node.stale_flags).push(initial_stale);
         }
+        if !self.mid_block.is_empty() {
+            for overlay in self.mid_block.values_mut() {
+                Arc::make_mut(&mut overlay.pools).push(Arc::clone(&pool_arc));
+                Arc::make_mut(&mut overlay.stale_flags).push(initial_stale);
+            }
+        }
 
         self.bump_and_publish();
         Ok(idx)
+    }
+
+    /// Unregisters a previously registered pool by [`PoolKey`] without shifting existing
+    /// [`PoolIdx`] handles across cached proposals, hooks, or concurrent snapshots.
+    ///
+    /// Removes the pool from key, address, singleton, and pair indices, unbinds key-scoped hooks
+    /// (which automatically rebind if the same [`PoolKey`] is registered again later), disables RPC
+    /// polling for the retired slot, and marks the slot stale fail-closed across cached proposals
+    /// and mid-block overlays. Returns `true` if a live pool was removed.
+    pub fn unregister_pool(&mut self, key: PoolKey) -> bool {
+        let Some(idx) = self.key_to_idx.get(&key).copied() else {
+            return false;
+        };
+        let i = idx.0 as usize;
+        Arc::make_mut(&mut self.key_to_idx).remove(&key);
+
+        let meta = &self.metas[i];
+        let addrs: Vec<[u8; 20]> = if meta.subscribed_addresses.is_empty() {
+            vec![meta.key.primary_address()]
+        } else {
+            meta.subscribed_addresses.clone()
+        };
+        for &addr in &addrs {
+            if let Some(list) = self.addr_to_pools.get_mut(&addr) {
+                list.retain(|&x| x != idx);
+                if list.is_empty() {
+                    self.addr_to_pools.remove(&addr);
+                }
+            }
+            if let Some(list) = self.standalone_addr_to_pools.get_mut(&addr) {
+                list.retain(|&x| x != idx);
+                if list.is_empty() {
+                    self.standalone_addr_to_pools.remove(&addr);
+                }
+            }
+        }
+        if let PoolKey::Singleton { manager, pool_id } = meta.key
+            && let Some(list) = self.singleton_to_pools.get_mut(&(manager, pool_id))
+        {
+            list.retain(|&x| x != idx);
+            if list.is_empty() {
+                self.singleton_to_pools.remove(&(manager, pool_id));
+            }
+        }
+        let pair_map = Arc::make_mut(&mut self.pair_to_pools);
+        pair_map.retain(|_, list| {
+            list.retain(|&x| x != idx);
+            !list.is_empty()
+        });
+
+        self.hooks.unbind_pool(key, idx);
+        Arc::make_mut(&mut self.retired)[i] = true;
+        self.poll_states[i].needs_refresh = false;
+        Arc::make_mut(&mut self.active_stale)[i] = true;
+        for node in self.nodes.values_mut() {
+            Arc::make_mut(&mut node.stale_flags)[i] = true;
+        }
+        if !self.mid_block.is_empty() {
+            for overlay in self.mid_block.values_mut() {
+                Arc::make_mut(&mut overlay.stale_flags)[i] = true;
+            }
+        }
+
+        self.bump_and_publish();
+        true
     }
 
     /// Registers a declarative [`QuoteOverrideRule`] applied to quotes, curves, and capacities.
@@ -728,10 +1091,87 @@ impl VenueStore {
             generation: self.generation,
             pools: Arc::clone(&self.active_pools),
             stale_flags: Arc::clone(&self.active_stale),
+            retired: Arc::clone(&self.retired),
             key_to_idx: Arc::clone(&self.key_to_idx),
             pair_to_pools: Arc::clone(&self.pair_to_pools),
             overrides: Arc::clone(&self.overrides),
         }
+    }
+
+    /// Returns a zero-allocation borrowed [`VenueQueryView`] over the active completed-block branch.
+    #[inline]
+    pub fn active_view(&self) -> VenueQueryView<'_> {
+        VenueQueryView {
+            proposal_key: self.active_key,
+            block_number: self.active_block_number,
+            block_timestamp: self.active_timestamp,
+            last_tx_index: None,
+            is_mid_block: false,
+            pools: &self.active_pools,
+            stale_flags: &self.active_stale,
+            retired: &self.retired,
+            key_to_idx: &self.key_to_idx,
+            pair_to_pools: &self.pair_to_pools,
+            overrides: &self.overrides,
+        }
+    }
+
+    /// Returns a zero-allocation borrowed [`VenueQueryView`] over the speculative mid-block
+    /// transaction-log overlay for `proposal_key`, if one exists.
+    #[inline]
+    pub fn mid_block_view(&self, proposal_key: ProposalKey) -> Option<VenueQueryView<'_>> {
+        let overlay = self.mid_block.get(&proposal_key)?;
+        Some(VenueQueryView {
+            proposal_key: Some(proposal_key),
+            block_number: overlay.block_number,
+            block_timestamp: overlay.block_timestamp,
+            last_tx_index: overlay.last_tx_index,
+            is_mid_block: true,
+            pools: &overlay.pools,
+            stale_flags: &overlay.stale_flags,
+            retired: &self.retired,
+            key_to_idx: &self.key_to_idx,
+            pair_to_pools: &self.pair_to_pools,
+            overrides: &self.overrides,
+        })
+    }
+
+    /// Returns the speculative mid-block [`VenueQueryView`] for `proposal_key` if an overlay
+    /// exists, falling back to [`Self::active_view`] (zero allocations in both cases).
+    #[inline]
+    pub fn mid_block_view_or_active(&self, proposal_key: ProposalKey) -> VenueQueryView<'_> {
+        self.mid_block_view(proposal_key)
+            .unwrap_or_else(|| self.active_view())
+    }
+
+    /// Builds an owned, immutable [`VenueBranchSnapshot`] from an active mid-block overlay (O(1)
+    /// `Arc` clones), returning `None` if no overlay exists for `proposal_key`.
+    #[inline]
+    pub fn mid_block_snapshot(&self, proposal_key: ProposalKey) -> Option<VenueBranchSnapshot> {
+        let overlay = self.mid_block.get(&proposal_key)?;
+        Some(VenueBranchSnapshot {
+            proposal_key: Some(proposal_key),
+            block_number: overlay.block_number,
+            block_timestamp: overlay.block_timestamp,
+            generation: self.generation,
+            pools: Arc::clone(&overlay.pools),
+            stale_flags: Arc::clone(&overlay.stale_flags),
+            retired: Arc::clone(&self.retired),
+            key_to_idx: Arc::clone(&self.key_to_idx),
+            pair_to_pools: Arc::clone(&self.pair_to_pools),
+            overrides: Arc::clone(&self.overrides),
+        })
+    }
+
+    #[inline]
+    pub fn has_mid_block_overlay(&self, proposal_key: ProposalKey) -> bool {
+        self.mid_block.contains_key(&proposal_key)
+    }
+
+    pub fn clear_mid_block_overlay(&mut self, proposal_key: ProposalKey) -> bool {
+        let removed_anchor = self.mid_block_anchors.remove(&proposal_key).is_some();
+        let removed_overlay = self.mid_block.remove(&proposal_key).is_some();
+        removed_anchor || removed_overlay
     }
 
     #[inline]
@@ -741,26 +1181,39 @@ impl VenueStore {
 
     #[inline]
     pub fn is_pool_stale(&self, idx: PoolIdx) -> bool {
-        self.active_stale.get(idx.0 as usize).copied().unwrap_or(true)
+        let i = idx.0 as usize;
+        self.retired.get(i).copied().unwrap_or(false)
+            || self.active_stale.get(i).copied().unwrap_or(true)
     }
 
     #[inline]
     pub fn metadata(&self, idx: PoolIdx) -> Option<&PoolMetadata> {
-        self.metas.get(idx.0 as usize)
+        let i = idx.0 as usize;
+        if self.retired.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        self.metas.get(i)
     }
 
-    /// Returns metadata for every registered pool in dense [`PoolIdx`] order (`&self.metas`).
+    /// Returns metadata for every slot ever registered in dense [`PoolIdx`] order (`&self.metas`).
     ///
     /// Zero allocations, locks, or mutation. Feeds constructing an owned pre-allocation log filter
     /// during startup (before moving the store into `RuntimeBuilder::with_venue_store`) should
     /// inspect each entry's [`PoolMetadata::subscribed_addresses`] (defaulting to
     /// `[meta.key.primary_address()]` when empty), [`PoolMetadata::subscribed_topics`] (preserving
-    /// per-address wildcards when empty), and [`PoolMetadata::key`]. This slice describes the
-    /// registry at a point in time; if pools are registered later, refresh the feed filter and
-    /// reconcile missed blocks before relying on quotes.
+    /// per-address wildcards when empty), and [`PoolMetadata::key`]. If pools have been removed via
+    /// [`Self::unregister_pool`], use [`Self::active_metadata`] to iterate only live pools.
     #[inline]
     pub fn all_metadata(&self) -> &[PoolMetadata] {
         &self.metas
+    }
+
+    /// Iterates metadata for every currently registered (non-unregistered) pool (zero allocations).
+    #[inline]
+    pub fn active_metadata(&self) -> impl Iterator<Item = &PoolMetadata> {
+        self.metas.iter().enumerate().filter_map(|(i, m)| {
+            (!self.retired.get(i).copied().unwrap_or(false)).then_some(m)
+        })
     }
 
     /// Iterates every contract address subscribed by at least one registered pool (including
@@ -784,20 +1237,26 @@ impl VenueStore {
         self.singleton_to_pools.keys()
     }
 
-    /// Iterates `(PoolIdx, PoolKey)` for every registered pool on the active branch that is
-    /// currently stale or not yet ready (zero allocations).
+    /// Iterates `(PoolIdx, PoolKey)` for every active (non-unregistered) pool on the active branch
+    /// that is currently stale or not yet ready (zero allocations).
     pub fn stale_pools(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
         self.active_pools.iter().enumerate().filter_map(|(i, p)| {
+            if self.retired.get(i).copied().unwrap_or(false) {
+                return None;
+            }
             let idx = PoolIdx(i as u32);
             (self.is_pool_stale(idx) || !p.is_ready()).then(|| (idx, self.metas[i].key))
         })
     }
 
-    /// Iterates `(PoolIdx, PoolKey)` for every stale/unready pool on the active branch that cannot
-    /// self-recover via `VenueRpcPoller` (`!pool.supports_authoritative_rpc_recovery()`) and
+    /// Iterates `(PoolIdx, PoolKey)` for every active stale/unready pool on the active branch that
+    /// cannot self-recover via `VenueRpcPoller` (`!pool.supports_authoritative_rpc_recovery()`) and
     /// therefore requires an out-of-band [`Self::update_pool_snapshot`] (zero allocations).
     pub fn pools_needing_snapshot_recovery(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
         self.active_pools.iter().enumerate().filter_map(|(i, p)| {
+            if self.retired.get(i).copied().unwrap_or(false) {
+                return None;
+            }
             let idx = PoolIdx(i as u32);
             ((self.is_pool_stale(idx) || !p.is_ready()) && !p.supports_authoritative_rpc_recovery())
                 .then(|| (idx, self.metas[i].key))
@@ -806,7 +1265,11 @@ impl VenueStore {
 
     #[inline]
     pub fn get_by_idx(&self, idx: PoolIdx) -> Option<&dyn VenuePool> {
-        self.active_pools.get(idx.0 as usize).map(|p| p.as_ref())
+        let i = idx.0 as usize;
+        if self.retired.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        self.active_pools.get(i).map(|p| p.as_ref())
     }
 
     #[inline]
@@ -992,11 +1455,15 @@ impl VenueStore {
         self.nodes.clear();
         self.rejected_keys.clear();
         self.buffered_storage.clear();
+        self.mid_block_anchors.clear();
+        self.mid_block.clear();
         if changed_head {
             Arc::make_mut(&mut self.active_stale).fill(true);
-            for ps in &mut self.poll_states {
-                ps.needs_refresh = true;
-                ps.last_polled_ms = 0;
+            for (i, ps) in self.poll_states.iter_mut().enumerate() {
+                if !self.retired[i] {
+                    ps.needs_refresh = true;
+                    ps.last_polled_ms = 0;
+                }
             }
         }
         let ts = head.timestamp.unwrap_or(0);
@@ -1025,15 +1492,19 @@ impl VenueStore {
     /// Marks every registered pool stale and schedules an immediate RPC refresh, publishing an
     /// updated snapshot so concurrent readers fail closed until reconciliation completes.
     pub fn invalidate_all_pools(&mut self) {
+        self.mid_block_anchors.clear();
+        self.mid_block.clear();
         Arc::make_mut(&mut self.active_stale).fill(true);
         if let Some(ak) = self.active_key
             && let Some(node) = self.nodes.get_mut(&ak)
         {
             node.stale_flags = Arc::clone(&self.active_stale);
         }
-        for ps in &mut self.poll_states {
-            ps.needs_refresh = true;
-            ps.last_polled_ms = 0;
+        for (i, ps) in self.poll_states.iter_mut().enumerate() {
+            if !self.retired[i] {
+                ps.needs_refresh = true;
+                ps.last_polled_ms = 0;
+            }
         }
         self.bump_and_publish();
     }
@@ -1351,6 +1822,14 @@ impl VenueStore {
         }
 
         // 3. Insert node and promote to active tip when requested.
+        if next_logs_applied {
+            if !self.mid_block.is_empty() {
+                self.mid_block.remove(&key);
+            }
+            if !self.mid_block_anchors.is_empty() {
+                self.mid_block_anchors.remove(&key);
+            }
+        }
         self.node_seq = self.node_seq.saturating_add(1);
         self.nodes.insert(
             key,
@@ -1378,7 +1857,7 @@ impl VenueStore {
             self.active_stale = next_stale;
             if gap_detected {
                 for (i, ps) in self.poll_states.iter_mut().enumerate() {
-                    if self.active_stale[i] {
+                    if !self.retired[i] && self.active_stale[i] {
                         ps.needs_refresh = true;
                         ps.last_polled_ms = 0;
                     }
@@ -1445,6 +1924,335 @@ impl VenueStore {
         outcome
     }
 
+    /// Records the parent-proposal anchor and header metadata for an in-progress proposal
+    /// (`ChainEvent::BlockStart`) so subsequent [`Self::apply_tx_logs`] calls branch from the exact
+    /// parent proposal even across concurrent forks, without mutating completed-block state.
+    pub fn begin_mid_block(&mut self, head: &ChainBlockHead) {
+        let key = ProposalKey::from_head(head);
+        if self.rejected_keys.contains(&key)
+            || self.nodes.get(&key).is_some_and(|n| n.logs_applied)
+        {
+            return;
+        }
+        let (parent_key, gap_detected) = self.resolve_contiguous_parent_key(head);
+        let cap = self.cfg.max_buffered_proposals.max(1);
+        if self.mid_block_anchors.len() >= cap
+            && !self.mid_block_anchors.contains_key(&key)
+            && let Some(oldest) = self
+                .mid_block_anchors
+                .iter()
+                .min_by_key(|(_, a)| (a.block_number, a.seq))
+                .map(|(&k, _)| k)
+        {
+            self.mid_block_anchors.remove(&oldest);
+        }
+        self.mid_block_seq = self.mid_block_seq.saturating_add(1);
+        self.mid_block_anchors.insert(
+            key,
+            ProposalTxAnchor {
+                block_number: head.block_number,
+                parent_key,
+                gap_detected,
+                block_timestamp: head.timestamp.unwrap_or(0),
+                base_fee_wei: head.base_fee_wei,
+                seq: self.mid_block_seq,
+            },
+        );
+    }
+
+    /// Incrementally applies sub-block transaction logs (e.g. from Monad `TxnEnd` + `TxnLog`) into
+    /// a speculative mid-block CoW overlay scoped to `block.proposal_key`.
+    ///
+    /// Does **not** mutate completed-block `active_pools`, `ProposalTree`-aligned `nodes`, poll
+    /// state, `generation`, or `VenueSnapshotReader`. Callers query the resulting preview with zero
+    /// allocations via [`Self::mid_block_view`] or [`Self::mid_block_view_or_active`].
+    ///
+    /// When the completed block arrives via [`Self::apply_block`] /
+    /// [`Self::apply_block_with_activation`], the mid-block overlay is evicted automatically and
+    /// `BlockEnd`'s full logs are applied authoritatively from the parent proposal so incremental
+    /// reducers never double-apply.
+    ///
+    /// - Returns an empty outcome with zero allocations when `logs` touch no registered pool,
+    ///   `block.proposal_key` is `None`, the proposal was already rejected or completed, or
+    ///   `tx_index` is not strictly greater than the overlay's last applied `tx_index`.
+    pub fn apply_tx_logs(
+        &mut self,
+        block: &BlockContext,
+        parent_key: Option<ProposalKey>,
+        tx_index: Option<u32>,
+        logs: &[ChainLog],
+    ) -> VenueBlockApplyOutcome {
+        let Some(proposal_key) = block.proposal_key else {
+            return VenueBlockApplyOutcome::default();
+        };
+        if logs.is_empty()
+            || self.rejected_keys.contains(&proposal_key)
+            || self
+                .nodes
+                .get(&proposal_key)
+                .is_some_and(|n| n.logs_applied)
+        {
+            return VenueBlockApplyOutcome::default();
+        }
+        if let Some(ti) = tx_index
+            && let Some(existing) = self.mid_block.get(&proposal_key)
+            && existing.last_tx_index.is_some_and(|prev| ti <= prev)
+        {
+            return VenueBlockApplyOutcome::default();
+        }
+
+        // Fast-path scan: avoid creating/cloning an overlay when no log matches a registered pool.
+        let mut any_match = false;
+        'scan: for log in logs {
+            let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+            let (slice_a, slice_b) = self.matching_pool_slices(log);
+            for &idx in slice_a.iter().chain(slice_b.iter()) {
+                let meta = &self.metas[idx.0 as usize];
+                if meta.subscribed_topics.is_empty() || meta.subscribed_topics.contains(&topic0) {
+                    any_match = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !any_match {
+            if let Some(ti) = tx_index
+                && let Some(existing) = self.mid_block.get_mut(&proposal_key)
+            {
+                existing.last_tx_index = Some(ti);
+            }
+            return VenueBlockApplyOutcome::default();
+        }
+
+        // Materialize or fetch the proposal's mid-block CoW overlay.
+        if !self.mid_block.contains_key(&proposal_key) {
+            let anchor = self.mid_block_anchors.get(&proposal_key).copied();
+            let (resolved_parent, gap_detected, base_pools, base_stale, anchor_ts, anchor_base_fee) =
+                if let Some(existing_node) = self.nodes.get(&proposal_key) {
+                    (
+                        existing_node.parent,
+                        false,
+                        Arc::clone(&existing_node.pools),
+                        Arc::clone(&existing_node.stale_flags),
+                        existing_node.block_timestamp,
+                        0u128,
+                    )
+                } else if let Some(pk) = parent_key {
+                    if let Some(node) = self.nodes.get(&pk) {
+                        (
+                            Some(pk),
+                            false,
+                            Arc::clone(&node.pools),
+                            Arc::clone(&node.stale_flags),
+                            anchor.map_or(node.block_timestamp, |a| a.block_timestamp),
+                            anchor.map_or(0, |a| a.base_fee_wei),
+                        )
+                    } else {
+                        (
+                            Some(pk),
+                            true,
+                            Arc::clone(&self.active_pools),
+                            Arc::new(vec![true; self.metas.len()]),
+                            anchor.map_or(self.active_timestamp, |a| a.block_timestamp),
+                            anchor.map_or(0, |a| a.base_fee_wei),
+                        )
+                    }
+                } else if let Some(a) = anchor {
+                    let (bp, bs) = if a.gap_detected {
+                        (
+                            Arc::clone(&self.active_pools),
+                            Arc::new(vec![true; self.metas.len()]),
+                        )
+                    } else {
+                        a.parent_key
+                            .and_then(|p| self.nodes.get(&p))
+                            .map(|n| (Arc::clone(&n.pools), Arc::clone(&n.stale_flags)))
+                            .unwrap_or_else(|| {
+                                (Arc::clone(&self.active_pools), Arc::clone(&self.active_stale))
+                            })
+                    };
+                    (
+                        a.parent_key,
+                        a.gap_detected,
+                        bp,
+                        bs,
+                        a.block_timestamp,
+                        a.base_fee_wei,
+                    )
+                } else {
+                    (
+                        self.active_key,
+                        false,
+                        Arc::clone(&self.active_pools),
+                        Arc::clone(&self.active_stale),
+                        self.active_timestamp,
+                        0u128,
+                    )
+                };
+
+            let _ = gap_detected;
+            let cap = self.cfg.max_buffered_proposals.max(1);
+            if self.mid_block.len() >= cap
+                && let Some(oldest) = self
+                    .mid_block
+                    .iter()
+                    .min_by_key(|(_, o)| (o.block_number, o.seq))
+                    .map(|(&k, _)| k)
+            {
+                self.mid_block.remove(&oldest);
+            }
+            self.mid_block_seq = self.mid_block_seq.saturating_add(1);
+            let block_number = if block.block_number > 0 {
+                block.block_number
+            } else {
+                anchor.map_or(self.active_block_number.saturating_add(1), |a| a.block_number)
+            };
+            let block_timestamp = if block.timestamp > 0 {
+                block.timestamp
+            } else {
+                anchor_ts
+            };
+            let base_fee_wei = if block.base_fee_wei > 0 {
+                block.base_fee_wei
+            } else {
+                anchor_base_fee
+            };
+            self.mid_block.insert(
+                proposal_key,
+                ProposalTxOverlay {
+                    parent: resolved_parent,
+                    block_number,
+                    block_timestamp,
+                    base_fee_wei,
+                    last_tx_index: None,
+                    pools: base_pools,
+                    stale_flags: base_stale,
+                    seq: self.mid_block_seq,
+                },
+            );
+        }
+
+        let overlay = self
+            .mid_block
+            .get(&proposal_key)
+            .expect("mid_block overlay just ensured");
+        let effective_block = BlockContext {
+            block_number: if block.block_number > 0 {
+                block.block_number
+            } else {
+                overlay.block_number
+            },
+            proposal_key: Some(proposal_key),
+            timestamp: if block.timestamp > 0 {
+                block.timestamp
+            } else {
+                overlay.block_timestamp
+            },
+            base_fee_wei: if block.base_fee_wei > 0 {
+                block.base_fee_wei
+            } else {
+                overlay.base_fee_wei
+            },
+        };
+        let mut next_pools = Arc::clone(&overlay.pools);
+        let mut next_stale = Arc::clone(&overlay.stale_flags);
+        let mut working: HashMap<PoolIdx, Box<dyn VenuePool>> = HashMap::new();
+        let mut commit_indices: Vec<PoolIdx> = Vec::new();
+        let mut outcome = VenueBlockApplyOutcome {
+            proposal_key: Some(proposal_key),
+            updated_pools: Vec::new(),
+            rpc_refresh_needed: Vec::new(),
+        };
+
+        for log in logs {
+            let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+            let (slice_a, slice_b) = self.matching_pool_slices(log);
+            if slice_a.is_empty() && slice_b.is_empty() {
+                continue;
+            }
+            for &idx in slice_a.iter().chain(slice_b.iter()) {
+                let meta = &self.metas[idx.0 as usize];
+                if !meta.subscribed_topics.is_empty()
+                    && !meta.subscribed_topics.contains(&topic0)
+                {
+                    continue;
+                }
+                let pool = working
+                    .entry(idx)
+                    .or_insert_with(|| next_pools[idx.0 as usize].clone_box());
+                match pool.apply_log(log, &effective_block) {
+                    VenueDeltaOutcome::Ignored => {}
+                    VenueDeltaOutcome::Updated { event_tag } => {
+                        if !outcome.updated_pools.contains(&idx) {
+                            outcome.updated_pools.push(idx);
+                        }
+                        if !commit_indices.contains(&idx) {
+                            commit_indices.push(idx);
+                        }
+                        if pool.is_authoritative_log_event(event_tag)
+                            && pool.is_ready()
+                            && next_stale[idx.0 as usize]
+                        {
+                            Arc::make_mut(&mut next_stale)[idx.0 as usize] = false;
+                        }
+                    }
+                    VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                        if !next_stale[idx.0 as usize] {
+                            Arc::make_mut(&mut next_stale)[idx.0 as usize] = true;
+                        }
+                        if !commit_indices.contains(&idx) {
+                            commit_indices.push(idx);
+                        }
+                        outcome.rpc_refresh_needed.push((idx, reason));
+                    }
+                }
+            }
+        }
+
+        if !commit_indices.is_empty() {
+            let slice = Arc::make_mut(&mut next_pools);
+            for &idx in &commit_indices {
+                if let Some(boxed) = working.remove(&idx) {
+                    slice[idx.0 as usize] = Arc::from(boxed);
+                }
+            }
+        }
+        if let Some(overlay_mut) = self.mid_block.get_mut(&proposal_key) {
+            overlay_mut.block_number = effective_block.block_number;
+            overlay_mut.block_timestamp = effective_block.timestamp;
+            overlay_mut.base_fee_wei = effective_block.base_fee_wei;
+            overlay_mut.pools = next_pools;
+            overlay_mut.stale_flags = next_stale;
+            if let Some(ti) = tx_index {
+                overlay_mut.last_tx_index = Some(ti);
+            }
+        }
+        outcome
+    }
+
+    #[inline]
+    fn matching_pool_slices(&self, log: &ChainLog) -> (&[PoolIdx], &[PoolIdx]) {
+        if log.topics.len() >= 2 {
+            let standalone = self
+                .standalone_addr_to_pools
+                .get(&log.address)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let singletons = self
+                .singleton_to_pools
+                .get(&(log.address, log.topics[1]))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            (standalone, singletons)
+        } else {
+            let all = self
+                .addr_to_pools
+                .get(&log.address)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            (all, &[])
+        }
+    }
+
     /// Applies a single EVM storage slot write (either immediately on an existing proposal /
     /// active tip, or buffered for an unseen speculative `proposal_id`).
     pub fn apply_storage_update(
@@ -1474,6 +2282,33 @@ impl VenueStore {
                 let buf = self.buffered_storage.entry(pk).or_default();
                 if buf.len() < self.cfg.max_buffered_storage_per_proposal {
                     buf.push((block_number, update));
+                }
+                if let Some(overlay) = self.mid_block.get_mut(&pk)
+                    && let Some(candidates) = self.addr_to_pools.get(&update.address)
+                {
+                    let block_ctx = BlockContext {
+                        block_number,
+                        proposal_key: Some(pk),
+                        timestamp: overlay.block_timestamp,
+                        base_fee_wei: overlay.base_fee_wei,
+                    };
+                    for &idx in candidates {
+                        let mut cloned = overlay.pools[idx.0 as usize].clone_box();
+                        match cloned.apply_storage_update(&update, &block_ctx) {
+                            VenueDeltaOutcome::Ignored => {}
+                            VenueDeltaOutcome::Updated { .. } => {
+                                Arc::make_mut(&mut overlay.pools)[idx.0 as usize] =
+                                    Arc::from(cloned);
+                            }
+                            VenueDeltaOutcome::NeedsRpcRefresh(_) => {
+                                Arc::make_mut(&mut overlay.stale_flags)[idx.0 as usize] = true;
+                                if !cloned.is_ready() {
+                                    Arc::make_mut(&mut overlay.pools)[idx.0 as usize] =
+                                        Arc::from(cloned);
+                                }
+                            }
+                        }
+                    }
                 }
                 return VenueBlockApplyOutcome::default();
             }
@@ -1886,6 +2721,31 @@ impl VenueStore {
             cursor = parent;
             hops += 1;
         }
+        if !self.mid_block.is_empty() {
+            let matching_overlays: Vec<ProposalKey> = self
+                .mid_block
+                .iter()
+                .filter_map(|(&ok, overlay)| {
+                    let parent_matches = match (overlay.parent, stop_at) {
+                        (Some(op), Some(sa)) => self.is_contiguous_descendant(op, sa),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    (parent_matches && Arc::ptr_eq(&overlay.pools[idx.0 as usize], prev_pool))
+                        .then_some(ok)
+                })
+                .collect();
+            for ok in matching_overlays {
+                if let Some(overlay) = self.mid_block.get_mut(&ok) {
+                    if !Arc::ptr_eq(&overlay.pools[idx.0 as usize], updated) {
+                        Arc::make_mut(&mut overlay.pools)[idx.0 as usize] = Arc::clone(updated);
+                    }
+                    if overlay.stale_flags[idx.0 as usize] != new_stale {
+                        Arc::make_mut(&mut overlay.stale_flags)[idx.0 as usize] = new_stale;
+                    }
+                }
+            }
+        }
     }
 
     /// Rejects a proposal identified by `(block_number, block_hash, proposal_id)`, resolving
@@ -1928,6 +2788,12 @@ impl VenueStore {
         }
         self.rejected_keys.insert(key);
         self.buffered_storage.remove(&key);
+        if !self.mid_block.is_empty() {
+            self.mid_block.remove(&key);
+        }
+        if !self.mid_block_anchors.is_empty() {
+            self.mid_block_anchors.remove(&key);
+        }
 
         if !self.nodes.contains_key(&key) {
             return VenueRollbackOutcome::InactivePruned { pruned_count: 0 };
@@ -1960,6 +2826,14 @@ impl VenueStore {
             self.nodes.remove(&k);
             self.buffered_storage.remove(&k);
         }
+        if !self.mid_block.is_empty() {
+            self.mid_block
+                .retain(|k, o| !to_prune.contains(k) && !o.parent.is_some_and(|p| to_prune.contains(&p)));
+        }
+        if !self.mid_block_anchors.is_empty() {
+            self.mid_block_anchors
+                .retain(|k, a| !to_prune.contains(k) && !a.parent_key.is_some_and(|p| to_prune.contains(&p)));
+        }
 
         if !active_affected {
             return VenueRollbackOutcome::InactivePruned { pruned_count };
@@ -1989,9 +2863,11 @@ impl VenueStore {
         self.active_block_number = 0;
         self.active_timestamp = 0;
         Arc::make_mut(&mut self.active_stale).fill(true);
-        for ps in &mut self.poll_states {
-            ps.needs_refresh = true;
-            ps.last_polled_ms = 0;
+        for (i, ps) in self.poll_states.iter_mut().enumerate() {
+            if !self.retired[i] {
+                ps.needs_refresh = true;
+                ps.last_polled_ms = 0;
+            }
         }
         self.bump_and_publish();
         VenueRollbackOutcome::NoSurvivingAncestor { pruned_count }
@@ -2031,6 +2907,14 @@ impl VenueStore {
             let active = self.active_key;
             self.nodes
                 .retain(|&k, n| Some(k) == active || n.block_number >= self.finalized_block);
+            if !self.mid_block.is_empty() {
+                self.mid_block
+                    .retain(|&k, o| k != key && o.block_number > self.finalized_block);
+            }
+            if !self.mid_block_anchors.is_empty() {
+                self.mid_block_anchors
+                    .retain(|&k, a| k != key && a.block_number > self.finalized_block);
+            }
             return VenueFinalizationOutcome::Unchanged;
         };
 
@@ -2061,6 +2945,20 @@ impl VenueStore {
             .filter(|&k| self.is_descendant(k, key))
             .collect();
         self.nodes.retain(|k, _| keep.contains(k));
+        if !self.mid_block.is_empty() {
+            self.mid_block.retain(|&k, o| {
+                k != key
+                    && o.block_number > self.finalized_block
+                    && o.parent.is_none_or(|p| keep.contains(&p))
+            });
+        }
+        if !self.mid_block_anchors.is_empty() {
+            self.mid_block_anchors.retain(|&k, a| {
+                k != key
+                    && a.block_number > self.finalized_block
+                    && a.parent_key.is_none_or(|p| keep.contains(&p))
+            });
+        }
         if let Some(fin) = self.nodes.get_mut(&key) {
             fin.parent = None;
         }
@@ -2072,6 +2970,9 @@ impl VenueStore {
     pub fn pools_due_for_rpc_poll(&self, current_block: u64, now_ms: u64) -> Vec<PoolPollRequest> {
         let mut out = Vec::new();
         for (i, meta) in self.metas.iter().enumerate() {
+            if self.retired[i] {
+                continue;
+            }
             let ps = self.poll_states[i];
             let pool = &self.active_pools[i];
             let is_stale = self.active_stale.get(i).copied().unwrap_or(false);
@@ -2130,8 +3031,10 @@ impl VenueStore {
     /// Marks every registered pool as needing an RPC refresh on the next poll tick (pools without
     /// `rpc_poll_specs()` remain unaffected).
     pub fn mark_all_needs_rpc_refresh(&mut self) {
-        for ps in &mut self.poll_states {
-            ps.needs_refresh = true;
+        for (i, ps) in self.poll_states.iter_mut().enumerate() {
+            if !self.retired[i] {
+                ps.needs_refresh = true;
+            }
         }
     }
 
@@ -2261,6 +3164,9 @@ impl VenueStore {
     fn sync_metadata_and_pair_index(&mut self) {
         let mut changed = false;
         for (i, pool) in self.active_pools.iter().enumerate() {
+            if self.retired[i] {
+                continue;
+            }
             let pool_tokens = &pool.metadata().tokens;
             if self.metas[i].tokens != *pool_tokens {
                 self.metas[i].tokens = pool_tokens.clone();
@@ -2272,6 +3178,9 @@ impl VenueStore {
         }
         let mut next_pairs: PairPoolIndex = HashMap::new();
         for (idx_u, meta) in self.metas.iter().enumerate() {
+            if self.retired[idx_u] {
+                continue;
+            }
             let idx = PoolIdx(idx_u as u32);
             for (i, ti) in meta.tokens.iter().enumerate() {
                 for (j, tj) in meta.tokens.iter().enumerate() {
@@ -2355,6 +3264,9 @@ impl VenueStore {
             return;
         }
         for i in 0..self.active_pools.len() {
+            if self.retired[i] {
+                continue;
+            }
             let idx = PoolIdx(i as u32);
             if exclude.contains(&idx) || !self.hooks.has_hooks_for(idx) {
                 continue;

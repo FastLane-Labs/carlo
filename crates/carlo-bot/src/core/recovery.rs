@@ -278,9 +278,21 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) -> bool {
         match chain_ev {
-            ChainEvent::BlockStart(_) | ChainEvent::BlockQc { .. } => {
-                // Early consensus proposal start and QC wake Strategy immediately without
-                // altering the completed pool snapshot in ProposalTree.
+            ChainEvent::BlockStart(head) => {
+                // Early consensus proposal start wakes Strategy immediately without altering the
+                // completed pool snapshot in ProposalTree. When mid-block venue tx logs are opted
+                // in, record the proposal anchor so subsequent `TxnEnd` logs branch off the exact
+                // parent proposal.
+                if self.venue_mid_block_tx_logs
+                    && let Some(venues) = self.world.venues.as_mut()
+                {
+                    venues.begin_mid_block(head);
+                }
+                true
+            }
+
+            ChainEvent::BlockQc { .. } => {
+                // Early consensus QC wakes Strategy immediately without altering ProposalTree.
                 true
             }
 

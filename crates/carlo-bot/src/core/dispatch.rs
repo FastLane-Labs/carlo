@@ -109,6 +109,32 @@ impl<S: Strategy> EngineCore<S> {
                     cmds.push(Command::RefreshLendingExposures { epoch, head, snap });
                 }
             }
+            Action::RegisterAndHydrateVenuePool { pool, block } => {
+                if let Some(venues) = self.world.venues.as_mut() {
+                    let pool_key = pool.metadata().key;
+                    let now_ms = self.world.now_unix_ns / 1_000_000;
+                    if let Err(err) = venues.register_and_hydrate_pool(pool, &block, now_ms) {
+                        warn!(
+                            pool = ?pool_key,
+                            block = block.block_number,
+                            error = %err,
+                            "failed registering/hydrating venue pool in WorldState.venues"
+                        );
+                    }
+                } else {
+                    warn!("ignoring RegisterAndHydrateVenuePool: no VenueStore attached");
+                }
+            }
+            Action::UnregisterVenuePool(pool_key) => {
+                if let Some(venues) = self.world.venues.as_mut() {
+                    venues.unregister_pool(pool_key);
+                } else {
+                    warn!(
+                        pool = ?pool_key,
+                        "ignoring UnregisterVenuePool: no VenueStore attached"
+                    );
+                }
+            }
             Action::CustomEffect(payload) => cmds.push(Command::Custom(payload)),
         }
     }
