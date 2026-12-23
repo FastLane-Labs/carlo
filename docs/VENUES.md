@@ -20,7 +20,7 @@
 **Model capability** (what data a model can decode and what proves its state complete after a gap) is independent of the **configured `UpdateMode` schedule** (`EventsOnly`, `RpcPoll { interval_blocks, min_interval_ms }`, or `Hybrid { reconcile_every_blocks, min_interval_ms }`):
 
 - Setting `UpdateMode::RpcPoll` on a model whose `rpc_poll_specs()` is empty (e.g., `OrderBookPool`, V4 `ConcentratedLiquidityPool`) schedules zero RPC calls.
-- Setting `UpdateMode::EventsOnly` on a model that does not implement `apply_log` (e.g., `HanjiPool`, `CrystalPool`, `LfjPoePool`) means state only changes via `update_pool_snapshot` or `apply_rpc_responses`.
+- Setting `UpdateMode::EventsOnly` on a model that does not implement `apply_log` (e.g., `HanjiPool`, `LfjPoePool`, or `CrystalPool` in legacy manual/sampled mode) means state only changes via `update_pool_snapshot` or `apply_rpc_responses`.
 - **Storage reducers:** `VenuePool::apply_storage_update` and `VenueStore::apply_storage_update` are supported for custom pools, including pre-`Block` proposal buffering. **None of the 18 built-in models below override `apply_storage_update`**; all built-in incremental reducers operate on EVM logs (`apply_log`) or RPC reads (`rpc_poll_specs`).
 
 ### Concrete Built-In Models
@@ -43,7 +43,7 @@
 | **`OrderBookPool`** | `replace_book(bids, asks, block)` / `apply_level_delta(...)` | None | None | **`update_pool_snapshot` only** |
 | **`KuruV2Pool`** | Pass `KuruMarketParams` to `new(...)`, then `set_snapshot(orders, bands, market_state, last_trade_id, block)` | `MarketStateUpdated`, `BookUpdatesPacked`, `TradesPacked`, `PassiveBandUpdated`, fee/freeze/upgrade events | `getMarketParams()`, `marketState()`, `getL2Book(uint256)` | **`update_pool_snapshot` only** (aggregate L2 cannot reconstruct FIFO order IDs or passive bands) |
 | **`HanjiPool`** | `set_book(bids, asks, asks_truncated, block)` | None | `getConfig()` + (when `FastQuoterHelper` is configured) bid & ask `assembleOrderbookFromOrders` | Both bid and ask `assembleOrderbookFromOrders` RPC responses (`getConfig()` alone does not clear staleness) or `update_pool_snapshot` |
-| **`CrystalPool`** | `replace_book(bids, asks, block)` or `with_quote_probe_ladders(...)` | None | `ICrystalExchange.getQuote(...)` per configured sell/buy probe amount | Configured sell/buy `getQuote` probe RPC responses (`SampledCurveLadder`) or `update_pool_snapshot` |
+| **`CrystalPool`** | Legacy: `replace_book(bids, asks, block)` or `with_quote_probe_ladders(...)`. Opt-in event book: `with_event_book_config(cfg)` + `seed_event_book(bids_quote_raw, asks_base_raw, block)` | Legacy: none. Event book: `OrdersUpdated`, `Fill`, `MarketParamsChanged` (`Trade` and AMM `Sync` ignored; resting CLOB only) | Legacy: `ICrystalExchange.getQuote(...)` per configured sell/buy probe amount. Event book: none | Legacy: configured sell/buy `getQuote` probe RPC responses or `update_pool_snapshot`. Event book: **`update_pool_snapshot` only** (`Sync`, partial fills, and sampled quote ladders never clear staleness) |
 | **`PropAmmVenuePool`** | `PropAmmVenuePool::from_snapshot(addr, label, snap, mode)` | `apply_prop_amm_log` (Wire v9 lanes; structural mutations emit `NeedsRpcRefresh`) | `getPoolData(0, 20)` | `getPoolData` RPC (using default or custom `PoolStateDecoder`) or `update_pool_snapshot` |
 
 > **Helper type:** `SampledCurveLadder` (`carlo_venues::SampledCurveLadder`) fits piecewise-monotonic quotes/curves from `(amount_in, amount_out)` probe samples and is used internally by `CrystalPool` and `LfjPoePool`.
@@ -273,7 +273,16 @@ Pools are marked stale fail-closed (returning errors from `quote`/`curve`/`capac
 
 Recovery enforces contiguous active-lineage provenance (`is_contiguous_descendant`, refusing to cross an unlinked post-gap edge), monotonic `last_updated_block()`, and intervening-mutation detection (`Arc::ptr_eq(&origin.pools[idx], &prev_pool)`):
 - Late `apply_rpc_responses` / `update_pool_snapshot` replies from rejected proposals, inactive siblings, pruned descendants, or pre-gap ancestors return `Ok(false)` without touching active state.
-- For models whose `is_authoritative_rpc_refresh` returns `false` (`ConcentratedLiquidityPool`, `KuruV2Pool`, `MetricPool`, `OrderBookPool`), recover stale pools via an out-of-band `VenueStore::update_pool_snapshot` keyed to the source proposal.
+- For models whose `is_authoritative_rpc_refresh` returns `false` (`ConcentratedLiquidityPool`, `KuruV2Pool`, `MetricPool`, `OrderBookPool`, and `CrystalPool` in opt-in event-replay orderbook mode), recover stale pools via an out-of-band `VenueStore::update_pool_snapshot` keyed to the source proposal.
+
+### Crystal Opt-In Event-Replay Orderbook Mode & Rollback
+
+By default, `CrystalPool::new(...)` preserves legacy manual WAD orderbook (`replace_book`) and sampled `ICrystalExchange.getQuote(...)` ladder (`with_quote_probe_ladders`) modes. To enable onchain event-replay orderbook mode:
+
+1. Construct an unseeded pool with `CrystalPool::new(...).with_event_book_config(cfg)?` (validated against onchain `marketType`, `tickSize`, `maxPrice`, `scaleFactor`, `takerFee`, `makerRebate`, `minSize`, and `isAMMEnabled`). It starts uninitialized (`!has_branch_state()`) with `subscribed_addresses = [exchange]` and `subscribed_topics` narrowed to Crystal's orderbook events.
+2. Obtain a complete, block-hash-pinned resting CLOB seed (bids in raw quote units, asks in raw base units) at a known proposal, populate a fresh pool via `seed_event_book(...)` / `with_seeded_event_book(...)`, and install it with `VenueStore::update_pool_snapshot(key, pool, &block_ctx, now_ms)`.
+3. **Resting CLOB scope & fail-closed recovery:** Event-book mode tracks resting CLOB orders only (it does not model combined hybrid AMM + CLOB output). Malformed logs, impossible removals, crossed books, unresolved fill deficits, `isAMMEnabled` transitions, or block gaps withdraw quotes immediately until replaced via `update_pool_snapshot`. Empty sides never fall back to a sampled ladder, and `Sync`, partial `Fill`, or `apply_rpc_responses` calls cannot revive a stale event book.
+4. **Switching back or reseeding:** To revert to legacy sampled `getQuote` ladder or manual mode in place, construct a new `CrystalPool::new(...)` **without** `with_event_book_config(...)`, populate it via `replace_book(...)` or `with_quote_probe_ladders(...)` + `apply_rpc_responses(...)` (with the desired `UpdateMode`, e.g. `RpcPoll`), and replace the registered slot via `VenueStore::update_pool_snapshot` keyed to the active proposal. `VenueStore::pools_due_for_rpc_poll` reads the active pool's `UpdateMode` immediately on that branch (and reverts cleanly on rollback); because global address/topic subscription indices remain fixed from registration, rebuild `VenueStore` and your feed filter on restart for permanent rollbacks so exchange logs are no longer dispatched to the legacy pool. To reseed event-book mode after a gap or invalidation, repeat step 2 with a fresh snapshot pinned to the active proposal.
 
 ### Limits of the Default HTTP RPC Feed (`RpcPollingChainFeed`)
 

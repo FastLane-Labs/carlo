@@ -25,7 +25,7 @@ pub use balancer_v3::{
 };
 pub use concentrated::ConcentratedLiquidityPool;
 pub use cryptoswap::CryptoSwapPool;
-pub use crystal::CrystalPool;
+pub use crystal::{CRYSTAL_FEE_SCALE, CrystalEventBookConfig, CrystalPool};
 pub use hanji::{HANJI_FEE_SCALE, HANJI_MAX_BUY_PRICE, HanjiLevel, HanjiPool};
 pub use kuru_v2::{
     KURU_FEE_DENOM, KuruFeeState, KuruMarketParams, KuruOrder, KuruPassiveBand, KuruV2Pool,
