@@ -542,6 +542,16 @@ pub trait VenuePool: Send + Sync + 'static {
     fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
         self.is_ready() && !responses.is_empty()
     }
+
+    /// Returns `true` if this pool holds branch-specific onchain state that must not be copied
+    /// across unrelated cached proposals during [`crate::VenueStore::register_pool`].
+    ///
+    /// Defaults to `self.is_ready() || self.last_updated_block() != 0`. Models whose builders can
+    /// populate branch-dependent state before `is_ready()` becomes `true` (such as
+    /// `ConcentratedLiquidityPool` tick maps) override this to return `true`.
+    fn has_branch_state(&self) -> bool {
+        self.is_ready() || self.last_updated_block() != 0
+    }
 }
 
 /// Numerical 3-point curve derivative fallback for custom pools that only implement `quote()` and

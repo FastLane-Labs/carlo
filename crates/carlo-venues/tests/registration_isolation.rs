@@ -210,3 +210,107 @@ fn losing_the_last_tip_does_not_reopen_startup_registration() {
     s.register_pool(funded(101, 2_000)).unwrap();
     assert_eq!(s.quote(KEY, &request()).unwrap().amount_out_raw, 181);
 }
+
+fn blank_v3() -> carlo_venues::ConcentratedLiquidityPool {
+    carlo_venues::ConcentratedLiquidityPool::new_v3(
+        ADDR,
+        "v3",
+        TokenInfo::new(BASE, 6),
+        TokenInfo::new(QUOTE, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+}
+
+#[test]
+fn child_only_tick_state_must_not_be_copied_to_parent() {
+    let (mut s, a) = at_child();
+    let tick_only = blank_v3().with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    let before = s.generation();
+    assert!(s.register_pool(Box::new(tick_only)).is_err());
+    assert_eq!(s.generation(), before);
+    assert_eq!(s.index_of(KEY), None);
+    s.reject_proposal(ProposalKey::from_head(&a));
+    assert_eq!(s.index_of(KEY), None);
+}
+
+#[test]
+fn unhydrated_parent_does_not_quote_from_slot0_and_liquidity_alone() {
+    use carlo_venues::models::concentrated::{RPC_TAG_LIQUIDITY, RPC_TAG_SLOT0};
+    use carlo_venues::{U256, VenuePool};
+
+    let (mut s, a) = at_child();
+    s.register_pool(Box::new(blank_v3())).unwrap();
+    let child = blank_v3()
+        .with_state(U256::Q96, 0, 1_000_000, 101)
+        .with_ticks([(-120, 1_000_000), (120, -1_000_000)]);
+    assert!(
+        s.update_pool_snapshot(KEY, Box::new(child), &context(&a), 1_000)
+            .unwrap()
+    );
+    s.reject_proposal(ProposalKey::from_head(&a));
+    assert_eq!(s.active_block_number(), 100);
+    assert_eq!(s.pools_due_for_rpc_poll(100, 2_000).len(), 1);
+
+    // Non-authoritative V3 `slot0()` + `liquidity()` poll lacks initialized ticks and must not
+    // clear staleness on an unhydrated slot.
+    let slot0 = [U256::Q96.to_be_bytes(), [0; 32]].concat();
+    let liquidity = U256::from_u128(1_000_000).to_be_bytes().to_vec();
+    let replies = [(RPC_TAG_SLOT0, slot0), (RPC_TAG_LIQUIDITY, liquidity)];
+    let parent = context(&head(100, 1, None));
+    s.apply_rpc_responses(KEY, &parent, &replies, 2_000).unwrap();
+
+    let req = QuoteRequest::new(BASE, QUOTE, 10_000, QuoteContext::direct());
+    let complete = blank_v3()
+        .with_state(U256::Q96, 0, 1_000_000, 100)
+        .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    let expected = complete.quote(&req).unwrap();
+    assert!(s.quote(KEY, &req).is_err());
+
+    assert!(
+        s.update_pool_snapshot(KEY, Box::new(complete), &parent, 3_000)
+            .unwrap()
+    );
+    assert_eq!(s.quote(KEY, &req).unwrap().amount_out_raw, expected.amount_out_raw);
+}
+
+#[test]
+fn delayed_seed_from_before_a_gap_must_not_revalidate_the_tip() {
+    let (mut s, a) = at_child();
+    s.register_pool(Box::new(empty_pool())).unwrap();
+
+    // Missing blocks 102..=103: block 104 references an unknown parent.
+    let after_gap = head(104, 5, Some(4));
+    s.apply_block(&after_gap, &[]);
+    assert!(s.is_pool_stale(s.index_of(KEY).unwrap()));
+
+    // Delayed pre-gap snapshot (block 101) must be discarded rather than clearing staleness at 104.
+    assert!(
+        !s.update_pool_snapshot(KEY, funded(101, 2_000), &context(&a), 2_000)
+            .unwrap()
+    );
+    assert!(s.quote(KEY, &request()).is_err());
+
+    // Fresh snapshot pinned to the post-gap tip restores quoting cleanly.
+    assert!(
+        s.update_pool_snapshot(KEY, funded(104, 1_000), &context(&after_gap), 3_000)
+            .unwrap()
+    );
+    assert_eq!(s.quote(KEY, &request()).unwrap().amount_out_raw, 90);
+}
+
+#[test]
+fn contiguous_untouched_ancestor_snapshot_still_applies() {
+    let (mut s, a) = at_child();
+    s.register_pool(Box::new(empty_pool())).unwrap();
+
+    // Contiguous child block 102 with no logs for this pool preserves unbroken coverage from 101.
+    let b102 = head(102, 3, Some(2));
+    s.apply_block(&b102, &[]);
+    assert!(
+        s.update_pool_snapshot(KEY, funded(101, 2_000), &context(&a), 2_000)
+            .unwrap()
+    );
+    assert_eq!(s.quote(KEY, &request()).unwrap().amount_out_raw, 181);
+}
