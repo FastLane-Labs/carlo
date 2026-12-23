@@ -472,6 +472,17 @@ pub trait VenuePool: Send + Sync + 'static {
     /// Deep-clones this pool instance on Copy-on-Write proposal mutation.
     fn clone_box(&self) -> Box<dyn VenuePool>;
 
+    /// Returns a branch-neutral, uninitialized clone of this pool preserving its static metadata,
+    /// subscriptions, and immutable configuration while clearing all dynamic branch state so that
+    /// `!blank.has_branch_state() && !blank.is_ready() && blank.last_updated_block() == 0`.
+    ///
+    /// Used by [`crate::VenueStore::register_and_hydrate_pool`] (or manual two-step hydration) so
+    /// off-thread hydrators only need to construct and pass a single hydrated `Box<dyn VenuePool>`.
+    /// All built-in venue models implement this method; custom models return `None` by default.
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        None
+    }
+
     /// Downcast escape hatch for strategies that want concrete venue internals (e.g., tick maps
     /// or orderbook depth levels).
     fn as_any(&self) -> &dyn Any;
@@ -544,6 +555,16 @@ pub trait VenuePool: Send + Sync + 'static {
     /// reads that leave unobserved liquidity/tick state behind).
     fn is_authoritative_rpc_refresh(&self, responses: &[(u32, Vec<u8>)]) -> bool {
         self.is_ready() && !responses.is_empty()
+    }
+
+    /// Returns `true` if this pool declares RPC calls capable of clearing post-gap or
+    /// uninitialized staleness via `apply_rpc_responses` (as opposed to snapshot-only models such
+    /// as `ConcentratedLiquidityPool`, `KuruV2Pool`, `MetricPool`, `OrderBookPool`, and event-book
+    /// `CrystalPool`, which require an out-of-band `VenueStore::update_pool_snapshot`).
+    ///
+    /// Built-in models override this without allocating; defaults to `!self.rpc_poll_specs().is_empty()`.
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        !self.rpc_poll_specs().is_empty()
     }
 
     /// Returns `true` if this pool holds branch-specific onchain state that must not be copied

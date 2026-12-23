@@ -165,6 +165,19 @@ impl VenuePool for ConstantProductV2Pool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        let mut blank = self.clone();
+        blank.reserve0 = 0;
+        blank.reserve1 = 0;
+        blank.ready = false;
+        blank.last_block = 0;
+        Some(Box::new(blank))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

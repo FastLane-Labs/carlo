@@ -291,6 +291,24 @@ impl VenuePool for WoofiPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        let mut blank = self.clone();
+        for (i, ts) in blank.tokens.iter_mut().enumerate() {
+            ts.reserve = 0;
+            ts.oracle_price_1e8 = 0;
+            ts.spread_wad = 0;
+            ts.coeff_wad = 0;
+            ts.feasible = i == 0;
+        }
+        blank.ready = false;
+        blank.last_block = 0;
+        Some(Box::new(blank))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        self.oracle.is_some()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -510,6 +510,29 @@ impl VenuePool for ConcentratedLiquidityPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            token0: self.token0,
+            token1: self.token1,
+            fee_pips: self.fee_pips,
+            tick_spacing: self.tick_spacing,
+            sqrt_price_x96: U256::ZERO,
+            tick: 0,
+            liquidity: 0,
+            ticks: BTreeMap::new(),
+            base_gas: self.base_gas,
+            gas_per_tick: self.gas_per_tick,
+            max_ticks_walked: self.max_ticks_walked,
+            ready: false,
+            last_block: 0,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

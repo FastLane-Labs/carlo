@@ -72,6 +72,7 @@ cargo run --release -p carlo-inprocess -- \
 - **Auto-detected Monte JSON formats:** `runtime.json` (`RuntimeConfig`), `strategy.json` (`StrategyConfig`), and `valuation.json` (`monte.fitting.save_signal()`).
 - **`--pin-cpu <CORE>` / `--busy-poll`:** Pins Core's single OS thread on Linux (`sched_setaffinity`) and enables spin-polling (also configurable under `[runtime]` in TOML).
 - **Opt-in venue RPC batching (`[chain].venue_rpc_batch_size`):** Defaults to `1` (direct individual `eth_call`s). Set to a positive integer `> 1` to pack multi-call venue pool refreshes into JSON-RPC 2.0 batches pinned to the same EIP-1898 `blockHash` (`0` is rejected at config validation). Restore `venue_rpc_batch_size = 1` at any time to disable batching immediately if an RPC provider rejects JSON-RPC batches.
+- **Embedder wrapper configs with unknown-key diagnostics:** Downstream binaries that wrap `BotConfig` alongside custom top-level sections should avoid `#[serde(flatten)]` (which buffers through Serde's `FlatMapDeserializer` and blinds `serde_ignored`). Instead, parse to `toml::Table` or `serde_json::Map`, remove your custom section(s), and pass the remaining table/map directly to `BotConfig::from_toml_table_with_diagnostics` or `BotConfig::from_json_value_with_diagnostics`.
 
 ### Three Progressive Modes (`--shadow-mode`)
 

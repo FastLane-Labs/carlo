@@ -129,6 +129,26 @@ impl VenueBranchSnapshot {
         self.stale_flags.get(idx.0 as usize).copied().unwrap_or(true)
     }
 
+    /// Iterates `(PoolIdx, PoolKey)` for every pool in this snapshot that is currently stale or
+    /// not yet ready (zero allocations).
+    pub fn stale_pools(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
+        self.pools.iter().enumerate().filter_map(|(i, p)| {
+            let idx = PoolIdx(i as u32);
+            (self.is_pool_stale(idx) || !p.is_ready()).then(|| (idx, p.metadata().key))
+        })
+    }
+
+    /// Iterates `(PoolIdx, PoolKey)` for every stale/unready pool in this snapshot that cannot
+    /// self-recover via `VenueRpcPoller` (`!pool.supports_authoritative_rpc_recovery()`) and
+    /// therefore requires an out-of-band [`VenueStore::update_pool_snapshot`] (zero allocations).
+    pub fn pools_needing_snapshot_recovery(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
+        self.pools.iter().enumerate().filter_map(|(i, p)| {
+            let idx = PoolIdx(i as u32);
+            ((self.is_pool_stale(idx) || !p.is_ready()) && !p.supports_authoritative_rpc_recovery())
+                .then(|| (idx, p.metadata().key))
+        })
+    }
+
     #[inline]
     pub fn get_by_idx(&self, idx: PoolIdx) -> Option<&dyn VenuePool> {
         self.pools.get(idx.0 as usize).map(|p| p.as_ref())
@@ -762,6 +782,26 @@ impl VenueStore {
     #[inline]
     pub fn singleton_subscriptions(&self) -> impl Iterator<Item = &([u8; 20], [u8; 32])> {
         self.singleton_to_pools.keys()
+    }
+
+    /// Iterates `(PoolIdx, PoolKey)` for every registered pool on the active branch that is
+    /// currently stale or not yet ready (zero allocations).
+    pub fn stale_pools(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
+        self.active_pools.iter().enumerate().filter_map(|(i, p)| {
+            let idx = PoolIdx(i as u32);
+            (self.is_pool_stale(idx) || !p.is_ready()).then(|| (idx, self.metas[i].key))
+        })
+    }
+
+    /// Iterates `(PoolIdx, PoolKey)` for every stale/unready pool on the active branch that cannot
+    /// self-recover via `VenueRpcPoller` (`!pool.supports_authoritative_rpc_recovery()`) and
+    /// therefore requires an out-of-band [`Self::update_pool_snapshot`] (zero allocations).
+    pub fn pools_needing_snapshot_recovery(&self) -> impl Iterator<Item = (PoolIdx, PoolKey)> + '_ {
+        self.active_pools.iter().enumerate().filter_map(|(i, p)| {
+            let idx = PoolIdx(i as u32);
+            ((self.is_pool_stale(idx) || !p.is_ready()) && !p.supports_authoritative_rpc_recovery())
+                .then(|| (idx, self.metas[i].key))
+        })
     }
 
     #[inline]
@@ -1755,6 +1795,55 @@ impl VenueStore {
             self.hooks.evaluate_state(&transition);
         }
         Ok(true)
+    }
+
+    /// Registers a pool if not yet present (using [`VenuePool::clone_uninitialized`] to keep
+    /// cached proposals isolated) and hydrates it via [`Self::update_pool_snapshot`] in one call.
+    ///
+    /// Eliminates the need for off-thread hydrators to construct and carry separate uninitialized
+    /// and hydrated `Box<dyn VenuePool>` instances. Returns `(idx, snapshot_applied)`:
+    /// - When `snapshot_applied == false` (for example, if `block.proposal_key` shifted or was
+    ///   rejected while the snapshot RPC was in flight), the newly registered slot remains safely
+    ///   marked stale across all cached proposals and appears in [`Self::stale_pools`] /
+    ///   [`Self::pools_needing_snapshot_recovery`] so the caller can re-hydrate it at the new tip.
+    pub fn register_and_hydrate_pool(
+        &mut self,
+        pool: Box<dyn VenuePool>,
+        block: &BlockContext,
+        now_ms: u64,
+    ) -> Result<(PoolIdx, bool)> {
+        let pool_key = pool.metadata().key;
+        if let Some(idx) = self.index_of(pool_key) {
+            let applied = self.update_pool_snapshot(pool_key, pool, block, now_ms)?;
+            return Ok((idx, applied));
+        }
+        if !pool.has_branch_state() {
+            let idx = self.register_pool(pool)?;
+            return Ok((idx, false));
+        }
+        let blank = pool.clone_uninitialized().ok_or_else(|| {
+            anyhow!(
+                "pool {:?} does not implement VenuePool::clone_uninitialized(); register an \
+                 uninitialized shell via register_pool before calling update_pool_snapshot",
+                pool_key
+            )
+        })?;
+        if blank.has_branch_state() {
+            bail!(
+                "VenuePool::clone_uninitialized() for {:?} returned a stateful pool",
+                pool_key
+            );
+        }
+        if blank.metadata().key != pool_key {
+            bail!(
+                "VenuePool::clone_uninitialized() returned mismatched key {:?} (expected {:?})",
+                blank.metadata().key,
+                pool_key
+            );
+        }
+        let idx = self.register_pool(blank)?;
+        let applied = self.update_pool_snapshot(pool_key, pool, block, now_ms)?;
+        Ok((idx, applied))
     }
 
     fn commit_pool_update_on_lineage(

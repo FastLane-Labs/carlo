@@ -394,6 +394,30 @@ impl VenuePool for PendleMarketPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        let mut blank = self.clone();
+        blank.state = PendleMarketState {
+            total_pt: 0,
+            total_sy: 0,
+            total_lp: 0,
+            scalar_root_wad: 0,
+            initial_anchor_wad: 0,
+            ln_fee_rate_root_wad: 0,
+            last_ln_implied_rate_wad: 0,
+            expiry: 0,
+            sy_index_wad: 1_000_000_000_000_000_000,
+            expired: false,
+        };
+        blank.current_timestamp = 0;
+        blank.ready = false;
+        blank.last_block = 0;
+        Some(Box::new(blank))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -173,6 +173,31 @@ impl VenuePool for LfjPoePool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            token_x: self.token_x,
+            token_y: self.token_y,
+            oracle_price_wad: 0,
+            reserve_x: 0,
+            reserve_y: 0,
+            tranches_x_to_y: Vec::new(),
+            tranches_y_to_x: Vec::new(),
+            probe_x_to_y: self.probe_x_to_y.clone(),
+            probe_y_to_x: self.probe_y_to_x.clone(),
+            ladder_x_to_y: SampledCurveLadder::default(),
+            ladder_y_to_x: SampledCurveLadder::default(),
+            reject_partial_fills: self.reject_partial_fills,
+            base_gas: self.base_gas,
+            ready: false,
+            last_block: 0,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        !self.probe_x_to_y.is_empty() || !self.probe_y_to_x.is_empty()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

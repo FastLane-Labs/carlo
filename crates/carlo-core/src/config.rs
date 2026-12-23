@@ -1082,6 +1082,43 @@ impl BotConfig {
         Ok((cfg, ignored.into_iter().collect()))
     }
 
+    /// Deserializes and validates a [`BotConfig`] from an in-memory [`toml::Table`] while
+    /// collecting a sorted, deduplicated list of ignored unknown key paths.
+    ///
+    /// Intended for embedders whose wrapper config splits custom top-level section(s) out of a
+    /// parsed TOML document before deserializing Carlo's keys (since `#[serde(flatten)]` buffers
+    /// through Serde's `FlatMapDeserializer` and blinds `serde_ignored`).
+    pub fn from_toml_table_with_diagnostics(
+        table: toml::Table,
+        allow_zero_prop_amm: bool,
+    ) -> Result<(Self, Vec<String>)> {
+        let mut ignored = BTreeSet::new();
+        let cfg: Self = serde_ignored::deserialize(toml::Value::Table(table), |p| {
+            ignored.insert(p.to_string());
+        })?;
+        cfg.validate_with_options(allow_zero_prop_amm)?;
+        Ok((cfg, ignored.into_iter().collect()))
+    }
+
+    /// Deserializes and validates a [`BotConfig`] from an in-memory [`serde_json::Value`] or
+    /// [`serde_json::Map`] while collecting a sorted, deduplicated list of ignored unknown key
+    /// paths.
+    ///
+    /// Intended for embedders whose wrapper config splits custom top-level key(s) out of a parsed
+    /// JSON object before deserializing Carlo's keys (avoiding `#[serde(flatten)]` blinding
+    /// `serde_ignored`).
+    pub fn from_json_value_with_diagnostics(
+        value: impl Into<serde_json::Value>,
+        allow_zero_prop_amm: bool,
+    ) -> Result<(Self, Vec<String>)> {
+        let mut ignored = BTreeSet::new();
+        let cfg: Self = serde_ignored::deserialize(value.into(), |p| {
+            ignored.insert(p.to_string());
+        })?;
+        cfg.validate_with_options(allow_zero_prop_amm)?;
+        Ok((cfg, ignored.into_iter().collect()))
+    }
+
     pub fn find_token_config(&self, symbol_or_addr: &str) -> Option<&TokenConfig> {
         let needle = symbol_or_addr.trim();
         let needle_addr = crate::wire::parse_address(needle).ok();
@@ -2144,5 +2181,56 @@ mod tests {
         assert!(jignored.is_empty(), "JSON aliases/maps should not be ignored: {jignored:?}");
         assert_eq!(jcfg.senders.gas_refiller_key_env, "JSON_REFILLER_KEY");
         assert_eq!(jcfg.senders.refill.refiller_gas_reserve_mon, 9.0);
+    }
+
+    #[test]
+    fn in_memory_toml_table_and_json_value_diagnostics_support_split_wrapper_configs() {
+        let quickstart_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        let base_toml = std::fs::read_to_string(&quickstart_path).unwrap();
+
+        // Simulate a wrapper config with a custom top-level `[app]` section plus unknown keys.
+        let wrapper_toml = format!(
+            "unknown_top = \"x\"\n{base_toml}\n\n\
+             [app]\n\
+             custom_flag = true\n\n\
+             [chain.bogus]\n\
+             typo = 1\n"
+        );
+        let mut table: toml::Table = toml::from_str(&wrapper_toml).unwrap();
+        let app_section = table.remove("app");
+        assert!(app_section.is_some());
+
+        let (cfg, ignored) = BotConfig::from_toml_table_with_diagnostics(table, true).unwrap();
+        assert_eq!(ignored, vec!["chain.bogus", "unknown_top"]);
+
+        // Without allow_zero_prop_amm, template zero address still fails validation.
+        let clean_table: toml::Table = toml::from_str(&base_toml).unwrap();
+        assert!(BotConfig::from_toml_table_with_diagnostics(clean_table, false).is_err());
+
+        // Same workflow with serde_json::Map -> impl Into<serde_json::Value>.
+        let mut map = serde_json::to_value(&cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        map.insert("app".to_owned(), serde_json::json!({"custom_flag": true}));
+        map.insert("extra_root".to_owned(), serde_json::json!(42));
+        map.get_mut("chain")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_nested".to_owned(), serde_json::json!(true));
+        let _app_json = map.remove("app").unwrap();
+
+        let (jcfg, jignored) = BotConfig::from_json_value_with_diagnostics(map, true).unwrap();
+        assert_eq!(jignored, vec!["chain.unknown_nested", "extra_root"]);
+        assert_eq!(jcfg.chain.chain_id, cfg.chain.chain_id);
+
+        // Passing a full serde_json::Value directly also works cleanly with zero ignored keys.
+        let clean_val = serde_json::to_value(&jcfg).unwrap();
+        let (_clean_cfg, clean_ignored) =
+            BotConfig::from_json_value_with_diagnostics(clean_val, true).unwrap();
+        assert!(clean_ignored.is_empty());
     }
 }

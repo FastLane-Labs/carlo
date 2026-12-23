@@ -192,6 +192,25 @@ impl VenuePool for OrderBookPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            base: self.base,
+            quote: self.quote,
+            taker_fee_bps: self.taker_fee_bps,
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            base_gas: self.base_gas,
+            gas_per_level: self.gas_per_level,
+            ready: false,
+            last_block: 0,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

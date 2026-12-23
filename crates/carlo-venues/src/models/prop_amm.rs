@@ -501,6 +501,22 @@ impl VenuePool for PropAmmVenuePool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            address: self.address,
+            snap: Arc::new(DecodedPoolSnapshot::empty_placeholder(0)),
+            decoder: self.decoder.clone(),
+            apply_auction_defense: self.apply_auction_defense,
+            base_gas: self.base_gas,
+            ready: false,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

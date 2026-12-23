@@ -267,6 +267,29 @@ impl VenuePool for NadFunV2Pool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        let mut blank = self.clone();
+        blank.curve_state = NadFunCurveState {
+            virtual_quote_reserve: 0,
+            virtual_token_reserve: 0,
+            k: U256::ZERO,
+            min_token_reserve: 0,
+            initial_quote_reserve: 0,
+            initial_token_reserve: 0,
+            graduated: false,
+            creator_fee_bps: 0,
+            pair: self.meta.key.primary_address(),
+        };
+        blank.graduated_dex = None;
+        blank.ready = false;
+        blank.last_block = 0;
+        Some(Box::new(blank))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        !self.curve_state.graduated || self.graduated_dex.is_some()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

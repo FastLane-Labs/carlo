@@ -38,3 +38,5 @@ libc = "0.2"
 [[example]]
 name = "custom_signal"
 test = true
+
+[lints]

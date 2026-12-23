@@ -271,6 +271,29 @@ impl VenuePool for MetricPool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            version: self.version,
+            token0: self.token0,
+            token1: self.token1,
+            immutables: self.immutables,
+            oracle_price_x64: 0,
+            bin_step_bps: self.bin_step_bps,
+            bins: BTreeMap::new(),
+            ladder_0_to_1: SampledCurveLadder::default(),
+            ladder_1_to_0: SampledCurveLadder::default(),
+            base_gas: self.base_gas,
+            gas_per_bin: self.gas_per_bin,
+            ready: false,
+            last_block: 0,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

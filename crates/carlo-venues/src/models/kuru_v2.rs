@@ -990,6 +990,34 @@ impl VenuePool for KuruV2Pool {
         Box::new(self.clone())
     }
 
+    fn clone_uninitialized(&self) -> Option<Box<dyn VenuePool>> {
+        Some(Box::new(Self {
+            meta: self.meta.clone(),
+            base: self.base,
+            quote: self.quote,
+            account_core: self.account_core,
+            params: self.params,
+            fee_state: KuruFeeState::default(),
+            market_state: 0,
+            last_trade_id: 0,
+            next_sequence: 0,
+            current_timestamp: 0,
+            orders: BTreeMap::new(),
+            order_ids: BTreeMap::new(),
+            bands: BTreeMap::new(),
+            compiled: Arc::new(CompiledKuruBook::default()),
+            l2_depth_limit: self.l2_depth_limit,
+            base_gas: self.base_gas,
+            gas_per_visit: self.gas_per_visit,
+            ready: false,
+            last_block: 0,
+        }))
+    }
+
+    fn supports_authoritative_rpc_recovery(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
