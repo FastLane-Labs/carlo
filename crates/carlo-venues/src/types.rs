@@ -147,7 +147,10 @@ pub struct PoolMetadata {
     /// Contract addresses whose logs or storage writes should be routed to this pool.
     /// Defaults to `[key.primary_address()]` when empty.
     pub subscribed_addresses: Vec<[u8; 20]>,
-    /// Optional topic0 filter; when empty, all logs from `subscribed_addresses` are routed.
+    /// Optional `topics[0]` filter; when empty, all logs from `subscribed_addresses` are routed
+    /// (including logs with zero topics, whose missing `topics[0]` is compared against `[0u8; 32]`).
+    /// Feeds merging filters across pools must preserve per-address wildcards whenever any pool
+    /// subscribed to that address leaves `subscribed_topics` empty.
     pub subscribed_topics: Vec<[u8; 32]>,
     pub update_mode: UpdateMode,
 }
