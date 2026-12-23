@@ -7720,6 +7720,319 @@ fn engine_core_syncs_venue_store_across_blocks_rollbacks_rpc_and_same_turn_trigg
 }
 
 #[test]
+fn engine_core_dynamic_venue_actions_and_opt_in_mid_block_tx_logs() {
+    use carlo_core::chain_feed::{ChainLog, ChainTxInclusion};
+    use carlo_core::proposal_tree::ProposalKey;
+    use carlo_venues::models::concentrated::TOPIC_V3_MINT;
+    use carlo_venues::{
+        BlockContext, ConcentratedLiquidityPool, ConstantProductV2Pool, PoolKey, QuoteContext,
+        QuoteRequest, TokenInfo, U256, UpdateMode, VenueStore,
+    };
+
+    let t0 = Instant::now();
+    let now_ns = 1_735_000_000_000_000_000u64;
+    let cfg = base_config();
+    let tok_a = [0x11; 20];
+    let tok_b = [0x22; 20];
+    let v3_addr = [0x33; 20];
+    let v3_key = PoolKey::Address(v3_addr);
+    let v2_addr = [0x44; 20];
+    let v2_key = PoolKey::Address(v2_addr);
+
+    let make_v3 = |height: u64, liq: u128| {
+        ConcentratedLiquidityPool::new_v3(
+            v3_addr,
+            "v3-core",
+            TokenInfo::new(tok_a, 6),
+            TokenInfo::new(tok_b, 6),
+            3_000,
+            60,
+            UpdateMode::EventsOnly,
+        )
+        .with_state(U256::Q96, 0, liq, height)
+        .with_ticks([(-60, liq as i128), (60, -(liq as i128))])
+    };
+    let i32_topic = |v: i32| {
+        let mut out = if v < 0 { [0xff; 32] } else { [0u8; 32] };
+        out[28..32].copy_from_slice(&v.to_be_bytes());
+        out
+    };
+    let make_mint_log = |amt: u128| {
+        let mut data = vec![0u8; 128];
+        data[32..64].copy_from_slice(&U256::from_u128(amt).to_be_bytes());
+        ChainLog {
+            address: v3_addr,
+            topics: vec![*TOPIC_V3_MINT, [0u8; 32], i32_topic(-60), i32_topic(60)],
+            data,
+        }
+    };
+
+    enum ScriptCmd {
+        RegisterV2(u64, ProposalKey, u128),
+        UnregisterV2,
+    }
+
+    let observed_mid_liqs = Arc::new(std::sync::Mutex::new(Vec::<(bool, u128)>::new()));
+    struct DynamicVenueStrategy {
+        v3_key: PoolKey,
+        v2_key: PoolKey,
+        make_v2: fn(u64, u128) -> ConstantProductV2Pool,
+        observed_mid_liqs: Arc<std::sync::Mutex<Vec<(bool, u128)>>>,
+    }
+    impl Strategy for DynamicVenueStrategy {
+        fn name(&self) -> &'static str {
+            "dynamic-venue-strategy"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if let Event::Custom(payload) = event
+                && let Some(cmd) = payload.downcast_ref::<ScriptCmd>()
+            {
+                match *cmd {
+                    ScriptCmd::RegisterV2(height, pkey, r1) => {
+                        out.push(Action::RegisterAndHydrateVenuePool {
+                            pool: Box::new((self.make_v2)(height, r1)),
+                            block: BlockContext {
+                                block_number: height,
+                                proposal_key: Some(pkey),
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    ScriptCmd::UnregisterV2 => {
+                        out.push(Action::UnregisterVenuePool(self.v2_key));
+                    }
+                }
+            }
+        }
+        fn on_tx_observed_with_actions(
+            &mut self,
+            world: &WorldState,
+            inc: &ChainTxInclusion,
+            _observed_at: Instant,
+            _out: &mut ActionBuf,
+        ) {
+            if let Some(pid) = inc.proposal_id
+                && let Some(venues) = world.venues()
+            {
+                let view = venues.mid_block_view_or_active(ProposalKey(pid));
+                let liq = view
+                    .get_as::<ConcentratedLiquidityPool>(self.v3_key)
+                    .map(|p| p.liquidity())
+                    .unwrap_or(0);
+                self.observed_mid_liqs
+                    .lock()
+                    .unwrap()
+                    .push((view.is_mid_block(), liq));
+            }
+        }
+    }
+
+    let mut venues = VenueStore::default();
+    venues.register_pool(Box::new(make_v3(100, 1_000_000))).unwrap();
+
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    world.prop_amm_bootstrap = false;
+    world.venues = Some(venues);
+
+    fn make_v2_fn(height: u64, r1: u128) -> ConstantProductV2Pool {
+        ConstantProductV2Pool::new(
+            [0x44; 20],
+            "v2-dynamic",
+            TokenInfo::new([0x11; 20], 6),
+            TokenInfo::new([0x22; 20], 6),
+            0,
+            UpdateMode::EventsOnly,
+        )
+        .with_reserves(1_000, r1, height)
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        DynamicVenueStrategy {
+            v3_key,
+            v2_key,
+            make_v2: make_v2_fn,
+            observed_mid_liqs: Arc::clone(&observed_mid_liqs),
+        },
+    );
+    let h100 = head_id(100, 0x10, 0x09, t0);
+    core.seed_initial_state(h100, Arc::new(DecodedPoolSnapshot::empty_placeholder(100)))
+        .unwrap();
+
+    // 1. Default (`venue_mid_block_tx_logs == false`): BlockStart + TxIncluded creates no overlay.
+    let h101 = head_id(101, 0x11, 0x10, t0);
+    let pk101 = ProposalKey::from_head(&h101);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockStart(h101.clone()),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(100),
+        now_ns + 100_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xa1; 32],
+                sender: [0x99; 20],
+                nonce: 0,
+                status: true,
+                block_number: 101,
+                proposal_id: h101.proposal_id,
+                tx_index: Some(0),
+                logs: vec![make_mint_log(200_000)],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(110),
+        now_ns + 110_000_000,
+    );
+    assert!(!core.world.venues().unwrap().has_mid_block_overlay(pk101));
+    assert_eq!(*observed_mid_liqs.lock().unwrap(), vec![(false, 1_000_000)]);
+
+    // 2. Enable opt-in mid-block tx logs: succeeded tx updates mid-block view BEFORE on_tx_observed,
+    //    reverted tx is ignored, and BlockEnd evicts overlay without double-applying!
+    core.set_venue_mid_block_tx_logs(true);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockStart(h101.clone()),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(120),
+        now_ns + 120_000_000,
+    );
+    let mint_log = make_mint_log(500_000);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xa2; 32],
+                sender: [0x99; 20],
+                nonce: 1,
+                status: true,
+                block_number: 101,
+                proposal_id: h101.proposal_id,
+                tx_index: Some(1),
+                logs: vec![mint_log.clone()],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(130),
+        now_ns + 130_000_000,
+    );
+    // Reverted tx must not alter the mid-block overlay.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0xa3; 32],
+                sender: [0x99; 20],
+                nonce: 2,
+                status: false,
+                block_number: 101,
+                proposal_id: h101.proposal_id,
+                tx_index: Some(2),
+                logs: vec![make_mint_log(999_999)],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(140),
+        now_ns + 140_000_000,
+    );
+    assert!(core.world.venues().unwrap().has_mid_block_overlay(pk101));
+    assert_eq!(
+        *observed_mid_liqs.lock().unwrap(),
+        vec![(false, 1_000_000), (true, 1_500_000), (true, 1_500_000)]
+    );
+    // Active completed-block V3 is still 1_000_000 before BlockEnd.
+    assert_eq!(
+        core.world
+            .venues()
+            .unwrap()
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_000_000
+    );
+
+    // BlockEnd arrives -> overlay evicted, active V3 reaches exact 1_500_000 (no double-apply!).
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h101.clone(),
+                logs: vec![mint_log],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(200),
+        now_ns + 200_000_000,
+    );
+    assert!(!core.world.venues().unwrap().has_mid_block_overlay(pk101));
+    assert_eq!(
+        core.world
+            .venues()
+            .unwrap()
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_500_000
+    );
+
+    // 3. Dynamic registration + hydration via Action::RegisterAndHydrateVenuePool pinned to block 101.
+    let _ = core.step(
+        Event::Custom(Box::new(ScriptCmd::RegisterV2(101, pk101, 2_000))),
+        t0 + Duration::from_millis(210),
+        now_ns + 210_000_000,
+    );
+    let q_req = QuoteRequest::new(tok_a, tok_b, 100, QuoteContext::direct());
+    assert_eq!(
+        core.world
+            .venues()
+            .unwrap()
+            .quote(v2_key, &q_req)
+            .unwrap()
+            .amount_out_raw,
+        181
+    );
+
+    // Rejecting block 101 rolls back to block 100 where the dynamically registered V2 is stale/unquoted!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: h101.block_hash,
+                proposal_id: h101.proposal_id,
+                reason: "reorg".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(250),
+        now_ns + 250_000_000,
+    );
+    assert!(core.world.venues().unwrap().quote(v2_key, &q_req).is_err());
+
+    // 4. Unregister via Action::UnregisterVenuePool removes V2 cleanly from world.venues.
+    let _ = core.step(
+        Event::Custom(Box::new(ScriptCmd::UnregisterV2)),
+        t0 + Duration::from_millis(260),
+        now_ns + 260_000_000,
+    );
+    assert_eq!(core.world.venues().unwrap().index_of(v2_key), None);
+    assert_eq!(core.world.venues().unwrap().len(), 1);
+}
+
+#[test]
 fn rpc_client_custom_pool_state_decoder_overrides_default_abi() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

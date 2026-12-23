@@ -689,6 +689,7 @@ pub struct RuntimeBuilder<S: Strategy> {
     pool_state_decoder: Option<PoolStateDecoder>,
     prop_amm_bootstrap: bool,
     venue_store: Option<VenueStore>,
+    venue_mid_block_tx_logs: bool,
     initial_in_flight: Vec<InFlightTx>,
     accept_nats_valuations: bool,
     disable_nats_listener: bool,
@@ -726,6 +727,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             pool_state_decoder: None,
             prop_amm_bootstrap: true,
             venue_store: None,
+            venue_mid_block_tx_logs: false,
             initial_in_flight: Vec::new(),
             accept_nats_valuations: true,
             disable_nats_listener: false,
@@ -799,6 +801,18 @@ impl<S: Strategy> RuntimeBuilder<S> {
     /// lockstep with `ProposalTree` across blocks, storage updates, reorgs, and `eth_call` polls.
     pub fn with_venue_store(mut self, store: VenueStore) -> Self {
         self.venue_store = Some(store);
+        self
+    }
+
+    /// Enables opt-in mid-block transaction log overlays inside `WorldState.venues` (default:
+    /// `false`, zero overhead when disabled).
+    ///
+    /// When enabled, `ChainEvent::BlockStart` anchors the in-progress proposal and succeeded
+    /// `ChainEvent::TxIncluded` (`TxnEnd`) logs update `venues.mid_block_view(proposal_key)` right
+    /// before `Strategy::on_tx_observed` without mutating completed-block state or double-applying
+    /// logs on `BlockEnd`.
+    pub fn with_venue_mid_block_tx_logs(mut self, enabled: bool) -> Self {
+        self.venue_mid_block_tx_logs = enabled;
         self
     }
 
@@ -1309,6 +1323,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let strategy_factory = self.strategy_factory;
         let inline_factory = self.inline_processor;
         let venue_store = self.venue_store;
+        let venue_mid_block_tx_logs = self.venue_mid_block_tx_logs;
         let initial_in_flight = self.initial_in_flight;
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
@@ -1352,7 +1367,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         None => None,
                     };
                     let strategy = strategy_factory(&cfg_core, shadow_mode)?;
-                    let mut core = EngineCore::new(world, strategy);
+                    let mut core = EngineCore::new(world, strategy)
+                        .with_venue_mid_block_tx_logs(venue_mid_block_tx_logs);
                     if !initial_in_flight.is_empty() {
                         core.restore_in_flight(initial_in_flight)?;
                     }

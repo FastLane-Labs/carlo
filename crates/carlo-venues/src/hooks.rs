@@ -249,6 +249,18 @@ impl HookRegistry {
         }
     }
 
+    pub(crate) fn unbind_pool(&mut self, key: PoolKey, idx: PoolIdx) {
+        if let Some(ids) = self.by_pool.remove(&idx) {
+            let pending = self.pending_by_key.entry(key).or_default();
+            for id in ids {
+                if let Some(h) = self.hooks.get_mut(&id) {
+                    h.target_idx = None;
+                    pending.push(id);
+                }
+            }
+        }
+    }
+
     pub(crate) fn remove(&mut self, id: HookId) -> bool {
         let Some(removed) = self.hooks.remove(&id) else {
             return false;

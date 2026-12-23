@@ -224,6 +224,18 @@ pub enum Action {
     /// Ask the async worker to read pinned Neverland/Euler lending exposures and return them via
     /// [`Event::LendingExposuresLoaded`] without encoding a static Lane 2 payload.
     RefreshLendingExposures,
+    /// Synchronously register (if absent, via [`carlo_venues::VenuePool::clone_uninitialized`])
+    /// and hydrate a venue pool in `WorldState.venues` pinned to `block`.
+    ///
+    /// Keeps `WorldState.venues` read-only inside `Strategy::on_event` while enabling runtime
+    /// pool discovery and out-of-band snapshot recovery for snapshot-only models.
+    RegisterAndHydrateVenuePool {
+        pool: Box<dyn carlo_venues::VenuePool>,
+        block: carlo_venues::BlockContext,
+    },
+    /// Synchronously unregister a venue pool from `WorldState.venues` (removing it from key,
+    /// address, singleton, and pair indices and RPC polling without shifting existing `PoolIdx`s).
+    UnregisterVenuePool(carlo_venues::PoolKey),
     /// Arbitrary downstream custom async effect routed to an optional custom `EffectHandler`.
     CustomEffect(Box<dyn Any + Send>),
 }
