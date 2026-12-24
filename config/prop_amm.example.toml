@@ -1651,7 +1651,7 @@ excess_withdraw_coverage = 1.85
 #   Range: false | true.
 enabled = true
 
-# moose_api_url — Moose Spot Trading API base URL (`GET /v1/config`, `POST /v1/quote`).
+# moose_api_url — Moose Spot Trading API base URL (`GET /v1/config`, `POST /v1/depth/stream`, `POST /v1/quote`).
 #   Default: "https://api.moose.trade".
 moose_api_url = "https://api.moose.trade"
 
@@ -1735,8 +1735,16 @@ use_onchain_sizing_call = true
 #   Default: 650000.
 wrapper_gas_overhead = 650000
 
-# depth_refresh_secs / depth_probe_usd — Background Moose route liquidity-depth refresh interval
-#   and USD probe size (never used for price signals; respects Moose's 10 req/s limit).
+# use_depth_stream — Subscribe to Moose's low-latency `POST /v1/depth/stream` NDJSON push feed
+#   (up to 1,024 directed pairs per connection, zero `/v1/quote` simulation budget spent on depth
+#   monitoring, 12s independent direction expiry). Set false to fall back to periodic `/v1/quote`
+#   depth polling every `depth_refresh_secs`.
+#   Default: true.
+use_depth_stream = true
+
+# depth_refresh_secs / depth_probe_usd — Fallback polling interval (`use_depth_stream = false`)
+#   and USD probe size (used for gas-band indexing in stream mode or probe sizing in poll mode;
+#   never used for price signals).
 #   Defaults: depth_refresh_secs = 30, depth_probe_usd = 1000.0.
 depth_refresh_secs = 30
 depth_probe_usd = 1000.0

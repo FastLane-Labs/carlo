@@ -386,12 +386,14 @@ pub fn parse_address(hex_str: &str) -> Result<[u8; 20]> {
         .strip_prefix("0x")
         .or_else(|| hex_str.strip_prefix("0X"))
         .unwrap_or(hex_str);
-    let raw = hex::decode(stripped)?;
-    if raw.len() != 20 {
-        bail!("invalid EVM address length {}: {hex_str}", raw.len());
+    if stripped.len() != 40 {
+        bail!(
+            "invalid EVM address length {}: {hex_str}",
+            stripped.len() / 2
+        );
     }
     let mut out = [0u8; 20];
-    out.copy_from_slice(&raw);
+    hex::decode_to_slice(stripped, &mut out)?;
     Ok(out)
 }
 

@@ -9,13 +9,15 @@
 //!   stale-state / fork-during-await concurrency race by construction!).
 
 use super::pricer::ExecutionPricer;
-use super::risk::RiskPolicy;
+use super::risk::{RiskPolicy, TakerPolicyOverlay};
 use super::scheduler::SendScheduler;
 use crate::protocol::{
     Action, ActionBuf, MooseQuoteRequest, MooseQuoteResponse, TakerAction,
 };
 use crate::world::WorldState;
-use carlo_core::config::ShadowMode;
+use carlo_core::chain_feed::ChainBlockHead;
+use carlo_core::config::{BotConfig, ShadowMode};
+use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::execution::compute_priority_fee;
 use carlo_core::taker::{
     TakerFireInputs, TakerSizingParams, compute_taker_outer_gas_limit,
@@ -35,7 +37,7 @@ pub trait TakerPlanner: 'static {
     fn is_enabled(&self, world: &WorldState) -> bool;
 
     /// Evaluates current `&WorldState` for taker opportunities (called on blocks, signal updates,
-    /// depth refreshes, and timer ticks).
+    /// and timer ticks).
     fn plan(
         &mut self,
         world: &WorldState,
@@ -44,6 +46,23 @@ pub trait TakerPlanner: 'static {
         scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     );
+
+    /// Evaluates a single direction whose Moose depth profile just updated.
+    ///
+    /// Defaults to [`TakerPlanner::plan`] for backwards compatibility with custom planners;
+    /// [`MooseTakerPlanner`] overrides this to perform an O(1) direction-specific check without
+    /// scanning unrelated configured pairs or running Maker logic.
+    fn on_depth_updated(
+        &mut self,
+        world: &WorldState,
+        _pair: ([u8; 20], [u8; 20]),
+        risk: &mut dyn RiskPolicy,
+        pricer: &mut dyn ExecutionPricer,
+        scheduler: &mut dyn SendScheduler,
+        out: &mut ActionBuf,
+    ) {
+        self.plan(world, risk, pricer, scheduler, out);
+    }
 
     /// Handles an asynchronous Moose quote response (default: no-op for non-Moose planners).
     fn on_moose_quote_ready(
@@ -85,6 +104,23 @@ impl TakerPlanner for NoopTakerPlanner {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpportunityFingerprint {
+    material_id: Option<[u8; 32]>,
+    book_block: u64,
+    amount_in_raw: u128,
+    market_rate_bits: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedTakerPair {
+    pair_idx: usize,
+    pair_key: ([u8; 20], [u8; 20]),
+    label: String,
+    cached_in_idx: Option<usize>,
+    cached_out_idx: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingQuoteMeta {
     request_id: u64,
@@ -92,6 +128,7 @@ struct PendingQuoteMeta {
     registry_generation: u32,
     pair_key: ([u8; 20], [u8; 20]),
     amount_in_raw: u128,
+    fingerprint: OpportunityFingerprint,
 }
 
 /// Built-in Moose taker planner: zero-lock local scoring + async quote fetch + synchronous
@@ -102,10 +139,15 @@ pub struct MooseTakerPlanner {
     in_flight_quotes: HashMap<([u8; 20], [u8; 20]), PendingQuoteMeta>,
     max_concurrent_quotes: Option<usize>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
+    suppressed_opportunities: HashMap<([u8; 20], [u8; 20]), (OpportunityFingerprint, Instant)>,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
     backoff_base_ms: u64,
     backoff_max_ms: u64,
+    resolved_cfg_ptr: usize,
+    resolved_cfg_len: usize,
+    resolved_pairs: Vec<ResolvedTakerPair>,
+    pair_index: HashMap<([u8; 20], [u8; 20]), usize>,
 }
 
 impl MooseTakerPlanner {
@@ -115,11 +157,54 @@ impl MooseTakerPlanner {
             in_flight_quotes: HashMap::new(),
             max_concurrent_quotes: None,
             last_fire: HashMap::new(),
+            suppressed_opportunities: HashMap::new(),
             consecutive_failures: 0,
             backoff_until: None,
             backoff_base_ms: backoff_base_ms.max(100),
             backoff_max_ms: backoff_max_ms.max(1_000),
+            resolved_cfg_ptr: 0,
+            resolved_cfg_len: 0,
+            resolved_pairs: Vec::new(),
+            pair_index: HashMap::new(),
         }
+    }
+
+    fn ensure_pairs_resolved(&mut self, cfg: &Arc<BotConfig>) {
+        let ptr = Arc::as_ptr(cfg) as usize;
+        if self.resolved_cfg_ptr == ptr && self.resolved_cfg_len == cfg.taker.pairs.len() {
+            return;
+        }
+        self.resolved_pairs.clear();
+        self.pair_index.clear();
+        for (pair_idx, pair_cfg) in cfg.taker.pairs.iter().enumerate() {
+            let Some(tok_in_cfg) = cfg.find_token_config(&pair_cfg.token_in) else {
+                continue;
+            };
+            let Some(tok_out_cfg) = cfg.find_token_config(&pair_cfg.token_out) else {
+                continue;
+            };
+            let (Ok(addr_in), Ok(addr_out)) = (
+                parse_address(&tok_in_cfg.address),
+                parse_address(&tok_out_cfg.address),
+            ) else {
+                continue;
+            };
+            if addr_in == addr_out {
+                continue;
+            }
+            let pair_key = (addr_in, addr_out);
+            let slot = self.resolved_pairs.len();
+            self.resolved_pairs.push(ResolvedTakerPair {
+                pair_idx,
+                pair_key,
+                label: format!("{}/{}", tok_in_cfg.symbol, tok_out_cfg.symbol),
+                cached_in_idx: None,
+                cached_out_idx: None,
+            });
+            self.pair_index.entry(pair_key).or_insert(slot);
+        }
+        self.resolved_cfg_ptr = ptr;
+        self.resolved_cfg_len = cfg.taker.pairs.len();
     }
 
     #[inline]
@@ -154,11 +239,205 @@ impl MooseTakerPlanner {
     fn record_failure(&mut self, now: Instant) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1).min(8);
         let shift = self.consecutive_failures.saturating_sub(1).min(5);
-        let delay_ms = self
-            .backoff_base_ms
-            .saturating_mul(1u64 << shift)
-            .min(self.backoff_max_ms);
-        self.backoff_until = Some(now + Duration::from_millis(delay_ms));
+        let base_ms = self.backoff_base_ms.max(100);
+        let max_ms = self.backoff_max_ms.max(1_000).max(base_ms);
+        let delay_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+        let deadline = now + Duration::from_millis(delay_ms);
+        self.backoff_until = Some(self.backoff_until.map_or(deadline, |cur| cur.max(deadline)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_pair_slot(
+        &mut self,
+        slot: usize,
+        world: &WorldState,
+        head: &ChainBlockHead,
+        snap: &Arc<DecodedPoolSnapshot>,
+        overlay: &TakerPolicyOverlay,
+        compromised: &[bool],
+        live_prices: &[Option<f64>],
+        cur_epoch: u64,
+        cooldown: Duration,
+    ) -> Option<(f64, MooseQuoteRequest, OpportunityFingerprint)> {
+        let (pair_idx, pair_key, cached_in, cached_out) = {
+            let entry = &self.resolved_pairs[slot];
+            (
+                entry.pair_idx,
+                entry.pair_key,
+                entry.cached_in_idx,
+                entry.cached_out_idx,
+            )
+        };
+        if self.in_flight_quotes.contains_key(&pair_key)
+            || self.is_in_cooldown(pair_key, world.now, cooldown)
+        {
+            return None;
+        }
+        let in_idx = cached_in
+            .filter(|&i| i < snap.tokens.len() && snap.tokens[i].address == pair_key.0)
+            .or_else(|| snap.tokens.iter().position(|t| t.address == pair_key.0))?;
+        let out_idx = cached_out
+            .filter(|&i| i < snap.tokens.len() && snap.tokens[i].address == pair_key.1)
+            .or_else(|| snap.tokens.iter().position(|t| t.address == pair_key.1))?;
+        if in_idx == out_idx {
+            return None;
+        }
+        if cached_in != Some(in_idx) || cached_out != Some(out_idx) {
+            let entry = &mut self.resolved_pairs[slot];
+            entry.cached_in_idx = Some(in_idx);
+            entry.cached_out_idx = Some(out_idx);
+        }
+
+        let in_cat = usize::from(snap.tokens[in_idx].category);
+        let out_cat = usize::from(snap.tokens[out_idx].category);
+        if compromised.get(in_cat).copied().unwrap_or(false)
+            || compromised.get(out_cat).copied().unwrap_or(false)
+            || overlay.is_category_blocked(in_cat)
+            || overlay.is_category_blocked(out_cat)
+        {
+            return None;
+        }
+        if !overlay.taker_sides_allowed(world, snap, in_idx, out_idx) {
+            return None;
+        }
+        let (Some(price_in), Some(_price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
+            return None;
+        };
+        let pair_cfg = &world.cfg.taker.pairs[pair_idx];
+        let pair_min_trade_usd = pair_cfg
+            .min_trade_usd
+            .unwrap_or(world.cfg.taker.min_trade_usd);
+        let market_rate = world.resolve_pair_market_rate_idx(pair_idx)?;
+        let depth = world.fresh_moose_depth(pair_key)?;
+        if depth.depth.lanes.is_empty() {
+            return None;
+        }
+
+        let reserved_in = self.reserved_input_raw(pair_key.0, cur_epoch);
+        let avail_in_raw = snap.tokens[in_idx]
+            .physical_balance
+            .saturating_sub(reserved_in);
+        let direction_max_in_raw = depth.depth.direction_max_input_raw();
+        let effective_avail_in_raw =
+            direction_max_in_raw.map_or(avail_in_raw, |cap| avail_in_raw.min(cap));
+        if effective_avail_in_raw == 0 {
+            return None;
+        }
+        let in_scale = 10f64.powi(i32::from(snap.tokens[in_idx].decimals));
+        let avail_in_usd = ((effective_avail_in_raw as f64) / in_scale) * price_in;
+        let pair_max_trade_usd = (pair_cfg
+            .max_trade_usd
+            .unwrap_or(world.cfg.taker.max_trade_usd)
+            * overlay.max_trade_notional_scale)
+            .min(avail_in_usd);
+        if !pair_max_trade_usd.is_finite()
+            || pair_max_trade_usd <= 0.0
+            || pair_max_trade_usd < pair_min_trade_usd
+        {
+            return None;
+        }
+        let pair_volume_buffer = pair_cfg
+            .taker_volume_buffer
+            .unwrap_or(world.cfg.taker.taker_volume_buffer);
+
+        let sized = size_taker_swap_local(
+            snap,
+            live_prices,
+            &depth.depth.lanes,
+            &TakerSizingParams {
+                token_in_idx: in_idx,
+                token_out_idx: out_idx,
+                market_rate,
+                volume_buffer: pair_volume_buffer,
+                min_trade_usd: pair_min_trade_usd,
+                max_trade_usd: pair_max_trade_usd,
+                extra_edge_bps: overlay.extra_edge_bps,
+                allow_risk_credit: overlay.allow_risk_credit,
+                max_risk_credit_bps: overlay.max_risk_credit_bps,
+            },
+        )?;
+        let capped_raw = direction_max_in_raw
+            .map_or(sized.buffered_amount_in_raw, |cap| {
+                sized.buffered_amount_in_raw.min(cap)
+            })
+            .min(avail_in_raw);
+        let amount_in_raw = quantize_xstock_representable_amount(
+            capped_raw,
+            snap.tokens[in_idx].is_rebasing,
+            snap.tokens[in_idx].stored_multiplier,
+        );
+        if amount_in_raw < 20 || direction_max_in_raw.is_some_and(|cap| amount_in_raw > cap) {
+            return None;
+        }
+        let notional_usd = ((amount_in_raw as f64) / in_scale) * price_in;
+        if notional_usd < pair_min_trade_usd
+            || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
+            || sized.expected_surplus_usd <= 0.0
+        {
+            return None;
+        }
+
+        let fingerprint = OpportunityFingerprint {
+            material_id: depth.depth.stream.as_ref().map(|s| s.material_id),
+            book_block: depth.depth.book_block(),
+            amount_in_raw,
+            market_rate_bits: market_rate.to_bits(),
+        };
+        if let Some(&(sup_fp, sup_at)) = self.suppressed_opportunities.get(&pair_key)
+            && sup_fp == fingerprint
+            && world.now.saturating_duration_since(sup_at) < cooldown
+        {
+            return None;
+        }
+
+        let label = self.resolved_pairs[slot].label.clone();
+        let use_onchain_sizing = world.cfg.taker.use_onchain_sizing_call
+            && world.shadow_mode != ShadowMode::Local
+            && snap.taker_contract != [0u8; 20];
+        let req = MooseQuoteRequest {
+            request_id: self.next_request_id.max(1),
+            epoch: cur_epoch,
+            registry_generation: snap.registry_generation,
+            pair_label: label,
+            pair_key,
+            in_idx,
+            out_idx,
+            amount_in_raw,
+            direction_max_input_raw: direction_max_in_raw,
+            market_rate,
+            extra_edge_bps: overlay.extra_edge_bps,
+            allow_risk_credit: overlay.allow_risk_credit,
+            max_risk_credit_bps: overlay.max_risk_credit_bps,
+            taker_volume_buffer: pair_volume_buffer,
+            min_trade_usd: pair_min_trade_usd,
+            max_trade_usd: pair_max_trade_usd,
+            head: head.clone(),
+            snap: Arc::clone(snap),
+            live_prices: live_prices.to_vec(),
+            use_onchain_sizing,
+        };
+        Some((sized.expected_surplus_usd, req, fingerprint))
+    }
+
+    fn launch_quote_request(
+        &mut self,
+        req: MooseQuoteRequest,
+        fingerprint: OpportunityFingerprint,
+        out: &mut ActionBuf,
+    ) {
+        self.in_flight_quotes.insert(
+            req.pair_key,
+            PendingQuoteMeta {
+                request_id: req.request_id,
+                epoch: req.epoch,
+                registry_generation: req.registry_generation,
+                pair_key: req.pair_key,
+                amount_in_raw: req.amount_in_raw,
+                fingerprint,
+            },
+        );
+        self.next_request_id = req.request_id.saturating_add(1);
+        out.push(Action::RequestMooseQuote(req));
     }
 }
 
@@ -169,6 +448,86 @@ impl TakerPlanner for MooseTakerPlanner {
 
     fn is_enabled(&self, world: &WorldState) -> bool {
         world.cfg.taker.enabled && !world.cfg.taker.pairs.is_empty()
+    }
+
+    fn on_depth_updated(
+        &mut self,
+        world: &WorldState,
+        pair: ([u8; 20], [u8; 20]),
+        risk: &mut dyn RiskPolicy,
+        _pricer: &mut dyn ExecutionPricer,
+        _scheduler: &mut dyn SendScheduler,
+        out: &mut ActionBuf,
+    ) {
+        if !self.is_enabled(world) || self.is_backed_off(world.now) {
+            return;
+        }
+        self.ensure_pairs_resolved(&world.cfg);
+        let Some(&slot) = self.pair_index.get(&pair) else {
+            return;
+        };
+        let cur_epoch = world.chain.chain_epoch();
+        self.in_flight_quotes
+            .retain(|_, meta| meta.epoch == cur_epoch);
+        let max_quotes = self
+            .max_concurrent_quotes
+            .unwrap_or(world.cfg.taker.max_concurrent_quotes)
+            .max(1);
+        if self.in_flight_quotes.len() >= max_quotes {
+            return;
+        }
+        let cooldown = Duration::from_millis(world.cfg.taker.cooldown_ms);
+        if self.in_flight_quotes.contains_key(&pair)
+            || self.is_in_cooldown(pair, world.now, cooldown)
+        {
+            return;
+        }
+        let Some(head) = world.head() else {
+            return;
+        };
+        let Some(snap) = world.pool() else {
+            return;
+        };
+        if snap.paused || !snap.enabled || snap.token_count < 2 {
+            return;
+        }
+        if world.shadow_mode == ShadowMode::Off && snap.taker_contract == [0u8; 20] {
+            return;
+        }
+        let pair_idx = self.resolved_pairs[slot].pair_idx;
+        if world.resolve_pair_market_rate_idx(pair_idx).is_none()
+            || world.fresh_moose_depth(pair).is_none()
+        {
+            return;
+        }
+
+        let overlay = risk.evaluate_taker_policy(world);
+        if overlay.halt_all_taking {
+            return;
+        }
+        let compromised = risk.compute_compromised_categories(world);
+        let mut live_prices = world.live_token_prices_usd(snap);
+        if let Some(overrides) = &overlay.valuation_overrides_usd {
+            for (dst, ov) in live_prices.iter_mut().zip(overrides.iter()) {
+                if ov.is_some() {
+                    *dst = *ov;
+                }
+            }
+        }
+
+        if let Some((_score, req, fingerprint)) = self.evaluate_pair_slot(
+            slot,
+            world,
+            head,
+            snap,
+            &overlay,
+            &compromised,
+            &live_prices,
+            cur_epoch,
+            cooldown,
+        ) {
+            self.launch_quote_request(req, fingerprint, out);
+        }
     }
 
     fn plan(
@@ -205,6 +564,11 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
 
+        self.ensure_pairs_resolved(&world.cfg);
+        if self.resolved_pairs.is_empty() {
+            return;
+        }
+
         let overlay = risk.evaluate_taker_policy(world);
         if overlay.halt_all_taking {
             return;
@@ -220,169 +584,29 @@ impl TakerPlanner for MooseTakerPlanner {
         }
         let cooldown = Duration::from_millis(world.cfg.taker.cooldown_ms);
 
-        let mut best_req: Option<(f64, MooseQuoteRequest)> = None;
-
-        for (pair_idx, pair_cfg) in world.cfg.taker.pairs.iter().enumerate() {
-            let Some(tok_in_cfg) = world.cfg.find_token_config(&pair_cfg.token_in) else {
-                continue;
-            };
-            let Some(tok_out_cfg) = world.cfg.find_token_config(&pair_cfg.token_out) else {
-                continue;
-            };
-            let (Ok(addr_in), Ok(addr_out)) = (
-                parse_address(&tok_in_cfg.address),
-                parse_address(&tok_out_cfg.address),
-            ) else {
-                continue;
-            };
-            let Some(in_idx) = snap.tokens.iter().position(|t| t.address == addr_in) else {
-                continue;
-            };
-            let Some(out_idx) = snap.tokens.iter().position(|t| t.address == addr_out) else {
-                continue;
-            };
-            if in_idx == out_idx {
-                continue;
-            }
-            let pair_key = (addr_in, addr_out);
-            if self.in_flight_quotes.contains_key(&pair_key)
-                || self.is_in_cooldown(pair_key, world.now, cooldown)
-            {
-                continue;
-            }
-            let in_cat = usize::from(snap.tokens[in_idx].category);
-            let out_cat = usize::from(snap.tokens[out_idx].category);
-            if compromised.get(in_cat).copied().unwrap_or(false)
-                || compromised.get(out_cat).copied().unwrap_or(false)
-                || overlay.is_category_blocked(in_cat)
-                || overlay.is_category_blocked(out_cat)
-            {
-                continue;
-            }
-            if !overlay.taker_sides_allowed(world, snap, in_idx, out_idx) {
-                continue;
-            }
-            let (Some(price_in), Some(_price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
-                continue;
-            };
-            let pair_min_trade_usd = pair_cfg
-                .min_trade_usd
-                .unwrap_or(world.cfg.taker.min_trade_usd);
-            let reserved_in = self.reserved_input_raw(addr_in, cur_epoch);
-            let avail_in_raw = snap.tokens[in_idx]
-                .physical_balance
-                .saturating_sub(reserved_in);
-            if avail_in_raw == 0 {
-                continue;
-            }
-            let avail_in_usd = ((avail_in_raw as f64)
-                / 10f64.powi(i32::from(snap.tokens[in_idx].decimals)))
-                * price_in;
-            let pair_max_trade_usd = (pair_cfg
-                .max_trade_usd
-                .unwrap_or(world.cfg.taker.max_trade_usd)
-                * overlay.max_trade_notional_scale)
-                .min(avail_in_usd);
-            if !pair_max_trade_usd.is_finite()
-                || pair_max_trade_usd <= 0.0
-                || pair_max_trade_usd < pair_min_trade_usd
-            {
-                continue;
-            }
-            let pair_volume_buffer = pair_cfg
-                .taker_volume_buffer
-                .unwrap_or(world.cfg.taker.taker_volume_buffer);
-
-            let Some(market_rate) = world.resolve_pair_market_rate_idx(pair_idx) else {
-                continue;
-            };
-            let Some(depth) = world.fresh_moose_depth(pair_key) else {
-                continue;
-            };
-            if depth.depth.lanes.is_empty() {
-                continue;
-            }
-
-            let sizing = size_taker_swap_local(
+        let mut best_req: Option<(f64, MooseQuoteRequest, OpportunityFingerprint)> = None;
+        let pair_count = self.resolved_pairs.len();
+        for slot in 0..pair_count {
+            if let Some(cand) = self.evaluate_pair_slot(
+                slot,
+                world,
+                head,
                 snap,
+                &overlay,
+                &compromised,
                 &live_prices,
-                &depth.depth.lanes,
-                &TakerSizingParams {
-                    token_in_idx: in_idx,
-                    token_out_idx: out_idx,
-                    market_rate,
-                    volume_buffer: pair_volume_buffer,
-                    min_trade_usd: pair_min_trade_usd,
-                    max_trade_usd: pair_max_trade_usd,
-                    extra_edge_bps: overlay.extra_edge_bps,
-                    allow_risk_credit: overlay.allow_risk_credit,
-                    max_risk_credit_bps: overlay.max_risk_credit_bps,
-                },
-            );
-            let Some(sized) = sizing else {
-                continue;
-            };
-            let amount_in_raw = quantize_xstock_representable_amount(
-                sized.buffered_amount_in_raw,
-                snap.tokens[in_idx].is_rebasing,
-                snap.tokens[in_idx].stored_multiplier,
-            );
-            let notional_usd = ((amount_in_raw as f64)
-                / 10f64.powi(i32::from(snap.tokens[in_idx].decimals)))
-                * price_in;
-            if notional_usd < pair_min_trade_usd
-                || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
-                || sized.expected_surplus_usd <= 0.0
-            {
-                continue;
-            }
-
-            let label = format!("{}/{}", tok_in_cfg.symbol, tok_out_cfg.symbol);
-            let use_onchain_sizing = world.cfg.taker.use_onchain_sizing_call
-                && world.shadow_mode != ShadowMode::Local
-                && snap.taker_contract != [0u8; 20];
-            let req = MooseQuoteRequest {
-                request_id: self.next_request_id,
-                epoch: world.chain.chain_epoch(),
-                registry_generation: snap.registry_generation,
-                pair_label: label,
-                pair_key,
-                in_idx,
-                out_idx,
-                amount_in_raw,
-                market_rate,
-                extra_edge_bps: overlay.extra_edge_bps,
-                allow_risk_credit: overlay.allow_risk_credit,
-                max_risk_credit_bps: overlay.max_risk_credit_bps,
-                taker_volume_buffer: pair_volume_buffer,
-                min_trade_usd: pair_min_trade_usd,
-                max_trade_usd: pair_max_trade_usd,
-                head: head.clone(),
-                snap: Arc::clone(snap),
-                live_prices: live_prices.clone(),
-                use_onchain_sizing,
-            };
-            if best_req
+                cur_epoch,
+                cooldown,
+            ) && best_req
                 .as_ref()
-                .is_none_or(|(best_s, _)| sized.expected_surplus_usd > *best_s)
+                .is_none_or(|(best_s, _, _)| cand.0 > *best_s)
             {
-                best_req = Some((sized.expected_surplus_usd, req));
+                best_req = Some(cand);
             }
         }
 
-        if let Some((_score, req)) = best_req {
-            self.in_flight_quotes.insert(
-                req.pair_key,
-                PendingQuoteMeta {
-                    request_id: req.request_id,
-                    epoch: req.epoch,
-                    registry_generation: req.registry_generation,
-                    pair_key: req.pair_key,
-                    amount_in_raw: req.amount_in_raw,
-                },
-            );
-            self.next_request_id = self.next_request_id.saturating_add(1);
-            out.push(Action::RequestMooseQuote(req));
+        if let Some((_score, req, fingerprint)) = best_req {
+            self.launch_quote_request(req, fingerprint, out);
         }
     }
 
@@ -395,9 +619,11 @@ impl TakerPlanner for MooseTakerPlanner {
         scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
+        let mut removed_meta: Option<PendingQuoteMeta> = None;
         if let Some(meta) = self.in_flight_quotes.get(&resp.pair_key).copied() {
             if meta.request_id == resp.request_id {
                 self.in_flight_quotes.remove(&resp.pair_key);
+                removed_meta = Some(meta);
                 if meta.pair_key != resp.pair_key
                     || world
                         .pool()
@@ -410,6 +636,19 @@ impl TakerPlanner for MooseTakerPlanner {
                 return;
             }
         }
+        // Honor Moose endpoint-wide rate-limit / overload responses (HTTP 429 / 503 or explicit
+        // Retry-After) across all pairs while leaving depth ingestion running uninterrupted.
+        if resp.result.is_err()
+            && (matches!(resp.http_status, Some(429 | 503)) || resp.retry_after_ms.is_some())
+        {
+            self.record_failure(world.now);
+            if let Some(ms) = resp.retry_after_ms.filter(|&ms| ms > 0) {
+                let deadline = world.now + Duration::from_millis(ms);
+                self.backoff_until =
+                    Some(self.backoff_until.map_or(deadline, |cur| cur.max(deadline)));
+            }
+            return;
+        }
         // Reject stale quotes from superseded epochs/forks immediately!
         if resp.epoch != world.chain.chain_epoch() {
             debug!(
@@ -421,21 +660,27 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
         let Ok(quote) = &resp.result else {
+            if let Some(meta) = removed_meta {
+                self.suppressed_opportunities
+                    .insert(resp.pair_key, (meta.fingerprint, world.now));
+            }
             return;
         };
-        // Reject quotes whose simulation block has been superseded by a newer same-epoch depth
-        // snapshot (e.g. external liquidity collapsed between quote request and response).
+        // Reject quotes whose simulation block has been superseded by a newer same-epoch route
+        // book change (e.g. external liquidity collapsed between quote request and response).
+        // Comparing against `book_block()` preserves valid in-flight quotes when the depth stream
+        // only refreshed the block anchor (`kind: "anchor"`) on an unchanged `materialId`.
         if let Some(q_depth) = quote.depth.as_deref()
             && let Some(cached) = world.fresh_moose_depth(resp.pair_key)
-            && cached.depth.simulation_block > 0
+            && cached.depth.book_block() > 0
             && (q_depth.simulation_block == 0
-                || q_depth.simulation_block < cached.depth.simulation_block)
+                || q_depth.simulation_block < cached.depth.book_block())
         {
             debug!(
                 pair = %resp.pair_label,
                 quote_block = q_depth.simulation_block,
-                cached_block = cached.depth.simulation_block,
-                "discarding Moose quote superseded by newer cached depth block"
+                cached_book_block = cached.depth.book_block(),
+                "discarding Moose quote superseded by newer cached depth book block"
             );
             return;
         }
@@ -476,22 +721,15 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
 
-        // Resolve matching configured pair and re-check LIVE market rate & effective limits!
-        let pair_cfg = world.cfg.taker.pairs.iter().find(|p| {
-            let a_in = world
-                .cfg
-                .find_token_config(&p.token_in)
-                .and_then(|t| parse_address(&t.address).ok());
-            let a_out = world
-                .cfg
-                .find_token_config(&p.token_out)
-                .and_then(|t| parse_address(&t.address).ok());
-            a_in == Some(resp.pair_key.0) && a_out == Some(resp.pair_key.1)
-        });
-        let Some(pair_cfg) = pair_cfg else {
+        // Resolve matching configured pair in O(1) via pre-resolved index and re-check LIVE
+        // market rate & effective limits!
+        self.ensure_pairs_resolved(&world.cfg);
+        let Some(&slot) = self.pair_index.get(&resp.pair_key) else {
             return;
         };
-        let Some(live_market_rate) = world.resolve_pair_market_rate(pair_cfg) else {
+        let pair_idx = self.resolved_pairs[slot].pair_idx;
+        let pair_cfg = &world.cfg.taker.pairs[pair_idx];
+        let Some(live_market_rate) = world.resolve_pair_market_rate_idx(pair_idx) else {
             debug!(
                 pair = %resp.pair_label,
                 "discarding Moose quote: live market rate invalidated while quote was in flight"
@@ -568,6 +806,10 @@ impl TakerPlanner for MooseTakerPlanner {
         };
         let expected_surplus_usd = expected_net_out_human * price_out - req.required_out_usd;
         if !expected_surplus_usd.is_finite() || expected_surplus_usd <= 0.0 {
+            if let Some(meta) = removed_meta {
+                self.suppressed_opportunities
+                    .insert(resp.pair_key, (meta.fingerprint, world.now));
+            }
             return;
         }
 
@@ -682,8 +924,14 @@ impl TakerPlanner for MooseTakerPlanner {
             );
         }
         if !decision.should_fire {
+            if let Some(meta) = removed_meta {
+                self.suppressed_opportunities
+                    .insert(resp.pair_key, (meta.fingerprint, world.now));
+            }
             return;
         }
+        self.suppressed_opportunities.remove(&resp.pair_key);
+        self.consecutive_failures = 0;
 
         // Embed the final post-quote floor & policy extra spread directly into `taker_calldata`!
         let final_min_out = req.min_amount_out_raw.max(quote.planned_min_amount_out_raw);
