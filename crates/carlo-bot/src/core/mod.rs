@@ -19,6 +19,7 @@ use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::proposal_tree::ProposalKey;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
@@ -68,6 +69,12 @@ pub struct EngineCore<S: Strategy> {
     /// Anchor timestamp for `runtime.in_flight_tick_ms` deadlines so inline clock refreshes
     /// between maintenance passes do not push the pending-tx wake deadline forward indefinitely.
     in_flight_tick_anchor: Option<Instant>,
+    /// Irreversible Maker shutdown barrier set by [`Event::BeginMakerShutdown`].
+    pub(super) maker_shutdown_active: bool,
+    /// Optional lock-free mirror of `world.publications.highest_issued_price_seq` updated on price
+    /// dispatch so `RuntimeBuilder` still knows the exact issued high-water mark if Core exits
+    /// unexpectedly.
+    issued_price_seq_atomic: Option<Arc<AtomicU16>>,
     fatal_error: Option<String>,
 }
 
@@ -117,14 +124,50 @@ impl<S: Strategy> EngineCore<S> {
             last_moose_depth_refresh: None,
             last_sender_metrics_emit: None,
             in_flight_tick_anchor,
+            maker_shutdown_active: false,
+            issued_price_seq_atomic: None,
             fatal_error: None,
         }
     }
 
-
     #[inline]
     pub fn fatal_error(&self) -> Option<&str> {
         self.fatal_error.as_deref()
+    }
+
+    /// Returns `true` once [`Event::BeginMakerShutdown`] has irreversibly halted trading and
+    /// publication actions for this [`EngineCore`] instance.
+    #[inline]
+    pub fn is_maker_shutdown_active(&self) -> bool {
+        self.maker_shutdown_active
+    }
+
+    /// Returns the highest Lane-1 `pushPrices` sequence issued by this [`EngineCore`] instance in
+    /// the current `registry_generation` (`0` if none has been issued).
+    #[inline]
+    pub fn highest_issued_price_seq(&self) -> u16 {
+        self.world.publications.highest_issued_price_seq
+    }
+
+    /// Attaches an `Arc<AtomicU16>` mirrored on every Lane-1 price dispatch / generation reset so
+    /// the host runtime retains the exact issued-sequence high-water mark even on abrupt exit.
+    pub(crate) fn with_issued_price_seq_tracker(mut self, tracker: Arc<AtomicU16>) -> Self {
+        tracker.store(
+            self.world.publications.highest_issued_price_seq,
+            Ordering::Release,
+        );
+        self.issued_price_seq_atomic = Some(tracker);
+        self
+    }
+
+    #[inline]
+    pub(super) fn sync_issued_price_seq_atomic(&self) {
+        if let Some(tracker) = &self.issued_price_seq_atomic {
+            tracker.store(
+                self.world.publications.highest_issued_price_seq,
+                Ordering::Release,
+            );
+        }
     }
 
     /// Opts into mid-block `TxnEnd` log overlays inside `WorldState.venues` (default: `false`).
@@ -458,7 +501,20 @@ impl<S: Strategy> EngineCore<S> {
                 true
             }
 
-            Event::TimerTick | Event::Custom(_) => true,
+            Event::BeginMakerShutdown => {
+                self.maker_shutdown_active = true;
+                for tx in self.world.in_flight.values() {
+                    if let Some(cancel) = &tx.cancel {
+                        cancel.store(true, Ordering::Release);
+                    }
+                }
+                let epoch = self.world.chain.bump_epoch();
+                cmds.push(Command::BumpEpoch(epoch));
+                self.sync_issued_price_seq_atomic();
+                false
+            }
+
+            Event::TimerTick | Event::Custom(_) => !self.maker_shutdown_active,
             Event::Wake => false,
         }
     }

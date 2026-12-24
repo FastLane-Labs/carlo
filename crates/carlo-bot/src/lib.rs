@@ -23,6 +23,7 @@ mod core_regression_tests;
 mod core_tests;
 pub mod leader;
 pub mod lending;
+pub mod maker_shutdown;
 pub mod monte_nats;
 pub mod moose;
 pub mod moose_stream;
@@ -44,6 +45,10 @@ pub use carlo_venues;
 pub use carlo_venues::{PoolStateDecoder, VenueSnapshotReader, VenueStore, VenueTriggerEvent};
 pub use core::EngineCore;
 pub use leader::LeaderBlockInfo;
+pub use maker_shutdown::{
+    ConfirmedMakerDisable, MakerShutdownConfig, MakerShutdownController, MakerShutdownStatus,
+    inspect_maker_control_pair, spawn_process_shutdown_signals,
+};
 pub use moose::{
     MooseClient, MooseDepthAnchor, MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand,
     MooseQuoteHttpError, MooseRoute, MooseRouteHop, MooseRoutePool,

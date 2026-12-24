@@ -33,7 +33,8 @@ use carlo_bot::signals::unix_now_ns;
 use carlo_bot::strategy::{StandardStrategy, Strategy};
 use carlo_bot::world::WorldState;
 use carlo_bot::{
-    load_config_for_run_with_diagnostics, load_dotenv_file, warn_ignored_config_keys,
+    load_config_for_run_with_diagnostics, load_dotenv_file, spawn_process_shutdown_signals,
+    warn_ignored_config_keys,
 };
 use carlo_core::chain_feed::ChainFeedCapabilities;
 use carlo_core::config::{BotConfig, ShadowMode};
@@ -94,6 +95,7 @@ pub struct InProcessApp<S: Strategy> {
     max_feed_silence_override: Option<f64>,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
+    prepare_shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 impl InProcessApp<StandardStrategy> {
@@ -129,6 +131,7 @@ impl<S: Strategy> InProcessApp<S> {
             max_feed_silence_override: None,
             pin_cpu_override: None,
             busy_poll_override: None,
+            prepare_shutdown_rx: None,
         }
     }
 
@@ -153,6 +156,7 @@ impl<S: Strategy> InProcessApp<S> {
             max_feed_silence_override: None,
             pin_cpu_override: None,
             busy_poll_override: None,
+            prepare_shutdown_rx: None,
         }
     }
 
@@ -304,6 +308,13 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
+    /// Attaches a two-phase prepare-shutdown receiver (e.g. from Unix `SIGUSR1`) forwarded to
+    /// [`RuntimeBuilder::with_prepare_shutdown`].
+    pub fn with_prepare_shutdown(mut self, rx: watch::Receiver<bool>) -> Self {
+        self.prepare_shutdown_rx = Some(rx);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_plan(
         monte: MonteSource,
@@ -404,6 +415,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.disable_control_nats,
             self.pin_cpu_override,
             self.busy_poll_override,
+            self.prepare_shutdown_rx,
         )
         .await
     }
@@ -441,6 +453,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.disable_control_nats,
             self.pin_cpu_override,
             self.busy_poll_override,
+            self.prepare_shutdown_rx,
         )
         .await
     }
@@ -514,6 +527,7 @@ impl<S: Strategy> InProcessApp<S> {
         disable_control_nats: bool,
         pin_cpu_override: Option<usize>,
         busy_poll_override: Option<bool>,
+        prepare_shutdown_rx: Option<watch::Receiver<bool>>,
     ) -> Result<()> {
         let pin_cpu = pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
@@ -603,6 +617,9 @@ impl<S: Strategy> InProcessApp<S> {
                 Ok(())
             });
 
+        if let Some(prep_rx) = prepare_shutdown_rx {
+            builder = builder.with_prepare_shutdown(prep_rx);
+        }
         if let Some(customizer) = customize_runtime {
             builder = customizer(builder)?;
         }
@@ -807,16 +824,12 @@ impl<S: Strategy> InProcessApp<S> {
             .enable_all()
             .build()?;
         rt.block_on(async move {
-            let (tx, rx) = watch::channel(false);
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                let _ = tx.send(true);
-            });
+            let (shutdown_rx, prepare_rx) = spawn_process_shutdown_signals();
             Self::run_validated(
                 cfg,
                 plan,
                 shadow_mode,
-                rx,
+                shutdown_rx,
                 self.strategy_factory,
                 self.customize_runtime,
                 self.feed_starters,
@@ -826,6 +839,7 @@ impl<S: Strategy> InProcessApp<S> {
                 self.disable_control_nats,
                 self.pin_cpu_override,
                 self.busy_poll_override,
+                Some(prepare_rx),
             )
             .await
         })

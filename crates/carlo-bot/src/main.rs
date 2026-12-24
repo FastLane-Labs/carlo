@@ -1,17 +1,16 @@
 use anyhow::Result;
 use carlo_bot::cli_tools::{
-    SetupPlanOptions, cmd_doctor, cmd_init_keys, cmd_inspect, cmd_plan_setup, cmd_plan_upgrade,
-    cmd_shadow_swap,
+    SetupPlanOptions, cmd_check_maker_off, cmd_disable_maker, cmd_doctor, cmd_init_keys,
+    cmd_inspect, cmd_plan_setup, cmd_plan_upgrade, cmd_shadow_swap,
 };
 use carlo_bot::{
     RuntimeBuilder, load_config_for_run_with_diagnostics, load_dotenv_file,
-    warn_ignored_config_keys,
+    spawn_process_shutdown_signals, warn_ignored_config_keys,
 };
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::gas_scaler::GasScaler;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use tokio::sync::watch;
 
 #[derive(Parser)]
 #[command(name = "carlo-bot", about = "Carlo — Monte-fed Maker + Taker execution bot for Monad")]
@@ -97,6 +96,24 @@ enum Command {
         config: PathBuf,
         #[arg(long)]
         factory: Option<String>,
+    },
+    /// Verify via block-hash-pinned RPC reads that `PropAMM` Maker quoting is disabled (`enabled=false`)
+    /// in BOTH `finalized` and `latest` (exits non-zero if quoting is still active or inconsistent).
+    CheckMakerOff {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Also accept an admin-paused pool (`paused=true` in both `finalized` and `latest`).
+        #[arg(long)]
+        accept_paused: bool,
+    },
+    /// Submit `pushPrices(enabled=false, sides=0)` using configured updater keys and wait until BOTH
+    /// `latest` and `finalized` confirm Maker quoting is disabled on chain.
+    DisableMaker {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Optional confirmation timeout in seconds (`0` = wait until finalized confirmation).
+        #[arg(long, default_value_t = 0)]
+        timeout_secs: u64,
     },
     /// Run the Carlo Maker + Taker daemon connected to Monte NATS and Monad RPC / execution events.
     Run {
@@ -246,24 +263,30 @@ async fn async_main() -> Result<()> {
         Command::PlanUpgrade { config, factory } => {
             cmd_plan_upgrade(&config, factory.as_deref()).await
         }
+        Command::CheckMakerOff {
+            config,
+            accept_paused,
+        } => cmd_check_maker_off(&config, accept_paused).await,
+        Command::DisableMaker {
+            config,
+            timeout_secs,
+        } => cmd_disable_maker(&config, timeout_secs).await,
         Command::Run {
             config,
             shadow_mode,
             pin_cpu,
             busy_poll,
         } => {
+            let (shutdown_rx, prepare_rx) = spawn_process_shutdown_signals();
             let (cfg, ignored) = load_config_for_run_with_diagnostics(&config, shadow_mode)?;
             warn_ignored_config_keys(&config, &ignored);
-            let mut builder = RuntimeBuilder::standard(cfg, shadow_mode).with_pin_cpu(pin_cpu);
+            let mut builder = RuntimeBuilder::standard(cfg, shadow_mode)
+                .with_pin_cpu(pin_cpu)
+                .with_prepare_shutdown(prepare_rx);
             if busy_poll {
                 builder = builder.with_busy_poll(Some(true));
             }
-            let (tx, rx) = watch::channel(false);
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                let _ = tx.send(true);
-            });
-            builder.run(rx).await
+            builder.run(shutdown_rx).await
         }
     }
 }

@@ -505,6 +505,114 @@ pub fn sequence_advances(previous: u16, next: u16) -> bool {
     distance != 0 && distance < 16
 }
 
+/// Decoded MIP-8 Page 0 `CONTROL` slot (slot 2) state relevant to Maker publication and shutdown
+/// confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MakerControlState {
+    pub layout_version: u8,
+    pub token_count: usize,
+    pub category_count: usize,
+    pub price_sequence: u16,
+    pub posted_block: u32,
+    pub sides_mask: u64,
+    pub paused: bool,
+    pub enabled: bool,
+}
+
+/// Decodes a logical `SLOT_CONTROL` (slot 2) word, verifying `layout_version == LAYOUT_VERSION`.
+pub fn decode_control_word(control: Word) -> Result<MakerControlState> {
+    let layout_version = control.get_u64(0, 8) as u8;
+    if layout_version != LAYOUT_VERSION {
+        bail!("unexpected PropAMM layout version {layout_version} (expected {LAYOUT_VERSION})");
+    }
+    Ok(MakerControlState {
+        layout_version,
+        token_count: (control.get_u64(8, 6) as usize).min(MAX_TOKENS),
+        category_count: (control.get_u64(14, 6) as usize).min(MAX_CATEGORIES),
+        price_sequence: control.get_u64(20, 16) as u16,
+        posted_block: control.get_u64(36, 32) as u32,
+        sides_mask: control.get_u64(68, 64),
+        paused: control.get_u64(132, 1) != 0,
+        enabled: control.get_u64(133, 1) != 0,
+    })
+}
+
+/// Returns `true` when `sequence` is at or beyond `target` in the non-zero 16-bit sequence ring
+/// using half-range circular ordering (so any older publication with `seq <= target` is stale
+/// under `PropAMMRiskPublication.sequenceAdvances`).
+///
+/// `target == 0` means no prior sequence bound is required.
+#[inline]
+pub fn sequence_at_or_beyond(sequence: u16, target: u16) -> bool {
+    if target == 0 {
+        return true;
+    }
+    sequence != 0 && sequence.wrapping_sub(target) < (1u16 << 15)
+}
+
+/// Returns `true` if `control` proves Maker quoting is disabled (`enabled == false`) and has
+/// advanced at or beyond `issued_through` so no older in-flight price publication can still land.
+#[inline]
+pub fn is_maker_disabled_through(control: &MakerControlState, issued_through: u16) -> bool {
+    !control.enabled && sequence_at_or_beyond(control.price_sequence, issued_through)
+}
+
+/// Computes the next admissible `pushPrices` sequence number needed to disable Maker quoting past
+/// `issued_through` from onchain `current`.
+///
+/// Always satisfies [`sequence_advances(current, ret)`]: jumps straight past `issued_through` in
+/// one transaction when within the contract's 15-step window, or steps forward in maximum valid
+/// increments across blocks when missed sends moved `issued_through` further ahead.
+pub fn next_disable_price_sequence(current: u16, issued_through: u16) -> u16 {
+    if issued_through == 0 || (current != 0 && sequence_at_or_beyond(current, issued_through)) {
+        return next_price_sequence(current);
+    }
+    let candidate = next_price_sequence(issued_through);
+    if sequence_advances(current, candidate) {
+        return candidate;
+    }
+    // `issued_through` is more than 14 steps ahead of onchain `current`: take the largest
+    // admissible single-tx step (+15 wrapping, or +14 to skip reserved sequence 0).
+    let step = current.wrapping_add(15);
+    if step == 0 { u16::MAX } else { step }
+}
+
+/// Packs a Lane 1 `pushPrices(bytes)` payload that disables Maker quoting (`enabled = false`,
+/// `sides = 0`) without touching admin `paused` state and without requiring live offchain feeds.
+///
+/// Any token whose `fallback_packed_prices` slot is missing or invalid receives a valid `$1.00`
+/// placeholder so the disable transaction never fails price validation while `enabled = false` and
+/// `sides = 0` prevent all quoting and swaps.
+pub fn pack_disable_prices_payload(
+    sequence: u16,
+    registry_generation: u32,
+    valid_until_block: u32,
+    token_count: usize,
+    fallback_packed_prices: &[u64],
+) -> Result<Vec<u8>> {
+    if token_count == 0 || token_count > MAX_TOKENS {
+        bail!("token count {token_count} out of range 1..={MAX_TOKENS}");
+    }
+    let placeholder = encode_price_usd(1.0)?;
+    let mut prices = Vec::with_capacity(token_count);
+    for i in 0..token_count {
+        let p = fallback_packed_prices
+            .get(i)
+            .copied()
+            .filter(|&v| decode_price_wad(v, false).is_ok())
+            .unwrap_or(placeholder);
+        prices.push(p);
+    }
+    pack_prices_payload(
+        sequence,
+        false,
+        0,
+        registry_generation,
+        valid_until_block,
+        &prices,
+    )
+}
+
 /// Pack lane-1 `pushPrices` payload matching `PropAMMRiskPublication.pushPrices`.
 /// Includes `valid_until_block` so delayed/mempool-stalled price transactions can never revive an expired market.
 pub fn pack_prices_payload(
@@ -1985,5 +2093,86 @@ mod tests {
         assert_eq!(read_bits(&ceiled, 3, 64, 16), 301);
         assert_eq!(read_bits(&rounded, 4, 0, 16), 400);
         assert_eq!(read_bits(&ceiled, 4, 0, 16), 401);
+    }
+
+    #[test]
+    fn decode_control_word_disable_sequence_wraparound_and_packing() {
+        let mut ctrl_w = Word::zero();
+        ctrl_w.set_bits(0, 8, u64::from(LAYOUT_VERSION));
+        ctrl_w.set_bits(8, 6, 3);
+        ctrl_w.set_bits(14, 6, 2);
+        ctrl_w.set_bits(20, 16, 42);
+        ctrl_w.set_bits(36, 32, 123_456);
+        ctrl_w.set_bits(68, 64, 0x3f);
+        ctrl_w.set_bits(132, 1, 1); // paused
+        ctrl_w.set_bits(133, 1, 1); // enabled
+
+        let decoded = decode_control_word(ctrl_w).unwrap();
+        assert_eq!(decoded.layout_version, LAYOUT_VERSION);
+        assert_eq!(decoded.token_count, 3);
+        assert_eq!(decoded.category_count, 2);
+        assert_eq!(decoded.price_sequence, 42);
+        assert_eq!(decoded.posted_block, 123_456);
+        assert_eq!(decoded.sides_mask, 0x3f);
+        assert!(decoded.paused);
+        assert!(decoded.enabled);
+        assert!(!is_maker_disabled_through(&decoded, 0));
+
+        // Wrong layout version rejected fail-closed.
+        let mut bad_w = ctrl_w;
+        bad_w.set_bits(0, 8, 8);
+        assert!(decode_control_word(bad_w).is_err());
+
+        // Circular sequence ordering & wrap-around across 65535 -> 1 (skipping reserved 0).
+        assert!(sequence_at_or_beyond(0, 0));
+        assert!(!sequence_at_or_beyond(0, 1));
+        assert!(sequence_at_or_beyond(1, u16::MAX));
+        assert!(!sequence_at_or_beyond(u16::MAX, 1));
+
+        let mut off_ctrl = decoded;
+        off_ctrl.enabled = false;
+        off_ctrl.price_sequence = 1;
+        assert!(is_maker_disabled_through(&off_ctrl, u16::MAX));
+        assert!(!is_maker_disabled_through(&off_ctrl, 2));
+
+        // next_disable_price_sequence ALWAYS satisfies sequence_advances(cur, next).
+        for &(cur, issued) in &[
+            (0u16, 0u16),
+            (0, 100),
+            (10, 10),
+            (10, 15),
+            (10, 40),
+            (65521, 65535), // cur + 15 == 0 -> must clamp to u16::MAX (65535)
+            (65522, 50),    // cur + 15 wraps to 1
+            (u16::MAX, u16::MAX),
+            (u16::MAX, 1),
+        ] {
+            let next = next_disable_price_sequence(cur, issued);
+            assert_ne!(next, 0, "disable sequence must never be reserved 0");
+            assert!(
+                sequence_advances(cur, next),
+                "next_disable_price_sequence({cur}, {issued}) = {next} failed sequence_advances"
+            );
+        }
+
+        // pack_disable_prices_payload clears enabled=false & sides=0 and substitutes valid $1.00
+        // placeholder for missing/zero slots while preserving valid fallback prices.
+        let p0 = encode_price_usd(25.5).unwrap();
+        let packed = pack_disable_prices_payload(43, 7, 123_472, 3, &[p0, 0]).unwrap();
+        let mut hdr = [0u8; 32];
+        hdr.copy_from_slice(&packed[..32]);
+        let hw = Word(hdr);
+        assert_eq!(hw.get_u64(0, 16), 43);
+        assert_eq!(hw.get_u64(16, 1), 0, "enabled bit must be 0");
+        assert_eq!(hw.get_u64(17, 64), 0, "sides mask must be 0");
+        assert_eq!(hw.get_u64(81, 8), 3);
+        assert_eq!(hw.get_u64(97, 32), 7);
+        assert_eq!(hw.get_u64(129, 32), 123_472);
+        let mut pw = [0u8; 32];
+        pw.copy_from_slice(&packed[32..64]);
+        let pword = Word(pw);
+        assert_eq!(pword.get_u64(0, 64), p0);
+        assert_eq!(pword.get_u64(64, 64), encode_price_usd(1.0).unwrap());
+        assert_eq!(pword.get_u64(128, 64), encode_price_usd(1.0).unwrap());
     }
 }

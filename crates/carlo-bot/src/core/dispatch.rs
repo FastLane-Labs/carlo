@@ -22,6 +22,39 @@ use tracing::{info, warn};
 
 impl<S: Strategy> EngineCore<S> {
     pub(super) fn translate_action(&mut self, action: Action, cmds: &mut Vec<Command>) {
+        if self.maker_shutdown_active {
+            match action {
+                Action::PushPrices(act) => {
+                    self.reject_action(act.client_tag, ActionRejectReason::ShuttingDown);
+                }
+                Action::ExecuteTaker(act) => {
+                    self.reject_action(act.client_tag, ActionRejectReason::ShuttingDown);
+                }
+                Action::ExecuteTakerBatch(batch) => {
+                    for act in batch {
+                        self.reject_action(act.client_tag, ActionRejectReason::ShuttingDown);
+                    }
+                }
+                Action::RawTx(act) => {
+                    self.reject_action(act.client_tag, ActionRejectReason::ShuttingDown);
+                }
+                Action::SubmitExclusivePair { primary, fallback } => {
+                    self.reject_action(primary.client_tag, ActionRejectReason::ShuttingDown);
+                    self.reject_action(fallback.client_tag, ActionRejectReason::ShuttingDown);
+                }
+                Action::CancelDispatch(id_or_tag) => self.handle_cancel_dispatch(id_or_tag),
+                Action::PushRisk(_)
+                | Action::PushWrappers(_)
+                | Action::SyncXStocks { .. }
+                | Action::RequestMooseQuote(_)
+                | Action::RequestLendingRiskBuild { .. }
+                | Action::RefreshLendingExposures
+                | Action::RegisterAndHydrateVenuePool { .. }
+                | Action::UnregisterVenuePool(_)
+                | Action::CustomEffect(_) => {}
+            }
+            return;
+        }
         match action {
             Action::PushPrices(act) => self.handle_push_prices(act, cmds),
             Action::PushRisk(act) => self.handle_push_risk(act, cmds),
@@ -344,6 +377,7 @@ impl<S: Strategy> EngineCore<S> {
                     sides_mask: plan.sides_mask,
                     prices_usd: plan.prices_usd,
                 });
+                self.sync_issued_price_seq_atomic();
             }
 
             self.world.in_flight.insert(InFlightTx {

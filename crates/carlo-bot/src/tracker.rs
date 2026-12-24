@@ -6,7 +6,7 @@
 use carlo_core::chain_feed::ChainTxInclusion;
 use carlo_core::config::RuntimeTuningConfig;
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use carlo_core::wire::{next_price_sequence, sequence_advances};
+use carlo_core::wire::{next_price_sequence, sequence_advances, sequence_at_or_beyond};
 use std::time::{Duration, Instant};
 
 pub const LANE_PRICES: u8 = 1;
@@ -83,6 +83,10 @@ pub struct PublicationTracker {
     pub pending_wrapper: Option<PendingLaneTx>,
     pub last_seen_gen: u32,
     pub highest_applied_price_seq: u16,
+    /// Highest Lane-1 `pushPrices` sequence ever issued by this process for `last_seen_gen`
+    /// (covering standalone `pushPrices`, bundled `executeTakerWithPrices`, and restored in-flight
+    /// dispatches). Used by safe Maker shutdown to guarantee no older in-flight tx can land later.
+    pub highest_issued_price_seq: u16,
     pub price_backoff: LaneBackoff,
     pub risk_backoff: LaneBackoff,
     pub wrapper_backoff: LaneBackoff,
@@ -110,6 +114,7 @@ impl PublicationTracker {
             pending_wrapper: None,
             last_seen_gen: 0,
             highest_applied_price_seq: 0,
+            highest_issued_price_seq: 0,
             price_backoff: LaneBackoff::default(),
             risk_backoff: LaneBackoff::default(),
             wrapper_backoff: LaneBackoff::default(),
@@ -175,6 +180,18 @@ impl PublicationTracker {
         }
     }
 
+    /// Records a newly issued Lane-1 `pushPrices` sequence (standalone or bundled with taker) in
+    /// the current `registry_generation` using half-range circular ordering.
+    #[inline]
+    pub fn record_issued_price_seq(&mut self, seq: u16) {
+        if seq != 0
+            && (self.highest_issued_price_seq == 0
+                || sequence_at_or_beyond(seq, self.highest_issued_price_seq))
+        {
+            self.highest_issued_price_seq = seq;
+        }
+    }
+
     pub fn observe_applied_price_seq(&mut self, seq: u16) {
         if seq != 0
             && (self.highest_applied_price_seq == 0
@@ -211,6 +228,7 @@ impl PublicationTracker {
         } else if reg_gen != self.last_seen_gen {
             self.last_seen_gen = reg_gen;
             self.highest_applied_price_seq = 0;
+            self.highest_issued_price_seq = 0;
             self.pending_prices.clear();
             self.pending_risk = None;
             self.pending_wrapper = None;
@@ -290,6 +308,7 @@ impl PublicationTracker {
     }
 
     pub fn register_price_dispatch(&mut self, tx: PendingPriceTx) {
+        self.record_issued_price_seq(tx.sequence);
         self.pending_prices.push(tx);
     }
 

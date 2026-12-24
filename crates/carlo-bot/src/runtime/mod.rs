@@ -17,6 +17,7 @@ use crate::chain_feed::{
 };
 use crate::core::EngineCore;
 use crate::leader::FastLaneLeaderClient;
+use crate::maker_shutdown::{MakerShutdownConfig, MakerShutdownController};
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::MooseClient;
 use crate::moose_stream::{
@@ -42,9 +43,9 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySen
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tracing::{error, info, warn};
 
 /// Returns `true` if a [`SignalDelta`] carries a risk halt, side-control change, or signal
@@ -619,6 +620,16 @@ pub struct RuntimeContext {
     pub quiet_window: Arc<AtomicBool>,
     pub shutdown: watch::Receiver<bool>,
     pub rt_handle: tokio::runtime::Handle,
+    prepare_shutdown_tx: watch::Sender<bool>,
+}
+
+impl RuntimeContext {
+    /// Irreversibly requests confirmed on-chain Maker disable (`pushPrices(enabled=false, sides=0)`
+    /// verified in both `latest` and `finalized`) while leaving the runtime process alive for
+    /// independent operator checks before full shutdown.
+    pub fn request_maker_shutdown_prepare(&self) {
+        let _ = self.prepare_shutdown_tx.send(true);
+    }
 }
 
 /// Result of draining a direct inline market-data ring via [`InlineEventProcessor::poll_direct`].
@@ -700,6 +711,10 @@ pub struct RuntimeBuilder<S: Strategy> {
     disable_nats_listener: bool,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
+    confirm_maker_disable_on_shutdown_override: Option<bool>,
+    confirm_maker_disable_on_startup_override: Option<bool>,
+    prepare_shutdown_rx: Option<watch::Receiver<bool>>,
+    updater_signers_override: Option<Vec<LocalSigner>>,
     on_started: Vec<StartupHook>,
 }
 
@@ -739,6 +754,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
             disable_nats_listener: false,
             pin_cpu_override: None,
             busy_poll_override: None,
+            confirm_maker_disable_on_shutdown_override: None,
+            confirm_maker_disable_on_startup_override: None,
+            prepare_shutdown_rx: None,
+            updater_signers_override: None,
             on_started: Vec::new(),
         }
     }
@@ -857,6 +876,32 @@ impl<S: Strategy> RuntimeBuilder<S> {
         self
     }
 
+    /// Overrides `runtime.confirm_maker_disable_on_shutdown` for this runtime instance.
+    pub fn with_confirm_maker_disable_on_shutdown(mut self, enabled: bool) -> Self {
+        self.confirm_maker_disable_on_shutdown_override = Some(enabled);
+        self
+    }
+
+    /// Overrides `runtime.confirm_maker_disable_on_startup` for this runtime instance.
+    pub fn with_confirm_maker_disable_on_startup(mut self, enabled: bool) -> Self {
+        self.confirm_maker_disable_on_startup_override = Some(enabled);
+        self
+    }
+
+    /// Attaches a two-phase prepare-shutdown watch receiver (e.g. from Unix `SIGUSR1`) that
+    /// irreversibly disables Maker quoting onchain and confirms finalization without exiting.
+    pub fn with_prepare_shutdown(mut self, rx: watch::Receiver<bool>) -> Self {
+        self.prepare_shutdown_rx = Some(rx);
+        self
+    }
+
+    /// Injects updater [`LocalSigner`] instances directly instead of reading private keys from
+    /// `cfg.senders.updater_keys_env` (useful for secrets managers and isolated integration tests).
+    pub fn with_updater_signers(mut self, signers: Vec<LocalSigner>) -> Self {
+        self.updater_signers_override = Some(signers);
+        self
+    }
+
     /// Convenience startup hook receiving only [`EventSender`].
     ///
     /// Additive: hooks execute in registration order before Core enters its live loop.
@@ -906,8 +951,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
         // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
         // failure, fail-closed Core exit, or host future cancellation/abort ALL cleanly terminate
-        // Core's OS thread and every runtime-owned background task.
+        // Core's OS thread and every runtime-owned background task. External shutdown signals are
+        // coordinated directly by `run()` below so confirmed on-chain Maker disable completes
+        // before Core, ChainFeed, and TxBroadcaster tear down.
         let (internal_sd_tx, internal_sd_rx) = watch::channel(*shutdown.borrow());
+        let (internal_prepare_tx, mut internal_prepare_rx) = watch::channel(false);
+        let mut ext_prepare_rx = self.prepare_shutdown_rx;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut stop_guard = RuntimeStopGuard {
             internal_sd_tx: internal_sd_tx.clone(),
@@ -915,16 +964,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
             event_tx: None,
             start_tx: None,
         };
-        {
-            let mut ext_sd = shutdown.clone();
-            let int_tx = internal_sd_tx.clone();
-            let stop_c = Arc::clone(&stop_flag);
-            tokio::spawn(async move {
-                wait_for_shutdown(&mut ext_sd).await;
-                let _ = int_tx.send(true);
-                stop_c.store(true, Ordering::Release);
-            });
-        }
 
         let mut rpc = RpcClient::with_config(
             cfg.chain.rpc_urls.clone(),
@@ -960,45 +999,92 @@ impl<S: Strategy> RuntimeBuilder<S> {
         )?;
 
         // 1. Load hot keys (never needed in ShadowMode::Local!).
-        let (sender_pool, updater_addrs, gas_refiller) = if shadow_mode == ShadowMode::Local {
-            (None, Vec::new(), None)
-        } else {
-            let signers = load_updater_signers(&cfg.senders.updater_keys_env)?;
-            let addrs: Vec<[u8; 20]> = signers.iter().map(LocalSigner::address).collect();
-            let mut pool = SenderPool::new_with_idle_poll(
-                signers,
-                cfg.senders.reuse_after_blocks,
-                cfg.senders.idle_poll_interval_blocks,
-            )?
-            .with_replacement_bump_pct(u128::from(cfg.senders.replacement_bump_pct))
-            .with_proportional_replacement_tip(cfg.senders.proportional_replacement_tip);
-            if !cfg.senders.high_balance_senders.is_empty() {
-                let mut hb = Vec::with_capacity(cfg.senders.high_balance_senders.len());
-                for s in &cfg.senders.high_balance_senders {
-                    hb.push(parse_address(s)?);
-                }
-                pool = pool.with_high_balance_senders(&hb);
-            }
-            let refiller = if cfg.senders.refill.enabled {
-                let raw = std::env::var(&cfg.senders.gas_refiller_key_env)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "senders.refill.enabled = true requires {} to be set",
-                            cfg.senders.gas_refiller_key_env
-                        )
-                    })?;
-                Some(LocalSigner::from_hex(&raw).context("invalid gasRefiller private key")?)
+        let (sender_pool, updater_addrs, shutdown_signers, gas_refiller) =
+            if shadow_mode == ShadowMode::Local {
+                (None, Vec::new(), Vec::new(), None)
             } else {
-                None
+                let signers = match self.updater_signers_override {
+                    Some(s) if !s.is_empty() => s,
+                    Some(_) => bail!("with_updater_signers requires at least one signer"),
+                    None => load_updater_signers(&cfg.senders.updater_keys_env)?,
+                };
+                let shutdown_signers = signers.clone();
+                let addrs: Vec<[u8; 20]> = signers.iter().map(LocalSigner::address).collect();
+                let mut pool = SenderPool::new_with_idle_poll(
+                    signers,
+                    cfg.senders.reuse_after_blocks,
+                    cfg.senders.idle_poll_interval_blocks,
+                )?
+                .with_replacement_bump_pct(u128::from(cfg.senders.replacement_bump_pct))
+                .with_proportional_replacement_tip(cfg.senders.proportional_replacement_tip);
+                if !cfg.senders.high_balance_senders.is_empty() {
+                    let mut hb = Vec::with_capacity(cfg.senders.high_balance_senders.len());
+                    for s in &cfg.senders.high_balance_senders {
+                        hb.push(parse_address(s)?);
+                    }
+                    pool = pool.with_high_balance_senders(&hb);
+                }
+                let refiller = if cfg.senders.refill.enabled {
+                    let raw = std::env::var(&cfg.senders.gas_refiller_key_env)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "senders.refill.enabled = true requires {} to be set",
+                                cfg.senders.gas_refiller_key_env
+                            )
+                        })?;
+                    Some(LocalSigner::from_hex(&raw).context("invalid gasRefiller private key")?)
+                } else {
+                    None
+                };
+                (Some(pool), addrs, shutdown_signers, refiller)
             };
-            (Some(pool), addrs, refiller)
+
+        let transport: Arc<dyn TxTransport> = self
+            .transport
+            .unwrap_or_else(|| Arc::new(RpcTxTransport::new(submit_rpc.clone())));
+
+        let confirm_on_shutdown = self
+            .confirm_maker_disable_on_shutdown_override
+            .unwrap_or(cfg.runtime.confirm_maker_disable_on_shutdown);
+        let confirm_on_startup = self
+            .confirm_maker_disable_on_startup_override
+            .unwrap_or(cfg.runtime.confirm_maker_disable_on_startup);
+        let maker_shutdown_ctrl: Option<MakerShutdownController> = if prop_amm_bootstrap
+            && shadow_mode != ShadowMode::Local
+            && !synthetic_local
+            && prop_amm != [0u8; 20]
+            && !shutdown_signers.is_empty()
+            && (confirm_on_shutdown || confirm_on_startup)
+        {
+            // Dedicated gate-free read client on `rpc_urls` so a strategy's quiet window can
+            // never delay shutdown verification reads.
+            let shutdown_rpc = RpcClient::with_config(
+                cfg.chain.rpc_urls.clone(),
+                RpcClientConfig {
+                    tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
+                    timeout: Duration::from_secs(5),
+                    max_concurrent_calls: 0,
+                    max_concurrent_high_gas_calls: 0,
+                    high_gas_threshold: u64::MAX,
+                    quiet_window: None,
+                    max_quiet_defer: Duration::ZERO,
+                },
+            )?;
+            Some(MakerShutdownController::new(
+                shutdown_rpc,
+                Arc::clone(&transport),
+                shutdown_signers,
+                MakerShutdownConfig::from_bot_config(&cfg, prop_amm),
+            ))
+        } else {
+            None
         };
 
         // 2. Cold-start initial head + canonical Page-0 snapshot (or non-PropAMM / synthetic local).
-        let (initial_head, initial_snap, offline_clock) = if !prop_amm_bootstrap {
+        let (mut initial_head, mut initial_snap, offline_clock) = if !prop_amm_bootstrap {
             match rpc.latest_block_head().await {
                 Ok(h) => {
                     let ch = ChainBlockHead::from(h);
@@ -1035,6 +1121,24 @@ impl<S: Strategy> RuntimeBuilder<S> {
             (ch, Arc::new(snap), false)
         };
 
+        // 2b. Startup unclean-exit recovery: confirm PropAMM Maker quoting is disabled in both
+        //     `latest` and `finalized` before starting Strategy / feed warmup.
+        if confirm_on_startup && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
+            let confirmed = ctrl.confirm_disabled("startup", 0).await?;
+            if confirmed.submitted_txs > 0 {
+                // Re-read canonical head and Page 0 snapshot so Core starts at the post-disable
+                // price sequence and refreshed EOA nonces.
+                let h = rpc.latest_block_head().await?;
+                let ch = ChainBlockHead::from(h);
+                let snap = rpc
+                    .read_prop_amm_state_at(prop_amm, &ch.block_tag())
+                    .await?;
+                validate_shadow_mode_snapshot(shadow_mode, prop_amm, &snap, &cfg.chain.rpc_urls)?;
+                initial_head = ch;
+                initial_snap = Arc::new(snap);
+            }
+        }
+
         // Seed updater nonces/balances before starting Core.
         let mut seeded_pool = sender_pool;
         if let Some(pool) = seeded_pool.as_mut() {
@@ -1045,7 +1149,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             }
         }
 
-        // 3. Assemble telemetry, transport, journal, capital manager, Moose client, and ChainFeed.
+        // 3. Assemble telemetry, journal, capital manager, Moose client, and ChainFeed.
         let telemetry: Arc<dyn TelemetrySink> = self.telemetry.unwrap_or_else(|| {
             if cfg.metrics.enabled {
                 Arc::new(PrometheusTelemetry::new())
@@ -1062,9 +1166,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
             });
         }
 
-        let transport: Arc<dyn TxTransport> = self
-            .transport
-            .unwrap_or_else(|| Arc::new(RpcTxTransport::new(submit_rpc.clone())));
         let journal: Arc<dyn TxJournalSink> =
             self.journal.unwrap_or_else(|| Arc::new(NoopJournalSink));
         let capital: Arc<dyn CapitalManager> = match self.capital {
@@ -1140,6 +1241,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             quiet_window: Arc::clone(&quiet_window),
             shutdown: internal_sd_rx.clone(),
             rt_handle: rt_handle.clone(),
+            prepare_shutdown_tx: internal_prepare_tx,
         };
         custom_effects.init(runtime_ctx.clone());
 
@@ -1421,6 +1523,14 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
         let quiet_core = Arc::clone(&quiet_window);
+        let issued_price_seq = Arc::new(AtomicU16::new(0));
+        let issued_price_seq_core = Arc::clone(&issued_price_seq);
+        let maker_shutdown_acked = Arc::new(AtomicBool::new(false));
+        let maker_shutdown_acked_core = Arc::clone(&maker_shutdown_acked);
+        let core_exited = Arc::new(AtomicBool::new(false));
+        let core_exited_core = Arc::clone(&core_exited);
+        let shutdown_ack_notify = Arc::new(Notify::new());
+        let shutdown_ack_notify_core = Arc::clone(&shutdown_ack_notify);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         stop_guard.start_tx = Some(start_tx);
@@ -1437,6 +1547,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let core_thread = std::thread::Builder::new()
             .name("carlo-core".to_owned())
             .spawn(move || -> Result<()> {
+                let _core_exit_guard = CoreExitNotifyGuard {
+                    exited: core_exited_core,
+                    notify: Arc::clone(&shutdown_ack_notify_core),
+                };
                 type CoreInit<St> = (EngineCore<St>, Option<Box<dyn InlineEventProcessor>>);
                 let init_res = (|| -> Result<CoreInit<S>> {
                     if let Some(cpu) = pin_cpu {
@@ -1461,7 +1575,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     };
                     let strategy = strategy_factory(&cfg_core, shadow_mode)?;
                     let mut core = EngineCore::new(world, strategy)
-                        .with_venue_mid_block_tx_logs(venue_mid_block_tx_logs);
+                        .with_venue_mid_block_tx_logs(venue_mid_block_tx_logs)
+                        .with_issued_price_seq_tracker(issued_price_seq_core);
                     if !initial_in_flight.is_empty() {
                         core.restore_in_flight(initial_in_flight)?;
                     }
@@ -1523,7 +1638,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         drained += 1;
                         let now_inst = Instant::now();
                         let now_u = unix_now_ns();
-                        let ev_to_step = if let Some(proc) = inline_proc.as_mut() {
+                        let ev_to_step = if matches!(ev, Event::BeginMakerShutdown) {
+                            Some(ev)
+                        } else if let Some(proc) = inline_proc.as_mut() {
                             core.world.now = now_inst;
                             core.world.now_unix_ns = now_u;
                             core.world.signals.set_clock_unix_ns(now_u);
@@ -1532,9 +1649,14 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             Some(ev)
                         };
                         if let Some(ev_step) = ev_to_step {
+                            let is_begin_shutdown = matches!(ev_step, Event::BeginMakerShutdown);
                             core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
                             quiet_core.store(core.is_quiet_window(), Ordering::Release);
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                            if is_begin_shutdown {
+                                maker_shutdown_acked_core.store(true, Ordering::Release);
+                                shutdown_ack_notify_core.notify_waiters();
+                            }
                             if let Some(err) = core.fatal_error() {
                                 error!(error = %err, "carlo-core exiting on fail-closed violation");
                                 broadcaster.shutdown();
@@ -1727,7 +1849,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 Ok(ev) => {
                                     let now_inst = Instant::now();
                                     let now_u = unix_now_ns();
-                                    let ev_to_step = if let Some(proc) = inline_proc.as_mut() {
+                                    let ev_to_step = if matches!(ev, Event::BeginMakerShutdown) {
+                                        Some(ev)
+                                    } else if let Some(proc) = inline_proc.as_mut() {
                                         core.world.now = now_inst;
                                         core.world.now_unix_ns = now_u;
                                         core.world.signals.set_clock_unix_ns(now_u);
@@ -1736,9 +1860,15 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                         Some(ev)
                                     };
                                     if let Some(ev_step) = ev_to_step {
+                                        let is_begin_shutdown =
+                                            matches!(ev_step, Event::BeginMakerShutdown);
                                         core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
                                         quiet_core.store(core.is_quiet_window(), Ordering::Release);
                                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                                        if is_begin_shutdown {
+                                            maker_shutdown_acked_core.store(true, Ordering::Release);
+                                            shutdown_ack_notify_core.notify_waiters();
+                                        }
                                         if let Some(err) = core.fatal_error() {
                                             broadcaster.shutdown();
                                             bail!("{err}");
@@ -1790,29 +1920,177 @@ impl<S: Strategy> RuntimeBuilder<S> {
             let _ = tx.send(true);
         }
 
-        // Wait for shutdown signal (`true` or closed watch) or Core thread exit.
+        // Wait for prepare-shutdown (`SIGUSR1` / `RuntimeContext`), full shutdown (`SIGTERM` /
+        // `SIGINT` / closed watch), or Core thread exit. When `confirm_on_shutdown` is active,
+        // keep Core, ChainFeed, RPC, and TxTransport alive until finalized on-chain Maker disable
+        // is confirmed before tearing down.
+        let mut ext_prepare_initial_pending =
+            ext_prepare_rx.as_ref().is_some_and(|rx| *rx.borrow());
         let join_fut = tokio::task::spawn_blocking(move || core_thread.join());
         tokio::pin!(join_fut);
-        let res = tokio::select! {
-            _ = wait_for_shutdown(&mut shutdown) => {
-                stop_guard.trigger();
-                match join_fut.await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(_)) => bail!("carlo-core OS thread panicked"),
-                    Err(e) => Err(e.into()),
+        let res = loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown) => {
+                    let disable_res = if confirm_on_shutdown && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
+                        let issued_through = halt_core_for_maker_shutdown(
+                            &event_tx,
+                            &maker_shutdown_acked,
+                            &core_exited,
+                            &shutdown_ack_notify,
+                            &issued_price_seq,
+                        )
+                        .await;
+                        ctrl.confirm_disabled("shutdown", issued_through).await.map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    stop_guard.trigger();
+                    let core_res = match join_fut.await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(_)) => Err(anyhow!("carlo-core OS thread panicked")),
+                        Err(e) => Err(e.into()),
+                    };
+                    break disable_res.and(core_res);
                 }
-            }
-            res = &mut join_fut => {
-                stop_guard.trigger();
-                match res {
-                    Ok(Ok(inner)) => inner,
-                    Ok(Err(_)) => bail!("carlo-core OS thread panicked"),
-                    Err(e) => Err(e.into()),
+                _ = wait_for_prepare_signal(
+                    &mut internal_prepare_rx,
+                    &mut ext_prepare_rx,
+                    &mut ext_prepare_initial_pending,
+                ) => {
+                    let issued_through = halt_core_for_maker_shutdown(
+                        &event_tx,
+                        &maker_shutdown_acked,
+                        &core_exited,
+                        &shutdown_ack_notify,
+                        &issued_price_seq,
+                    )
+                    .await;
+                    if let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
+                        match ctrl.confirm_disabled("prepare", issued_through).await {
+                            Ok(confirmed) => {
+                                info!(
+                                    finalized_block = confirmed.finalized_block,
+                                    sequence = confirmed.sequence,
+                                    "maker prepare-shutdown confirmed; process remains alive for verification until shutdown signal"
+                                );
+                            }
+                            Err(err) => {
+                                error!(
+                                    error = %err,
+                                    "maker prepare-shutdown confirmation failed; process remains alive"
+                                );
+                            }
+                        }
+                    } else {
+                        info!("maker prepare-shutdown halted Core trading actions (onchain disable not active in this mode)");
+                    }
+                }
+                res = &mut join_fut => {
+                    let core_res = match res {
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(_)) => Err(anyhow!("carlo-core OS thread panicked")),
+                        Err(e) => Err(e.into()),
+                    };
+                    let disable_res = if confirm_on_shutdown && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
+                        let issued_through = issued_price_seq.load(Ordering::Acquire);
+                        ctrl.confirm_disabled("core-exit", issued_through).await.map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    stop_guard.trigger();
+                    break match (core_res, disable_res) {
+                        (Ok(()), Ok(())) => Ok(()),
+                        (Err(e), Ok(())) => Err(e),
+                        (Ok(()), Err(d)) => Err(d),
+                        (Err(e), Err(d)) => Err(anyhow!("{e}; additionally maker disable failed: {d}")),
+                    };
                 }
             }
         };
         stop_guard.trigger();
         res
+    }
+}
+
+/// Sends `Event::BeginMakerShutdown` on Core's high-priority lane and awaits Core's
+/// acknowledgement (after `TxBroadcaster::bump_epoch` has run) or Core exit, returning the exact
+/// `highest_issued_price_seq` frozen by the barrier.
+async fn halt_core_for_maker_shutdown(
+    event_tx: &EventSender,
+    acked: &Arc<AtomicBool>,
+    core_exited: &Arc<AtomicBool>,
+    notify: &Arc<Notify>,
+    issued_price_seq: &Arc<AtomicU16>,
+) -> u16 {
+    if !acked.load(Ordering::Acquire) && !core_exited.load(Ordering::Acquire) {
+        let _ = event_tx.try_send_high(Event::BeginMakerShutdown);
+        loop {
+            let notified = notify.notified();
+            if acked.load(Ordering::Acquire) || core_exited.load(Ordering::Acquire) {
+                break;
+            }
+            if tokio::time::timeout(Duration::from_millis(50), notified)
+                .await
+                .is_err()
+                && !acked.load(Ordering::Acquire)
+                && !core_exited.load(Ordering::Acquire)
+            {
+                let _ = event_tx.try_send_high(Event::BeginMakerShutdown);
+            }
+        }
+    }
+    issued_price_seq.load(Ordering::Acquire)
+}
+
+async fn wait_for_prepare_signal(
+    internal: &mut watch::Receiver<bool>,
+    external: &mut Option<watch::Receiver<bool>>,
+    ext_initial_pending: &mut bool,
+) {
+    if *ext_initial_pending {
+        *ext_initial_pending = false;
+        return;
+    }
+    if internal.has_changed().unwrap_or(false) && *internal.borrow_and_update() {
+        return;
+    }
+    if let Some(ext) = external.as_mut()
+        && ext.has_changed().unwrap_or(false)
+        && *ext.borrow_and_update()
+    {
+        return;
+    }
+    tokio::select! {
+        _ = async {
+            while internal.changed().await.is_ok() {
+                if *internal.borrow_and_update() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        } => {}
+        _ = async {
+            if let Some(ext) = external.as_mut() {
+                while ext.changed().await.is_ok() {
+                    if *ext.borrow_and_update() {
+                        return;
+                    }
+                }
+            }
+            std::future::pending::<()>().await;
+        } => {}
+    }
+}
+
+struct CoreExitNotifyGuard {
+    exited: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for CoreExitNotifyGuard {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        self.notify.notify_waiters();
     }
 }
 

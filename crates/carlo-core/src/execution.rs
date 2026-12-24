@@ -89,6 +89,8 @@ pub enum ActionRejectReason {
     InsufficientFunds,
     SequenceExhausted,
     EncodingFailed,
+    /// Graceful Maker shutdown has begun; no new trading or publication transactions may be issued.
+    ShuttingDown,
 }
 
 /// Priced Maker update route + EIP-1559 fee parameters.

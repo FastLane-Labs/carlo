@@ -6,12 +6,15 @@
 //! or via hardware wallet.
 
 use crate::leader::FastLaneLeaderClient;
+use crate::maker_shutdown::{
+    MakerShutdownConfig, MakerShutdownController, inspect_maker_control_pair,
+};
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::{MooseClient, extract_depth_lanes};
 use crate::moose_stream::MooseDepthStreamEvent;
 use crate::protocol::Event;
 use crate::rpc::{FactoryPoolStatus, RpcClient};
-use crate::runtime::event_channel;
+use crate::runtime::{RpcTxTransport, event_channel};
 use crate::signals::SignalState;
 use anyhow::{Context, Result, bail};
 use carlo_core::config::{BorrowsMode, BotConfig, TakerPairConfig, TokenConfig};
@@ -1811,6 +1814,100 @@ pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> 
             rpc_url
         );
     }
+    Ok(())
+}
+
+/// Verifies via block-hash-pinned RPC reads that `PropAMM` Maker quoting is disabled
+/// (`enabled=false`) in BOTH `finalized` and `latest` (optionally also accepting admin
+/// `paused=true` in both reads when `accept_paused` is set).
+pub async fn cmd_check_maker_off(config_path: &Path, accept_paused: bool) -> Result<()> {
+    let cfg = BotConfig::load(config_path)?;
+    let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
+    let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
+    let status = inspect_maker_control_pair(&rpc, prop_amm).await?;
+
+    println!("PropAMM: {}", format_address(&prop_amm));
+    println!(
+        "  finalized block={} hash=0x{} enabled={} paused={} sides=0x{:x} seq={} posted_block={}",
+        status.finalized_block,
+        hex::encode(status.finalized_hash),
+        status.finalized.enabled,
+        status.finalized.paused,
+        status.finalized.sides_mask,
+        status.finalized.price_sequence,
+        status.finalized.posted_block,
+    );
+    println!(
+        "  latest    block={} hash=0x{} enabled={} paused={} sides=0x{:x} seq={} posted_block={}",
+        status.latest_block,
+        hex::encode(status.latest_hash),
+        status.latest.enabled,
+        status.latest.paused,
+        status.latest.sides_mask,
+        status.latest.price_sequence,
+        status.latest.posted_block,
+    );
+    if status.is_confirmed_off(accept_paused) {
+        println!("OK: PropAMM maker is confirmed OFF in both finalized and latest.");
+        Ok(())
+    } else {
+        bail!(
+            "PropAMM maker is NOT confirmed off (finalized: enabled={} paused={}, latest: enabled={} paused={})",
+            status.finalized.enabled,
+            status.finalized.paused,
+            status.latest.enabled,
+            status.latest.paused,
+        )
+    }
+}
+
+/// Submits `pushPrices(enabled=false, sides=0)` using configured updater keys and waits until
+/// BOTH `latest` and `finalized` confirm Maker quoting is disabled on chain.
+pub async fn cmd_disable_maker(config_path: &Path, timeout_secs: u64) -> Result<()> {
+    let cfg = BotConfig::load(config_path)?;
+    let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
+    let raw_keys = std::env::var(&cfg.senders.updater_keys_env).with_context(|| {
+        format!(
+            "missing updater keys env var '{}' required to submit pushPrices(enabled=false)",
+            cfg.senders.updater_keys_env
+        )
+    })?;
+    let mut signers = Vec::new();
+    for part in raw_keys.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            signers.push(LocalSigner::from_hex(trimmed).context("invalid updater private key")?);
+        }
+    }
+    if signers.is_empty() {
+        bail!(
+            "no updater private keys configured in '{}'",
+            cfg.senders.updater_keys_env
+        );
+    }
+    let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
+    let submit_urls = if cfg.chain.submit_rpc_urls.is_empty() {
+        cfg.chain.rpc_urls.clone()
+    } else {
+        cfg.chain.submit_rpc_urls.clone()
+    };
+    let submit_rpc = RpcClient::new(submit_urls)?;
+    let transport = std::sync::Arc::new(RpcTxTransport::new(submit_rpc));
+    let mut sd_cfg = MakerShutdownConfig::from_bot_config(&cfg, prop_amm);
+    if timeout_secs > 0 {
+        sd_cfg.timeout = Some(Duration::from_secs(timeout_secs));
+    }
+    let ctrl = MakerShutdownController::new(rpc, transport, signers, sd_cfg);
+    let confirmed = ctrl.confirm_disabled("cli", 0).await?;
+    println!(
+        "OK: PropAMM {} maker confirmed disabled on chain (finalized_block={}, latest_block={}, seq={}, paused={}, submitted_txs={})",
+        format_address(&prop_amm),
+        confirmed.finalized_block,
+        confirmed.latest_block,
+        confirmed.sequence,
+        confirmed.paused,
+        confirmed.submitted_txs,
+    );
     Ok(())
 }
 
