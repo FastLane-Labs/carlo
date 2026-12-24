@@ -414,6 +414,9 @@ pub struct MooseQuoteRequest {
     pub in_idx: usize,
     pub out_idx: usize,
     pub amount_in_raw: u128,
+    /// Optional advertised direction-wide raw input cap (`maxInput` from `POST /v1/depth/stream`)
+    /// enforced on both initial and onchain-resized quote requests.
+    pub direction_max_input_raw: Option<u128>,
     pub market_rate: f64,
     pub extra_edge_bps: f64,
     pub allow_risk_credit: bool,
@@ -436,6 +439,10 @@ pub struct MooseQuoteResponse {
     pub in_idx: usize,
     pub out_idx: usize,
     pub result: Result<MooseQuoteData, String>,
+    /// HTTP status code when `result` failed due to a Moose HTTP error (e.g. `Some(429)` / `Some(503)`).
+    pub http_status: Option<u16>,
+    /// Server-instructed retry delay parsed from `Retry-After` (in milliseconds) on HTTP 429/503.
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

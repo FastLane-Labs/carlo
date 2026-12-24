@@ -30,9 +30,10 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -45,6 +46,8 @@ pub const MOOSE_DEPTH_STREAM_MAX_BODY_BYTES: usize = 192 * 1024;
 const GZIP_REQUEST_THRESHOLD_BYTES: usize = 4_096;
 /// Maximum single NDJSON line buffer size (4 MiB, matching Moose's relay frame ceiling).
 const MOOSE_DEPTH_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Consumed prefix threshold before compacting the NDJSON receive buffer.
+const MOOSE_DEPTH_BUFFER_COMPACT_BYTES: usize = 64 * 1024;
 /// Moose independent consumer expiry horizon (`anchor.headTimeUnixMs + 12_000`).
 pub const MOOSE_DEPTH_LIFETIME_MS: u64 = 12_000;
 /// Maximum positive clock skew tolerated on `anchor.headTimeUnixMs` (2 seconds).
@@ -192,16 +195,19 @@ struct DepthDirectionWire {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawDepthPair {
-    token_in: String,
-    token_out: String,
+struct RawDepthPair<'a> {
+    #[serde(borrow)]
+    token_in: Cow<'a, str>,
+    #[serde(borrow)]
+    token_out: Cow<'a, str>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawDepthAnchor {
+struct RawDepthAnchor<'a> {
     block_number: u64,
-    block_hash: String,
+    #[serde(borrow)]
+    block_hash: Cow<'a, str>,
     head_time_unix_ms: u64,
 }
 
@@ -214,16 +220,17 @@ struct RawDepthGasBand {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawDepthEvent {
-    kind: String,
-    #[serde(default)]
-    pair: Option<RawDepthPair>,
-    #[serde(default)]
-    material_id: Option<String>,
-    #[serde(default)]
-    anchor: Option<RawDepthAnchor>,
-    #[serde(default)]
-    routes_hash: Option<String>,
+struct RawDepthEvent<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    pair: Option<RawDepthPair<'a>>,
+    #[serde(default, borrow)]
+    material_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    anchor: Option<RawDepthAnchor<'a>>,
+    #[serde(default, borrow)]
+    routes_hash: Option<Cow<'a, str>>,
     #[serde(default)]
     max_input: Option<Value>,
     #[serde(default)]
@@ -235,12 +242,33 @@ struct RawDepthEvent {
 /// Active streaming reader over one `POST /v1/depth/stream` `application/x-ndjson` HTTP response.
 pub struct MooseDepthStream {
     resp: reqwest::Response,
+    subscribed_pairs: Vec<([u8; 20], [u8; 20])>,
     buf: Vec<u8>,
+    read_pos: usize,
     scan_pos: usize,
     silence_timeout: Duration,
 }
 
 impl MooseDepthStream {
+    /// Returns the normalized, deduplicated directed pairs subscribed on this stream.
+    #[inline]
+    pub fn subscribed_pairs(&self) -> &[([u8; 20], [u8; 20])] {
+        &self.subscribed_pairs
+    }
+
+    #[inline]
+    fn compact_buf(&mut self) {
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+            self.scan_pos = 0;
+        } else if self.read_pos > 0 {
+            self.buf.drain(..self.read_pos);
+            self.scan_pos = self.scan_pos.saturating_sub(self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
     /// Reads and parses the next complete newline-terminated [`MooseDepthStreamEvent`].
     ///
     /// Returns `Ok(None)` on clean EOF, or `Err` on silence timeout (>30s by default), transport
@@ -249,14 +277,20 @@ impl MooseDepthStream {
         loop {
             if let Some(rel_nl) = self.buf[self.scan_pos..].iter().position(|&b| b == b'\n') {
                 let nl_idx = self.scan_pos + rel_nl;
-                let line_end = if nl_idx > 0 && self.buf[nl_idx - 1] == b'\r' {
+                let line_start = self.read_pos;
+                let line_end = if nl_idx > line_start && self.buf[nl_idx - 1] == b'\r' {
                     nl_idx - 1
                 } else {
                     nl_idx
                 };
-                let parsed = parse_depth_stream_line(&self.buf[..line_end]);
-                self.buf.drain(..=nl_idx);
-                self.scan_pos = 0;
+                let parsed = parse_depth_stream_line(&self.buf[line_start..line_end]);
+                self.read_pos = nl_idx + 1;
+                self.scan_pos = self.read_pos;
+                if self.read_pos >= self.buf.len()
+                    || self.read_pos >= MOOSE_DEPTH_BUFFER_COMPACT_BYTES
+                {
+                    self.compact_buf();
+                }
                 return Ok(Some(parsed?));
             }
             self.scan_pos = self.buf.len();
@@ -273,16 +307,25 @@ impl MooseDepthStream {
 
             match next_chunk {
                 Some(chunk) => {
-                    if self.buf.len().saturating_add(chunk.len()) > MOOSE_DEPTH_MAX_LINE_BYTES {
+                    let unread_len = self.buf.len().saturating_sub(self.read_pos);
+                    if unread_len.saturating_add(chunk.len()) > MOOSE_DEPTH_MAX_LINE_BYTES {
                         bail!(
                             "Moose depth stream single line exceeded {} bytes",
                             MOOSE_DEPTH_MAX_LINE_BYTES
                         );
                     }
+                    if self.read_pos > 0
+                        && self.buf.len().saturating_add(chunk.len()) > MOOSE_DEPTH_MAX_LINE_BYTES
+                    {
+                        self.compact_buf();
+                    }
                     self.buf.extend_from_slice(&chunk);
                 }
                 None => {
-                    if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
+                    if self.buf[self.read_pos..]
+                        .iter()
+                        .any(|b| !b.is_ascii_whitespace())
+                    {
                         bail!("Moose depth stream closed with truncated trailing JSON line");
                     }
                     return Ok(None);
@@ -366,7 +409,9 @@ impl MooseClient {
             }
             return Ok(MooseDepthStream {
                 resp,
+                subscribed_pairs: normalized,
                 buf: Vec::with_capacity(16 * 1024),
+                read_pos: 0,
                 scan_pos: 0,
                 silence_timeout,
             });
@@ -422,7 +467,7 @@ fn encode_depth_stream_request(pairs: &[([u8; 20], [u8; 20])]) -> Result<(Vec<u8
     Ok((json_bytes, false))
 }
 
-fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub(crate) fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
     let secs: u64 = raw.parse().ok()?;
     Some(Duration::from_secs(secs.clamp(1, 60)))
@@ -442,12 +487,12 @@ fn parse_hash32(s: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn parse_pair(raw: Option<RawDepthPair>) -> Result<([u8; 20], [u8; 20])> {
+fn parse_pair(raw: Option<RawDepthPair<'_>>) -> Result<([u8; 20], [u8; 20])> {
     let p = raw.ok_or_else(|| anyhow!("missing pair field in Moose depth event"))?;
     Ok((parse_address(&p.token_in)?, parse_address(&p.token_out)?))
 }
 
-fn parse_anchor(raw: Option<RawDepthAnchor>) -> Result<MooseDepthAnchor> {
+fn parse_anchor(raw: Option<RawDepthAnchor<'_>>) -> Result<MooseDepthAnchor> {
     let a = raw.ok_or_else(|| anyhow!("missing anchor field in Moose depth event"))?;
     let block_hash = parse_hash32(&a.block_hash)?;
     if a.head_time_unix_ms == 0 {
@@ -462,9 +507,9 @@ fn parse_anchor(raw: Option<RawDepthAnchor>) -> Result<MooseDepthAnchor> {
 
 /// Parses one complete NDJSON line emitted by `POST /v1/depth/stream`.
 pub fn parse_depth_stream_line(line: &[u8]) -> Result<MooseDepthStreamEvent> {
-    let raw: RawDepthEvent =
+    let raw: RawDepthEvent<'_> =
         serde_json::from_slice(line).context("failed decoding Moose depth stream JSON line")?;
-    match raw.kind.as_str() {
+    match raw.kind.as_ref() {
         "heartbeat" => Ok(MooseDepthStreamEvent::Heartbeat),
         "snapshot_ready" => Ok(MooseDepthStreamEvent::SnapshotReady),
         "reset" => Ok(MooseDepthStreamEvent::Reset),
@@ -595,20 +640,265 @@ impl Default for MooseDepthStreamConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedStreamBook {
+    material_id: [u8; 32],
+    /// Whether this book produced usable external liquidity published to Core. Locally excluded
+    /// (e.g. own-`PropAMM`-only) or expired books keep their wire `material_id` with
+    /// `has_usable_depth = false` so valid matching anchors do not trigger bogus disconnects.
+    has_usable_depth: bool,
+}
+
+enum PendingDepthOp {
+    Depth {
+        epoch: u64,
+        depth: Arc<MooseDepthSnapshot>,
+    },
+    Anchor(MooseDepthAnchorUpdate),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct MooseDepthMailboxInner {
+    reset: bool,
+    pending: HashMap<([u8; 20], [u8; 20]), PendingDepthOp>,
+}
+
+/// Bounded, latest-state coalescing mailbox for Moose depth stream updates.
+///
+/// Stores at most one pending authoritative state per subscribed direction (bounded by
+/// [`MOOSE_DEPTH_STREAM_MAX_PAIRS`]):
+/// - Newer `depth` books replace superseded pending books or anchors for the same direction.
+/// - Matching `anchor` updates refresh a pending `depth` book in place (preserving `book_block`).
+/// - `unavailable` withdrawals immediately replace any pending book or anchor for that direction
+///   and drain ahead of new books so withdrawals never queue behind obsolete depth waves.
+/// - `reset` clears all pre-reset pending updates while preserving `Reset`-before-new-snapshot order.
+#[derive(Clone, Default)]
+pub struct MooseDepthMailbox {
+    inner: Arc<Mutex<MooseDepthMailboxInner>>,
+}
+
+impl MooseDepthMailbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if any coalesced depth events are waiting to be drained.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.reset || !inner.pending.is_empty()
+    }
+
+    /// Coalesces a full `depth` book for `pair`. Returns `true` when transitioning empty -> non-empty.
+    pub fn push_depth(
+        &self,
+        pair: ([u8; 20], [u8; 20]),
+        epoch: u64,
+        depth: Arc<MooseDepthSnapshot>,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = !inner.reset && inner.pending.is_empty();
+        inner
+            .pending
+            .insert(pair, PendingDepthOp::Depth { epoch, depth });
+        was_empty
+    }
+
+    /// Coalesces an `anchor` refresh for `upd.pair`. If a matching pending `depth` book is already
+    /// queued, updates its anchor metadata in place without cloning; otherwise replaces the pending
+    /// op with the latest anchor. Returns `true` when transitioning empty -> non-empty.
+    pub fn push_anchor(&self, upd: MooseDepthAnchorUpdate) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = !inner.reset && inner.pending.is_empty();
+        match inner.pending.get_mut(&upd.pair) {
+            Some(PendingDepthOp::Depth { depth, .. })
+                if depth
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| s.material_id == upd.material_id) =>
+            {
+                let snap_mut = Arc::make_mut(depth);
+                snap_mut.simulation_block = upd.block_number;
+                if let Some(meta) = snap_mut.stream.as_mut() {
+                    meta.anchor_block_hash = upd.block_hash;
+                    meta.anchor_head_time_unix_ms = upd.head_time_unix_ms;
+                }
+            }
+            _ => {
+                inner.pending.insert(upd.pair, PendingDepthOp::Anchor(upd));
+            }
+        }
+        was_empty
+    }
+
+    /// Coalesces an `unavailable` withdrawal for `pair`, immediately superseding any pending book
+    /// or anchor. Returns `true` when transitioning empty -> non-empty.
+    pub fn push_unavailable(&self, pair: ([u8; 20], [u8; 20])) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = !inner.reset && inner.pending.is_empty();
+        inner.pending.insert(pair, PendingDepthOp::Unavailable);
+        was_empty
+    }
+
+    /// Records a fail-closed stream `reset`, discarding all obsolete pre-reset pending entries.
+    /// Returns `true` when transitioning empty -> non-empty.
+    pub fn push_reset(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = !inner.reset && inner.pending.is_empty();
+        inner.reset = true;
+        inner.pending.clear();
+        was_empty
+    }
+
+    /// Drains all coalesced pending depth events into `out` (reset first, then withdrawals, then
+    /// anchors/books). Returns the number of events appended.
+    pub fn drain_into(&self, out: &mut Vec<Event>) -> usize {
+        let start_len = out.len();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !inner.reset && inner.pending.is_empty() {
+            return 0;
+        }
+        if std::mem::replace(&mut inner.reset, false) {
+            out.push(Event::MooseDepthReset);
+        }
+        let body_start = out.len();
+        out.reserve(inner.pending.len());
+        for (pair, op) in inner.pending.drain() {
+            match op {
+                PendingDepthOp::Unavailable => out.push(Event::MooseDepthUnavailable { pair }),
+                PendingDepthOp::Anchor(upd) => out.push(Event::MooseDepthAnchorUpdated(upd)),
+                PendingDepthOp::Depth { epoch, depth } => {
+                    out.push(Event::MooseDepthUpdated { pair, epoch, depth })
+                }
+            }
+        }
+        drop(inner);
+
+        // Partition withdrawals ahead of anchors/books in O(N) with zero extra allocations so
+        // withdrawn markets are invalidated before any new books in the same wave trigger sizing.
+        let mut next_unavail = body_start;
+        for i in body_start..out.len() {
+            if matches!(out[i], Event::MooseDepthUnavailable { .. }) {
+                out.swap(next_unavail, i);
+                next_unavail += 1;
+            }
+        }
+        out.len() - start_len
+    }
+}
+
+enum DepthEventSink {
+    Channel(EventSender),
+    Mailbox {
+        mailbox: MooseDepthMailbox,
+        wake_tx: EventSender,
+    },
+}
+
+impl DepthEventSink {
+    #[inline]
+    fn emit_depth(
+        &self,
+        pair: ([u8; 20], [u8; 20]),
+        epoch: u64,
+        depth: Arc<MooseDepthSnapshot>,
+    ) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.send(Event::MooseDepthUpdated { pair, epoch, depth });
+            }
+            Self::Mailbox { mailbox, wake_tx } => {
+                if mailbox.push_depth(pair, epoch, depth) {
+                    let _ = wake_tx.try_send(Event::Wake);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_anchor(&self, upd: MooseDepthAnchorUpdate) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.send(Event::MooseDepthAnchorUpdated(upd));
+            }
+            Self::Mailbox { mailbox, wake_tx } => {
+                if mailbox.push_anchor(upd) {
+                    let _ = wake_tx.try_send(Event::Wake);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_unavailable(&self, pair: ([u8; 20], [u8; 20])) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.send(Event::MooseDepthUnavailable { pair });
+            }
+            Self::Mailbox { mailbox, wake_tx } => {
+                if mailbox.push_unavailable(pair) {
+                    let _ = wake_tx.try_send(Event::Wake);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_reset(&self) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.send(Event::MooseDepthReset);
+            }
+            Self::Mailbox { mailbox, wake_tx } => {
+                if mailbox.push_reset() {
+                    let _ = wake_tx.try_send(Event::Wake);
+                }
+            }
+        }
+    }
+}
+
 /// Spawns a resilient, zero-polling background task maintaining one `POST /v1/depth/stream`
 /// subscription and streaming `Event::MooseDepthUpdated`, `Event::MooseDepthAnchorUpdated`,
-/// `Event::MooseDepthUnavailable`, and `Event::MooseDepthReset` directly into `EngineCore`.
+/// `Event::MooseDepthUnavailable`, and `Event::MooseDepthReset` directly into `event_tx`.
 pub fn spawn_moose_depth_stream(
     client: MooseClient,
     cfg: MooseDepthStreamConfig,
     event_tx: EventSender,
+    shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_moose_depth_stream_with_sink(client, cfg, DepthEventSink::Channel(event_tx), shutdown)
+}
+
+/// Spawns the `POST /v1/depth/stream` supervisor writing into a bounded, non-blocking
+/// [`MooseDepthMailbox`] and waking Core via non-blocking `Event::Wake` notifications.
+pub fn spawn_moose_depth_stream_into_mailbox(
+    client: MooseClient,
+    cfg: MooseDepthStreamConfig,
+    mailbox: MooseDepthMailbox,
+    wake_tx: EventSender,
+    shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_moose_depth_stream_with_sink(
+        client,
+        cfg,
+        DepthEventSink::Mailbox { mailbox, wake_tx },
+        shutdown,
+    )
+}
+
+fn spawn_moose_depth_stream_with_sink(
+    client: MooseClient,
+    cfg: MooseDepthStreamConfig,
+    sink: DepthEventSink,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let initial_backoff = cfg.initial_backoff.max(Duration::from_millis(25));
         let max_backoff = cfg.max_backoff.max(initial_backoff);
         let mut backoff = initial_backoff;
-        let mut live_materials: HashMap<([u8; 20], [u8; 20]), [u8; 32]> = HashMap::new();
+        let mut live_materials: HashMap<([u8; 20], [u8; 20]), TrackedStreamBook> = HashMap::new();
         let mut published_any = false;
 
         loop {
@@ -671,9 +961,19 @@ pub fn spawn_moose_depth_stream(
                 }
             };
 
+            let subscribed_len = stream.subscribed_pairs().len();
+            let pair_to_idx: HashMap<([u8; 20], [u8; 20]), usize> = stream
+                .subscribed_pairs()
+                .iter()
+                .enumerate()
+                .map(|(idx, &pair)| (pair, idx))
+                .collect();
+            let mut seen_in_snapshot = vec![false; subscribed_len];
+            let mut seen_count = 0usize;
+
             info!(
                 url = %client.base_url(),
-                pairs = cfg.pairs.len(),
+                pairs = subscribed_len,
                 "connected to Moose /v1/depth/stream"
             );
             let connected_at = Instant::now();
@@ -692,24 +992,49 @@ pub fn spawn_moose_depth_stream(
                         }
                     }
                     Ok(Some(MooseDepthStreamEvent::SnapshotReady)) => {
+                        if !snapshot_ready && seen_count != subscribed_len {
+                            break Some(format!(
+                                "incomplete initial Moose depth snapshot: received {seen_count}/{subscribed_len} directions before snapshot_ready"
+                            ));
+                        }
                         snapshot_ready = true;
                         debug!(
                             live_pairs = live_materials.len(),
-                            subscribed_pairs = cfg.pairs.len(),
+                            subscribed_pairs = subscribed_len,
                             "Moose depth stream snapshot ready"
                         );
                     }
                     Ok(Some(MooseDepthStreamEvent::Reset)) => {
                         snapshot_ready = false;
+                        seen_in_snapshot.fill(false);
+                        seen_count = 0;
                         live_materials.clear();
                         if published_any {
-                            let _ = event_tx.send(Event::MooseDepthReset);
+                            sink.emit_reset();
                             published_any = false;
                         }
                     }
                     Ok(Some(MooseDepthStreamEvent::Unavailable { pair })) => {
+                        let Some(&idx) = pair_to_idx.get(&pair) else {
+                            break Some(format!(
+                                "unsolicited unavailable direction {}->{} on Moose depth stream",
+                                format_address(&pair.0),
+                                format_address(&pair.1)
+                            ));
+                        };
+                        if !snapshot_ready {
+                            if seen_in_snapshot[idx] {
+                                break Some(format!(
+                                    "duplicate initial snapshot direction {}->{} before snapshot_ready",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            }
+                            seen_in_snapshot[idx] = true;
+                            seen_count += 1;
+                        }
                         live_materials.remove(&pair);
-                        let _ = event_tx.send(Event::MooseDepthUnavailable { pair });
+                        sink.emit_unavailable(pair);
                     }
                     Ok(Some(MooseDepthStreamEvent::Depth {
                         pair,
@@ -717,10 +1042,36 @@ pub fn spawn_moose_depth_stream(
                         anchor,
                         book,
                     })) => {
+                        let Some(&idx) = pair_to_idx.get(&pair) else {
+                            break Some(format!(
+                                "unsolicited depth direction {}->{} on Moose depth stream",
+                                format_address(&pair.0),
+                                format_address(&pair.1)
+                            ));
+                        };
+                        if !snapshot_ready {
+                            if seen_in_snapshot[idx] {
+                                break Some(format!(
+                                    "duplicate initial snapshot direction {}->{} before snapshot_ready",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            }
+                            seen_in_snapshot[idx] = true;
+                            seen_count += 1;
+                        }
                         let now_ms = unix_now_ns() / 1_000_000;
                         if !is_anchor_fresh_unix_ms(anchor.head_time_unix_ms, now_ms) {
-                            live_materials.remove(&pair);
-                            let _ = event_tx.send(Event::MooseDepthUnavailable { pair });
+                            // Retain the wire `material_id` as non-usable so subsequent anchors
+                            // for this book do not trigger spurious disconnects of sibling pairs.
+                            live_materials.insert(
+                                pair,
+                                TrackedStreamBook {
+                                    material_id,
+                                    has_usable_depth: false,
+                                },
+                            );
+                            sink.emit_unavailable(pair);
                             continue;
                         }
                         let in_dec = resolve_token_in_decimals(
@@ -730,11 +1081,26 @@ pub fn spawn_moose_depth_stream(
                         );
                         let lanes = extract_depth_lanes(&book.routes, in_dec, cfg.exclude_pool);
                         if lanes.is_empty() {
-                            live_materials.remove(&pair);
-                            let _ = event_tx.send(Event::MooseDepthUnavailable { pair });
+                            // All liquidity on this direction was locally excluded (e.g. own
+                            // PropAMM only). Preserve Moose's wire `material_id` so valid anchors
+                            // for this market are silently consumed instead of resetting the whole
+                            // 1,024-pair stream.
+                            live_materials.insert(
+                                pair,
+                                TrackedStreamBook {
+                                    material_id,
+                                    has_usable_depth: false,
+                                },
+                            );
+                            sink.emit_unavailable(pair);
                             continue;
                         }
-                        let probe_raw = cfg.probe_raw_by_pair.get(&pair).copied().unwrap_or(0);
+                        let probe_raw = cfg
+                            .probe_raw_by_pair
+                            .get(&pair)
+                            .copied()
+                            .unwrap_or(0)
+                            .min(book.max_input_raw);
                         let est_exec = book
                             .gas_bands
                             .iter()
@@ -760,42 +1126,66 @@ pub fn spawn_moose_depth_stream(
                                 gas_bands: book.gas_bands,
                             }),
                         });
-                        live_materials.insert(pair, material_id);
-                        published_any = true;
-                        let _ = event_tx.send(Event::MooseDepthUpdated {
+                        live_materials.insert(
                             pair,
-                            epoch: 0, // Push stream: Core binds to current chain_epoch on arrival.
-                            depth,
-                        });
+                            TrackedStreamBook {
+                                material_id,
+                                has_usable_depth: true,
+                            },
+                        );
+                        published_any = true;
+                        sink.emit_depth(pair, 0, depth);
                     }
                     Ok(Some(MooseDepthStreamEvent::Anchor {
                         pair,
                         material_id,
                         anchor,
                     })) => {
-                        if live_materials.get(&pair) != Some(&material_id) {
+                        if !pair_to_idx.contains_key(&pair) {
                             break Some(format!(
-                                "anchor materialId mismatch for {}->{} (missing prior depth book); reopening for fresh snapshot",
+                                "unsolicited anchor direction {}->{} on Moose depth stream",
                                 format_address(&pair.0),
                                 format_address(&pair.1)
                             ));
                         }
-                        let now_ms = unix_now_ns() / 1_000_000;
-                        if !is_anchor_fresh_unix_ms(anchor.head_time_unix_ms, now_ms) {
-                            live_materials.remove(&pair);
-                            let _ = event_tx.send(Event::MooseDepthUnavailable { pair });
+                        let Some(tracked) = live_materials.get(&pair).copied() else {
+                            break Some(format!(
+                                "anchor missing prior depth book for {}->{}; reopening for fresh snapshot",
+                                format_address(&pair.0),
+                                format_address(&pair.1)
+                            ));
+                        };
+                        if tracked.material_id != material_id {
+                            break Some(format!(
+                                "anchor materialId mismatch for {}->{}; reopening for fresh snapshot",
+                                format_address(&pair.0),
+                                format_address(&pair.1)
+                            ));
+                        }
+                        if !tracked.has_usable_depth {
+                            // Valid anchor for a locally excluded (or already expired) wire book:
+                            // consume silently without publishing a book or disconnecting.
+                            if snapshot_ready && connected_at.elapsed() >= Duration::from_secs(10) {
+                                backoff = initial_backoff;
+                            }
                             continue;
                         }
-                        let _ = event_tx.send(Event::MooseDepthAnchorUpdated(
-                            MooseDepthAnchorUpdate {
-                                pair,
-                                epoch: 0,
-                                material_id,
-                                block_number: anchor.block_number,
-                                block_hash: anchor.block_hash,
-                                head_time_unix_ms: anchor.head_time_unix_ms,
-                            },
-                        ));
+                        let now_ms = unix_now_ns() / 1_000_000;
+                        if !is_anchor_fresh_unix_ms(anchor.head_time_unix_ms, now_ms) {
+                            if let Some(entry) = live_materials.get_mut(&pair) {
+                                entry.has_usable_depth = false;
+                            }
+                            sink.emit_unavailable(pair);
+                            continue;
+                        }
+                        sink.emit_anchor(MooseDepthAnchorUpdate {
+                            pair,
+                            epoch: 0,
+                            material_id,
+                            block_number: anchor.block_number,
+                            block_hash: anchor.block_hash,
+                            head_time_unix_ms: anchor.head_time_unix_ms,
+                        });
                         if snapshot_ready && connected_at.elapsed() >= Duration::from_secs(10) {
                             backoff = initial_backoff;
                         }
@@ -818,7 +1208,7 @@ pub fn spawn_moose_depth_stream(
             }
             live_materials.clear();
             if published_any {
-                let _ = event_tx.send(Event::MooseDepthReset);
+                sink.emit_reset();
                 published_any = false;
             }
 
@@ -1065,17 +1455,22 @@ mod tests {
                     sock.write_all(resp.as_bytes()).await.unwrap();
                 }
 
-                // Attempt 2: gzip-compressed NDJSON stream with depth -> snapshot_ready -> anchor
-                // -> heartbeat -> unavailable -> reset -> depth -> mismatched anchor (triggers reconnect!)
+                // Attempt 2: gzip-compressed NDJSON stream with complete initial snapshot
+                // (depth + unavailable -> snapshot_ready) -> anchor -> heartbeat -> unavailable
+                // -> reset -> complete snapshot -> mismatched anchor (triggers reconnect!)
                 {
                     let (mut sock, _) = listener.accept().await.unwrap();
                     let mut req_buf = [0u8; 4096];
                     let _ = sock.read(&mut req_buf).await.unwrap();
                     let ts = now_ms();
                     let payload = format!(
-                        "{}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n{{\"kind\":\"heartbeat\"}}\n{{\"kind\":\"unavailable\",\"pair\":{{\"tokenIn\":\"{}\",\"tokenOut\":\"{}\"}}}}\n{{\"kind\":\"reset\"}}\n{}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n",
+                        "{}\n{{\"kind\":\"unavailable\",\"pair\":{{\"tokenIn\":\"{}\",\"tokenOut\":\"{}\"}}}}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n{{\"kind\":\"heartbeat\"}}\n{{\"kind\":\"unavailable\",\"pair\":{{\"tokenIn\":\"{}\",\"tokenOut\":\"{}\"}}}}\n{{\"kind\":\"reset\"}}\n{{\"kind\":\"unavailable\",\"pair\":{{\"tokenIn\":\"{}\",\"tokenOut\":\"{}\"}}}}\n{}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n",
                         depth_line(USDC, WMON, 0xaa, 100, ts, 5_000_000_000, 220_000),
+                        format_address(&USDC),
+                        format_address(&WETH),
                         anchor_line(USDC, WMON, 0xaa, 101, ts + 400),
+                        format_address(&USDC),
+                        format_address(&WMON),
                         format_address(&USDC),
                         format_address(&WMON),
                         depth_line(USDC, WETH, 0xbb, 102, ts + 800, 3_000_000_000, 250_000),
@@ -1094,16 +1489,18 @@ mod tests {
                     let _ = sock.shutdown().await;
                 }
 
-                // Attempt 3: open stream, emit one depth + snapshot_ready, then go silent to test
-                // silence timeout fail-closed reset!
+                // Attempt 3: open stream, emit complete initial snapshot + snapshot_ready, then go
+                // silent to test silence timeout fail-closed reset!
                 {
                     let (mut sock, _) = listener.accept().await.unwrap();
                     let mut req_buf = [0u8; 4096];
                     let _ = sock.read(&mut req_buf).await.unwrap();
                     let ts = now_ms();
                     let line = format!(
-                        "{}\n{{\"kind\":\"snapshot_ready\"}}\n",
-                        depth_line(USDC, WMON, 0xdd, 105, ts, 4_000_000_000, 210_000)
+                        "{}\n{{\"kind\":\"unavailable\",\"pair\":{{\"tokenIn\":\"{}\",\"tokenOut\":\"{}\"}}}}\n{{\"kind\":\"snapshot_ready\"}}\n",
+                        depth_line(USDC, WMON, 0xdd, 105, ts, 4_000_000_000, 210_000),
+                        format_address(&USDC),
+                        format_address(&WETH),
                     );
                     let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
                     let chunk = format!("{:x}\r\n{}\r\n", line.len(), line);
@@ -1149,7 +1546,7 @@ mod tests {
 
             let mut received = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while received.len() < 8 && Instant::now() < deadline {
+            while received.len() < 11 && Instant::now() < deadline {
                 if let Ok(ev) = rx.try_recv() {
                     received.push(ev);
                 } else {
@@ -1160,7 +1557,7 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
             let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 
-            assert_eq!(received.len(), 8, "expected full sequence across reconnects");
+            assert_eq!(received.len(), 11, "expected full sequence across reconnects");
             // 0: Depth(USDC->WMON, block 100, probe 500_000_000 selects second gas band 340_000)
             match &received[0] {
                 Event::MooseDepthUpdated { pair, epoch, depth } => {
@@ -1171,42 +1568,389 @@ mod tests {
                     assert_eq!(depth.est_execution_gas, 340_000);
                     assert_eq!(depth.estimate_engine_gas_for(50_000_000), Some(220_000));
                     assert_eq!(depth.estimate_engine_gas_for(500_000_000), Some(340_000));
+                    assert_eq!(depth.estimate_engine_gas_for(5_000_000_001), None);
                     assert_eq!(depth.stream.as_ref().unwrap().material_id, [0xaa; 32]);
                 }
-                other => panic!("expected MooseDepthUpdated at [0], got different event: {:?}", std::mem::discriminant(other)),
+                other => panic!(
+                    "expected MooseDepthUpdated at [0], got different event: {:?}",
+                    std::mem::discriminant(other)
+                ),
             }
-            // 1: Anchor(USDC->WMON, block 101, materialId 0xaa)
-            match &received[1] {
+            // 1: Initial snapshot Unavailable(USDC->WETH)
+            assert!(matches!(
+                received[1],
+                Event::MooseDepthUnavailable { pair } if pair == (USDC, WETH)
+            ));
+            // 2: Anchor(USDC->WMON, block 101, materialId 0xaa)
+            match &received[2] {
                 Event::MooseDepthAnchorUpdated(a) => {
                     assert_eq!(a.pair, (USDC, WMON));
                     assert_eq!(a.material_id, [0xaa; 32]);
                     assert_eq!(a.block_number, 101);
                 }
-                _ => panic!("expected MooseDepthAnchorUpdated at [1]"),
+                _ => panic!("expected MooseDepthAnchorUpdated at [2]"),
             }
-            // 2: Unavailable(USDC->WMON)
+            // 3: Unavailable(USDC->WMON)
             assert!(matches!(
-                received[2],
+                received[3],
                 Event::MooseDepthUnavailable { pair } if pair == (USDC, WMON)
             ));
-            // 3: Reset
-            assert!(matches!(received[3], Event::MooseDepthReset));
-            // 4: Depth(USDC->WETH, block 102)
+            // 4: Reset
+            assert!(matches!(received[4], Event::MooseDepthReset));
+            // 5: Post-reset Unavailable(USDC->WMON)
             assert!(matches!(
-                &received[4],
-                Event::MooseDepthUpdated { pair, depth, .. }
-                    if pair == &(USDC, WETH) && depth.simulation_block == 102
+                received[5],
+                Event::MooseDepthUnavailable { pair } if pair == (USDC, WMON)
             ));
-            // 5: Fail-closed Reset after mismatched anchor materialId triggered reconnect
-            assert!(matches!(received[5], Event::MooseDepthReset));
-            // 6: Depth(USDC->WMON, block 105) on reconnect #3
+            // 6: Depth(USDC->WETH, block 102)
             assert!(matches!(
                 &received[6],
                 Event::MooseDepthUpdated { pair, depth, .. }
+                    if pair == &(USDC, WETH) && depth.simulation_block == 102
+            ));
+            // 7: Fail-closed Reset after mismatched anchor materialId triggered reconnect
+            assert!(matches!(received[7], Event::MooseDepthReset));
+            // 8: Depth(USDC->WMON, block 105) on reconnect #3
+            assert!(matches!(
+                &received[8],
+                Event::MooseDepthUpdated { pair, depth, .. }
                     if pair == &(USDC, WMON) && depth.simulation_block == 105
             ));
-            // 7: Fail-closed Reset after 180ms silence timeout
-            assert!(matches!(received[7], Event::MooseDepthReset));
+            // 9: Reconnect #3 Unavailable(USDC->WETH)
+            assert!(matches!(
+                received[9],
+                Event::MooseDepthUnavailable { pair } if pair == (USDC, WETH)
+            ));
+            // 10: Fail-closed Reset after 180ms silence timeout
+            assert!(matches!(received[10], Event::MooseDepthReset));
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn depth_line_for_pool(
+        tin: [u8; 20],
+        tout: [u8; 20],
+        pool: [u8; 20],
+        mat_byte: u8,
+        block_number: u64,
+        head_time_unix_ms: u64,
+        max_input: u128,
+        gas_limit: u64,
+    ) -> String {
+        let mat = format!("0x{}", hex::encode([mat_byte; 32]));
+        let bhash = format!("0x{}", hex::encode([block_number as u8; 32]));
+        let rhash = format!("0x{}", hex::encode([0x55u8; 32]));
+        format!(
+            r#"{{"kind":"depth","pair":{{"tokenIn":"{}","tokenOut":"{}"}},"materialId":"{}","anchor":{{"blockNumber":{},"blockHash":"{}","headTimeUnixMs":{}}},"routesHash":"{}","maxInput":"{}","gasBands":[{{"maxInput":"{}","gasLimit":"{}"}}],"routes":[{{"curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"120000000000000000000","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"{}"}},"hops":[{{"tokenIn":"{}","tokenOut":"{}","pools":[{{"dex":"0x1111111111111111111111111111111111111111","pool":"{}","curve":{{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"120000000000000000000","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"{}"}}}}]}}]}}]}}"#,
+            format_address(&tin),
+            format_address(&tout),
+            mat,
+            block_number,
+            bhash,
+            head_time_unix_ms,
+            rhash,
+            max_input,
+            max_input,
+            gas_limit,
+            max_input,
+            format_address(&tin),
+            format_address(&tout),
+            format_address(&pool),
+            max_input,
+        )
+    }
+
+    #[test]
+    fn locally_excluded_direction_does_not_disconnect_stream_on_valid_anchors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let own_pool = [0x99; 20];
+            let ext_pool = [0x80; 20];
+            let connects = Arc::new(AtomicUsize::new(0));
+            let connects_srv = Arc::clone(&connects);
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                connects_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                let ts = now_ms();
+                let body = format!(
+                    "{}\n{}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n{}\n{}\n",
+                    // Direction A only has liquidity in operator's excluded PropAMM.
+                    depth_line_for_pool(USDC, WMON, own_pool, 0xa1, 100, ts, 5_000_000_000, 220_000),
+                    // Direction B has valid external liquidity.
+                    depth_line_for_pool(USDC, WETH, ext_pool, 0xb2, 100, ts, 5_000_000_000, 220_000),
+                    // Valid matching anchors for locally excluded Direction A must NOT reset stream!
+                    anchor_line(USDC, WMON, 0xa1, 101, ts + 300),
+                    anchor_line(USDC, WMON, 0xa1, 102, ts + 600),
+                    // Sibling Direction B continues receiving anchors on the same connection.
+                    anchor_line(USDC, WETH, 0xb2, 102, ts + 600),
+                );
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let chunk = format!("{:x}\r\n{}\r\n", body.len(), body);
+                sock.write_all(headers.as_bytes()).await.unwrap();
+                sock.write_all(chunk.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            });
+
+            let client = MooseClient::with_timeout(
+                format!("http://{addr}"),
+                AGG,
+                143,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let (tx, mut rx) = event_channel(64);
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let handle = spawn_moose_depth_stream(
+                client,
+                MooseDepthStreamConfig {
+                    pairs: vec![(USDC, WMON), (USDC, WETH)],
+                    wmon: WMON,
+                    exclude_pool: own_pool,
+                    token_decimals: HashMap::from([(USDC, 6), (WMON, 18), (WETH, 18)]),
+                    silence_timeout: Duration::from_secs(2),
+                    initial_backoff: Duration::from_millis(25),
+                    max_backoff: Duration::from_millis(100),
+                    verify_config_before_connect: false,
+                    ..MooseDepthStreamConfig::default()
+                },
+                tx,
+                sd_rx,
+            );
+
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while received.len() < 3 && Instant::now() < deadline {
+                if let Ok(ev) = rx.try_recv() {
+                    received.push(ev);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while let Ok(ev) = rx.try_recv() {
+                received.push(ev);
+            }
+            let _ = sd_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+
+            assert_eq!(
+                connects.load(Ordering::SeqCst),
+                1,
+                "locally excluded direction must cause zero reconnects"
+            );
+            assert!(
+                !received.iter().any(|e| matches!(e, Event::MooseDepthReset)),
+                "valid anchors on locally excluded direction must never emit MooseDepthReset"
+            );
+            assert_eq!(received.len(), 3);
+            assert!(matches!(
+                received[0],
+                Event::MooseDepthUnavailable { pair } if pair == (USDC, WMON)
+            ));
+            assert!(matches!(
+                &received[1],
+                Event::MooseDepthUpdated { pair, .. } if pair == &(USDC, WETH)
+            ));
+            assert!(matches!(
+                &received[2],
+                Event::MooseDepthAnchorUpdated(a) if a.pair == (USDC, WETH) && a.block_number == 102
+            ));
+        });
+    }
+
+    #[test]
+    fn incomplete_initial_snapshot_triggers_reset_and_reconnect() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                // Attempt 1: sends only 1 of 2 subscribed directions before snapshot_ready -> must reset!
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await.unwrap();
+                    let ts = now_ms();
+                    let body = format!(
+                        "{}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n",
+                        depth_line(USDC, WMON, 0xaa, 100, ts, 5_000_000_000, 220_000),
+                        anchor_line(USDC, WMON, 0xaa, 101, ts + 300),
+                    );
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let chunk = format!("{:x}\r\n{}\r\n", body.len(), body);
+                    sock.write_all(headers.as_bytes()).await.unwrap();
+                    sock.write_all(chunk.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                // Attempt 2: complete snapshot with both directions before snapshot_ready -> accepted!
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await.unwrap();
+                    let ts = now_ms();
+                    let body = format!(
+                        "{}\n{{\"kind\":\"unavailable\",\"pair\":{{\"tokenIn\":\"{}\",\"tokenOut\":\"{}\"}}}}\n{{\"kind\":\"snapshot_ready\"}}\n{}\n",
+                        depth_line(USDC, WMON, 0xbb, 105, ts, 5_000_000_000, 220_000),
+                        format_address(&USDC),
+                        format_address(&WETH),
+                        anchor_line(USDC, WMON, 0xbb, 106, ts + 300),
+                    );
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let chunk = format!("{:x}\r\n{}\r\n", body.len(), body);
+                    sock.write_all(headers.as_bytes()).await.unwrap();
+                    sock.write_all(chunk.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            });
+
+            let client = MooseClient::with_timeout(
+                format!("http://{addr}"),
+                AGG,
+                143,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let (tx, mut rx) = event_channel(64);
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let handle = spawn_moose_depth_stream(
+                client,
+                MooseDepthStreamConfig {
+                    pairs: vec![(USDC, WMON), (USDC, WETH)],
+                    wmon: WMON,
+                    exclude_pool: [0x99; 20],
+                    token_decimals: HashMap::from([(USDC, 6), (WMON, 18), (WETH, 18)]),
+                    silence_timeout: Duration::from_secs(2),
+                    initial_backoff: Duration::from_millis(25),
+                    max_backoff: Duration::from_millis(100),
+                    verify_config_before_connect: false,
+                    ..MooseDepthStreamConfig::default()
+                },
+                tx,
+                sd_rx,
+            );
+
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while received.len() < 5 && Instant::now() < deadline {
+                if let Ok(ev) = rx.try_recv() {
+                    received.push(ev);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            let _ = sd_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+
+            assert_eq!(received.len(), 5, "expected incomplete-snapshot reset then clean reconnect");
+            // 0: initial book published immediately as it arrives
+            assert!(matches!(
+                &received[0],
+                Event::MooseDepthUpdated { pair, depth, .. }
+                    if pair == &(USDC, WMON) && depth.simulation_block == 100
+            ));
+            // 1: snapshot_ready missed USDC->WETH -> fail-closed reset & reconnect!
+            assert!(matches!(received[1], Event::MooseDepthReset));
+            // 2..=4: reconnect delivers complete snapshot + anchor
+            assert!(matches!(
+                &received[2],
+                Event::MooseDepthUpdated { pair, depth, .. }
+                    if pair == &(USDC, WMON) && depth.simulation_block == 105
+            ));
+            assert!(matches!(
+                received[3],
+                Event::MooseDepthUnavailable { pair } if pair == (USDC, WETH)
+            ));
+            assert!(matches!(
+                &received[4],
+                Event::MooseDepthAnchorUpdated(a) if a.pair == (USDC, WMON) && a.block_number == 106
+            ));
+        });
+    }
+
+    #[test]
+    fn moose_depth_mailbox_coalesces_books_anchors_withdrawals_and_resets() {
+        let mb = MooseDepthMailbox::new();
+        let make_book = |mat_byte: u8, block: u64| {
+            Arc::new(MooseDepthSnapshot {
+                lanes: vec![],
+                routes: vec![],
+                simulation_block: block,
+                est_tx_gas: 250_000,
+                est_execution_gas: 180_000,
+                stream: Some(MooseDepthStreamMeta {
+                    material_id: [mat_byte; 32],
+                    routes_hash: [0x22; 32],
+                    anchor_block_hash: [block as u8; 32],
+                    anchor_head_time_unix_ms: 1_750_000_000_000 + block,
+                    book_block: block,
+                    max_input_raw: 1_000_000,
+                    gas_bands: vec![],
+                }),
+            })
+        };
+
+        // 1. Newer book supersedes older book; matching anchor updates pending book in place;
+        //    withdrawal supersedes pending book and drains before books!
+        assert!(mb.push_depth((USDC, WMON), 0, make_book(0xaa, 100)));
+        assert!(!mb.push_depth((USDC, WMON), 0, make_book(0xbb, 101)));
+        assert!(!mb.push_anchor(MooseDepthAnchorUpdate {
+            pair: (USDC, WMON),
+            epoch: 0,
+            material_id: [0xbb; 32],
+            block_number: 102,
+            block_hash: [0x66; 32],
+            head_time_unix_ms: 1_750_000_000_500,
+        }));
+        assert!(!mb.push_depth((USDC, WETH), 0, make_book(0xcc, 101)));
+        assert!(!mb.push_unavailable((USDC, WETH)));
+
+        let mut drained = Vec::new();
+        assert_eq!(mb.drain_into(&mut drained), 2);
+        assert!(matches!(
+            drained[0],
+            Event::MooseDepthUnavailable { pair } if pair == (USDC, WETH)
+        ));
+        match &drained[1] {
+            Event::MooseDepthUpdated { pair, depth, .. } => {
+                assert_eq!(pair, &(USDC, WMON));
+                assert_eq!(depth.simulation_block, 102);
+                assert_eq!(depth.book_block(), 101);
+                assert_eq!(depth.stream.as_ref().unwrap().material_id, [0xbb; 32]);
+            }
+            _ => panic!("expected coalesced MooseDepthUpdated at [1]"),
+        }
+        assert!(!mb.has_pending());
+
+        // 2. Reset discards pre-reset pending state while preserving Reset -> post-reset order.
+        drained.clear();
+        assert!(mb.push_depth((USDC, WMON), 0, make_book(0xaa, 200)));
+        assert!(!mb.push_reset());
+        assert!(!mb.push_depth((USDC, WETH), 0, make_book(0xdd, 205)));
+        assert_eq!(mb.drain_into(&mut drained), 2);
+        assert!(matches!(drained[0], Event::MooseDepthReset));
+        assert!(matches!(
+            &drained[1],
+            Event::MooseDepthUpdated { pair, depth, .. }
+                if pair == &(USDC, WETH) && depth.simulation_block == 205
+        ));
     }
 }

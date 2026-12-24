@@ -46,13 +46,14 @@ pub use core::EngineCore;
 pub use leader::LeaderBlockInfo;
 pub use moose::{
     MooseClient, MooseDepthAnchor, MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand,
-    MooseRoute, MooseRouteHop, MooseRoutePool,
+    MooseQuoteHttpError, MooseRoute, MooseRouteHop, MooseRoutePool,
 };
 pub use moose_stream::{
     MOOSE_DEPTH_LIFETIME_MS, MOOSE_DEPTH_MAX_FUTURE_SKEW_MS, MOOSE_DEPTH_SILENCE_TIMEOUT,
-    MOOSE_DEPTH_STREAM_MAX_PAIRS, MooseDepthBook, MooseDepthStream, MooseDepthStreamConfig,
-    MooseDepthStreamEvent, MooseDepthStreamOpenError, is_anchor_fresh_unix_ms,
-    normalize_depth_stream_pairs, parse_depth_stream_line, spawn_moose_depth_stream,
+    MOOSE_DEPTH_STREAM_MAX_PAIRS, MooseDepthBook, MooseDepthMailbox, MooseDepthStream,
+    MooseDepthStreamConfig, MooseDepthStreamEvent, MooseDepthStreamOpenError,
+    is_anchor_fresh_unix_ms, normalize_depth_stream_pairs, parse_depth_stream_line,
+    spawn_moose_depth_stream, spawn_moose_depth_stream_into_mailbox,
 };
 pub use protocol::{
     Action, ActionBuf, CancelSelector, Command, Event, MooseDepthAnchorUpdate, SignedTxEnvelope,

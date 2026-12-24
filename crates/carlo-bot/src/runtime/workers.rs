@@ -616,28 +616,46 @@ async fn execute_moose_quote_request(
     w: &AsyncWorkers,
     req: MooseQuoteRequest,
 ) -> MooseQuoteResponse {
-    let make_err = |msg: String| MooseQuoteResponse {
-        request_id: req.request_id,
-        epoch: req.epoch,
-        pair_label: req.pair_label.clone(),
-        pair_key: req.pair_key,
-        in_idx: req.in_idx,
-        out_idx: req.out_idx,
-        result: Err(msg),
+    let make_err = |msg: String, http_status: Option<u16>, retry_after_ms: Option<u64>| {
+        MooseQuoteResponse {
+            request_id: req.request_id,
+            epoch: req.epoch,
+            pair_label: req.pair_label.clone(),
+            pair_key: req.pair_key,
+            in_idx: req.in_idx,
+            out_idx: req.out_idx,
+            result: Err(msg),
+            http_status,
+            retry_after_ms,
+        }
+    };
+    let extract_http_err = |err: &anyhow::Error| -> (Option<u16>, Option<u64>) {
+        err.downcast_ref::<crate::moose::MooseQuoteHttpError>()
+            .map(|e| (Some(e.status), e.retry_after.map(|d| d.as_millis() as u64)))
+            .unwrap_or((None, None))
     };
     let Some(moose) = w.moose.as_ref() else {
-        return make_err("Moose client not initialized".to_owned());
+        return make_err("Moose client not initialized".to_owned(), None, None);
     };
     if !moose.is_config_verified()
         && let Err(err) = moose.verify_config().await
     {
-        return make_err(format!("Moose /v1/config unverified: {err}"));
+        return make_err(format!("Moose /v1/config unverified: {err}"), None, None);
     }
     let tin = &req.snap.tokens[req.in_idx];
     let tout = &req.snap.tokens[req.out_idx];
 
-    // Step 1: Fetch quote at locally-sized amount (and refresh depth lanes).
-    let mut amount_in_raw = req.amount_in_raw;
+    // Step 1: Fetch quote at locally-sized amount (strictly bounded by direction maxInput).
+    let mut amount_in_raw = req
+        .direction_max_input_raw
+        .map_or(req.amount_in_raw, |cap| req.amount_in_raw.min(cap));
+    if amount_in_raw < 20 {
+        return make_err(
+            format!("capped amountIn {amount_in_raw} below Moose minimum 20"),
+            None,
+            None,
+        );
+    }
     let first_quote = match moose
         .fetch_quote(
             req.pair_key.0,
@@ -648,7 +666,14 @@ async fn execute_moose_quote_request(
         .await
     {
         Ok(q) => q,
-        Err(err) => return make_err(format!("Moose /v1/quote failed: {err}")),
+        Err(err) => {
+            let (http_status, retry_after_ms) = extract_http_err(&err);
+            return make_err(
+                format!("Moose /v1/quote failed: {err}"),
+                http_status,
+                retry_after_ms,
+            );
+        }
     };
     let mut final_lanes = extract_depth_lanes(&first_quote.routes, tin.decimals, w.prop_amm);
     let mut used_onchain_sizing = false;
@@ -667,10 +692,13 @@ async fn execute_moose_quote_request(
             .filter(|p| *p > 0.0)
             .map(|px_in| {
                 ((req.max_trade_usd / px_in) * 10f64.powi(i32::from(tin.decimals)))
-                    .round()
+                    .floor()
                     .clamp(1.0, u128::MAX as f64) as u128
             })
             .unwrap_or(amount_in_raw);
+        let max_in_raw = req
+            .direction_max_input_raw
+            .map_or(max_in_raw, |cap| max_in_raw.min(cap));
         let lane_tuples: Vec<(u128, u128, u128, u128)> = final_lanes
             .iter()
             .map(|l| {
@@ -700,15 +728,24 @@ async fn execute_moose_quote_request(
         {
             used_onchain_sizing = true;
             if sized.ideal_amount_in == 0 || sized.buffered_amount_in == 0 {
-                return make_err("onchain estimateIdealVolume returned zero profitable size".to_owned());
+                return make_err(
+                    "onchain estimateIdealVolume returned zero profitable size".to_owned(),
+                    None,
+                    None,
+                );
             }
+            let bounded_buffered = req
+                .direction_max_input_raw
+                .map_or(sized.buffered_amount_in, |cap| {
+                    sized.buffered_amount_in.min(cap)
+                });
             let quantized = quantize_xstock_representable_amount(
-                sized.buffered_amount_in,
+                bounded_buffered,
                 tin.is_rebasing,
                 tin.stored_multiplier,
             );
             if quantized == 0 {
-                return make_err("quantized onchain trade size is zero".to_owned());
+                return make_err("quantized onchain trade size is zero".to_owned(), None, None);
             }
             planned_min_out_raw = sized.min_amount_out;
             if quantized != amount_in_raw {
@@ -723,15 +760,21 @@ async fn execute_moose_quote_request(
                 {
                     Ok(q) => q,
                     Err(err) => {
-                        return make_err(format!(
-                            "Moose requote at onchain-sized amount failed: {err}"
-                        ));
+                        let (http_status, retry_after_ms) = extract_http_err(&err);
+                        return make_err(
+                            format!("Moose requote at onchain-sized amount failed: {err}"),
+                            http_status,
+                            retry_after_ms,
+                        );
                     }
                 };
                 let lanes2 = extract_depth_lanes(&q2.routes, tin.decimals, w.prop_amm);
                 if lanes2.is_empty() {
                     return make_err(
-                        "Moose requote at onchain-sized amount has no external liquidity".to_owned(),
+                        "Moose requote at onchain-sized amount has no external liquidity"
+                            .to_owned(),
+                        None,
+                        None,
                     );
                 }
                 amount_in_raw = quantized;
@@ -742,10 +785,18 @@ async fn execute_moose_quote_request(
     }
 
     if final_quote.tx_data.is_empty() {
-        return make_err("Moose /v1/quote omitted swapDirect calldata".to_owned());
+        return make_err(
+            "Moose /v1/quote omitted swapDirect calldata".to_owned(),
+            None,
+            None,
+        );
     }
     if final_lanes.is_empty() {
-        return make_err("Moose /v1/quote has no external liquidity".to_owned());
+        return make_err(
+            "Moose /v1/quote has no external liquidity".to_owned(),
+            None,
+            None,
+        );
     }
     let in_scale = 10f64.powi(i32::from(tin.decimals));
     let out_scale = 10f64.powi(i32::from(tout.decimals));
@@ -820,6 +871,8 @@ async fn execute_moose_quote_request(
             used_onchain_sizing,
             depth,
         }),
+        http_status: None,
+        retry_after_ms: None,
     }
 }
 
@@ -1278,6 +1331,7 @@ mod tests {
                     in_idx: 0,
                     out_idx: 1,
                     amount_in_raw: 100_000_000,
+                    direction_max_input_raw: None,
                     market_rate: 21.0,
                     extra_edge_bps: 0.0,
                     allow_risk_credit: false,
@@ -1441,6 +1495,7 @@ mod tests {
                 in_idx: 0,
                 out_idx: 1,
                 amount_in_raw: 100_000_000,
+                direction_max_input_raw: None,
                 market_rate: 21.0,
                 extra_edge_bps: 0.0,
                 allow_risk_credit: false,
@@ -1556,6 +1611,7 @@ mod tests {
                 in_idx: 0,
                 out_idx: 1,
                 amount_in_raw: 100_000_000,
+                direction_max_input_raw: None,
                 market_rate: 21.0,
                 extra_edge_bps: 0.0,
                 allow_risk_credit: false,

@@ -568,9 +568,20 @@ impl Strategy for StandardStrategy {
             {
                 self.evaluate_trading_pass(world, out);
             }
+            Event::MooseDepthUpdated { pair, .. } => {
+                if self.taker.is_enabled(world) {
+                    self.taker.on_depth_updated(
+                        world,
+                        *pair,
+                        self.risk.as_mut(),
+                        self.pricer.as_mut(),
+                        self.scheduler.as_mut(),
+                        out,
+                    );
+                }
+            }
             Event::SignalsUpdated { .. }
             | Event::SignalDelta(_)
-            | Event::MooseDepthUpdated { .. }
             | Event::XStockSchedulesSeeded { .. }
             | Event::TimerTick => {
                 self.evaluate_trading_pass(world, out);

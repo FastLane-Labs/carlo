@@ -382,13 +382,12 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             Event::MooseDepthUnavailable { pair } => {
-                self.world.moose_depths.remove(pair);
-                false
+                self.world.moose_depths.remove(pair).is_some()
             }
 
             Event::MooseDepthReset => {
                 self.world.moose_depths.clear();
-                false
+                true
             }
 
             Event::MooseDepthRefreshDone => {
@@ -445,7 +444,12 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             Event::MooseQuoteReady(resp) => {
-                if resp.epoch == self.world.chain.chain_epoch()
+                // When depth streaming is enabled, `POST /v1/depth/stream` has exclusive ownership
+                // of `world.moose_depths`: exact `/v1/quote` responses never overwrite streamed
+                // books (preserving `material_id` / `gas_bands` for `anchor` refreshes) and never
+                // resurrect directions that were withdrawn or reset on the stream.
+                if !self.world.cfg.taker.use_depth_stream
+                    && resp.epoch == self.world.chain.chain_epoch()
                     && let Ok(q) = &resp.result
                     && let Some(depth) = &q.depth
                 {
@@ -459,9 +463,12 @@ impl<S: Strategy> EngineCore<S> {
         }
     }
 
-    /// Inserts `depth` into `world.moose_depths` with a single `Arc::clone` (zero deep copy),
-    /// rejecting empty profiles, superseded chain epochs, and out-of-order responses from an
-    /// older (or unversioned) `simulation_block` within the same epoch.
+    /// Inserts `depth` into `world.moose_depths` with a single `Arc::clone` (zero deep copy).
+    ///
+    /// - Streamed depth (`depth.stream.is_some()`) is applied strictly in wire order so Core stays
+    ///   in lockstep with the stream supervisor's `materialId` even across block-height reorgs.
+    /// - Legacy `/v1/quote`-polled depth (`depth.stream.is_none()`) enforces non-decreasing
+    ///   `simulation_block` within the same epoch and never overwrites a streamed entry.
     fn update_moose_depth_cache(
         &mut self,
         pair: crate::world::PairKey,
@@ -471,20 +478,16 @@ impl<S: Strategy> EngineCore<S> {
         if epoch != self.world.chain.chain_epoch() || depth.lanes.is_empty() {
             return false;
         }
-        if let Some(existing) = self.world.moose_depths.get(&pair)
+        if depth.stream.is_none()
+            && let Some(existing) = self.world.moose_depths.get(&pair)
             && existing.epoch == epoch
-            && existing.depth.simulation_block > 0
         {
-            if depth.simulation_block == 0
-                || depth.simulation_block < existing.depth.simulation_block
-            {
+            if existing.depth.stream.is_some() {
                 return false;
             }
-            // Do not let a `/v1/quote` snapshot at the same block clobber a richer streamed book
-            // (which would drop `material_id` / `gas_bands` and break subsequent `anchor` updates).
-            if existing.depth.stream.is_some()
-                && depth.stream.is_none()
-                && depth.simulation_block == existing.depth.simulation_block
+            if existing.depth.simulation_block > 0
+                && (depth.simulation_block == 0
+                    || depth.simulation_block < existing.depth.simulation_block)
             {
                 return false;
             }
@@ -500,8 +503,8 @@ impl<S: Strategy> EngineCore<S> {
         true
     }
 
-    /// Applies an in-place Moose depth-stream `anchor` refresh (`material_id` must match the
-    /// cached book; zero heap allocation when Core is the sole owner of `entry.depth`).
+    /// Applies an in-place Moose depth-stream `anchor` refresh in wire order (`material_id` must
+    /// match the cached book; zero heap allocation when Core is the sole owner of `entry.depth`).
     fn apply_moose_depth_anchor_update(&mut self, upd: crate::protocol::MooseDepthAnchorUpdate) {
         let cur_epoch = self.world.chain.chain_epoch();
         let effective_epoch = if upd.epoch == 0 { cur_epoch } else { upd.epoch };
@@ -517,9 +520,6 @@ impl<S: Strategy> EngineCore<S> {
             .as_ref()
             .is_some_and(|s| s.material_id == upd.material_id)
         {
-            return;
-        }
-        if entry.epoch == cur_epoch && upd.block_number < entry.depth.simulation_block {
             return;
         }
         entry.epoch = cur_epoch;

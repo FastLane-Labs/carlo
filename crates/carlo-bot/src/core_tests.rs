@@ -791,6 +791,8 @@ fn stale_moose_quote_from_superseded_epoch_is_discarded() {
                 used_onchain_sizing: false,
                 depth: None,
             }),
+            http_status: None,
+            retry_after_ms: None,
         }),
         t0,
         1_001,

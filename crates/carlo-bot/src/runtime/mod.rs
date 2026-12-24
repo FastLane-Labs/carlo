@@ -20,7 +20,8 @@ use crate::leader::FastLaneLeaderClient;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::MooseClient;
 use crate::moose_stream::{
-    MooseDepthStreamConfig, normalize_depth_stream_pairs, spawn_moose_depth_stream,
+    MooseDepthMailbox, MooseDepthStreamConfig, normalize_depth_stream_pairs,
+    spawn_moose_depth_stream_into_mailbox,
 };
 use crate::planning::{build_synthetic_local_snapshot, validate_shadow_mode_snapshot};
 use crate::protocol::{Command, Event};
@@ -1192,6 +1193,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
         // 5b. Spawn Moose `POST /v1/depth/stream` push subscriber (up to 1,024 directed pairs on
         //     one gzip-compressed NDJSON connection; replaces periodic `/v1/quote` depth polling).
+        //     Uses a bounded latest-state `MooseDepthMailbox` so Tokio workers never block on
+        //     event-queue backpressure and withdrawals supersede obsolete books immediately.
+        let mut moose_depth_mailbox: Option<MooseDepthMailbox> = None;
         if cfg.taker.enabled
             && cfg.taker.use_depth_stream
             && !synthetic_local
@@ -1240,7 +1244,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
             raw_pairs.extend(extra_moose_depth_pairs);
             if !raw_pairs.is_empty() {
                 let normalized_pairs = normalize_depth_stream_pairs(&raw_pairs, effective_wmon)?;
-                drop(spawn_moose_depth_stream(
+                let mailbox = MooseDepthMailbox::new();
+                moose_depth_mailbox = Some(mailbox.clone());
+                drop(spawn_moose_depth_stream_into_mailbox(
                     moose_client.clone(),
                     MooseDepthStreamConfig {
                         pairs: normalized_pairs,
@@ -1252,6 +1258,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         fallback_exec_gas: cfg.runtime.moose_fallback_exec_gas,
                         ..MooseDepthStreamConfig::default()
                     },
+                    mailbox,
                     event_tx.clone(),
                     internal_sd_rx.clone(),
                 ));
@@ -1493,6 +1500,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 }
 
                 let mut cmds_buf: Vec<Command> = Vec::with_capacity(16);
+                let mut depth_events_buf: Vec<Event> = Vec::new();
                 let mut last_timer = Instant::now();
                 let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms.max(1));
 
@@ -1593,6 +1601,44 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         break;
                     }
 
+                    // 2b. Drain bounded latest-state Moose depth mailbox (reset -> withdrawals ->
+                    //     anchors/books, with zero Tokio backpressure).
+                    if let Some(mb) = moose_depth_mailbox.as_ref() {
+                        let depth_n = mb.drain_into(&mut depth_events_buf);
+                        if depth_n > 0 {
+                            drained += depth_n;
+                            let now_inst = Instant::now();
+                            let now_u = unix_now_ns();
+                            for ev in depth_events_buf.drain(..) {
+                                if stop_flag_c.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let ev_to_step = if let Some(proc) = inline_proc.as_mut() {
+                                    core.world.now = now_inst;
+                                    core.world.now_unix_ns = now_u;
+                                    core.world.signals.set_clock_unix_ns(now_u);
+                                    proc.preprocess(&mut core.world, ev)
+                                } else {
+                                    Some(ev)
+                                };
+                                if let Some(ev_step) = ev_to_step {
+                                    core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
+                                    quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                    dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                                    if let Some(err) = core.fatal_error() {
+                                        error!(error = %err, "carlo-core exiting on fail-closed violation");
+                                        broadcaster.shutdown();
+                                        bail!("{err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if stop_flag_c.load(Ordering::Acquire) {
+                        break;
+                    }
+
                     // 3. Run Strategy/Core deadline timer when due.
                     let now_tick = Instant::now();
                     let next_dl = earliest_deadline(
@@ -1659,6 +1705,15 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     proc.arm_wake(false);
                                 }
                                 break;
+                            }
+                            if moose_depth_mailbox
+                                .as_ref()
+                                .is_some_and(MooseDepthMailbox::has_pending)
+                            {
+                                if let Some(proc) = inline_proc.as_ref() {
+                                    proc.arm_wake(false);
+                                }
+                                continue;
                             }
                             let recv_res = event_rx.recv_timeout(sleep_for);
                             if let Some(proc) = inline_proc.as_ref() {

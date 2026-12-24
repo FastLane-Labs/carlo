@@ -736,6 +736,17 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                     if !stream_pairs.is_empty() {
                         match moose.open_depth_stream(&stream_pairs, wmon_addr).await {
                             Ok(mut stream) => {
+                                let subscribed = stream.subscribed_pairs().to_vec();
+                                let expected_pairs = subscribed.len();
+                                let pair_to_idx: std::collections::HashMap<([u8; 20], [u8; 20]), usize> =
+                                    subscribed
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, &p)| (p, i))
+                                        .collect();
+                                let mut seen = vec![false; expected_pairs];
+                                let mut seen_count = 0usize;
+                                let mut duplicate_or_unsolicited = false;
                                 let mut depth_count = 0usize;
                                 let mut unavail_count = 0usize;
                                 let mut total_lanes = 0usize;
@@ -747,6 +758,13 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                                                 MooseDepthStreamEvent::Depth {
                                                     pair, book, ..
                                                 } => {
+                                                    match pair_to_idx.get(&pair) {
+                                                        Some(&idx) if !seen[idx] => {
+                                                            seen[idx] = true;
+                                                            seen_count += 1;
+                                                        }
+                                                        _ => duplicate_or_unsolicited = true,
+                                                    }
                                                     depth_count += 1;
                                                     let dec = dec_by_addr
                                                         .get(&pair.0)
@@ -759,8 +777,23 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                                                     )
                                                     .len();
                                                 }
-                                                MooseDepthStreamEvent::Unavailable { .. } => {
+                                                MooseDepthStreamEvent::Unavailable { pair } => {
+                                                    match pair_to_idx.get(&pair) {
+                                                        Some(&idx) if !seen[idx] => {
+                                                            seen[idx] = true;
+                                                            seen_count += 1;
+                                                        }
+                                                        _ => duplicate_or_unsolicited = true,
+                                                    }
                                                     unavail_count += 1;
+                                                }
+                                                MooseDepthStreamEvent::Reset => {
+                                                    seen.fill(false);
+                                                    seen_count = 0;
+                                                    duplicate_or_unsolicited = false;
+                                                    depth_count = 0;
+                                                    unavail_count = 0;
+                                                    total_lanes = 0;
                                                 }
                                                 MooseDepthStreamEvent::SnapshotReady => {
                                                     return Ok::<bool, anyhow::Error>(true);
@@ -773,8 +806,16 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                                 )
                                 .await;
                                 match snap_res {
-                                    Ok(Ok(true)) => rep.pass(format!(
-                                        "Moose /v1/depth/stream snapshot_ready ({depth_count} live pairs / {unavail_count} unavailable, {total_lanes} total external lanes)"
+                                    Ok(Ok(true))
+                                        if seen_count == expected_pairs
+                                            && !duplicate_or_unsolicited =>
+                                    {
+                                        rep.pass(format!(
+                                            "Moose /v1/depth/stream snapshot_ready ({depth_count} live pairs / {unavail_count} unavailable, {expected_pairs}/{expected_pairs} covered, {total_lanes} total external lanes)"
+                                        ))
+                                    }
+                                    Ok(Ok(true)) => rep.warn(format!(
+                                        "Moose /v1/depth/stream snapshot_ready incomplete or inconsistent ({seen_count}/{expected_pairs} covered, duplicate_or_unsolicited={duplicate_or_unsolicited})"
                                     )),
                                     Ok(Ok(false)) => rep.warn(
                                         "Moose /v1/depth/stream closed before snapshot_ready",

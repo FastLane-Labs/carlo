@@ -265,21 +265,60 @@ impl MooseDepthSnapshot {
             .filter(|&ts| ts > 0)
     }
 
+    /// Returns Moose's advertised direction-wide raw input capacity (`maxInput`) when this
+    /// snapshot came from `POST /v1/depth/stream` (`None` for `/v1/quote` or unset capacity).
+    #[inline]
+    pub fn direction_max_input_raw(&self) -> Option<u128> {
+        self.stream
+            .as_ref()
+            .map(|s| s.max_input_raw)
+            .filter(|&m| m > 0)
+    }
+
     /// Selects the indicative engine gas limit for `amount_in_raw` from streamed `gasBands`
-    /// (first band covering `amount_in_raw`, falling back to the largest band when non-empty).
+    /// (first band covering `amount_in_raw`). Returns `None` if `amount_in_raw` exceeds the
+    /// direction's advertised `max_input_raw` or exceeds every available gas band.
     #[inline]
     pub fn estimate_engine_gas_for(&self, amount_in_raw: u128) -> Option<u64> {
-        let bands = &self.stream.as_ref()?.gas_bands;
-        if bands.is_empty() {
+        let meta = self.stream.as_ref()?;
+        if meta.max_input_raw > 0 && amount_in_raw > meta.max_input_raw {
             return None;
         }
-        bands
+        meta.gas_bands
             .iter()
             .find(|b| b.max_input_raw >= amount_in_raw)
-            .or_else(|| bands.last())
             .map(|b| b.gas_limit)
     }
 }
+
+/// Structured HTTP error returned by [`MooseClient::fetch_quote`] when `POST /v1/quote` responds
+/// with a non-2xx status code (preserving `status` and parsed `Retry-After` deadline).
+#[derive(Clone, Debug)]
+pub struct MooseQuoteHttpError {
+    pub status: u16,
+    pub retry_after: Option<Duration>,
+    pub body: String,
+}
+
+impl std::fmt::Display for MooseQuoteHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.status == 429 {
+            write!(
+                f,
+                "Moose /v1/quote rate-limited (HTTP 429): {}",
+                self.body
+            )
+        } else {
+            write!(
+                f,
+                "Moose /v1/quote returned HTTP {}: {}",
+                self.status, self.body
+            )
+        }
+    }
+}
+
+impl std::error::Error for MooseQuoteHttpError {}
 
 /// Verified Moose `/v1/quote` execution payload & depth routes (intentionally omitting Moose's
 /// stale `quote.amountOut` so callers can never accidentally treat Moose as a price oracle).
@@ -463,12 +502,14 @@ impl MooseClient {
             .await
             .with_context(|| format!("Moose POST {url} transport error"))?;
         let status = resp.status();
+        let retry_after = crate::moose_stream::parse_retry_after_header(resp.headers());
         let body = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 429 {
-            bail!("Moose /v1/quote rate-limited (HTTP 429): {body}");
-        }
         if !status.is_success() {
-            bail!("Moose /v1/quote returned HTTP {status}: {body}");
+            return Err(anyhow::Error::new(MooseQuoteHttpError {
+                status: status.as_u16(),
+                retry_after,
+                body,
+            }));
         }
         parse_and_verify_quote_json(
             &body,
@@ -1284,5 +1325,48 @@ mod tests {
         assert_eq!(q_ann.simulation_block, q_leg.simulation_block);
         assert_eq!(q_ann.min_amount_out_raw, q_leg.min_amount_out_raw);
         assert_eq!(q_ann.tx_data, q_leg.tx_data);
+    }
+
+    #[test]
+    fn fetch_quote_preserves_structured_http_429_status_and_retry_after() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"code":"busy","message":"rate limited"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+
+            let client = MooseClient::with_timeout(
+                format!("http://{addr}"),
+                [0xd1; 20],
+                143,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let err = client
+                .fetch_quote([0x75; 20], [0x3b; 20], 1_000_000, 50)
+                .await
+                .expect_err("HTTP 429 must return Err");
+            let http_err = err
+                .downcast_ref::<MooseQuoteHttpError>()
+                .expect("HTTP 429 error must downcast to MooseQuoteHttpError");
+            assert_eq!(http_err.status, 429);
+            assert_eq!(http_err.retry_after, Some(Duration::from_secs(3)));
+            let _ = srv.await;
+        });
     }
 }
