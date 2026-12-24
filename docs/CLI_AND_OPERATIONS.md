@@ -14,8 +14,8 @@ This reference covers Carlo's CLI commands, local diagnostics, configuration val
 
 | Binary | When to Use It |
 | --- | --- |
-| **`carlo-inprocess`** *(Recommended)* | Runs Monte's `MarketDataEngine` + `SignalGraph` **inline** on Carlo's core thread. Accepts Monte `runtime.json`, `strategy.json`, or `valuation.json`. |
-| **`carlo-bot`** | Subscribes to valuations published over NATS by an external Monte daemon (`strategy.*.status` / `prop_amm.*`), and hosts all operator subcommands below. |
+| **`carlo-inprocess`** *(Recommended)* | Runs Monte's `MarketDataEngine` + `SignalGraph` **inline** on Carlo's core thread. Accepts Monte `runtime.json`, `signal_runner.json`, `strategy.json`, or `valuation.json` (including `feed_settings` and `feed_overrides`). |
+| **`carlo-bot`** | Subscribes to valuations published over NATS by an external Monte daemon (`strategy.*.status`, `monte_signal_runner` `signal.<group>.<name>`, or `prop_amm.*`), and hosts all operator subcommands below. |
 
 ### `carlo-bot` Subcommands
 

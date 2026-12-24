@@ -1,5 +1,6 @@
-//! Validated inline Monte plan, root auto-binding (`@root`), stable signal aliases, and
-//! input-aware readiness diagnostics (`DoctorReport`).
+//! Validated inline Monte plan, root auto-binding (`@root`), stable signal aliases,
+//! per-feed settings/overrides (`FeedSettings` + `FeedRuntimeOverride`), `SignalRunnerConfig`
+//! support, and input-aware readiness diagnostics (`DoctorReport`).
 
 use crate::monte_processor::{
     BatchFlushObserver, DirectMarketPacket, MonteProcessorConfig, SignalObserver,
@@ -8,11 +9,16 @@ use crate::monte_processor::{
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_bot::signals::scoped_key;
 use carlo_core::config::BotConfig;
-use monte_config::{FeedConfig, OnchainBlocks, RuntimeConfig, SignalConfig, StrategyConfig};
+use monte_config::{
+    FeedConfig, FeedRuntimeOverride, OnchainBlocks, RuntimeConfig, SignalConfig,
+    SignalRunnerConfig, StrategyConfig,
+};
 use monte_core::{InstrumentId, SignalId};
 #[cfg(feature = "nats-market-data")]
+use monte_engine::SourceExchange;
+#[cfg(feature = "nats-market-data")]
 use monte_market_data::live_consume::market_data_subject_for_instrument;
-use monte_signals::{BuildError, SignalGraph, SignalRegistry};
+use monte_signals::{SignalGraph, SignalRegistry};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -108,10 +114,20 @@ pub(crate) struct LoadedMonteConfig {
     pub valuation_root_id: Option<SignalId>,
     pub onchain_blocks: Option<OnchainBlocks>,
     pub max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+    pub feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
+    pub default_max_book_depth_bps: Option<f64>,
+    pub default_stale_age_seconds: Option<f64>,
+    #[cfg_attr(not(feature = "nats-market-data"), allow(dead_code))]
+    pub explicit_subjects: Vec<String>,
+    pub named_outputs: BTreeMap<String, SignalId>,
+    pub feeds_synthesized: bool,
 }
 
 /// Builder loading, binding, and validating a Monte `SignalGraph` against a [`BotConfig`] before
 /// launching [`crate::InProcessApp`] or [`crate::InProcessReplayRunner`].
+///
+/// Accepts Monte `RuntimeConfig`, `SignalRunnerConfig`, `StrategyConfig`, and `ValuationSignal`
+/// JSON artifacts.
 pub struct MontePlan {
     cfg: BotConfig,
     loaded: LoadedMonteConfig,
@@ -120,10 +136,12 @@ pub struct MontePlan {
     aux_bindings: Vec<AuxBindingSpec>,
     channel_override: Option<String>,
     max_feed_silence_override: Option<f64>,
+    batch_packet_valuations: Option<bool>,
 }
 
 impl MontePlan {
-    /// Parses a Monte `RuntimeConfig`, `StrategyConfig`, or `ValuationSignal` JSON string.
+    /// Parses a Monte `RuntimeConfig`, `SignalRunnerConfig`, `StrategyConfig`, or `ValuationSignal`
+    /// JSON string.
     pub fn from_json(cfg: &BotConfig, raw_json: &str, registry: SignalRegistry) -> Result<Self> {
         let loaded = load_monte_config(raw_json)?;
         Ok(Self {
@@ -134,6 +152,7 @@ impl MontePlan {
             aux_bindings: Vec::new(),
             channel_override: None,
             max_feed_silence_override: None,
+            batch_packet_valuations: None,
         })
     }
 
@@ -148,6 +167,16 @@ impl MontePlan {
     /// `ValuationSignal` artifact (`monte.fitting.save_signal()`).
     pub fn valuation_root_id(&self) -> Option<&SignalId> {
         self.loaded.valuation_root_id.as_ref()
+    }
+
+    /// Returns named outputs declared in a `SignalRunnerConfig` (`name -> signal_id`).
+    pub fn named_outputs(&self) -> &BTreeMap<String, SignalId> {
+        &self.loaded.named_outputs
+    }
+
+    /// Returns per-instrument [`FeedRuntimeOverride`] entries loaded or added to this plan.
+    pub fn feed_overrides(&self) -> &BTreeMap<InstrumentId, FeedRuntimeOverride> {
+        &self.loaded.feed_overrides
     }
 
     /// Explicitly binds a configured token valuation `store_key` (e.g. `"mon_fair_usd"` or
@@ -202,6 +231,31 @@ impl MontePlan {
         self
     }
 
+    /// Attaches or replaces a per-instrument Monte [`FeedRuntimeOverride`] (custom NATS channel or
+    /// subject, seeding mode, trade-impact policy, depth cap toggle, staleness age, or silence limit).
+    pub fn with_feed_override(
+        mut self,
+        instrument: impl Into<InstrumentId>,
+        override_cfg: FeedRuntimeOverride,
+    ) -> Self {
+        let inst = instrument.into();
+        if let Some(secs) = override_cfg.max_feed_silence_seconds {
+            self.loaded
+                .max_feed_silence_seconds
+                .insert(inst.clone(), secs);
+        }
+        self.loaded.feed_overrides.insert(inst, override_cfg);
+        self
+    }
+
+    /// Overrides whether Monte's terminal valuation formula batching
+    /// (`SignalGraph::configure_packet_valuations`) is enabled on multi-update packets.
+    /// Defaults to enabled whenever no raw `SignalObserver` is attached.
+    pub fn with_packet_valuation_batching(mut self, enabled: bool) -> Self {
+        self.batch_packet_valuations = Some(enabled);
+        self
+    }
+
     pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
         self.channel_override = Some(channel.into());
         self
@@ -212,13 +266,30 @@ impl MontePlan {
         self
     }
 
-    /// Builds and validates the full Monte `SignalGraph`, checks that every watched valuation,
-    /// market-rate, and auxiliary signal exists in the graph, and resolves exact transitive
-    /// `signal -> feed` dependencies.
-    pub fn validate(self) -> Result<ValidatedMontePlan> {
-        let feed_instruments = extract_feed_instruments(&self.loaded.strategy);
+    /// Builds and validates the full Monte `SignalGraph`, checks tick inputs and that every
+    /// watched valuation, market-rate, and auxiliary signal exists in the graph, and resolves
+    /// exact transitive `signal -> feed` dependencies via `SignalGraph::required_instruments_for`.
+    pub fn validate(mut self) -> Result<ValidatedMontePlan> {
         let temp_graph = SignalGraph::from_configs(&self.loaded.strategy.signals, &self.registry)
             .map_err(|e| anyhow!("invalid Monte SignalGraph: {e:?}"))?;
+        temp_graph
+            .validate_tick_inputs()
+            .map_err(|e| anyhow!("invalid Monte SignalGraph tick inputs: {e:?}"))?;
+
+        if self.loaded.feeds_synthesized || self.loaded.strategy.feeds.is_empty() {
+            let mut seen: BTreeSet<InstrumentId> = extract_feed_instruments(&self.loaded.strategy)
+                .into_iter()
+                .collect();
+            for inst in temp_graph.subscribed_instruments() {
+                if seen.insert(inst.clone()) {
+                    let mut params = serde_json::Map::new();
+                    params.insert("instrument".to_owned(), Value::String(inst.as_str().to_owned()));
+                    self.loaded.strategy.feeds.push(FeedConfig { params });
+                }
+            }
+        }
+        let feed_instruments = extract_feed_instruments(&self.loaded.strategy);
+
         let available_ids: HashSet<&str> = self
             .loaded
             .strategy
@@ -226,17 +297,21 @@ impl MontePlan {
             .iter()
             .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
             .collect();
-        let feed_deps_map = compute_signal_feed_dependencies(
-            &self.loaded.strategy.signals,
-            &feed_instruments,
-            &temp_graph,
-            &self.registry,
-        );
+        let mut feed_deps_map: HashMap<SignalId, Vec<InstrumentId>> =
+            HashMap::with_capacity(self.loaded.strategy.signals.len());
+        for sig in &self.loaded.strategy.signals {
+            if let Some(id) = sig.id.as_ref() {
+                let deps: Vec<InstrumentId> =
+                    temp_graph.required_instruments_for(id).into_iter().collect();
+                feed_deps_map.insert(id.clone(), deps);
+            }
+        }
         drop(temp_graph);
 
         let watched_outputs = resolve_watched_outputs(
             &self.cfg,
             self.loaded.valuation_root_id.as_ref(),
+            &self.loaded.named_outputs,
             &self.valuation_overrides,
             &self.aux_bindings,
             &available_ids,
@@ -244,19 +319,43 @@ impl MontePlan {
             &feed_instruments,
         )?;
 
-        let channel = self.channel_override.unwrap_or_else(|| {
-            match self.loaded.onchain_blocks {
-                Some(OnchainBlocks::Proposed) => "proposed".to_owned(),
-                _ => "default".to_owned(),
-            }
-        });
+        let onchain_blocks = self.loaded.onchain_blocks.unwrap_or_default();
+        let channel = self
+            .channel_override
+            .clone()
+            .unwrap_or_else(|| onchain_blocks.channel().to_owned());
+
         #[cfg(feature = "nats-market-data")]
-        let nats_subjects: Vec<String> = feed_instruments
-            .iter()
-            .map(|inst| market_data_subject_for_instrument(inst, &channel))
-            .collect();
+        let nats_subjects: Vec<String> = if !self.loaded.explicit_subjects.is_empty() {
+            self.loaded.explicit_subjects.clone()
+        } else {
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(feed_instruments.len());
+            for inst in &feed_instruments {
+                let subj = if let Some(ov) = self.loaded.feed_overrides.get(inst) {
+                    if let Some(subject) = &ov.subject {
+                        subject.clone()
+                    } else if let Some(ch) = &ov.channel {
+                        market_data_subject_for_instrument(inst, ch)
+                    } else if let Some(ch) = &self.channel_override {
+                        market_data_subject_for_instrument(inst, ch)
+                    } else {
+                        default_subject_for_instrument(inst, onchain_blocks)
+                    }
+                } else if let Some(ch) = &self.channel_override {
+                    market_data_subject_for_instrument(inst, ch)
+                } else {
+                    default_subject_for_instrument(inst, onchain_blocks)
+                };
+                if seen.insert(subj.clone()) {
+                    out.push(subj);
+                }
+            }
+            out
+        };
         #[cfg(not(feature = "nats-market-data"))]
         let nats_subjects: Vec<String> = Vec::new();
+
         let default_silence_secs = self
             .max_feed_silence_override
             .unwrap_or(self.cfg.monte.max_feed_silence_secs);
@@ -266,16 +365,31 @@ impl MontePlan {
             strategy: self.loaded.strategy,
             source_kind: self.loaded.source_kind,
             valuation_root_id: self.loaded.valuation_root_id,
+            named_outputs: self.loaded.named_outputs,
             registry: self.registry,
             feed_instruments,
             watched_outputs,
             max_feed_silence_seconds: self.loaded.max_feed_silence_seconds,
+            feed_overrides: self.loaded.feed_overrides,
+            default_max_book_depth_bps: self.loaded.default_max_book_depth_bps,
+            default_stale_age_seconds: self.loaded.default_stale_age_seconds,
             default_silence_secs,
+            batch_packet_valuations: self.batch_packet_valuations,
             channel,
             nats_subjects,
             config_fingerprint,
         })
     }
+}
+
+#[cfg(feature = "nats-market-data")]
+fn default_subject_for_instrument(inst: &InstrumentId, onchain_blocks: OnchainBlocks) -> String {
+    let ch = if SourceExchange::from_instrument(inst).is_onchain() {
+        onchain_blocks.channel()
+    } else {
+        "default"
+    };
+    market_data_subject_for_instrument(inst, ch)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,11 +442,16 @@ pub struct ValidatedMontePlan {
     pub(crate) strategy: StrategyConfig,
     pub(crate) source_kind: &'static str,
     pub(crate) valuation_root_id: Option<SignalId>,
+    pub(crate) named_outputs: BTreeMap<String, SignalId>,
     pub(crate) registry: SignalRegistry,
     pub(crate) feed_instruments: Vec<InstrumentId>,
     pub(crate) watched_outputs: Vec<WatchedOutputSpec>,
     pub(crate) max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+    pub(crate) feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
+    pub(crate) default_max_book_depth_bps: Option<f64>,
+    pub(crate) default_stale_age_seconds: Option<f64>,
     pub(crate) default_silence_secs: f64,
+    pub(crate) batch_packet_valuations: Option<bool>,
     pub(crate) channel: String,
     pub(crate) nats_subjects: Vec<String>,
     config_fingerprint: PlanConfigFingerprint,
@@ -347,12 +466,24 @@ impl ValidatedMontePlan {
         self.valuation_root_id.as_ref()
     }
 
+    pub fn named_outputs(&self) -> &BTreeMap<String, SignalId> {
+        &self.named_outputs
+    }
+
     pub fn feed_instruments(&self) -> &[InstrumentId] {
         &self.feed_instruments
     }
 
+    pub fn feed_overrides(&self) -> &BTreeMap<InstrumentId, FeedRuntimeOverride> {
+        &self.feed_overrides
+    }
+
     pub fn channel(&self) -> &str {
         &self.channel
+    }
+
+    pub fn nats_subjects(&self) -> &[String] {
+        &self.nats_subjects
     }
 
     pub fn valuation_count(&self) -> usize {
@@ -427,10 +558,14 @@ impl ValidatedMontePlan {
             feed_instruments: self.feed_instruments,
             watched_outputs: self.watched_outputs,
             per_instrument_silence_secs: self.max_feed_silence_seconds,
+            feed_overrides: self.feed_overrides,
+            default_max_book_depth_bps: self.default_max_book_depth_bps,
+            default_stale_age_secs: self.default_stale_age_seconds,
             default_silence_secs: self.default_silence_secs,
             gap_hold_ns: cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000),
             fresh_feed_age_ns: cfg.runtime.fresh_feed_age_ms.saturating_mul(1_000_000),
             heartbeat_interval: Duration::from_millis(cfg.runtime.valuation_heartbeat_ms),
+            batch_packet_valuations: self.batch_packet_valuations,
             signal_observer,
             batch_observer,
             direct_rx,
@@ -443,6 +578,8 @@ impl ValidatedMontePlan {
 fn resolve_signal_ref(
     raw: &str,
     valuation_root_id: Option<&SignalId>,
+    named_outputs: &BTreeMap<String, SignalId>,
+    available_ids: &HashSet<&str>,
     role_desc: &str,
 ) -> Result<SignalId> {
     if raw == ROOT_VALUATION_SENTINEL {
@@ -451,14 +588,20 @@ fn resolve_signal_ref(
                 "{role_desc} references `{ROOT_VALUATION_SENTINEL}` but Monte JSON has no `valuation_id`"
             )
         })
+    } else if available_ids.contains(raw) {
+        Ok(SignalId::from(raw))
+    } else if let Some(mapped) = named_outputs.get(raw) {
+        Ok(mapped.clone())
     } else {
         Ok(SignalId::from(raw))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_watched_outputs(
     cfg: &BotConfig,
     valuation_root_id: Option<&SignalId>,
+    named_outputs: &BTreeMap<String, SignalId>,
     valuation_overrides: &BTreeMap<String, SignalId>,
     aux_bindings: &[AuxBindingSpec],
     available_ids: &HashSet<&str>,
@@ -500,6 +643,8 @@ fn resolve_watched_outputs(
             resolve_signal_ref(
                 ov.as_str(),
                 valuation_root_id,
+                named_outputs,
+                available_ids,
                 &format!("token '{}'", tok.symbol),
             )?
         } else if key == ROOT_VALUATION_SENTINEL {
@@ -509,9 +654,21 @@ fn resolve_watched_outputs(
                     "multiple tokens reference `{ROOT_VALUATION_SENTINEL}`; configure distinct `monte_valuation_key` values per asset and bind them with MontePlan::bind_valuation"
                 );
             }
-            resolve_signal_ref(key, valuation_root_id, &format!("token '{}'", tok.symbol))?
+            resolve_signal_ref(
+                key,
+                valuation_root_id,
+                named_outputs,
+                available_ids,
+                &format!("token '{}'", tok.symbol),
+            )?
         } else {
-            SignalId::from(key)
+            resolve_signal_ref(
+                key,
+                valuation_root_id,
+                named_outputs,
+                available_ids,
+                &format!("token '{}'", tok.symbol),
+            )?
         };
 
         if !available_ids.contains(sid.as_str()) {
@@ -570,7 +727,13 @@ fn resolve_watched_outputs(
                 if let Some(k) = maybe_key.map(str::trim).filter(|s| !s.is_empty())
                     && seen_rates.insert(k.to_owned())
                 {
-                    let sid = SignalId::from(k);
+                    let sid = resolve_signal_ref(
+                        k,
+                        valuation_root_id,
+                        named_outputs,
+                        available_ids,
+                        &format!("market-rate '{k}'"),
+                    )?;
                     if !available_ids.contains(sid.as_str()) {
                         bail!(
                             "configured market-rate signal '{}' not found in Monte SignalGraph",
@@ -602,6 +765,8 @@ fn resolve_watched_outputs(
         let sid = resolve_signal_ref(
             spec.signal_id.as_str(),
             valuation_root_id,
+            named_outputs,
+            available_ids,
             &format!("aux '{}'", spec.alias),
         )?;
         if !available_ids.contains(sid.as_str()) {
@@ -665,6 +830,23 @@ fn resolve_watched_outputs(
     Ok(outputs)
 }
 
+fn merge_silence_with_overrides(
+    mut top_level: BTreeMap<InstrumentId, f64>,
+    feed_overrides: &BTreeMap<InstrumentId, FeedRuntimeOverride>,
+) -> Result<BTreeMap<InstrumentId, f64>> {
+    for (inst, ov) in feed_overrides {
+        if let Some(secs) = ov.max_feed_silence_seconds {
+            if top_level.contains_key(inst) {
+                bail!(
+                    "feed_overrides.{inst}.max_feed_silence_seconds conflicts with top-level max_feed_silence_seconds.{inst}; set it in one place"
+                );
+            }
+            top_level.insert(inst.clone(), secs);
+        }
+    }
+    Ok(top_level)
+}
+
 pub(crate) fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
     let mut val: Value = serde_json::from_str(raw).context("invalid JSON in Monte config file")?;
     let obj = val
@@ -682,12 +864,76 @@ pub(crate) fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
         }
         let rt: RuntimeConfig =
             serde_json::from_value(val).context("failed to parse Monte RuntimeConfig JSON")?;
+        let max_feed_silence_seconds =
+            merge_silence_with_overrides(rt.max_feed_silence_seconds, &rt.feed_overrides)?;
         return Ok(LoadedMonteConfig {
             strategy: rt.strategy,
             source_kind: "RuntimeConfig",
             valuation_root_id: None,
             onchain_blocks: Some(rt.onchain_blocks),
-            max_feed_silence_seconds: rt.max_feed_silence_seconds,
+            max_feed_silence_seconds,
+            feed_overrides: rt.feed_overrides,
+            default_max_book_depth_bps: None,
+            default_stale_age_seconds: None,
+            explicit_subjects: Vec::new(),
+            named_outputs: BTreeMap::new(),
+            feeds_synthesized: false,
+        });
+    }
+
+    if obj.contains_key("group") && obj.contains_key("outputs") && obj.contains_key("sink") {
+        let sr: SignalRunnerConfig =
+            serde_json::from_value(val).context("failed to parse Monte SignalRunnerConfig JSON")?;
+        let feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride> = sr
+            .feed_overrides
+            .into_iter()
+            .map(|(inst, ov)| {
+                (
+                    inst,
+                    FeedRuntimeOverride {
+                        channel: ov.channel,
+                        subject: ov.subject,
+                        seeding_mode: None,
+                        trades_lead_the_book: None,
+                        caps_book_depth: None,
+                        stale_age_seconds: ov.stale_age_seconds,
+                        max_feed_silence_seconds: ov.max_feed_silence_seconds,
+                    },
+                )
+            })
+            .collect();
+        let max_feed_silence_seconds =
+            merge_silence_with_overrides(sr.max_feed_silence_seconds, &feed_overrides)?;
+        let feeds_synthesized = sr.feeds.is_empty();
+        let feeds = if feeds_synthesized {
+            synthesize_feeds_from_signals(&sr.signals)
+        } else {
+            sr.feeds
+        };
+        let mut strategy: StrategyConfig = serde_json::from_value(serde_json::json!({
+            "pnl_monitor_params": {},
+            "feeds": feeds.iter().map(|f| Value::Object(f.params.clone())).collect::<Vec<_>>(),
+        }))
+        .context("failed to assemble StrategyConfig from SignalRunnerConfig")?;
+        strategy.signals = sr.signals;
+        strategy.feed_settings = sr.feed_settings;
+        let named_outputs = sr
+            .outputs
+            .into_iter()
+            .map(|o| (o.name, o.signal_id))
+            .collect();
+        return Ok(LoadedMonteConfig {
+            strategy,
+            source_kind: "SignalRunnerConfig",
+            valuation_root_id: None,
+            onchain_blocks: Some(sr.onchain_blocks),
+            max_feed_silence_seconds,
+            feed_overrides,
+            default_max_book_depth_bps: sr.max_book_depth_bps,
+            default_stale_age_seconds: sr.stale_feed_age_seconds,
+            explicit_subjects: sr.subjects,
+            named_outputs,
+            feeds_synthesized,
         });
     }
 
@@ -720,6 +966,12 @@ pub(crate) fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
             valuation_root_id,
             onchain_blocks: None,
             max_feed_silence_seconds: BTreeMap::new(),
+            feed_overrides: BTreeMap::new(),
+            default_max_book_depth_bps: None,
+            default_stale_age_seconds: None,
+            explicit_subjects: Vec::new(),
+            named_outputs: BTreeMap::new(),
+            feeds_synthesized: true,
         });
     }
 
@@ -738,7 +990,8 @@ pub(crate) fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
     }
     let mut strategy: StrategyConfig =
         serde_json::from_value(val).context("failed to parse Monte StrategyConfig JSON")?;
-    if strategy.feeds.is_empty() && !strategy.signals.is_empty() {
+    let feeds_synthesized = strategy.feeds.is_empty() && !strategy.signals.is_empty();
+    if feeds_synthesized {
         strategy.feeds = synthesize_feeds_from_signals(&strategy.signals);
     }
     Ok(LoadedMonteConfig {
@@ -747,6 +1000,12 @@ pub(crate) fn load_monte_config(raw: &str) -> Result<LoadedMonteConfig> {
         valuation_root_id,
         onchain_blocks: None,
         max_feed_silence_seconds: BTreeMap::new(),
+        feed_overrides: BTreeMap::new(),
+        default_max_book_depth_bps: None,
+        default_stale_age_seconds: None,
+        explicit_subjects: Vec::new(),
+        named_outputs: BTreeMap::new(),
+        feeds_synthesized,
     })
 }
 
@@ -778,213 +1037,4 @@ fn extract_feed_instruments(strategy_cfg: &StrategyConfig) -> Vec<InstrumentId> 
         }
     }
     out
-}
-
-fn compute_signal_feed_dependencies(
-    signals: &[SignalConfig],
-    feed_instruments: &[InstrumentId],
-    signal_graph: &SignalGraph,
-    registry: &SignalRegistry,
-) -> HashMap<SignalId, Vec<InstrumentId>> {
-    let feed_set: HashSet<&str> = feed_instruments.iter().map(|i| i.as_str()).collect();
-    let sig_set: HashSet<&str> = signals
-        .iter()
-        .filter_map(|s| s.id.as_ref().map(|id| id.as_str()))
-        .collect();
-    let cfg_by_id: HashMap<SignalId, &SignalConfig> = signals
-        .iter()
-        .filter_map(|s| s.id.clone().map(|id| (id, s)))
-        .collect();
-
-    let mut direct_feeds: HashMap<SignalId, BTreeSet<InstrumentId>> = HashMap::new();
-    let mut direct_sigs: HashMap<SignalId, BTreeSet<SignalId>> = HashMap::new();
-    let mut sig_types: HashMap<SignalId, String> = HashMap::new();
-    let mut fallback_all_feeds: HashSet<SignalId> = HashSet::new();
-
-    for inst in feed_instruments {
-        let subs = signal_graph.feed_subscriptions(inst);
-        for sig_id in subs
-            .book_update_subscribers()
-            .iter()
-            .chain(subs.trade_update_subscribers().iter())
-        {
-            direct_feeds
-                .entry(sig_id.clone())
-                .or_default()
-                .insert(inst.clone());
-        }
-    }
-
-    for sig in signals {
-        let Some(id) = sig.id.clone() else { continue };
-        if let Some(st) = sig.signal_type.as_deref() {
-            sig_types.insert(id.clone(), st.to_owned());
-        }
-        let mut feeds = direct_feeds.remove(&id).unwrap_or_default();
-        let mut deps = Vec::new();
-        collect_json_refs(
-            &Value::Object(sig.params.clone()),
-            &feed_set,
-            &sig_set,
-            &id,
-            &mut feeds,
-            &mut deps,
-        );
-        direct_feeds.insert(id.clone(), feeds);
-        direct_sigs.entry(id).or_default().extend(deps);
-    }
-
-    let builtin_types: HashSet<String> = SignalRegistry::with_builtins()
-        .signal_types()
-        .map(str::to_owned)
-        .collect();
-    for sig in signals {
-        let Some(id) = sig.id.clone() else { continue };
-        let is_custom = sig
-            .signal_type
-            .as_deref()
-            .is_none_or(|st| !builtin_types.contains(st));
-        if !is_custom {
-            continue;
-        }
-        let mut included: BTreeSet<SignalId> = BTreeSet::new();
-        let mut seed_stack = vec![id.clone()];
-        while let Some(cur) = seed_stack.pop() {
-            if !included.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(ds) = direct_sigs.get(&cur) {
-                for d in ds {
-                    if cfg_by_id.contains_key(d) && !included.contains(d) {
-                        seed_stack.push(d.clone());
-                    }
-                }
-            }
-        }
-        let max_iters = signals.len().saturating_add(1);
-        let mut resolved_cleanly = false;
-        for _ in 0..max_iters {
-            let subset: Vec<SignalConfig> = included
-                .iter()
-                .filter_map(|sid| cfg_by_id.get(sid).map(|c| (*c).clone()))
-                .collect();
-            match SignalGraph::from_configs(&subset, registry) {
-                Ok(_) => {
-                    resolved_cleanly = true;
-                    break;
-                }
-                Err(BuildError::UnknownDependency { signal, dependency }) => {
-                    direct_sigs
-                        .entry(signal)
-                        .or_default()
-                        .insert(dependency.clone());
-                    if !cfg_by_id.contains_key(&dependency) || !included.insert(dependency) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if !resolved_cleanly {
-            fallback_all_feeds.insert(id);
-        }
-    }
-
-    let mut resolved = HashMap::new();
-    for sig in signals {
-        let Some(id) = sig.id.clone() else { continue };
-        let mut visited_sigs: HashSet<SignalId> = HashSet::new();
-        let mut stack = vec![id.clone()];
-        let mut feeds: BTreeSet<InstrumentId> = BTreeSet::new();
-        let mut force_all = false;
-        while let Some(cur) = stack.pop() {
-            if !visited_sigs.insert(cur.clone()) {
-                continue;
-            }
-            if fallback_all_feeds.contains(&cur) {
-                force_all = true;
-                break;
-            }
-            if let Some(f) = direct_feeds.get(&cur) {
-                feeds.extend(f.iter().cloned());
-            }
-            if let Some(ds) = direct_sigs.get(&cur) {
-                for dep in ds {
-                    if !visited_sigs.contains(dep) {
-                        stack.push(dep.clone());
-                    }
-                }
-            }
-        }
-        let all_leaves_feedless = !visited_sigs.is_empty()
-            && visited_sigs.iter().all(|s| {
-                let has_sig_deps = direct_sigs.get(s).is_some_and(|d| !d.is_empty());
-                if has_sig_deps {
-                    sig_types
-                        .get(s)
-                        .is_some_and(|t| builtin_types.contains(t.as_str()))
-                } else {
-                    sig_types.get(s).is_some_and(|t| {
-                        t.eq_ignore_ascii_case("Constant") || t.eq_ignore_ascii_case("Invalid")
-                    })
-                }
-            });
-        let final_feeds = if force_all || (feeds.is_empty() && !all_leaves_feedless) {
-            feed_instruments.to_vec()
-        } else {
-            feeds.into_iter().collect()
-        };
-        resolved.insert(id, final_feeds);
-    }
-    resolved
-}
-
-fn collect_json_refs(
-    val: &Value,
-    feed_set: &HashSet<&str>,
-    sig_set: &HashSet<&str>,
-    self_id: &SignalId,
-    out_feeds: &mut BTreeSet<InstrumentId>,
-    out_sigs: &mut Vec<SignalId>,
-) {
-    match val {
-        Value::String(s) => {
-            if feed_set.contains(s.as_str()) {
-                out_feeds.insert(InstrumentId::from(s.as_str()));
-            }
-            if sig_set.contains(s.as_str()) && s.as_str() != self_id.as_str() {
-                out_sigs.push(SignalId::from(s.as_str()));
-            }
-            for token in
-                s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
-            {
-                if token.is_empty() || token == s {
-                    continue;
-                }
-                if feed_set.contains(token) {
-                    out_feeds.insert(InstrumentId::from(token));
-                }
-                if sig_set.contains(token) && token != self_id.as_str() {
-                    out_sigs.push(SignalId::from(token));
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                collect_json_refs(item, feed_set, sig_set, self_id, out_feeds, out_sigs);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if feed_set.contains(k.as_str()) {
-                    out_feeds.insert(InstrumentId::from(k.as_str()));
-                }
-                if sig_set.contains(k.as_str()) && k.as_str() != self_id.as_str() {
-                    out_sigs.push(SignalId::from(k.as_str()));
-                }
-                collect_json_refs(v, feed_set, sig_set, self_id, out_feeds, out_sigs);
-            }
-        }
-        _ => {}
-    }
 }

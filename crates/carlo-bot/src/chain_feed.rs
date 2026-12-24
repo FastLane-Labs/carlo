@@ -485,8 +485,9 @@ impl ChainFeed for NatsExecEventsFeed {
                 match run_nats_exec_session(&addr, &subjects, &tx, &mut shutdown).await {
                     Ok(()) => break,
                     Err(err) => {
+                        let redacted = crate::monte_nats::redact_nats_addr(&addr);
                         let reason = format!("exec-events NATS error: {err}");
-                        warn!(addr = %addr, error = %err, "exec-events NATS disconnected; triggering RPC fallback and reconnecting");
+                        warn!(addr = %redacted, error = %err, "exec-events NATS disconnected; triggering RPC fallback and reconnecting");
                         if tx.send(ChainEvent::Disconnected { reason }).await.is_err() {
                             break;
                         }
@@ -963,50 +964,32 @@ fn parse_hex_32(s: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn split_nats_addr(addr: &str) -> (String, String) {
-    let clean = addr.strip_prefix("nats://").unwrap_or(addr);
-    if let Some((creds, host)) = clean.rsplit_once('@') {
-        if let Some((user, pass)) = creds.split_once(':') {
-            let connect = format!(
-                "{{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":\"prop-amm-exec-events\",\"user\":{},\"pass\":{}}}",
-                serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into()),
-                serde_json::to_string(pass).unwrap_or_else(|_| "\"\"".into()),
-            );
-            return (connect, host.to_owned());
-        }
-        let connect = format!(
-            "{{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":\"prop-amm-exec-events\",\"auth_token\":{}}}",
-            serde_json::to_string(creds).unwrap_or_else(|_| "\"\"".into()),
-        );
-        return (connect, host.to_owned());
-    }
-    (
-        "{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":\"prop-amm-exec-events\"}".to_owned(),
-        clean.to_owned(),
-    )
-}
-
 async fn run_nats_exec_session(
     addr: &str,
     subjects: &[String],
     tx: &mpsc::Sender<ChainEvent>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let (connect_json, host) = split_nats_addr(addr);
-    let stream = TcpStream::connect(&host)
+    let endpoint = crate::monte_nats::parse_nats_endpoint(addr)?;
+    let stream = TcpStream::connect(&endpoint.host)
         .await
-        .with_context(|| format!("failed to connect to exec-events NATS at {host}"))?;
+        .with_context(|| {
+            format!(
+                "failed to connect to exec-events NATS at {}",
+                endpoint.redacted
+            )
+        })?;
+    stream.set_nodelay(true)?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    if !line.starts_with("INFO ") {
-        bail!("unexpected NATS greeting: {}", line.trim());
-    }
-    write_half
-        .write_all(format!("CONNECT {connect_json}\r\n").as_bytes())
-        .await?;
+    crate::monte_nats::complete_nats_connect_handshake(
+        &mut reader,
+        &mut write_half,
+        &endpoint,
+        "prop-amm-exec-events",
+    )
+    .await?;
     for (idx, subj) in subjects.iter().enumerate() {
         write_half
             .write_all(format!("SUB {subj} {}\r\n", idx + 1).as_bytes())
@@ -1014,10 +997,12 @@ async fn run_nats_exec_session(
     }
     write_half.flush().await?;
     info!(
-        host = %host,
+        host = %endpoint.redacted,
         subjects = ?subjects,
         "connected to external execution-events NATS feed"
     );
+
+    let mut line = String::new();
 
     loop {
         line.clear();
