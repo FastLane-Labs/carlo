@@ -140,6 +140,7 @@ impl<S: Strategy> EngineCore<S> {
             sides_mask: act.plan.sides_mask,
             prices_usd: act.plan.prices_usd,
         });
+        self.sync_issued_price_seq_atomic();
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
             client_tag: act.client_tag,

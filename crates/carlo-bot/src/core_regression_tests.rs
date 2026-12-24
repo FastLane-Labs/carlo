@@ -9616,3 +9616,179 @@ fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated
         "affected configured pair must emit FetchMooseQuote immediately"
     );
 }
+
+// =============================================================================
+// 62. Confirmed Maker Shutdown Barrier in EngineCore:
+//     - Tracks highest issued Lane-1 price_sequence across PushPrices
+//     - Event::BeginMakerShutdown bumps epoch, cancels pending send_at tokens,
+//       and rejects all subsequent PushPrices / Taker / RawTx / ExclusivePair
+//       with ActionRejectReason::ShuttingDown
+// =============================================================================
+
+#[test]
+fn begin_maker_shutdown_halts_trading_bumps_epoch_cancels_in_flight_and_tracks_issued_seq() {
+    use crate::protocol::{MakerPriceAction, RawTxAction};
+    use carlo_core::execution::{ActionRejectReason, SenderTier, TxRouteIntent};
+    use std::sync::Mutex as StdMutex;
+
+    struct ShutdownTestStrategy {
+        emit_all_on_custom: bool,
+        rejections: Arc<StdMutex<Vec<(u64, ActionRejectReason)>>>,
+    }
+
+    impl Strategy for ShutdownTestStrategy {
+        fn name(&self) -> &'static str {
+            "shutdown-test-strategy"
+        }
+
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if !matches!(event, Event::Custom(_) | Event::SignalsUpdated { .. }) {
+                return;
+            }
+            let Some(head) = world.head() else { return };
+            let Some(snap) = world.pool() else { return };
+            let plan = crate::planning::PricePlan {
+                packed_prices: vec![
+                    carlo_core::wire::encode_price_usd(1.0).unwrap(),
+                    carlo_core::wire::encode_price_usd(0.05).unwrap(),
+                ],
+                prices_usd: vec![1.0, 0.05],
+                token_active: vec![true, true],
+                effective_spreads_bps: vec![5.0, 5.0],
+                sides_mask: 0x0f,
+            };
+            out.push(Action::PushPrices(MakerPriceAction {
+                client_tag: 101,
+                plan,
+                lane_name: "regular",
+                reason_label: "test".to_owned(),
+                route: TxRouteIntent::DirectPga,
+                target_block: head.block_number + 1,
+                valid_until_block: head.block_number + 8,
+                gas_limit: 120_000,
+                priority_fee_wei: 1_000_000_000,
+                max_fee_per_gas_wei: 100_000_000_000,
+                max_effective_tip_cap: None,
+                access_list: Vec::new(),
+                send_at: Some(world.now + Duration::from_secs(5)),
+                sender_tier: SenderTier::Any,
+            }));
+            if self.emit_all_on_custom {
+                let make_raw = |tag: u64| RawTxAction {
+                    client_tag: tag,
+                    label: "custom-raw",
+                    to: world.prop_amm,
+                    calldata: vec![0xaa, 0xbb, 0xcc, 0xdd],
+                    value_wei: 0,
+                    gas_limit: 100_000,
+                    priority_fee_wei: 1_000_000_000,
+                    max_fee_per_gas_wei: 100_000_000_000,
+                    max_effective_tip_cap: None,
+                    route: TxRouteIntent::DirectPga,
+                    access_list: Vec::new(),
+                    target_block: head.block_number + 1,
+                    send_at: None,
+                    sender_tier: SenderTier::Any,
+                    cancel: None,
+                };
+                out.push(Action::RawTx(make_raw(202)));
+                out.push(Action::SubmitExclusivePair {
+                    primary: Box::new(make_raw(303)),
+                    fallback: Box::new(make_raw(304)),
+                });
+                let _ = snap;
+            }
+        }
+
+        fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
+            self.rejections.lock().unwrap().push((client_tag, reason));
+        }
+    }
+
+    let t0 = Instant::now();
+    let now_ns = 100_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(2, 0, 100);
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let rejections = Arc::new(StdMutex::new(Vec::new()));
+    let mut core = EngineCore::new(
+        world,
+        ShutdownTestStrategy {
+            emit_all_on_custom: false,
+            rejections: Arc::clone(&rejections),
+        },
+    );
+    let mut snap = two_token_snap(100, 1);
+    snap.price_sequence = 7;
+    core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(snap))
+        .unwrap();
+
+    // 1. Issue a PushPrices tx before shutdown: allocates sequence 8 and updates high-water mark!
+    let cmds1 = core.step(Event::Custom(Box::new(())), t0, now_ns);
+    assert_eq!(core.highest_issued_price_seq(), 8);
+    assert!(!core.is_maker_shutdown_active());
+    let cancel_token = cmds1
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(tx) => tx.cancel.clone(),
+            _ => None,
+        })
+        .expect("pre-shutdown PushPrices must emit SubmitTx with cancel token");
+    assert!(!cancel_token.load(Ordering::Acquire));
+
+    // 2. Event::BeginMakerShutdown bumps epoch, cancels pending send_at token, and activates barrier.
+    let epoch_before = core.world.chain.chain_epoch();
+    let cmds_sd = core.step(
+        Event::BeginMakerShutdown,
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert!(core.is_maker_shutdown_active());
+    assert_eq!(core.highest_issued_price_seq(), 8);
+    assert!(
+        cancel_token.load(Ordering::Acquire),
+        "BeginMakerShutdown must cancel pending send_at tokens"
+    );
+    assert!(
+        cmds_sd
+            .iter()
+            .any(|c| matches!(c, Command::BumpEpoch(e) if *e > epoch_before)),
+        "BeginMakerShutdown must emit Command::BumpEpoch to abort queued TxBroadcaster jobs"
+    );
+
+    // 3. Subsequent PushPrices / RawTx / SubmitExclusivePair are ALL rejected with ShuttingDown!
+    core.strategy.emit_all_on_custom = true;
+    let cmds_after = core.step(
+        Event::SignalsUpdated {
+            generation: 1,
+            dirty_count: 1,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    assert!(
+        !cmds_after
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
+        "no transactions may be dispatched after Event::BeginMakerShutdown"
+    );
+    let rej = rejections.lock().unwrap().clone();
+    assert_eq!(
+        rej,
+        vec![
+            (101, ActionRejectReason::ShuttingDown),
+            (202, ActionRejectReason::ShuttingDown),
+            (303, ActionRejectReason::ShuttingDown),
+            (304, ActionRejectReason::ShuttingDown),
+        ]
+    );
+}

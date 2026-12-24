@@ -189,6 +189,10 @@ pub enum Event {
     VenuePollDone,
     /// Periodic / strategy-requested timer wakeup.
     TimerTick,
+    /// Irreversible graceful Maker shutdown barrier: halts all new trading/publication actions,
+    /// bumps `TxBroadcaster`'s epoch to abort pre-signed queued txs, and pauses background
+    /// maintenance while onchain disable confirmation runs.
+    BeginMakerShutdown,
     /// Internal zero-payload wakeup used by direct lock-free inline rings to wake a sleeping Core
     /// thread without invoking `Strategy::on_event`.
     Wake,

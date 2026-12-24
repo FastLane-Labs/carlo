@@ -1901,3 +1901,17 @@ moose_fallback_exec_gas = 10000000
 maintenance_low_balance_warn_mon = 0.5
 lending_max_phases_per_cycle = 4
 shadow_max_probe_pairs = 6
+
+# Confirmed onchain Maker shutdown & unclean-restart recovery (zero steady-state hot-path cost;
+# skipped automatically in `shadow.mode = "local"` or when `PropAMM` bootstrapping is disabled).
+# - confirm_maker_disable_on_shutdown: before exiting on SIGTERM/SIGINT (or abrupt Core exit),
+#   halt new publications, submit `pushPrices(enabled=false, sides=0)` past the highest issued
+#   sequence, and confirm `enabled == false` in BOTH `latest` and `finalized` RPC reads.
+# - confirm_maker_disable_on_startup: on startup, confirm `enabled == false` in both `latest` and
+#   `finalized` before starting the strategy loop (immediately clearing stale quotes left by a
+#   prior crash).
+# - shutdown_disable_timeout_secs: optional confirmation deadline in seconds (`0` = wait until
+#   finalized confirmation across transient RPC gaps/reorgs; non-zero returns an error on timeout).
+confirm_maker_disable_on_shutdown = true
+confirm_maker_disable_on_startup = true
+shutdown_disable_timeout_secs = 0

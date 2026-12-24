@@ -135,6 +135,22 @@ pub struct RuntimeTuningConfig {
     /// receipt fallback sweeps run promptly (default: 250).
     #[serde(default = "default_in_flight_tick_ms")]
     pub in_flight_tick_ms: u64,
+    /// Confirm onchain Maker quoting is disabled (`pushPrices(enabled=false, sides=0)` confirmed in
+    /// both `latest` and `finalized` RPC reads) before stopping a live/onchain-shadow `PropAMM`
+    /// runtime (default: `true`). Skipped automatically in `ShadowMode::Local` or when
+    /// `PropAMM` bootstrapping is disabled.
+    #[serde(default = "default_true")]
+    pub confirm_maker_disable_on_shutdown: bool,
+    /// Confirm onchain Maker quoting is disabled in both `latest` and `finalized` RPC reads at
+    /// startup of a live/onchain-shadow `PropAMM` runtime (default: `true`), immediately clearing
+    /// stale quoting left behind by an unclean prior exit before starting the strategy loop.
+    #[serde(default = "default_true")]
+    pub confirm_maker_disable_on_startup: bool,
+    /// Optional timeout (seconds) for confirming onchain Maker disable on shutdown/startup
+    /// (default: `0` = wait until finalized confirmation across transient RPC gaps/reorgs;
+    /// non-zero returns an error if confirmation does not complete in time).
+    #[serde(default)]
+    pub shutdown_disable_timeout_secs: u64,
 }
 
 impl Default for RuntimeTuningConfig {
@@ -168,6 +184,9 @@ impl Default for RuntimeTuningConfig {
             shadow_max_probe_pairs: default_shadow_max_probe_pairs(),
             idle_tick_ms: default_idle_tick_ms(),
             in_flight_tick_ms: default_in_flight_tick_ms(),
+            confirm_maker_disable_on_shutdown: true,
+            confirm_maker_disable_on_startup: true,
+            shutdown_disable_timeout_secs: 0,
         }
     }
 }

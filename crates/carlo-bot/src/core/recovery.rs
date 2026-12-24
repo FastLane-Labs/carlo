@@ -148,6 +148,7 @@ impl<S: Strategy> EngineCore<S> {
             }
             self.world.in_flight.insert(tx);
         }
+        self.sync_issued_price_seq_atomic();
         Ok(())
     }
 
@@ -813,6 +814,7 @@ impl<S: Strategy> EngineCore<S> {
             self.world.now,
             self.world.cfg.runtime.receipt_timeout_secs,
         );
+        self.sync_issued_price_seq_atomic();
         if let Some((risk_seq, meta)) = confirmed.risk {
             if let Some(m) = meta {
                 if let Some(rev) = m.shorts_rev {

@@ -53,7 +53,10 @@ impl<S: Strategy> EngineCore<S> {
             }
         }
 
-        if !self.world.is_chain_ready() || self.strategy.is_quiet_window(&self.world) {
+        if self.maker_shutdown_active
+            || !self.world.is_chain_ready()
+            || self.strategy.is_quiet_window(&self.world)
+        {
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {

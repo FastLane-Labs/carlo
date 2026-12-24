@@ -541,11 +541,19 @@ impl RpcClient {
     }
 
     pub async fn latest_block_head(&self) -> Result<BlockHead> {
-        let blk = self.call("eth_getBlockByNumber", json!(["latest", false])).await?;
+        self.block_head_at("latest").await
+    }
+
+    /// Reads the block header for an explicit block tag (`"latest"`, `"finalized"`, or `"0x..."`).
+    pub async fn block_head_at(&self, tag: &str) -> Result<BlockHead> {
+        let blk = self.call("eth_getBlockByNumber", json!([tag, false])).await?;
+        if blk.is_null() {
+            bail!("RPC returned null block header for tag {tag}");
+        }
         let num_hex = blk
             .get("number")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("missing block number"))?;
+            .ok_or_else(|| anyhow!("missing block number for tag {tag}"))?;
         let hash_hex = blk.get("hash").and_then(|v| v.as_str()).unwrap_or("0x");
         let base_hex = blk
             .get("baseFeePerGas")
@@ -615,6 +623,92 @@ impl RpcClient {
             .await?;
         let raw = parse_hex_word(res.as_str().ok_or_else(|| anyhow!("bad storage result"))?)?;
         Ok(decode_logical_word(raw))
+    }
+
+    /// Reads one MIP-8 Page 0 logical storage word pinned strictly to an EIP-1898 `blockHash`.
+    pub async fn get_storage_word_at_block_hash(
+        &self,
+        contract: [u8; 20],
+        slot: u16,
+        block_hash: [u8; 32],
+    ) -> Result<Word> {
+        if block_hash == [0u8; 32] {
+            bail!("non-zero block_hash required for pinned storage read");
+        }
+        let hex_addr = format_address(&contract);
+        let slot_hex = format!("0x{slot:x}");
+        let block_param = json!({ "blockHash": format!("0x{}", hex::encode(block_hash)) });
+        let res = self
+            .call("eth_getStorageAt", json!([hex_addr, slot_hex, block_param]))
+            .await?;
+        let raw = parse_hex_word(res.as_str().ok_or_else(|| anyhow!("bad storage result"))?)?;
+        Ok(decode_logical_word(raw))
+    }
+
+    /// Reads multiple MIP-8 Page 0 logical storage words in one JSON-RPC batch pinned strictly to
+    /// an EIP-1898 `blockHash`.
+    pub async fn get_storage_words_at_block_hash(
+        &self,
+        contract: [u8; 20],
+        slots: &[u16],
+        block_hash: [u8; 32],
+    ) -> Result<Vec<Word>> {
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        if block_hash == [0u8; 32] {
+            bail!("non-zero block_hash required for pinned storage batch read");
+        }
+        let hex_addr = format_address(&contract);
+        let block_param = json!({ "blockHash": format!("0x{}", hex::encode(block_hash)) });
+        let reqs: Vec<RpcBatchRequest> = slots
+            .iter()
+            .map(|&slot| {
+                RpcBatchRequest::new(
+                    "eth_getStorageAt",
+                    json!([hex_addr, format!("0x{slot:x}"), block_param]),
+                )
+            })
+            .collect();
+        let results = self.call_batch(&reqs).await?;
+        let mut out = Vec::with_capacity(results.len());
+        for res in results {
+            let val = res?;
+            let raw = parse_hex_word(val.as_str().ok_or_else(|| anyhow!("bad storage result"))?)?;
+            out.push(decode_logical_word(raw));
+        }
+        Ok(out)
+    }
+
+    /// Reads `PropAMM` Page 0 `SLOT_CONTROL` (slot 2) at `tag` (`"latest"`, `"finalized"`, or
+    /// `"0x..."`), pinned by block hash and re-verified against the canonical header at that height
+    /// so moving tags and mid-read reorgs cannot produce a torn or orphaned reading.
+    pub async fn read_verified_maker_control_at(
+        &self,
+        prop_amm: [u8; 20],
+        tag: &str,
+    ) -> Result<(BlockHead, carlo_core::wire::MakerControlState)> {
+        let head = self.block_head_at(tag).await?;
+        if head.block_number == 0 || head.block_hash == [0u8; 32] {
+            bail!(
+                "PropAMM control block {tag} returned invalid height={} or zero hash",
+                head.block_number
+            );
+        }
+        let control_word = self
+            .get_storage_word_at_block_hash(prop_amm, carlo_core::wire::SLOT_CONTROL, head.block_hash)
+            .await?;
+        let control = carlo_core::wire::decode_control_word(control_word)?;
+        let canonical = self
+            .block_head_at(&format!("0x{:x}", head.block_number))
+            .await?;
+        if canonical.block_number != head.block_number || canonical.block_hash != head.block_hash {
+            bail!(
+                "PropAMM control block {} changed during verified read",
+                head.block_number
+            );
+        }
+        Ok((head, control))
     }
 
     /// Reads `(allowRiskCredit, maxRiskCreditBps, defaultExtraSpreadUnits)` from a deployed

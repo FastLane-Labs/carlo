@@ -234,6 +234,32 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 - Both Maker and `MooseTakerPlanner` honor side controls.
 - **Fail-closed:** `valid: false` or age `> risk.stale_valuation_ms` shuts **both** sides off until refreshed.
 
+### Confirmed Maker Shutdown (Preventing Stale Quotes During Stops & Restarts)
+
+By default (`[runtime] confirm_maker_disable_on_shutdown = true` and `confirm_maker_disable_on_startup = true`), `carlo-bot` and `carlo-inprocess` enforce an on-chain disable barrier before exiting any live or onchain-shadow `PropAMM` session:
+
+1. **Halt & Fence:** On `SIGTERM` / `SIGINT` (or `SIGUSR1` prepare), `EngineCore` irreversibly rejects new trading/publication actions (`ActionRejectReason::ShuttingDown`), cancels pending `send_at` tokens, bumps `TxBroadcaster`'s epoch, and freezes the highest issued Lane-1 `price_sequence`.
+2. **Disable Past Issued Sequence:** Using configured updater keys (never requiring the cold `admin` key and never clearing an existing admin `paused` bit), `MakerShutdownController` submits direct EIP-1559 `pushPrices(enabled=false, sides=0)` transactions advancing `CONTROL.sequence` at or beyond every sequence issued by this process—permanently invalidating any older in-flight `pushPrices` or `executeTakerWithPrices` transactions.
+3. **Verify Both `latest` and `finalized`:** The runtime stays alive (keeping RPC and ingress intact; repeated `SIGINT`/`SIGTERM` signals do not bypass the barrier) until block-hash-verified `SLOT_CONTROL` reads confirm `enabled == false` in **both** `latest` and `finalized` at or past the disable height.
+
+**Two-phase operator shutdown workflow:**
+
+```sh
+# 1. Irreversibly disable quoting and confirm finalization while leaving the process alive:
+kill -USR1 <bot_pid>
+
+# 2. Independently verify both `finalized` and `latest` confirm `enabled=false` (exits non-zero otherwise):
+cargo run --release -p carlo-bot -- check-maker-off --config config/my_pool.toml
+
+# 3. Terminate the runtime (re-confirms onchain disable before tearing down):
+kill -TERM <bot_pid>
+
+# Standalone CLI disable (e.g. after an unclean crash before restarting):
+cargo run --release -p carlo-bot -- disable-maker --config config/my_pool.toml
+```
+
+Always stop Carlo **before** stopping local Monad RPC or execution-events services so the finalized disable confirmation can complete onchain.
+
 ---
 
 ## 4. Monitoring & Recommended Alerts
