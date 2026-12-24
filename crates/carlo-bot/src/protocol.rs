@@ -27,6 +27,19 @@ use std::time::Instant;
 /// used on the synchronous deterministic Core hot path).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Compact in-place anchor refresh emitted by Moose `POST /v1/depth/stream` (`kind: "anchor"`)
+/// when a pair's block advances without changing its route curves (`material_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MooseDepthAnchorUpdate {
+    pub pair: ([u8; 20], [u8; 20]),
+    /// Chain epoch fence (`0` for push-stream updates bound to Core's current epoch on arrival).
+    pub epoch: u64,
+    pub material_id: [u8; 32],
+    pub block_number: u64,
+    pub block_hash: [u8; 32],
+    pub head_time_unix_ms: u64,
+}
+
 /// Completed `eth_call` response batch for one pool inside [`carlo_venues::VenueStore`].
 #[derive(Clone, Debug)]
 pub struct VenueRpcUpdate {
@@ -149,12 +162,20 @@ pub enum Event {
     },
     /// Background durable `gasRefiller` cycle finished.
     RefillCycleDone { ok: bool },
-    /// Background Moose depth profile refreshed for a configured pair.
+    /// Background Moose depth profile refreshed for a configured pair (`epoch == 0` for live
+    /// `POST /v1/depth/stream` updates bound to Core's current chain epoch on arrival).
     MooseDepthUpdated {
         pair: ([u8; 20], [u8; 20]),
         epoch: u64,
         depth: Arc<MooseDepthSnapshot>,
     },
+    /// Live Moose depth stream `kind: "anchor"` update refreshing block number and expiry in place
+    /// without cloning route vectors or firing a redundant full strategy pass.
+    MooseDepthAnchorUpdated(MooseDepthAnchorUpdate),
+    /// Live Moose depth stream `kind: "unavailable"` withdrawal removing one direction immediately.
+    MooseDepthUnavailable { pair: ([u8; 20], [u8; 20]) },
+    /// Live Moose depth stream `kind: "reset"` or disconnect clearing all cached depth fail-closed.
+    MooseDepthReset,
     /// Background Moose depth refresh pass finished (clears in-flight guard even if all pairs failed).
     MooseDepthRefreshDone,
     /// Background onchain shadow swap probes finished (clears in-flight guard).

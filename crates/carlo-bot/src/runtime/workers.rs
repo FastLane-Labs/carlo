@@ -551,6 +551,7 @@ impl AsyncWorkers {
                             simulation_block: resp.simulation_block,
                             est_tx_gas,
                             est_execution_gas: est_exec_gas,
+                            stream: None,
                         });
                         let _ = w.event_tx.send(Event::MooseDepthUpdated {
                             pair: (addr_in, addr_out),
@@ -797,6 +798,7 @@ async fn execute_moose_quote_request(
         simulation_block: final_quote.simulation_block,
         est_tx_gas,
         est_execution_gas,
+        stream: None,
     }));
 
     MooseQuoteResponse {

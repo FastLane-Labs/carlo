@@ -368,8 +368,27 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             Event::MooseDepthUpdated { pair, epoch, depth } => {
-                self.update_moose_depth_cache(*pair, *epoch, Arc::clone(depth));
-                true
+                let effective_epoch = if *epoch == 0 && depth.stream.is_some() {
+                    self.world.chain.chain_epoch()
+                } else {
+                    *epoch
+                };
+                self.update_moose_depth_cache(*pair, effective_epoch, Arc::clone(depth))
+            }
+
+            Event::MooseDepthAnchorUpdated(upd) => {
+                self.apply_moose_depth_anchor_update(*upd);
+                false
+            }
+
+            Event::MooseDepthUnavailable { pair } => {
+                self.world.moose_depths.remove(pair);
+                false
+            }
+
+            Event::MooseDepthReset => {
+                self.world.moose_depths.clear();
+                false
             }
 
             Event::MooseDepthRefreshDone => {
@@ -455,10 +474,20 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(existing) = self.world.moose_depths.get(&pair)
             && existing.epoch == epoch
             && existing.depth.simulation_block > 0
-            && (depth.simulation_block == 0
-                || depth.simulation_block < existing.depth.simulation_block)
         {
-            return false;
+            if depth.simulation_block == 0
+                || depth.simulation_block < existing.depth.simulation_block
+            {
+                return false;
+            }
+            // Do not let a `/v1/quote` snapshot at the same block clobber a richer streamed book
+            // (which would drop `material_id` / `gas_bands` and break subsequent `anchor` updates).
+            if existing.depth.stream.is_some()
+                && depth.stream.is_none()
+                && depth.simulation_block == existing.depth.simulation_block
+            {
+                return false;
+            }
         }
         self.world.moose_depths.insert(
             pair,
@@ -469,6 +498,38 @@ impl<S: Strategy> EngineCore<S> {
             },
         );
         true
+    }
+
+    /// Applies an in-place Moose depth-stream `anchor` refresh (`material_id` must match the
+    /// cached book; zero heap allocation when Core is the sole owner of `entry.depth`).
+    fn apply_moose_depth_anchor_update(&mut self, upd: crate::protocol::MooseDepthAnchorUpdate) {
+        let cur_epoch = self.world.chain.chain_epoch();
+        let effective_epoch = if upd.epoch == 0 { cur_epoch } else { upd.epoch };
+        if effective_epoch != cur_epoch {
+            return;
+        }
+        let Some(entry) = self.world.moose_depths.get_mut(&upd.pair) else {
+            return;
+        };
+        if !entry
+            .depth
+            .stream
+            .as_ref()
+            .is_some_and(|s| s.material_id == upd.material_id)
+        {
+            return;
+        }
+        if entry.epoch == cur_epoch && upd.block_number < entry.depth.simulation_block {
+            return;
+        }
+        entry.epoch = cur_epoch;
+        entry.updated_at = self.world.now;
+        let snap_mut = Arc::make_mut(&mut entry.depth);
+        snap_mut.simulation_block = upd.block_number;
+        if let Some(meta) = snap_mut.stream.as_mut() {
+            meta.anchor_block_hash = upd.block_hash;
+            meta.anchor_head_time_unix_ms = upd.head_time_unix_ms;
+        }
     }
 
     /// Drains queued lifecycle and rejection follow-up actions in bounded same-turn waves once the

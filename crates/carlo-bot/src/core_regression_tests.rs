@@ -259,6 +259,7 @@ fn setup_taker_world(
                 simulation_block: 0,
                 est_tx_gas: 250_000,
                 est_execution_gas: 180_000,
+                stream: None,
             }),
             updated_at: t0,
         },
@@ -5121,6 +5122,7 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         simulation_block: 42_100,
         est_tx_gas: 250_000,
         est_execution_gas: 180_000,
+        stream: None,
     });
     let _ = core.step(
         Event::MooseDepthUpdated {
@@ -5163,6 +5165,7 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         simulation_block: 42_105,
         est_tx_gas: 260_000,
         est_execution_gas: 190_000,
+        stream: None,
     });
     let _ = core.step(
         Event::MooseQuoteReady(MooseQuoteResponse {
@@ -5214,6 +5217,7 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         simulation_block: 0,
         est_tx_gas: 250_000,
         est_execution_gas: 180_000,
+        stream: None,
     });
     let _ = core.step(
         Event::MooseDepthUpdated {
@@ -6232,6 +6236,7 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
         simulation_block: 101,
         est_tx_gas: 250_000,
         est_execution_gas: 180_000,
+        stream: None,
     });
     let _ = core.step(
         Event::MooseDepthUpdated {
@@ -6255,6 +6260,7 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
         simulation_block: 100,
         est_tx_gas: 250_000,
         est_execution_gas: 180_000,
+        stream: None,
     });
     let cmds2 = core.step(
         Event::MooseQuoteReady(MooseQuoteResponse {
@@ -6491,6 +6497,7 @@ fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
             simulation_block: 0,
             est_tx_gas: 250_000,
             est_execution_gas: 180_000,
+            stream: None,
         }),
         updated_at: t0,
     };
@@ -7044,6 +7051,7 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
                     simulation_block: 0,
                     est_tx_gas: 250_000,
                     est_execution_gas: 180_000,
+                    stream: None,
                 }),
                 updated_at: t0,
             },
@@ -7063,6 +7071,7 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
                     simulation_block: 0,
                     est_tx_gas: 250_000,
                     est_execution_gas: 180_000,
+                    stream: None,
                 }),
                 updated_at: t0,
             },
@@ -7142,6 +7151,7 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
                     simulation_block: 0,
                     est_tx_gas: 250_000,
                     est_execution_gas: 180_000,
+                    stream: None,
                 }),
                 updated_at: t0,
             },
@@ -8030,6 +8040,272 @@ fn engine_core_dynamic_venue_actions_and_opt_in_mid_block_tx_logs() {
     );
     assert_eq!(core.world.venues().unwrap().index_of(v2_key), None);
     assert_eq!(core.world.venues().unwrap().len(), 1);
+}
+
+#[test]
+fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
+    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+    use crate::protocol::MooseDepthAnchorUpdate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let now_ms = now_ns / 1_000_000;
+
+    // 1. Default `use_depth_stream = true` suppresses legacy `Command::RefreshMooseDepths`;
+    //    `use_depth_stream = false` preserves periodic polling fallback.
+    let mut cfg_stream = base_config();
+    cfg_stream.taker.enabled = true;
+    cfg_stream.taker.use_depth_stream = true;
+    cfg_stream.taker.depth_refresh_secs = 2;
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_strategy_id: None,
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        taker_volume_buffer: Some(0.25),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+        depth_probe_usd: None,
+    };
+    let (mut world_s, pair_key) =
+        setup_taker_world(cfg_stream.clone(), pair.clone(), t0, now_ns, 22.0);
+    world_s.moose_depths.clear();
+
+    let on_event_calls = Arc::new(AtomicUsize::new(0));
+    struct CountingStandard {
+        inner: StandardStrategy,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Strategy for CountingStandard {
+        fn name(&self) -> &'static str {
+            "counting-standard"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.on_event(world, event, out);
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world_s,
+        CountingStandard {
+            inner: StandardStrategy::defaults(&cfg_stream),
+            calls: Arc::clone(&on_event_calls),
+        },
+    );
+
+    let tick_cmds = core.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        !tick_cmds
+            .iter()
+            .any(|c| matches!(c, Command::RefreshMooseDepths { .. })),
+        "use_depth_stream=true must not schedule legacy RefreshMooseDepths polling"
+    );
+
+    let mut cfg_poll = cfg_stream.clone();
+    cfg_poll.taker.use_depth_stream = false;
+    let (world_p, _) = setup_taker_world(cfg_poll.clone(), pair, t0, now_ns, 22.0);
+    let mut core_poll = EngineCore::new(world_p, StandardStrategy::defaults(&cfg_poll));
+    let poll_cmds = core_poll.step(Event::TimerTick, t0, now_ns);
+    assert!(
+        poll_cmds
+            .iter()
+            .any(|c| matches!(c, Command::RefreshMooseDepths { .. })),
+        "use_depth_stream=false must retain legacy RefreshMooseDepths polling"
+    );
+
+    // 2. Push-stream `MooseDepthUpdated` (epoch=0) binds to current chain_epoch and wakes strategy.
+    let mat_a = [0xaa; 32];
+    let stream_depth = Arc::new(MooseDepthSnapshot {
+        lanes: vec![MooseLaneDepth {
+            max_input_raw: 5_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 100_000,
+            quad_wad_per_input2: 0,
+        }],
+        routes: vec![],
+        simulation_block: 100,
+        est_tx_gas: 1_500_000,
+        est_execution_gas: 220_000,
+        stream: Some(MooseDepthStreamMeta {
+            material_id: mat_a,
+            routes_hash: [0x11; 32],
+            anchor_block_hash: [0x10; 32],
+            anchor_head_time_unix_ms: now_ms,
+            book_block: 100,
+            max_input_raw: 5_000_000_000,
+            gas_bands: vec![MooseGasBand {
+                max_input_raw: 5_000_000_000,
+                gas_limit: 220_000,
+            }],
+        }),
+    });
+    let calls_before_depth = on_event_calls.load(Ordering::Relaxed);
+    let cmds_depth = core.step(
+        Event::MooseDepthUpdated {
+            pair: pair_key,
+            epoch: 0,
+            depth: Arc::clone(&stream_depth),
+        },
+        t0 + Duration::from_millis(50),
+        now_ns + 50_000_000,
+    );
+    assert_eq!(on_event_calls.load(Ordering::Relaxed), calls_before_depth + 1);
+    let req = cmds_depth
+        .iter()
+        .find_map(|c| match c {
+            Command::FetchMooseQuote(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("streamed depth update must trigger FetchMooseQuote");
+
+    // 3. Same-block non-stream `/v1/quote` depth must NOT clobber streamed `MooseDepthStreamMeta`.
+    let quote_same_block = Arc::new(MooseDepthSnapshot {
+        lanes: stream_depth.lanes.clone(),
+        routes: vec![],
+        simulation_block: 100,
+        est_tx_gas: 250_000,
+        est_execution_gas: 180_000,
+        stream: None,
+    });
+    let cur_epoch = core.world.chain.chain_epoch();
+    let _ = core.step(
+        Event::MooseDepthUpdated {
+            pair: pair_key,
+            epoch: cur_epoch,
+            depth: quote_same_block,
+        },
+        t0 + Duration::from_millis(60),
+        now_ns + 60_000_000,
+    );
+    assert_eq!(
+        core.world
+            .fresh_moose_depth(pair_key)
+            .unwrap()
+            .depth
+            .stream
+            .as_ref()
+            .unwrap()
+            .material_id,
+        mat_a
+    );
+
+    // 4. `MooseDepthAnchorUpdated` refreshes simulation_block to 101 in-place, keeps book_block=100,
+    //    and does NOT spuriously invoke `Strategy::on_event`.
+    let calls_before_anchor = on_event_calls.load(Ordering::Relaxed);
+    let _ = core.step(
+        Event::MooseDepthAnchorUpdated(MooseDepthAnchorUpdate {
+            pair: pair_key,
+            epoch: 0,
+            material_id: mat_a,
+            block_number: 101,
+            block_hash: [0x11; 32],
+            head_time_unix_ms: now_ms + 400,
+        }),
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    assert_eq!(
+        on_event_calls.load(Ordering::Relaxed),
+        calls_before_anchor,
+        "anchor-only refresh must not trigger a redundant Strategy::on_event pass"
+    );
+    let after_anchor = core.world.fresh_moose_depth(pair_key).unwrap();
+    assert_eq!(after_anchor.depth.simulation_block, 101);
+    assert_eq!(after_anchor.depth.book_block(), 100);
+
+    // 5. In-flight `/v1/quote` simulated at block 100 MUST still be accepted after block 101 anchor
+    //    because `book_block()` remained 100!
+    let quote_depth_100 = Arc::new(MooseDepthSnapshot {
+        lanes: stream_depth.lanes.clone(),
+        routes: vec![],
+        simulation_block: 100,
+        est_tx_gas: 250_000,
+        est_execution_gas: 180_000,
+        stream: None,
+    });
+    let cmds_quote = core.step(
+        Event::MooseQuoteReady(MooseQuoteResponse {
+            request_id: req.request_id,
+            epoch: req.epoch,
+            pair_label: req.pair_label,
+            pair_key,
+            in_idx: 0,
+            out_idx: 1,
+            result: Ok(MooseQuoteData {
+                amount_in_raw: req.amount_in_raw,
+                planned_min_amount_out_raw: 1_000,
+                expected_gross_out_human: 2_200.0,
+                expected_net_out_human: 2_199.0,
+                protocol_fee_usd: 0.01,
+                taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
+                est_tx_gas: 250_000,
+                est_execution_gas: 180_000,
+                used_onchain_sizing: false,
+                depth: Some(quote_depth_100),
+            }),
+        }),
+        t0 + Duration::from_millis(450),
+        now_ns + 450_000_000,
+    );
+    assert!(
+        cmds_quote
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
+        "anchor-only block advance on unchanged materialId must not spuriously discard valid quote"
+    );
+
+    // 6. Independent 12-second expiry & 2-second future clock-skew check on `fresh_moose_depth`.
+    core.world.now = t0 + Duration::from_millis(400 + 11_999);
+    core.world.now_unix_ns = (now_ms + 400 + 11_999) * 1_000_000;
+    assert!(core.world.fresh_moose_depth(pair_key).is_some());
+
+    core.world.now = t0 + Duration::from_millis(400 + 12_000);
+    core.world.now_unix_ns = (now_ms + 400 + 12_000) * 1_000_000;
+    assert!(
+        core.world.fresh_moose_depth(pair_key).is_none(),
+        "streamed depth must expire independently at anchor.headTimeUnixMs + 12_000ms"
+    );
+
+    // Future clock skew > 2s is also rejected fail-closed.
+    core.world.now = t0 + Duration::from_millis(400);
+    core.world.now_unix_ns = (now_ms + 400 - 2_001) * 1_000_000;
+    assert!(core.world.fresh_moose_depth(pair_key).is_none());
+
+    // Restore valid clock, verify `MooseDepthUnavailable` removes only target pair and
+    // `MooseDepthReset` clears everything.
+    core.world.now_unix_ns = (now_ms + 500) * 1_000_000;
+    let other_pair = (pair_key.1, pair_key.0);
+    let _ = core.step(
+        Event::MooseDepthUpdated {
+            pair: other_pair,
+            epoch: 0,
+            depth: Arc::clone(&stream_depth),
+        },
+        t0 + Duration::from_millis(500),
+        now_ns + 500_000_000,
+    );
+    assert!(core.world.fresh_moose_depth(pair_key).is_some());
+    assert!(core.world.fresh_moose_depth(other_pair).is_some());
+
+    let _ = core.step(
+        Event::MooseDepthUnavailable { pair: pair_key },
+        t0 + Duration::from_millis(510),
+        now_ns + 510_000_000,
+    );
+    assert!(core.world.fresh_moose_depth(pair_key).is_none());
+    assert!(core.world.fresh_moose_depth(other_pair).is_some());
+
+    let _ = core.step(
+        Event::MooseDepthReset,
+        t0 + Duration::from_millis(520),
+        now_ns + 520_000_000,
+    );
+    assert!(core.world.moose_depths.is_empty());
 }
 
 #[test]

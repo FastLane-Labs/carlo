@@ -77,8 +77,10 @@ impl<S: Strategy> EngineCore<S> {
         // 3b. Optional VenueStore eth_call polling (for RpcPoll / Hybrid / NeedsRpcRefresh pools).
         self.emit_venue_poll_if_due(&head, cmds);
 
-        // 4. Moose liquidity-depth refresh.
+        // 4. Legacy Moose liquidity-depth polling fallback (disabled when `use_depth_stream = true`,
+        //    which keeps `world.moose_depths` continuously updated via `POST /v1/depth/stream`).
         if self.world.cfg.taker.enabled
+            && !self.world.cfg.taker.use_depth_stream
             && !self.world.cfg.taker.pairs.is_empty()
             && !self.moose_depth_in_flight
         {

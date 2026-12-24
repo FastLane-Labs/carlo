@@ -25,6 +25,7 @@ pub mod leader;
 pub mod lending;
 pub mod monte_nats;
 pub mod moose;
+pub mod moose_stream;
 pub mod planning;
 pub mod protocol;
 pub mod refill_worker;
@@ -43,9 +44,19 @@ pub use carlo_venues;
 pub use carlo_venues::{PoolStateDecoder, VenueSnapshotReader, VenueStore, VenueTriggerEvent};
 pub use core::EngineCore;
 pub use leader::LeaderBlockInfo;
-pub use moose::{MooseClient, MooseDepthSnapshot, MooseRoute, MooseRouteHop, MooseRoutePool};
+pub use moose::{
+    MooseClient, MooseDepthAnchor, MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand,
+    MooseRoute, MooseRouteHop, MooseRoutePool,
+};
+pub use moose_stream::{
+    MOOSE_DEPTH_LIFETIME_MS, MOOSE_DEPTH_MAX_FUTURE_SKEW_MS, MOOSE_DEPTH_SILENCE_TIMEOUT,
+    MOOSE_DEPTH_STREAM_MAX_PAIRS, MooseDepthBook, MooseDepthStream, MooseDepthStreamConfig,
+    MooseDepthStreamEvent, MooseDepthStreamOpenError, is_anchor_fresh_unix_ms,
+    normalize_depth_stream_pairs, parse_depth_stream_line, spawn_moose_depth_stream,
+};
 pub use protocol::{
-    Action, ActionBuf, CancelSelector, Command, Event, SignedTxEnvelope, TxDispatch, VenueRpcUpdate,
+    Action, ActionBuf, CancelSelector, Command, Event, MooseDepthAnchorUpdate, SignedTxEnvelope,
+    TxDispatch, VenueRpcUpdate,
 };
 pub use replay::ReplayRunner;
 pub use rpc::{RpcBatchRequest, RpcClient, RpcClientConfig};

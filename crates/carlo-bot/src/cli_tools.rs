@@ -8,6 +8,7 @@
 use crate::leader::FastLaneLeaderClient;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::{MooseClient, extract_depth_lanes};
+use crate::moose_stream::MooseDepthStreamEvent;
 use crate::protocol::Event;
 use crate::rpc::{FactoryPoolStatus, RpcClient};
 use crate::runtime::event_channel;
@@ -712,7 +713,86 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                     "Moose /v1/config verified (aggregator={}, chainId={}, surplusFee={}bp cap={}bp)",
                     mcfg.aggregator.address, mcfg.chain_id, sf, sfc
                 ));
-                if let Some(pair) = cfg.taker.pairs.first()
+                if cfg.taker.use_depth_stream {
+                    let mut stream_pairs = Vec::new();
+                    let mut dec_by_addr = std::collections::HashMap::new();
+                    for pair in &cfg.taker.pairs {
+                        if let (Some(ti), Some(to)) = (
+                            cfg.find_token_config(&pair.token_in),
+                            cfg.find_token_config(&pair.token_out),
+                        ) && let (Ok(ai), Ok(ao)) =
+                            (parse_address(&ti.address), parse_address(&to.address))
+                        {
+                            dec_by_addr.insert(ai, ti.decimals);
+                            stream_pairs.push((ai, ao));
+                        }
+                    }
+                    let wmon_addr = moose.wrapped_native().unwrap_or_else(|| {
+                        cfg.find_token_config(&cfg.contract.wmon_address)
+                            .and_then(|t| parse_address(&t.address).ok())
+                            .or_else(|| parse_address(&cfg.contract.wmon_address).ok())
+                            .unwrap_or([0u8; 20])
+                    });
+                    if !stream_pairs.is_empty() {
+                        match moose.open_depth_stream(&stream_pairs, wmon_addr).await {
+                            Ok(mut stream) => {
+                                let mut depth_count = 0usize;
+                                let mut unavail_count = 0usize;
+                                let mut total_lanes = 0usize;
+                                let snap_res = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    async {
+                                        while let Some(ev) = stream.next_event().await? {
+                                            match ev {
+                                                MooseDepthStreamEvent::Depth {
+                                                    pair, book, ..
+                                                } => {
+                                                    depth_count += 1;
+                                                    let dec = dec_by_addr
+                                                        .get(&pair.0)
+                                                        .copied()
+                                                        .unwrap_or(18);
+                                                    total_lanes += extract_depth_lanes(
+                                                        &book.routes,
+                                                        dec,
+                                                        prop_amm,
+                                                    )
+                                                    .len();
+                                                }
+                                                MooseDepthStreamEvent::Unavailable { .. } => {
+                                                    unavail_count += 1;
+                                                }
+                                                MooseDepthStreamEvent::SnapshotReady => {
+                                                    return Ok::<bool, anyhow::Error>(true);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        Ok(false)
+                                    },
+                                )
+                                .await;
+                                match snap_res {
+                                    Ok(Ok(true)) => rep.pass(format!(
+                                        "Moose /v1/depth/stream snapshot_ready ({depth_count} live pairs / {unavail_count} unavailable, {total_lanes} total external lanes)"
+                                    )),
+                                    Ok(Ok(false)) => rep.warn(
+                                        "Moose /v1/depth/stream closed before snapshot_ready",
+                                    ),
+                                    Ok(Err(err)) => rep.warn(format!(
+                                        "Moose /v1/depth/stream read error: {err}"
+                                    )),
+                                    Err(_) => rep.warn(
+                                        "Moose /v1/depth/stream timed out waiting for snapshot_ready",
+                                    ),
+                                }
+                            }
+                            Err(err) => rep.warn(format!(
+                                "Moose /v1/depth/stream connect failed: {err}"
+                            )),
+                        }
+                    }
+                } else if let Some(pair) = cfg.taker.pairs.first()
                     && let (Some(ti), Some(to)) = (
                         cfg.find_token_config(&pair.token_in),
                         cfg.find_token_config(&pair.token_out),

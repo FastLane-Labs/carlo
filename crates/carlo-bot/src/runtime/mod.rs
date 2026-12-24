@@ -19,6 +19,9 @@ use crate::core::EngineCore;
 use crate::leader::FastLaneLeaderClient;
 use crate::monte_nats::{MonteNatsConfig, spawn_monte_nats_listener};
 use crate::moose::MooseClient;
+use crate::moose_stream::{
+    MooseDepthStreamConfig, normalize_depth_stream_pairs, spawn_moose_depth_stream,
+};
 use crate::planning::{build_synthetic_local_snapshot, validate_shadow_mode_snapshot};
 use crate::protocol::{Command, Event};
 use crate::rpc::{PoolStateDecoder, RpcClient, RpcClientConfig};
@@ -690,6 +693,7 @@ pub struct RuntimeBuilder<S: Strategy> {
     prop_amm_bootstrap: bool,
     venue_store: Option<VenueStore>,
     venue_mid_block_tx_logs: bool,
+    extra_moose_depth_pairs: Vec<([u8; 20], [u8; 20])>,
     initial_in_flight: Vec<InFlightTx>,
     accept_nats_valuations: bool,
     disable_nats_listener: bool,
@@ -728,6 +732,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             prop_amm_bootstrap: true,
             venue_store: None,
             venue_mid_block_tx_logs: false,
+            extra_moose_depth_pairs: Vec::new(),
             initial_in_flight: Vec::new(),
             accept_nats_valuations: true,
             disable_nats_listener: false,
@@ -813,6 +818,14 @@ impl<S: Strategy> RuntimeBuilder<S> {
     /// logs on `BlockEnd`.
     pub fn with_venue_mid_block_tx_logs(mut self, enabled: bool) -> Self {
         self.venue_mid_block_tx_logs = enabled;
+        self
+    }
+
+    /// Appends additional directed pairs `(token_in, token_out)` to Carlo's single managed Moose
+    /// `POST /v1/depth/stream` subscription alongside any pairs configured under `[[taker.pairs]]`
+    /// (normalized, deduplicated, up to 1,024 total directions on one connection).
+    pub fn with_moose_depth_pairs(mut self, pairs: Vec<([u8; 20], [u8; 20])>) -> Self {
+        self.extra_moose_depth_pairs.extend(pairs);
         self
     }
 
@@ -1060,7 +1073,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let custom_effects: Arc<dyn EffectHandler> = self
             .custom_effects
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
-        let moose = if cfg.taker.enabled && !cfg.taker.pairs.is_empty() {
+        let extra_moose_depth_pairs = self.extra_moose_depth_pairs;
+        let moose = if cfg.taker.enabled
+            && (!cfg.taker.pairs.is_empty() || !extra_moose_depth_pairs.is_empty())
+        {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
             let client = MooseClient::with_timeout(
                 cfg.taker.moose_api_url.clone(),
@@ -1068,7 +1084,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 cfg.chain.chain_id,
                 Duration::from_millis(cfg.taker.moose_timeout_ms.max(50)),
             )?;
-            if let Err(err) = client.verify_config().await {
+            if !synthetic_local
+                && let Err(err) = client.verify_config().await
+            {
                 warn!(
                     error = %err,
                     "Moose /v1/config check failed at startup; gating Moose quotes until verified"
@@ -1170,6 +1188,74 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     }
                 }
             });
+        }
+
+        // 5b. Spawn Moose `POST /v1/depth/stream` push subscriber (up to 1,024 directed pairs on
+        //     one gzip-compressed NDJSON connection; replaces periodic `/v1/quote` depth polling).
+        if cfg.taker.enabled
+            && cfg.taker.use_depth_stream
+            && !synthetic_local
+            && let Some(moose_client) = workers.moose.as_ref()
+        {
+            let mut raw_pairs: Vec<([u8; 20], [u8; 20])> =
+                Vec::with_capacity(cfg.taker.pairs.len() + extra_moose_depth_pairs.len());
+            let mut token_decimals: HashMap<[u8; 20], u8> = HashMap::new();
+            for tok in &initial_snap.tokens {
+                token_decimals.insert(tok.address, tok.decimals);
+            }
+            for tok in &cfg.monte.tokens {
+                if let Ok(addr) = parse_address(&tok.address) {
+                    token_decimals.insert(addr, tok.decimals);
+                }
+            }
+            let effective_wmon = if wmon != [0u8; 20] {
+                wmon
+            } else {
+                moose_client.wrapped_native().unwrap_or([0u8; 20])
+            };
+            let mut probe_raw_by_pair: HashMap<([u8; 20], [u8; 20]), u128> = HashMap::new();
+            for pair_cfg in &cfg.taker.pairs {
+                if let (Some(ti), Some(to)) = (
+                    cfg.find_token_config(&pair_cfg.token_in),
+                    cfg.find_token_config(&pair_cfg.token_out),
+                ) && let (Ok(ai), Ok(ao)) = (parse_address(&ti.address), parse_address(&to.address))
+                {
+                    let norm_in = if ai == [0u8; 20] { effective_wmon } else { ai };
+                    let norm_out = if ao == [0u8; 20] { effective_wmon } else { ao };
+                    raw_pairs.push((norm_in, norm_out));
+                    let px_in = initial_snap
+                        .tokens
+                        .iter()
+                        .find(|t| t.address == norm_in)
+                        .and_then(|t| t.price_usd)
+                        .or(ti.fixed_price_usd)
+                        .unwrap_or(1.0);
+                    let probe_usd = pair_cfg.depth_probe_usd.unwrap_or(cfg.taker.depth_probe_usd);
+                    let probe_raw = ((probe_usd / px_in) * 10f64.powi(i32::from(ti.decimals)))
+                        .round()
+                        .clamp(1.0, u128::MAX as f64) as u128;
+                    probe_raw_by_pair.insert((norm_in, norm_out), probe_raw);
+                }
+            }
+            raw_pairs.extend(extra_moose_depth_pairs);
+            if !raw_pairs.is_empty() {
+                let normalized_pairs = normalize_depth_stream_pairs(&raw_pairs, effective_wmon)?;
+                drop(spawn_moose_depth_stream(
+                    moose_client.clone(),
+                    MooseDepthStreamConfig {
+                        pairs: normalized_pairs,
+                        wmon: effective_wmon,
+                        exclude_pool: prop_amm,
+                        token_decimals,
+                        probe_raw_by_pair,
+                        fallback_tx_gas: cfg.runtime.moose_fallback_tx_gas,
+                        fallback_exec_gas: cfg.runtime.moose_fallback_exec_gas,
+                        ..MooseDepthStreamConfig::default()
+                    },
+                    event_tx.clone(),
+                    internal_sd_rx.clone(),
+                ));
+            }
         }
 
         // 6. Spawn optional Monte NATS listener (valuations, offchain shorts, taker rates, side controls).

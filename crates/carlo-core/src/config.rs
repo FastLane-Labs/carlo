@@ -942,7 +942,12 @@ pub struct TakerConfig {
     /// wrapper frames (default: 650_000).
     #[serde(default = "default_taker_wrapper_gas_overhead")]
     pub wrapper_gas_overhead: u64,
-    /// Background interval in seconds to refresh Moose route liquidity-depth profiles (default: 30s).
+    /// Subscribe to Moose's low-latency `POST /v1/depth/stream` NDJSON push feed instead of
+    /// polling `POST /v1/quote` every `depth_refresh_secs` (default: true).
+    #[serde(default = "default_true")]
+    pub use_depth_stream: bool,
+    /// Background interval in seconds to refresh Moose route liquidity-depth profiles when
+    /// `use_depth_stream = false` (default: 30s).
     #[serde(default = "default_taker_depth_refresh_secs")]
     pub depth_refresh_secs: u64,
     /// Probe USD notional used when fetching background Moose route depth profiles (default: 1000.0).
@@ -995,6 +1000,7 @@ impl Default for TakerConfig {
             bundle_fresh_prices: true,
             use_onchain_sizing_call: true,
             wrapper_gas_overhead: default_taker_wrapper_gas_overhead(),
+            use_depth_stream: true,
             depth_refresh_secs: default_taker_depth_refresh_secs(),
             depth_probe_usd: default_taker_depth_probe_usd(),
             min_trade_usd: default_taker_min_trade_usd(),

@@ -12,8 +12,8 @@ use carlo_core::taker::{MooseCurveRaw, MooseLaneDepth, extract_depth_lane_with_o
 use carlo_core::wire::{format_address, function_selector, parse_address};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -22,8 +22,11 @@ pub struct MooseClient {
     expected_aggregator: [u8; 20],
     expected_chain_id: u64,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
+    header_timeout: Duration,
     surplus_fee_bps: Arc<AtomicU16>,
     surplus_fee_cap_bps: Arc<AtomicU16>,
+    wrapped_native: Arc<Mutex<Option<[u8; 20]>>>,
     config_verified: Arc<AtomicBool>,
 }
 
@@ -33,6 +36,8 @@ pub struct MooseConfigResponse {
     pub chain_id: u64,
     pub spender: String,
     pub aggregator: MooseContractRef,
+    #[serde(default)]
+    pub wrapped_native: Option<MooseContractRef>,
     #[serde(default)]
     pub max_transaction_gas: Option<u64>,
     #[serde(default)]
@@ -104,44 +109,44 @@ struct RawMooseTransaction {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMooseRoute {
-    curve: RawMooseCurve,
+pub(crate) struct RawMooseRoute {
+    pub(crate) curve: RawMooseCurve,
     #[serde(default)]
-    hops: Vec<RawMooseHop>,
+    pub(crate) hops: Vec<RawMooseHop>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMooseHop {
+pub(crate) struct RawMooseHop {
     #[serde(default)]
-    token_in: Value,
+    pub(crate) token_in: Value,
     #[serde(default)]
-    token_out: Value,
+    pub(crate) token_out: Value,
     #[serde(default)]
-    pools: Vec<RawMoosePool>,
+    pub(crate) pools: Vec<RawMoosePool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMoosePool {
-    pool: String,
-    curve: RawMooseCurve,
+pub(crate) struct RawMoosePool {
+    pub(crate) pool: String,
+    pub(crate) curve: RawMooseCurve,
     #[serde(default)]
-    dex: Value,
+    pub(crate) dex: Value,
     #[serde(default)]
-    input_target: Value,
+    pub(crate) input_target: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMooseCurve {
-    input_scale: Value,
+pub(crate) struct RawMooseCurve {
+    pub(crate) input_scale: Value,
     #[serde(default)]
-    output_scale: Option<Value>,
-    r0_wad: Value,
-    r1_wad: Value,
-    r2_wad: Value,
-    max_input: Value,
+    pub(crate) output_scale: Option<Value>,
+    pub(crate) r0_wad: Value,
+    pub(crate) r1_wad: Value,
+    pub(crate) r2_wad: Value,
+    pub(crate) max_input: Value,
 }
 
 /// Single pool entry inside a [`MooseRouteHop`].
@@ -173,6 +178,43 @@ pub struct MooseRoute {
     pub hops: Vec<MooseRouteHop>,
 }
 
+/// Indicative engine gas band from Moose `POST /v1/depth/stream`.
+///
+/// Select the first band with `max_input_raw >= amount_in_raw` for an indicative engine budget.
+/// Excludes proxy, settlement, forwarding, and calldata overhead (always use `transaction.gas`
+/// from a fresh `POST /v1/quote` for signing and final gas cost checks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MooseGasBand {
+    pub max_input_raw: u128,
+    pub gas_limit: u64,
+}
+
+/// Source block anchor delivered by Moose `POST /v1/depth/stream` (`depth` and `anchor` events).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MooseDepthAnchor {
+    pub block_number: u64,
+    pub block_hash: [u8; 32],
+    /// Block timestamp in Unix milliseconds (not API response time). Direction expires at
+    /// `head_time_unix_ms + 12_000`.
+    pub head_time_unix_ms: u64,
+}
+
+/// Provenance, freshness, and indicative gas-band metadata attached to [`MooseDepthSnapshot`]s
+/// received over `POST /v1/depth/stream` (`None` for `/v1/quote`-derived depth snapshots).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MooseDepthStreamMeta {
+    pub material_id: [u8; 32],
+    pub routes_hash: [u8; 32],
+    pub anchor_block_hash: [u8; 32],
+    pub anchor_head_time_unix_ms: u64,
+    /// Block number at which the underlying routes/curves (`material_id`) were received on a full
+    /// `depth` event. Held steady across `anchor`-only block refreshes so in-flight `/v1/quote`
+    /// responses simulated against the same unchanged book are not spuriously discarded.
+    pub book_block: u64,
+    pub max_input_raw: u128,
+    pub gas_bands: Vec<MooseGasBand>,
+}
+
 /// Immutable, shared Moose liquidity-depth snapshot constructed once on the async worker.
 ///
 /// Bundles depth lanes, raw routes, gas estimates, and `simulation_block` into a single coherent
@@ -182,13 +224,15 @@ pub struct MooseRoute {
 pub struct MooseDepthSnapshot {
     pub lanes: Vec<MooseLaneDepth>,
     /// Raw Moose routes (with per-hop `[u8; 20]` pool addresses and per-pool curves) preserved from
-    /// `/v1/quote`. May contain duplicate addresses across routes and pools excluded from sizing
-    /// (such as the operator's own `PropAMM`).
+    /// `/v1/depth/stream` or `/v1/quote`. May contain duplicate addresses across routes and pools
+    /// excluded from sizing (such as the operator's own `PropAMM`).
     pub routes: Vec<MooseRoute>,
-    /// Block number at which Moose simulated this quote (`0` if omitted by the API).
+    /// Block number at which Moose simulated or anchored this snapshot (`0` if omitted by the API).
     pub simulation_block: u64,
     pub est_tx_gas: u64,
     pub est_execution_gas: u64,
+    /// Optional stream metadata when populated from `POST /v1/depth/stream` (`None` for `/v1/quote`).
+    pub stream: Option<MooseDepthStreamMeta>,
 }
 
 impl MooseDepthSnapshot {
@@ -201,6 +245,39 @@ impl MooseDepthSnapshot {
             .flat_map(|r| r.hops.iter())
             .flat_map(|h| h.pools.iter())
             .map(|p| p.pool)
+    }
+
+    /// Block number at which the underlying routes/curves last changed (`stream.book_block` for
+    /// depth-stream updates, or `simulation_block` for `/v1/quote`-derived snapshots).
+    #[inline]
+    pub fn book_block(&self) -> u64 {
+        self.stream
+            .as_ref()
+            .map_or(self.simulation_block, |s| s.book_block)
+    }
+
+    /// Returns the streamed anchor block timestamp in Unix milliseconds (`None` if not streamed).
+    #[inline]
+    pub fn anchor_head_time_unix_ms(&self) -> Option<u64> {
+        self.stream
+            .as_ref()
+            .map(|s| s.anchor_head_time_unix_ms)
+            .filter(|&ts| ts > 0)
+    }
+
+    /// Selects the indicative engine gas limit for `amount_in_raw` from streamed `gasBands`
+    /// (first band covering `amount_in_raw`, falling back to the largest band when non-empty).
+    #[inline]
+    pub fn estimate_engine_gas_for(&self, amount_in_raw: u128) -> Option<u64> {
+        let bands = &self.stream.as_ref()?.gas_bands;
+        if bands.is_empty() {
+            return None;
+        }
+        bands
+            .iter()
+            .find(|b| b.max_input_raw >= amount_in_raw)
+            .or_else(|| bands.last())
+            .map(|b| b.gas_limit)
     }
 }
 
@@ -240,17 +317,50 @@ impl MooseClient {
         }
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
+            .gzip(true)
             .timeout(timeout)
+            .build()?;
+        let header_timeout = timeout.max(Duration::from_secs(5));
+        let stream_http = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .gzip(true)
+            .connect_timeout(header_timeout)
             .build()?;
         Ok(Self {
             base_url: trimmed,
             expected_aggregator,
             expected_chain_id,
             http,
+            stream_http,
+            header_timeout,
             surplus_fee_bps: Arc::new(AtomicU16::new(0)),
             surplus_fee_cap_bps: Arc::new(AtomicU16::new(0)),
+            wrapped_native: Arc::new(Mutex::new(None)),
             config_verified: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    #[inline]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    #[inline]
+    pub(crate) fn stream_http(&self) -> &reqwest::Client {
+        &self.stream_http
+    }
+
+    #[inline]
+    pub(crate) fn header_timeout(&self) -> Duration {
+        self.header_timeout
+    }
+
+    /// Returns the wrapped native token address (WMON) learned from `GET /v1/config`, if available.
+    pub fn wrapped_native(&self) -> Option<[u8; 20]> {
+        *self
+            .wrapped_native
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Returns live `(surplus_fee_bps, surplus_fee_cap_bps)` populated from `GET /v1/config`.
@@ -309,6 +419,15 @@ impl MooseClient {
         }
         if let Some(cap_bps) = cfg.surplus_fee_cap_bps {
             self.surplus_fee_cap_bps.store(cap_bps, Ordering::Relaxed);
+        }
+        if let Some(wn) = cfg.wrapped_native.as_ref()
+            && let Ok(addr) = parse_address(&wn.address)
+            && addr != [0u8; 20]
+        {
+            *self
+                .wrapped_native
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(addr);
         }
         self.config_verified.store(true, Ordering::Relaxed);
         Ok(cfg)
@@ -426,8 +545,22 @@ pub fn parse_and_verify_quote_json(
         .map(|b| b.block_number)
         .unwrap_or(0);
 
-    let mut routes = Vec::with_capacity(parsed.trade.routes.len());
-    'route_loop: for r in parsed.trade.routes {
+    let routes = parse_raw_routes(parsed.trade.routes)?;
+
+    Ok(MooseQuoteData {
+        tx_data,
+        tx_gas,
+        execution_gas,
+        deadline,
+        simulation_block,
+        min_amount_out_raw,
+        routes,
+    })
+}
+
+pub(crate) fn parse_raw_routes(raw_routes: Vec<RawMooseRoute>) -> Result<Vec<MooseRoute>> {
+    let mut routes = Vec::with_capacity(raw_routes.len());
+    'route_loop: for r in raw_routes {
         let r_curve = parse_curve(&r.curve)?;
         let mut hops = Vec::with_capacity(r.hops.len());
         for h in r.hops {
@@ -454,18 +587,12 @@ pub fn parse_and_verify_quote_json(
                 pools,
             });
         }
-        routes.push(MooseRoute { curve: r_curve, hops });
+        routes.push(MooseRoute {
+            curve: r_curve,
+            hops,
+        });
     }
-
-    Ok(MooseQuoteData {
-        tx_data,
-        tx_gas,
-        execution_gas,
-        deadline,
-        simulation_block,
-        min_amount_out_raw,
-        routes,
-    })
+    Ok(routes)
 }
 
 /// Extracts depth-only `MooseLaneDepth` profiles from Moose routes, stripping stale absolute `r0Wad`
@@ -699,7 +826,7 @@ fn parse_f64_value(v: &Value) -> Result<f64> {
     }
 }
 
-fn parse_u128_value(v: &Value) -> Result<u128> {
+pub(crate) fn parse_u128_value(v: &Value) -> Result<u128> {
     match v {
         Value::Number(n) => n
             .as_u64()
@@ -721,7 +848,7 @@ fn parse_u128_value(v: &Value) -> Result<u128> {
     }
 }
 
-fn parse_u64_value(v: &Value) -> Result<u64> {
+pub(crate) fn parse_u64_value(v: &Value) -> Result<u64> {
     Ok(u64::try_from(parse_u128_value(v)?)?)
 }
 

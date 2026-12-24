@@ -23,7 +23,7 @@ When you **make a price**, another trader decides whether to trade with your poo
 
 When you **take a price**, *your* bot decides whether to spend pool inventory on an external Monad DEX.
 
-**Moose** (`api.moose.trade` + `MooseAggregator.swapDirect`) is an adaptive onchain router. Carlo uses Moose strictly to **discover liquidity depth and build executable swap calldata** — never as its fair-value oracle. Monte's fair value and your pool's risk rules always decide whether a trade is worth taking.
+**Moose** (`api.moose.trade` + `MooseAggregator.swapDirect`) is an adaptive onchain router. Carlo subscribes to Moose's low-latency **`POST /v1/depth/stream`** NDJSON push feed (up to 1,024 directed pairs on one gzip-compressed connection, enabled by default via `taker.use_depth_stream = true`) strictly to **discover live liquidity depth and indicative gas bands**, and calls **`POST /v1/quote`** only when executing a trade to **build signed swap calldata** — never as its fair-value oracle. Monte's fair value and your pool's risk rules always decide whether a trade is worth taking.
 
 Suppose Carlo considers spending **`100 USDC`** to buy WMON externally:
 

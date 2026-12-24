@@ -423,19 +423,21 @@ impl TakerPlanner for MooseTakerPlanner {
         let Ok(quote) = &resp.result else {
             return;
         };
-        // Reject quotes whose simulation block has been superseded by a newer same-epoch depth
-        // snapshot (e.g. external liquidity collapsed between quote request and response).
+        // Reject quotes whose simulation block has been superseded by a newer same-epoch route
+        // book change (e.g. external liquidity collapsed between quote request and response).
+        // Comparing against `book_block()` preserves valid in-flight quotes when the depth stream
+        // only refreshed the block anchor (`kind: "anchor"`) on an unchanged `materialId`.
         if let Some(q_depth) = quote.depth.as_deref()
             && let Some(cached) = world.fresh_moose_depth(resp.pair_key)
-            && cached.depth.simulation_block > 0
+            && cached.depth.book_block() > 0
             && (q_depth.simulation_block == 0
-                || q_depth.simulation_block < cached.depth.simulation_block)
+                || q_depth.simulation_block < cached.depth.book_block())
         {
             debug!(
                 pair = %resp.pair_label,
                 quote_block = q_depth.simulation_block,
-                cached_block = cached.depth.simulation_block,
-                "discarding Moose quote superseded by newer cached depth block"
+                cached_book_block = cached.depth.book_block(),
+                "discarding Moose quote superseded by newer cached depth book block"
             );
             return;
         }

@@ -29,7 +29,7 @@ Carlo separates **pure trading decisions** from **async network I/O** so you can
   ┌───────────────────────────┐         ┌───────────────────────────────────────┐
   │ Work-Stealing Broadcaster │         │  Async Edge Workers (Tokio)           │
   │ (N pinned OS threads)     │         │  • Gated read RPC + call_batch        │
-  │ • Thread-local RLP scratch│         │  • Moose /v1/quote + depth refresh    │
+  │ • Thread-local RLP scratch│         │  • Moose /v1/depth/stream + /v1/quote │
   │ • Non-blocking async/sync │         │  • CapitalManager (Neverland/Euler)   │
   │ • TxTransport + Journal   │         │  • Durable gasRefiller / EffectHandler│
   └───────────────────────────┘         └───────────────────────────────────────┘

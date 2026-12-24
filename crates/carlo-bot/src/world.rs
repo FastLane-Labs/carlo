@@ -1129,13 +1129,36 @@ impl WorldState {
             .filter(|p| p.is_finite() && *p > 0.0)
     }
 
-    /// Returns fresh cached Moose depth profile for `pair_key` matching the current chain epoch
-    /// and within `depth_refresh_secs * 3`.
+    /// Returns fresh cached Moose depth profile for `pair_key` matching the current chain epoch.
+    ///
+    /// - For streamed depth (`POST /v1/depth/stream`, `depth.stream.is_some()`), enforces Moose's
+    ///   independent 12-second direction expiry (`anchor.headTimeUnixMs + 12_000`, allowing at
+    ///   most 2s of positive clock skew) plus a 12-second monotonic local age ceiling.
+    /// - For legacy `/v1/quote`-polled depth (`depth.stream.is_none()`), enforces
+    ///   `depth_refresh_secs * 3` (minimum 15s).
     pub fn fresh_moose_depth(&self, pair_key: ([u8; 20], [u8; 20])) -> Option<&CachedPairDepth> {
-        let max_age = Duration::from_secs(self.cfg.taker.depth_refresh_secs.saturating_mul(3).max(15));
         let entry = self.moose_depths.get(&pair_key)?;
-        (entry.epoch == self.chain.chain_epoch()
-            && self.now.saturating_duration_since(entry.updated_at) <= max_age)
-            .then_some(entry)
+        if entry.epoch != self.chain.chain_epoch() {
+            return None;
+        }
+        if let Some(stream) = entry.depth.stream.as_ref() {
+            let max_local = Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
+            if self.now.saturating_duration_since(entry.updated_at) > max_local {
+                return None;
+            }
+            let now_ms = self.now_unix_ns / 1_000_000;
+            if now_ms > 0
+                && stream.anchor_head_time_unix_ms > 0
+                && !crate::moose_stream::is_anchor_fresh_unix_ms(
+                    stream.anchor_head_time_unix_ms,
+                    now_ms,
+                )
+            {
+                return None;
+            }
+            return Some(entry);
+        }
+        let max_age = Duration::from_secs(self.cfg.taker.depth_refresh_secs.saturating_mul(3).max(15));
+        (self.now.saturating_duration_since(entry.updated_at) <= max_age).then_some(entry)
     }
 }
