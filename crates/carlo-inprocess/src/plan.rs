@@ -15,9 +15,9 @@ use monte_config::{
 };
 use monte_core::{InstrumentId, SignalId};
 #[cfg(feature = "nats-market-data")]
-use monte_engine::SourceExchange;
-#[cfg(feature = "nats-market-data")]
-use monte_market_data::live_consume::market_data_subject_for_instrument;
+use monte_market_data::live_consume::subjects::{
+    FeedSubjectOverride, SubjectCheckPolicy, resolve_subjects,
+};
 use monte_signals::{SignalGraph, SignalRegistry};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -326,32 +326,43 @@ impl MontePlan {
             .unwrap_or_else(|| onchain_blocks.channel().to_owned());
 
         #[cfg(feature = "nats-market-data")]
-        let nats_subjects: Vec<String> = if !self.loaded.explicit_subjects.is_empty() {
-            self.loaded.explicit_subjects.clone()
+        let nats_subjects: Vec<String> = if feed_instruments.is_empty()
+            && self.loaded.explicit_subjects.is_empty()
+        {
+            Vec::new()
         } else {
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(feed_instruments.len());
-            for inst in &feed_instruments {
-                let subj = if let Some(ov) = self.loaded.feed_overrides.get(inst) {
-                    if let Some(subject) = &ov.subject {
-                        subject.clone()
-                    } else if let Some(ch) = &ov.channel {
-                        market_data_subject_for_instrument(inst, ch)
-                    } else if let Some(ch) = &self.channel_override {
-                        market_data_subject_for_instrument(inst, ch)
-                    } else {
-                        default_subject_for_instrument(inst, onchain_blocks)
+            let mut subject_overrides: BTreeMap<InstrumentId, FeedSubjectOverride> = self
+                .loaded
+                .feed_overrides
+                .iter()
+                .map(|(inst, ov)| {
+                    (
+                        inst.clone(),
+                        FeedSubjectOverride {
+                            channel: ov.channel.clone(),
+                            subject: ov.subject.clone(),
+                        },
+                    )
+                })
+                .collect();
+            if let Some(ch) = &self.channel_override {
+                for inst in &feed_instruments {
+                    let entry = subject_overrides.entry(inst.clone()).or_default();
+                    if entry.subject.is_none() && entry.channel.is_none() {
+                        entry.channel = Some(ch.clone());
                     }
-                } else if let Some(ch) = &self.channel_override {
-                    market_data_subject_for_instrument(inst, ch)
-                } else {
-                    default_subject_for_instrument(inst, onchain_blocks)
-                };
-                if seen.insert(subj.clone()) {
-                    out.push(subj);
                 }
             }
-            out
+            let resolved = resolve_subjects(
+                &feed_instruments,
+                onchain_blocks,
+                &subject_overrides,
+                &self.loaded.explicit_subjects,
+                SubjectCheckPolicy::signal_runner(),
+                "no Monte feeds to subscribe",
+            )
+            .map_err(|msg| anyhow!("invalid Monte NATS subjects: {msg}"))?;
+            resolved.subscribe
         };
         #[cfg(not(feature = "nats-market-data"))]
         let nats_subjects: Vec<String> = Vec::new();
@@ -380,16 +391,6 @@ impl MontePlan {
             config_fingerprint,
         })
     }
-}
-
-#[cfg(feature = "nats-market-data")]
-fn default_subject_for_instrument(inst: &InstrumentId, onchain_blocks: OnchainBlocks) -> String {
-    let ch = if SourceExchange::from_instrument(inst).is_onchain() {
-        onchain_blocks.channel()
-    } else {
-        "default"
-    };
-    market_data_subject_for_instrument(inst, ch)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

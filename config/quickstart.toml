@@ -43,11 +43,13 @@ probe_interval_secs = 5
 [monte]
 nats_addr = "127.0.0.1:4222"
 strategy_status_subjects = ["strategy.*.status"]
-valuation_subjects = ["prop_amm.valuation.*"]
+# Consumes headless `monte_signal_runner` outputs (`signal.<group>.<name>`) as well as direct JSON valuations.
+# For out-of-process `carlo-bot` mode, launch `monte_signal_runner --config config/monte_signals.example.json`.
+valuation_subjects = ["signal.carlo_quickstart.*", "prop_amm.valuation.*"]
 offchain_short_subjects = ["prop_amm.shorts.*"]
-# Points `carlo-inprocess` at any Monte `runtime.json`, `strategy.json`, or `valuation.json`.
+# Points `carlo-inprocess` at any Monte `runtime.json`, `signal_runner.json`, `strategy.json`, or `valuation.json`.
 # NOTE: `monte_signals.example.json` is a zero-API-key local sandbox demo (50/50 Coinbase spot +
-# Hyperliquid perp). Replace with your own fitted Monte valuation signal before live trading.
+# Hyperliquid perp) formatted as a `SignalRunnerConfig` usable by both `carlo-inprocess` and `monte_signal_runner`.
 monte_strategy_json = "config/monte_signals.example.json"
 max_feed_silence_secs = 10.0
 

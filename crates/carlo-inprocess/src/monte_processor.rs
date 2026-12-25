@@ -28,12 +28,12 @@ use monte_engine::{
     merge_feed_policy_overrides,
 };
 #[cfg(feature = "nats-market-data")]
+use monte_core::nats_auth::redact_nats_url;
+#[cfg(feature = "nats-market-data")]
 use monte_market_data::live_consume::{
     NatsClient, ParsedEnvelope, PermissionsViolation, parse_market_data_envelope,
     recorder_image_preview,
 };
-#[cfg(feature = "nats-market-data")]
-use monte_market_data::nats_auth::redact_nats_url;
 use monte_signals::{OwnRestingOrders, SignalNotification, SignalRegistry, SignalSnapshot};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;

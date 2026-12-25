@@ -416,6 +416,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "libc",
+ "monte-core",
  "reqwest",
  "serde",
  "serde_json",
@@ -1745,6 +1746,7 @@ name = "monte-core"
 version = "0.4.0"
 dependencies = [
  "serde",
+ "serde_json",
  "url",
 ]
 
@@ -1797,6 +1799,7 @@ dependencies = [
  "hex",
  "libc",
  "libm",
+ "monte-config",
  "monte-core",
  "monte-engine",
  "monte-feed",

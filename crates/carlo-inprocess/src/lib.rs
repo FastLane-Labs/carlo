@@ -1178,8 +1178,12 @@ mod tests {
         ));
         let example_raw = std::fs::read_to_string(example_path).unwrap();
         let example = load_monte_config(&example_raw).unwrap();
-        assert_eq!(example.source_kind, "StrategyConfig");
+        assert_eq!(example.source_kind, "SignalRunnerConfig");
         assert_eq!(example.strategy.feeds.len(), 3);
+        assert_eq!(
+            example.named_outputs.get("mon_fair_usd").map(SignalId::as_str),
+            Some("mon_fair_usd")
+        );
     }
 
     #[test]
@@ -2618,6 +2622,24 @@ mod tests {
             assert!(
                 subjects.iter().any(|s| s == "md.ext.monadj.default"),
                 "off-chain feed must stay on default channel even with onchain_blocks=proposed, got {subjects:?}"
+            );
+
+            // Multi-channel wildcard explicit subjects must be rejected by Monte's `resolve_subjects`.
+            let bad_wild_json = r#"{
+                "group": "fair_values",
+                "subjects": ["md.>"],
+                "signals": [{"id": "mon_fair_usd", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"}],
+                "outputs": [{"name": "mon_fair_usd", "signal_id": "mon_fair_usd"}],
+                "sink": {"type": "nats"}
+            }"#;
+            let err = MontePlan::from_json(&cfg, bad_wild_json, SignalRegistry::with_builtins())
+                .unwrap()
+                .validate()
+                .err()
+                .expect("multi-channel wildcard subject must fail Monte subject validation");
+            assert!(
+                err.to_string().contains("more than one channel"),
+                "unexpected error: {err}"
             );
         }
 
