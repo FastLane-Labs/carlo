@@ -39,7 +39,8 @@ use carlo_bot::{
 use carlo_core::chain_feed::ChainFeedCapabilities;
 use carlo_core::config::{BotConfig, ShadowMode};
 use clap::Parser;
-use monte_core::SignalId;
+use monte_config::FeedRuntimeOverride;
+use monte_core::{InstrumentId, SignalId};
 use monte_signals::SignalRegistry;
 #[cfg(feature = "nats-market-data")]
 use monte_processor::spawn_monte_nats_reader;
@@ -87,6 +88,8 @@ pub struct InProcessApp<S: Strategy> {
     feed_starters: Vec<FeedStarterHook>,
     valuation_bindings: BTreeMap<String, SignalId>,
     aux_bindings: Vec<AuxBindingSpec>,
+    feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
+    batch_packet_valuations: Option<bool>,
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
     disable_nats_market_data: bool,
@@ -123,6 +126,8 @@ impl<S: Strategy> InProcessApp<S> {
             feed_starters: Vec::new(),
             valuation_bindings: BTreeMap::new(),
             aux_bindings: Vec::new(),
+            feed_overrides: BTreeMap::new(),
+            batch_packet_valuations: None,
             signal_observer: None,
             batch_observer: None,
             disable_nats_market_data: false,
@@ -148,6 +153,8 @@ impl<S: Strategy> InProcessApp<S> {
             feed_starters: Vec::new(),
             valuation_bindings: BTreeMap::new(),
             aux_bindings: Vec::new(),
+            feed_overrides: BTreeMap::new(),
+            batch_packet_valuations: None,
             signal_observer: None,
             batch_observer: None,
             disable_nats_market_data: false,
@@ -273,6 +280,24 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
+    /// Attaches a per-instrument Monte [`FeedRuntimeOverride`] (channel/subject routing, seeding
+    /// mode, trade-impact policy, depth cap toggle, staleness age, or silence timeout).
+    pub fn with_feed_override(
+        mut self,
+        instrument: impl Into<InstrumentId>,
+        override_cfg: FeedRuntimeOverride,
+    ) -> Self {
+        self.feed_overrides.insert(instrument.into(), override_cfg);
+        self
+    }
+
+    /// Overrides whether Monte's terminal valuation formula batching
+    /// (`SignalGraph::configure_packet_valuations`) is enabled on multi-update packets.
+    pub fn with_packet_valuation_batching(mut self, enabled: bool) -> Self {
+        self.batch_packet_valuations = Some(enabled);
+        self
+    }
+
     /// Disables the Monte NATS `md.*` market-data reader so `MarketDataEngine` runs purely on
     /// direct in-process packets sent via [`FeedHandles::direct_packets`], while keeping external
     /// NATS side-control and offchain-short subscriptions intact unless [`Self::with_disable_control_nats`]
@@ -323,6 +348,8 @@ impl<S: Strategy> InProcessApp<S> {
         monte_path: Option<&Path>,
         valuation_bindings: BTreeMap<String, SignalId>,
         aux_bindings: Vec<AuxBindingSpec>,
+        feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
+        batch_packet_valuations: Option<bool>,
         channel_override: Option<String>,
         max_feed_silence_override: Option<f64>,
     ) -> Result<ValidatedMontePlan> {
@@ -335,11 +362,13 @@ impl<S: Strategy> InProcessApp<S> {
                 }
                 if !valuation_bindings.is_empty()
                     || !aux_bindings.is_empty()
+                    || !feed_overrides.is_empty()
+                    || batch_packet_valuations.is_some()
                     || channel_override.is_some()
                     || max_feed_silence_override.is_some()
                 {
                     bail!(
-                        "graph bindings, channel, or feed-silence overrides cannot be added after MontePlan::validate(); configure them on MontePlan before calling .validate()"
+                        "graph bindings, feed overrides, channel, or feed-silence overrides cannot be added after MontePlan::validate(); configure them on MontePlan before calling .validate()"
                     );
                 }
                 plan.validate_config_compatibility(cfg)?;
@@ -368,6 +397,12 @@ impl<S: Strategy> InProcessApp<S> {
                     } else {
                         plan = plan.bind_aux(aux.alias, aux.signal_id);
                     }
+                }
+                for (inst, ov) in feed_overrides {
+                    plan = plan.with_feed_override(inst, ov);
+                }
+                if let Some(enabled) = batch_packet_valuations {
+                    plan = plan.with_packet_valuation_batching(enabled);
                 }
                 if let Some(ch) = channel_override {
                     plan = plan.with_channel(ch);
@@ -398,6 +433,8 @@ impl<S: Strategy> InProcessApp<S> {
             None,
             self.valuation_bindings,
             self.aux_bindings,
+            self.feed_overrides,
+            self.batch_packet_valuations,
             self.channel_override,
             self.max_feed_silence_override,
         )?;
@@ -436,6 +473,8 @@ impl<S: Strategy> InProcessApp<S> {
             None,
             self.valuation_bindings,
             self.aux_bindings,
+            self.feed_overrides,
+            self.batch_packet_valuations,
             self.channel_override,
             self.max_feed_silence_override,
         )?;
@@ -468,6 +507,8 @@ impl<S: Strategy> InProcessApp<S> {
             None,
             self.valuation_bindings,
             self.aux_bindings,
+            self.feed_overrides,
+            self.batch_packet_valuations,
             self.channel_override,
             self.max_feed_silence_override,
         )?;
@@ -497,6 +538,8 @@ impl<S: Strategy> InProcessApp<S> {
             None,
             self.valuation_bindings,
             self.aux_bindings,
+            self.feed_overrides,
+            self.batch_packet_valuations,
             self.channel_override,
             self.max_feed_silence_override,
         )?;
@@ -794,6 +837,8 @@ impl<S: Strategy> InProcessApp<S> {
             cli.monte_strategy.as_deref(),
             self.valuation_bindings,
             self.aux_bindings,
+            self.feed_overrides,
+            self.batch_packet_valuations,
             self.channel_override,
             self.max_feed_silence_override,
         )?;
@@ -1601,10 +1646,14 @@ mod tests {
                 },
             ],
             per_instrument_silence_secs: BTreeMap::new(),
+            feed_overrides: BTreeMap::new(),
+            default_max_book_depth_bps: None,
+            default_stale_age_secs: None,
             default_silence_secs: 10.0,
             gap_hold_ns: 10_000_000_000,
             fresh_feed_age_ns: 2_000_000_000,
             heartbeat_interval: Duration::from_millis(50),
+            batch_packet_valuations: None,
             signal_observer: None,
             batch_observer: Some(Arc::new(move |_world, _gen, _ts| {
                 bh_c.fetch_add(1, Ordering::Relaxed);
@@ -1700,10 +1749,14 @@ mod tests {
                 max_age: None,
             }],
             per_instrument_silence_secs: BTreeMap::new(),
+            feed_overrides: BTreeMap::new(),
+            default_max_book_depth_bps: None,
+            default_stale_age_secs: None,
             default_silence_secs: 10.0,
             gap_hold_ns: 10_000_000_000,
             fresh_feed_age_ns: 2_000_000_000,
             heartbeat_interval: Duration::from_secs(10),
+            batch_packet_valuations: None,
             signal_observer: Some(Arc::new(|world, id, _idx, snap, _ts| {
                 if id.as_str() == "mon_mid"
                     && let Some(px) = snap.value.as_f64()
@@ -1802,10 +1855,14 @@ mod tests {
                 max_age: None,
             }],
             per_instrument_silence_secs: BTreeMap::new(),
+            feed_overrides: BTreeMap::new(),
+            default_max_book_depth_bps: None,
+            default_stale_age_secs: None,
             default_silence_secs: 10.0,
             gap_hold_ns: 10_000_000_000,
             fresh_feed_age_ns: 2_000_000_000,
             heartbeat_interval: Duration::from_secs(10),
+            batch_packet_valuations: None,
             signal_observer: None,
             batch_observer: None,
             direct_rx: Some(direct_rx),
@@ -2460,8 +2517,669 @@ mod tests {
         assert!(!seqs.observe_sequence(&mut engine, &inst, Some("s1"), 1, t0));
         assert!(seqs.observe_sequence(&mut engine, &inst, Some("s1"), 3, t0 + 10));
         assert!(!engine.feed_is_valid(&inst));
+        // Monte v0.4 book-repair requirement: timer alone cannot release a book feed gap hold
+        // until an accepted post-gap book update (or non-empty snapshot on the gap envelope) arrives!
+        assert_eq!(seqs.next_release_ns(), None);
+        assert!(!seqs.release_expired_holds(&mut engine, t0 + 10 + 500_000_000));
+        assert!(!engine.feed_is_valid(&inst));
+
+        // Next in-order envelope carrying a book update repairs the gap and arms the hold expiry.
+        assert!(!seqs.observe_sequence(&mut engine, &inst, Some("s1"), 4, t0 + 20));
+        let repair_pkt = MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                t0 + 20,
+                inst.clone(),
+                vec![BookLevel::new(0.995, 12.0)],
+                vec![BookLevel::new(1.005, 12.0)],
+            ),
+        )]);
+        seqs.note_packet_for_sequence(&repair_pkt, &inst, Some("s1"), Some(4));
         assert_eq!(seqs.next_release_ns(), Some(t0 + 10 + 500_000_000));
         assert!(seqs.release_expired_holds(&mut engine, t0 + 10 + 500_000_000));
         assert!(engine.feed_is_valid(&inst));
+    }
+
+    #[test]
+    fn monte_v04_signal_runner_config_feed_overrides_policies_and_subject_routing() {
+        use monte_core::Side;
+        use monte_feed::{BookUpdate, ScalarUpdate, TradeUpdate};
+
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("mon_fair_usd".to_owned());
+
+        // Monte v0.4 SignalRunnerConfig with `onchain_blocks = "proposed"`, per-feed `feed_settings`
+        // (immediate seeding, trades_lead_the_book=false, requires_book=false), per-feed
+        // `feed_overrides` (channel="bbo", stale_age_seconds, max_feed_silence_seconds), omitted
+        // `feeds` (inferred from SignalGraph::subscribed_instruments including ExternalScalar), and
+        // named output auto-binding (`mon_fair_usd -> expr_fair`).
+        let sr_json = r#"{
+            "group": "fair_values",
+            "onchain_blocks": "proposed",
+            "stale_feed_age_seconds": 15.0,
+            "max_book_depth_bps": 250.0,
+            "feed_settings": {
+                "BINANCE.MONUSDTP": {
+                    "seeding_mode": "immediate",
+                    "trades_lead_the_book": false,
+                    "max_book_depth_bps": 500.0
+                },
+                "KURU2.MONUSDC": {
+                    "requires_book": false
+                }
+            },
+            "feed_overrides": {
+                "BINANCE.MONUSDTP": {
+                    "channel": "bbo",
+                    "stale_age_seconds": 1.5,
+                    "max_feed_silence_seconds": 5.0
+                }
+            },
+            "signals": [
+                {"id": "bin_mid", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"},
+                {"id": "kuru_mid", "type": "Midpoint", "instrument": "KURU2.MONUSDC"},
+                {"id": "ext_adj", "type": "ExternalScalar", "instrument": "EXT.MONADJ", "key": "adj"},
+                {
+                    "id": "expr_fair",
+                    "type": "Expression",
+                    "signals": ["bin_mid", "ext_adj"],
+                    "expression": "s0 * (1 + s1)"
+                }
+            ],
+            "outputs": [
+                {"name": "mon_fair_usd", "signal_id": "expr_fair"}
+            ],
+            "sink": {"type": "nats"}
+        }"#;
+
+        let plan = MontePlan::from_json(&cfg, sr_json, SignalRegistry::with_builtins())
+            .unwrap()
+            .bind_aux("kuru_opt", "kuru_mid")
+            .validate()
+            .unwrap();
+        assert_eq!(plan.source_kind(), "SignalRunnerConfig");
+        assert_eq!(
+            plan.named_outputs().get("mon_fair_usd").map(SignalId::as_str),
+            Some("expr_fair")
+        );
+
+        // Subject routing: onchain_blocks="proposed" ONLY affects on-chain feeds (KURU2),
+        // feed_overrides.channel="bbo" routes BINANCE to `.bbo`, and off-chain EXT stays `.default`!
+        #[cfg(feature = "nats-market-data")]
+        {
+            let subjects = plan.nats_subjects();
+            assert!(
+                subjects.iter().any(|s| s == "md.binance.monusdtp.bbo"),
+                "expected bbo override subject, got {subjects:?}"
+            );
+            assert!(
+                subjects.iter().any(|s| s == "md.kuru2.monusdc.proposed"),
+                "expected proposed on-chain subject, got {subjects:?}"
+            );
+            assert!(
+                subjects.iter().any(|s| s == "md.ext.monadj.default"),
+                "off-chain feed must stay on default channel even with onchain_blocks=proposed, got {subjects:?}"
+            );
+        }
+
+        let (_, proc_cfg) =
+            plan.into_processor_config(&cfg, None, None, None, Arc::new(AtomicBool::new(false)));
+        let t0 = Instant::now();
+        let now_ns = 1_750_000_000_000_000_000u64;
+        let mut world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+
+        let bin = InstrumentId::from("BINANCE.MONUSDTP");
+        let ext = InstrumentId::from("EXT.MONADJ");
+        let kuru = InstrumentId::from("KURU2.MONUSDC");
+
+        // 1. Immediate seeding: a single bid + ask BookUpdate seeds BINANCE without waiting for snapshot!
+        assert!(!proc.engine().feed_is_valid(&bin));
+        let pkt = MarketDataPacket::new(vec![
+            MarketDataUpdate::book_update(bin.clone(), BookUpdate::new(now_ns, Side::Buy, 0.049, 0.0, 100.0)),
+            MarketDataUpdate::book_update(bin.clone(), BookUpdate::new(now_ns, Side::Sell, 0.051, 0.0, 100.0)),
+        ]);
+        proc.ingest_and_flush_direct(
+            &mut world,
+            std::iter::once(DirectMarketPacket {
+                packet: pkt,
+                received_ns: Some(now_ns),
+                stale_override: Some(false),
+            }),
+        );
+        assert!(proc.engine().feed_is_valid(&bin), "seeding_mode=immediate must seed on book updates");
+
+        // 2. trades_lead_the_book=false: trade on ask does NOT deduct ask resting qty (stays 100.0)!
+        let trade_pkt = MarketDataPacket::trade_update(
+            bin.clone(),
+            TradeUpdate::new(now_ns + 1_000_000, Side::Buy, 0.051, 40.0),
+        );
+        proc.ingest_and_flush_direct(
+            &mut world,
+            std::iter::once(DirectMarketPacket {
+                packet: trade_pkt,
+                received_ns: Some(now_ns + 1_000_000),
+                stale_override: Some(false),
+            }),
+        );
+        assert_eq!(
+            proc.engine()
+                .feeds
+                .get(&bin)
+                .unwrap()
+                .sell_book()
+                .quantity_at(0.051),
+            100.0,
+            "trades_lead_the_book=false must preserve resting ask quantity"
+        );
+
+        // 3. ExternalScalar seeds automatically via seed_on_scalar, making named `mon_fair_usd` ready!
+        let scalar_pkt = MarketDataPacket::scalar_update(ScalarUpdate::new(
+            now_ns + 2_000_000,
+            ext.clone(),
+            "adj",
+            Some(0.10),
+        ));
+        proc.ingest_and_flush_direct(
+            &mut world,
+            std::iter::once(DirectMarketPacket {
+                packet: scalar_pkt,
+                received_ns: Some(now_ns + 2_000_000),
+                stale_override: Some(false),
+            }),
+        );
+        assert!(proc.engine().feed_is_valid(&ext));
+        let fair = world
+            .signals
+            .get_valuation_scoped(None, "mon_fair_usd", t0, Duration::from_secs(5))
+            .expect("named SignalRunner output must populate mon_fair_usd");
+        assert!((fair - 0.055).abs() < 1e-9, "got {fair}");
+
+        // 4. `requires_book = false` on KURU2: doctor considers KURU2 healthy even while unseeded,
+        //    until it is explicitly marked stale!
+        let report_unseeded =
+            proc.evaluate_readiness(&world, Duration::from_secs(5), Duration::from_secs(5));
+        assert!(
+            report_unseeded
+                .feeds
+                .iter()
+                .find(|f| f.instrument == kuru)
+                .unwrap()
+                .valid,
+            "requires_book=false feed should not report unhealthy solely from being unseeded"
+        );
+        proc.engine_mut().set_feed_stale(&kuru, true);
+        let report_stale =
+            proc.evaluate_readiness(&world, Duration::from_secs(5), Duration::from_secs(5));
+        assert!(
+            !report_stale
+                .feeds
+                .iter()
+                .find(|f| f.instrument == kuru)
+                .unwrap()
+                .valid,
+            "stale feed must still report unhealthy even with requires_book=false"
+        );
+    }
+
+    #[test]
+    fn monte_v04_packet_valuation_batching_own_resting_orders_and_signal_factory() {
+        use monte_core::Side;
+        use monte_signals::{
+            BuildError, Dependency, MutableSignalState, OwnRestingOrders, Signal, SignalContext,
+            SignalFactory, SignalUpdate, SignalValue, required_id, required_signal_id_param,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct SharedScaleFactory {
+            built: Arc<AtomicUsize>,
+        }
+        impl Default for SharedScaleFactory {
+            fn default() -> Self {
+                Self {
+                    built: Arc::new(AtomicUsize::new(0)),
+                }
+            }
+        }
+        struct ScaleSig {
+            id: SignalId,
+            dep: Dependency,
+            deps: Vec<SignalId>,
+            val: SignalValue,
+            valid: bool,
+            _shared: Arc<AtomicUsize>,
+        }
+        impl MutableSignalState for ScaleSig {
+            fn value_mut(&mut self) -> &mut SignalValue {
+                &mut self.val
+            }
+            fn valid_mut(&mut self) -> &mut bool {
+                &mut self.valid
+            }
+        }
+        impl Signal for ScaleSig {
+            fn id(&self) -> &SignalId {
+                &self.id
+            }
+            fn dependencies(&self) -> &[SignalId] {
+                &self.deps
+            }
+            fn resolve_dependencies(&mut self, ctx: &SignalContext) {
+                self.dep.resolve(ctx);
+            }
+            fn on_signal_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
+                self.set_number_and_validity(ctx.valid_finite_number(&self.dep).map(|v| v * 2.0))
+            }
+            fn on_signal_valid_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
+                self.on_signal_update(ctx)
+            }
+            fn value(&self) -> SignalValue {
+                self.val.clone()
+            }
+            fn is_valid(&self) -> bool {
+                self.valid
+            }
+        }
+        impl SignalFactory for SharedScaleFactory {
+            fn build(&mut self, config: &monte_config::SignalConfig) -> std::result::Result<Box<dyn Signal>, BuildError> {
+                self.built.fetch_add(1, Ordering::Relaxed);
+                let id = required_id(config)?;
+                let input = required_signal_id_param(config, "input_signal")?;
+                Ok(Box::new(ScaleSig {
+                    id,
+                    deps: vec![input.clone()],
+                    dep: Dependency::new(input),
+                    val: SignalValue::Number(0.0),
+                    valid: false,
+                    _shared: Arc::clone(&self.built),
+                }))
+            }
+        }
+
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("expr_fair".to_owned());
+
+        let json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [
+                {
+                    "id": "mid_ex_own",
+                    "type": "Midpoint",
+                    "instrument": "COINBASE.MONUSD",
+                    "exclude_own_orders": true
+                },
+                {
+                    "id": "scaled",
+                    "type": "FactoryDouble",
+                    "input_signal": "mid_ex_own"
+                },
+                {
+                    "id": "lin_sum",
+                    "type": "LinearCombination",
+                    "signals": ["mid_ex_own"],
+                    "weights": [1.0]
+                },
+                {
+                    "id": "expr_fair",
+                    "type": "Expression",
+                    "signals": ["lin_sum"],
+                    "expression": "s0 + 0.0"
+                }
+            ]
+        }"#;
+
+        let make_reg = || {
+            let mut reg = SignalRegistry::with_builtins();
+            reg.register_factory::<SharedScaleFactory>("FactoryDouble");
+            reg
+        };
+
+        let run_case = |batching: bool| -> (f64, f64, f64) {
+            let plan = MontePlan::from_json(&cfg, json, make_reg())
+                .unwrap()
+                .bind_aux("scaled_aux", "scaled")
+                .with_packet_valuation_batching(batching)
+                .validate()
+                .unwrap();
+            let (_, proc_cfg) =
+                plan.into_processor_config(&cfg, None, None, None, Arc::new(AtomicBool::new(false)));
+            let t0 = Instant::now();
+            let now_ns = 1_750_000_000_000_000_000u64;
+            let mut world = WorldState::new(
+                Arc::new(cfg.clone()),
+                ShadowMode::Local,
+                None,
+                ChainFeedCapabilities::rpc_polling(),
+                None,
+                t0,
+                now_ns,
+            )
+            .unwrap();
+            let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+            let inst = InstrumentId::from("COINBASE.MONUSD");
+
+            // Multi-update packet exercises terminal LinearCombination -> Expression batching.
+            let multi_pkt = MarketDataPacket::new(vec![
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    now_ns,
+                    inst.clone(),
+                    vec![BookLevel::new(0.98, 10.0), BookLevel::new(0.96, 20.0)],
+                    vec![BookLevel::new(1.02, 10.0), BookLevel::new(1.04, 20.0)],
+                )),
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    now_ns,
+                    inst.clone(),
+                    vec![BookLevel::new(1.00, 10.0), BookLevel::new(0.90, 20.0)],
+                    vec![BookLevel::new(1.10, 10.0), BookLevel::new(1.20, 20.0)],
+                )),
+            ]);
+            proc.ingest_and_flush_direct(
+                &mut world,
+                std::iter::once(DirectMarketPacket {
+                    packet: multi_pkt,
+                    received_ns: Some(now_ns),
+                    stale_override: Some(false),
+                }),
+            );
+            let before_own = world
+                .signals
+                .get_valuation_scoped(None, "expr_fair", t0, Duration::from_secs(5))
+                .unwrap();
+            let scaled_before = world
+                .signals
+                .get_aux("scaled_aux", t0, Duration::from_secs(5))
+                .unwrap();
+
+            // Mark the top bid (1.00 x 10) as our own resting order -> Midpoint excluding own orders
+            // moves from (1.00 + 1.10)/2 = 1.05 to (0.90 + 1.10)/2 = 1.00!
+            let dirty = proc.set_own_resting_orders(
+                &mut world,
+                &inst,
+                OwnRestingOrders::from_orders([(Side::Buy, 1.00, 10.0)]),
+            );
+            assert!(dirty > 0);
+            let after_own = world
+                .signals
+                .get_valuation_scoped(None, "expr_fair", t0, Duration::from_secs(5))
+                .unwrap();
+            (before_own, scaled_before, after_own)
+        };
+
+        let eager = run_case(false);
+        let batched = run_case(true);
+        assert_eq!(eager, batched, "batched packet valuations must match eager bit-for-bit");
+        assert!((batched.0 - 1.05).abs() < 1e-9);
+        assert!((batched.1 - 2.10).abs() < 1e-9);
+        assert!((batched.2 - 1.00).abs() < 1e-9);
+    }
+
+    #[test]
+    fn monte_v04_out_of_order_snapshot_drop_and_scalar_only_gap_hold() {
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("ext_s".to_owned());
+        let json = r#"{
+            "signals": [
+                {"id": "mid_c", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "ext_s", "type": "ExternalScalar", "instrument": "EXT.MARK", "key": "px"}
+            ]
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .bind_aux("mid_c", "mid_c")
+            .validate()
+            .unwrap();
+        let (_, proc_cfg) =
+            plan.into_processor_config(&cfg, None, None, None, Arc::new(AtomicBool::new(false)));
+        let t0 = Instant::now();
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let mut world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            base_ns,
+        )
+        .unwrap();
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+        let cb = InstrumentId::from("COINBASE.MONUSD");
+        let ext = InstrumentId::from("EXT.MARK");
+
+        // 1. Seed COINBASE at t=100ms with mid=2.00, then send strictly older snapshot at t=50ms with mid=9.00.
+        //    Out-of-order guard MUST drop the older snapshot before mutating the live book!
+        let newer = BookSnapshot::new(
+            base_ns + 100_000_000,
+            cb.clone(),
+            vec![BookLevel::new(1.99, 10.0)],
+            vec![BookLevel::new(2.01, 10.0)],
+        );
+        let older = BookSnapshot::new(
+            base_ns + 50_000_000,
+            cb.clone(),
+            vec![BookLevel::new(8.99, 10.0)],
+            vec![BookLevel::new(9.01, 10.0)],
+        );
+        proc.ingest_and_flush_direct(
+            &mut world,
+            [
+                DirectMarketPacket {
+                    packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(newer)]),
+                    received_ns: Some(base_ns + 100_000_000),
+                    stale_override: Some(false),
+                },
+                DirectMarketPacket {
+                    packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(older)]),
+                    received_ns: Some(base_ns + 110_000_000),
+                    stale_override: Some(false),
+                },
+            ],
+        );
+        let mid = world
+            .signals
+            .get_aux("mid_c", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            (mid - 2.00).abs() < 1e-9,
+            "strictly older off-chain snapshot must not overwrite newer book (got {mid})"
+        );
+
+        // 2. Scalar-only ExternalScalar feed releases gap holds on timer alone (no book needed).
+        let scalar_pkt = MarketDataPacket::scalar_update(monte_feed::ScalarUpdate::new(
+            base_ns,
+            ext.clone(),
+            "px",
+            Some(1.25),
+        ));
+        proc.ingest_and_flush_direct(
+            &mut world,
+            std::iter::once(DirectMarketPacket {
+                packet: scalar_pkt,
+                received_ns: Some(base_ns),
+                stale_override: Some(false),
+            }),
+        );
+        assert!(proc.engine().feed_is_valid(&ext));
+        let mut seqs = feed_guard::FeedSequences::with_gap_hold_ns(500_000_000);
+        assert!(!seqs.observe_sequence(proc.engine_mut(), &ext, Some("s1"), 1, base_ns));
+        assert!(seqs.observe_sequence(proc.engine_mut(), &ext, Some("s1"), 4, base_ns + 10));
+        assert!(!proc.engine().feed_is_valid(&ext));
+        assert_eq!(seqs.next_release_ns(), Some(base_ns + 10 + 500_000_000));
+        assert!(seqs.release_expired_holds(proc.engine_mut(), base_ns + 10 + 500_000_000));
+        assert!(proc.engine().feed_is_valid(&ext));
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    #[test]
+    fn monte_v04_deferred_binance_recorder_image_and_unknown_envelope_safety() {
+        use monte_market_data::live_consume::{EnvelopeMeta, ParsedEnvelope, recorder_image_preview};
+        use monte_market_data::live_publish::{
+            LiveEnvelopeMeta, LiveMarketDataUpdate, encode_envelope_payload,
+        };
+
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("bin_mid".to_owned());
+        let json = r#"{
+            "feeds": [{"instrument": "BINANCE.MONUSDTP"}],
+            "signals": [{"id": "bin_mid", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"}]
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let (_, proc_cfg) =
+            plan.into_processor_config(&cfg, None, None, None, Arc::new(AtomicBool::new(false)));
+        let t0 = Instant::now();
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let mut world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            base_ns,
+        )
+        .unwrap();
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+        let id = InstrumentId::from("BINANCE.MONUSDTP");
+
+        let make_image = |seq: u64, ts: u64, mid: f64| -> Vec<u8> {
+            let bids: Vec<BookLevel> = (1..=500)
+                .map(|n| BookLevel::new(mid - n as f64 * 0.0001, 100.0))
+                .collect();
+            let asks: Vec<BookLevel> = (1..=500)
+                .map(|n| BookLevel::new(mid + n as f64 * 0.0001, 100.0))
+                .collect();
+            let snap = BookSnapshot::new(ts, id.clone(), bids, asks);
+            encode_envelope_payload(
+                &LiveEnvelopeMeta::new("binance", "MONUSDTP", seq as i64, "sess1", ts as i64, ts as i64),
+                &[LiveMarketDataUpdate::Update(Box::new(
+                    MarketDataUpdate::recorder_book_snapshot(snap),
+                ))],
+                ts,
+            )
+            .unwrap()
+        };
+
+        // 1. Initial unseeded Binance recorder image (>32 KiB): preview returns 1 level per side,
+        //    processor MUST decode full payload and seed the full depth book (>1 bid level)!
+        let bytes1 = make_image(1, base_ns, 0.0500);
+        assert!(bytes1.len() >= 32 * 1024);
+        let preview1 = recorder_image_preview(&bytes1).expect("Binance >32KiB image must preview");
+        assert_eq!(
+            preview1.packet.as_ref().unwrap().updates()[0]
+                .as_book_snapshot()
+                .unwrap()
+                .bids
+                .len(),
+            1
+        );
+        let dirty1 = proc.apply_nats_envelope(&mut world, preview1, Some(bytes1), base_ns + 1_000);
+        assert!(dirty1 > 0);
+        assert!(proc.engine().feed_is_valid(&id));
+        assert!(
+            proc.engine()
+                .feeds
+                .get(&id)
+                .unwrap()
+                .buy_book()
+                .levels()
+                .len()
+                > 1,
+            "unseeded Binance image must decode full book, never apply 1-level preview"
+        );
+        let px1 = world
+            .signals
+            .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!((px1 - 0.0500).abs() < 1e-6);
+
+        // 2. Subsequent minute recorder image while feed is ALREADY seeded & valid:
+        //    pass INVALID JSON as deferred_payload to prove full decode is NEVER invoked!
+        let bytes2 = make_image(2, base_ns + 60_000_000, 0.0900);
+        let preview2 = recorder_image_preview(&bytes2).unwrap();
+        let dirty2 = proc.apply_nats_envelope(
+            &mut world,
+            preview2,
+            Some(b"{not-valid-json-must-not-be-parsed}".to_vec()),
+            base_ns + 60_001_000,
+        );
+        assert_eq!(dirty2, 0);
+        let px2 = world
+            .signals
+            .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            (px2 - 0.0500).abs() < 1e-6,
+            "seeded Binance feed must skip periodic recorder snapshot without decoding or overwriting book"
+        );
+
+        // 3. Unknown instrument & cross-instrument envelope defense (must not panic!).
+        let unknown_env = ParsedEnvelope {
+            meta: EnvelopeMeta {
+                feed_id: "UNKNOWN.FOO.default".to_owned(),
+                exchange: "UNKNOWN".to_owned(),
+                instrument: InstrumentId::from("UNKNOWN.FOO"),
+                channel: "default".to_owned(),
+                market_type: None,
+                source_sequence: None,
+                publisher_sequence: Some(1),
+                publisher_session_id: Some("s".to_owned()),
+                event_ts_ns: Some(base_ns),
+                received_ts_ns: Some(base_ns),
+                normalized_ts_ns: Some(base_ns),
+                published_ts_ns: Some(base_ns),
+            },
+            packet: Some(MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    base_ns,
+                    InstrumentId::from("UNKNOWN.FOO"),
+                    vec![BookLevel::new(1.0, 1.0)],
+                    vec![BookLevel::new(2.0, 1.0)],
+                ),
+            )])),
+        };
+        assert_eq!(
+            proc.apply_nats_envelope(&mut world, unknown_env, None, base_ns + 70_000_000),
+            0
+        );
+
+        let mismatched_env = ParsedEnvelope {
+            meta: EnvelopeMeta {
+                feed_id: "BINANCE.MONUSDTP.default".to_owned(),
+                exchange: "BINANCE".to_owned(),
+                instrument: id.clone(),
+                channel: "default".to_owned(),
+                market_type: None,
+                source_sequence: None,
+                publisher_sequence: Some(3),
+                publisher_session_id: Some("sess1".to_owned()),
+                event_ts_ns: Some(base_ns + 80_000_000),
+                received_ts_ns: Some(base_ns + 80_000_000),
+                normalized_ts_ns: Some(base_ns + 80_000_000),
+                published_ts_ns: Some(base_ns + 80_000_000),
+            },
+            packet: Some(MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    base_ns + 80_000_000,
+                    InstrumentId::from("OTHER.INST"),
+                    vec![BookLevel::new(1.0, 1.0)],
+                    vec![BookLevel::new(2.0, 1.0)],
+                ),
+            )])),
+        };
+        assert_eq!(
+            proc.apply_nats_envelope(&mut world, mismatched_env, None, base_ns + 80_000_000),
+            0
+        );
     }
 }

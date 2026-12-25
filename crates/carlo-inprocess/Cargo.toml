@@ -12,6 +12,8 @@ default = ["nats-market-data"]
 # Databento, and `serde_json/arbitrary_precision`). Disable with `default-features = false` when
 # feeding `DirectMarketPacket`s in-process.
 nats-market-data = ["dep:monte-market-data"]
+# Enables Monte's opt-in per-phase and per-signal latency profiling counters.
+profiling = ["monte-engine/profiling", "monte-signals/profiling"]
 
 [dependencies]
 anyhow.workspace = true
@@ -34,6 +36,9 @@ monte-signals = { path = "../../../monte/crates/signals" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+monte-feed = { path = "../../../monte/crates/feed" }
 
 [[example]]
 name = "custom_signal"

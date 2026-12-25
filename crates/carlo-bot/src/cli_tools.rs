@@ -906,7 +906,11 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
     }
 
     // 5. Live Monte NATS Feed Check
-    println!("\n5. Live Monte NATS Signal Check (listening {}s on {})", listen_secs, cfg.monte.nats_addr);
+    println!(
+        "\n5. Live Monte NATS Signal Check (listening {}s on {})",
+        listen_secs,
+        crate::monte_nats::redact_nats_addr(&cfg.monte.nats_addr)
+    );
     let (ev_tx, mut ev_rx) = event_channel(2048);
     let (sd_tx, sd_rx) = watch::channel(false);
     let handle = spawn_monte_nats_listener(
