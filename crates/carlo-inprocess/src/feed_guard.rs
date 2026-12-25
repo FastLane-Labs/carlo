@@ -7,7 +7,8 @@
 
 use monte_core::InstrumentId;
 use monte_engine::live_feed_health::{
-    self, FeedAgeChange, PreparePacketOutcome, SequenceEvent, session_clause,
+    self, FeedAgeChange, PrepareDeferredOutcome, PreparePacketOutcome, SequenceEvent,
+    session_clause,
 };
 use monte_engine::{MarketDataEngine, MarketDataPacket};
 #[cfg(feature = "nats-market-data")]
@@ -16,8 +17,9 @@ use std::collections::BTreeMap;
 use tracing::{info, warn};
 
 pub use monte_engine::live_feed_health::{
-    DEFAULT_FEED_GAP_HOLD_NS, FRESH_FEED_AGE_NS as DEFAULT_FRESH_FEED_AGE_NS, FeedAgePolicy,
-    FeedEnvelopeRef, ONCHAIN_SNAPSHOT_INTERVAL_NS, PacketTimeOrder, is_unexpected_snapshot,
+    DEFAULT_FEED_GAP_HOLD_NS, DeferredPacketToken,
+    FRESH_FEED_AGE_NS as DEFAULT_FRESH_FEED_AGE_NS, FeedAgePolicy, FeedEnvelopeRef,
+    ONCHAIN_SNAPSHOT_INTERVAL_NS, PacketTimeOrder, is_unexpected_snapshot,
 };
 
 /// Tracks publisher sequence numbers, session restarts, and gap holds across feeds,
@@ -332,7 +334,13 @@ pub struct PreparedPacket {
     pub validity_changed: bool,
 }
 
-/// Runs [`monte_engine::live_feed_health::prepare_packet_with_options`] and logs any
+/// Output of [`prepare_deferred_preview`].
+pub struct PreparedDeferred {
+    pub token: Option<DeferredPacketToken>,
+    pub validity_changed: bool,
+}
+
+/// Runs [`monte_engine::live_feed_health::prepare_packet_with_stale_override`] and logs any
 /// staleness, out-of-order, or unexpected-snapshot transitions via `tracing`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_packet(
@@ -344,7 +352,6 @@ pub fn prepare_packet(
     sequences: &mut FeedSequences,
     silence: &mut FeedSilence,
     seq_ctx: Option<(&InstrumentId, Option<&str>, Option<u64>)>,
-    defer_gap_note: bool,
 ) -> PreparedPacket {
     let owned_inst = (seq_ctx.is_none() && meta_event_ts_ns.is_some())
         .then(|| packet.instrument().clone());
@@ -362,7 +369,7 @@ pub fn prepare_packet(
             event_ts_ns: meta_event_ts_ns,
         }),
     };
-    match live_feed_health::prepare_packet_with_options(
+    match live_feed_health::prepare_packet_with_stale_override(
         engine,
         packet,
         env_ref,
@@ -370,7 +377,6 @@ pub fn prepare_packet(
         now_ns,
         &mut sequences.inner,
         &mut silence.inner,
-        !defer_gap_note,
     ) {
         PreparePacketOutcome::DroppedOutOfOrder(report) => {
             if let Some(drop) = report {
@@ -406,6 +412,87 @@ pub fn prepare_packet(
             }
         }
     }
+}
+
+/// Phase 1 of deferred snapshot decoding via
+/// [`monte_engine::live_feed_health::prepare_deferred_preview`]. Returns `token: Some(_)` only
+/// when the preview requires full decoding, without clearing reseeding, restart-gap, or
+/// book-repair holds before the decoded payload is committed.
+pub fn prepare_deferred_preview(
+    engine: &mut MarketDataEngine,
+    preview: &MarketDataPacket,
+    env_ref: Option<FeedEnvelopeRef<'_>>,
+    now_ns: u64,
+    sequences: &mut FeedSequences,
+    silence: &mut FeedSilence,
+) -> PreparedDeferred {
+    match live_feed_health::prepare_deferred_preview(
+        engine,
+        preview,
+        env_ref,
+        None,
+        now_ns,
+        &mut sequences.inner,
+        &mut silence.inner,
+    ) {
+        PrepareDeferredOutcome::DroppedOutOfOrder(report) => {
+            if let Some(drop) = report {
+                warn!(
+                    instrument = %drop.instrument,
+                    packet_ts_ns = drop.packet_ts_ns,
+                    last_packet_ts_ns = drop.last_packet_ts_ns,
+                    count = drop.count,
+                    "dropped strictly older out-of-order off-chain book snapshot"
+                );
+            }
+            PreparedDeferred {
+                token: None,
+                validity_changed: false,
+            }
+        }
+        PrepareDeferredOutcome::Skip {
+            age_change,
+            unexpected_snapshots,
+        } => {
+            let validity_changed = log_age_change(age_change);
+            for drop in unexpected_snapshots {
+                warn!(
+                    instrument = %drop.instrument,
+                    count = drop.count,
+                    "dropped unexpected venue book snapshot on seeded order-by-order feed"
+                );
+            }
+            PreparedDeferred {
+                token: None,
+                validity_changed,
+            }
+        }
+        PrepareDeferredOutcome::DecodeNeeded { token, age_change } => PreparedDeferred {
+            token: Some(token),
+            validity_changed: log_age_change(age_change),
+        },
+    }
+}
+
+/// Phase 2 of deferred snapshot decoding via
+/// [`monte_engine::live_feed_health::complete_deferred_packet`].
+pub fn complete_deferred_packet(
+    engine: &mut MarketDataEngine,
+    packet: MarketDataPacket,
+    env_ref: Option<FeedEnvelopeRef<'_>>,
+    token: DeferredPacketToken,
+    sequences: &mut FeedSequences,
+) -> Option<MarketDataPacket> {
+    let (kept, drops) =
+        live_feed_health::complete_deferred_packet(engine, packet, env_ref, token, &mut sequences.inner);
+    for drop in drops {
+        warn!(
+            instrument = %drop.instrument,
+            count = drop.count,
+            "dropped unexpected venue book snapshot on seeded order-by-order feed"
+        );
+    }
+    kept
 }
 
 fn log_age_change(change: Option<FeedAgeChange>) -> bool {

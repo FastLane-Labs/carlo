@@ -13,6 +13,8 @@
 //!   expire under continuous busy market data.
 
 use crate::feed_guard::{FeedAgePolicy, FeedSequences, FeedSilence, prepare_packet};
+#[cfg(feature = "nats-market-data")]
+use crate::feed_guard::{complete_deferred_packet, prepare_deferred_preview};
 use crate::plan::{DoctorReport, FeedHealthStatus, SignalHealthStatus, SignalReadiness};
 use anyhow::{Result, anyhow};
 use carlo_bot::protocol::Event;
@@ -794,7 +796,6 @@ impl MonteSignalProcessor {
             &mut self.sequences,
             &mut self.silence,
             None,
-            false,
         );
         let mut validity_changed = prepared.validity_changed;
         let Some(packet) = prepared.packet else {
@@ -858,35 +859,28 @@ impl MonteSignalProcessor {
             };
         };
 
-        let is_deferred = deferred_payload.is_some();
-        let prepared = prepare_packet(
-            &mut self.engine,
-            packet,
-            env.meta.event_ts_ns,
-            None,
-            now_ns,
-            &mut self.sequences,
-            &mut self.silence,
-            Some((
-                &env.meta.instrument,
-                env.meta.publisher_session_id.as_deref(),
-                env.meta.publisher_sequence,
-            )),
-            is_deferred,
-        );
-        validity_changed |= prepared.validity_changed;
-        let Some(packet) = prepared.packet else {
-            validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
-            return if validity_changed {
-                self.sync_all(world, now_ns)
-            } else {
-                0
-            };
-        };
-
-        // If `packet` was a 1-level Binance `recorder_image_preview` that survived filtering
-        // (initial seeding or reseeding), decode the full payload now — NEVER apply the preview!
         let packet = if let Some(raw) = deferred_payload {
+            // Phase 1: pre-check the 1-level Binance preview without mutating reseeding,
+            // restart-gap, or post-gap book-repair holds.
+            let pre = prepare_deferred_preview(
+                &mut self.engine,
+                &packet,
+                Some(env.meta.as_feed_health_ref()),
+                now_ns,
+                &mut self.sequences,
+                &mut self.silence,
+            );
+            validity_changed |= pre.validity_changed;
+            let Some(token) = pre.token else {
+                validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+                return if validity_changed {
+                    self.sync_all(world, now_ns)
+                } else {
+                    0
+                };
+            };
+            // Decode the full payload — NEVER apply the 1-level preview! If decoding fails,
+            // dropping `token` leaves all reseeding / gap-repair holds intact.
             let full_packet = match parse_market_data_envelope(&raw) {
                 Ok(Some(ParsedEnvelope {
                     packet: Some(full), ..
@@ -917,17 +911,47 @@ impl MonteSignalProcessor {
                     };
                 }
             };
-            if !self.silence.last_envelope_was_strictly_older(&inst) {
-                self.sequences.note_packet_for_sequence(
-                    &full_packet,
+            // Phase 2: commit snapshot filtering, reseeding release, and guarded gap recovery.
+            let Some(kept) = complete_deferred_packet(
+                &mut self.engine,
+                full_packet,
+                Some(env.meta.as_feed_health_ref()),
+                token,
+                &mut self.sequences,
+            ) else {
+                validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+                return if validity_changed {
+                    self.sync_all(world, now_ns)
+                } else {
+                    0
+                };
+            };
+            kept
+        } else {
+            let prepared = prepare_packet(
+                &mut self.engine,
+                packet,
+                env.meta.event_ts_ns,
+                None,
+                now_ns,
+                &mut self.sequences,
+                &mut self.silence,
+                Some((
                     &env.meta.instrument,
                     env.meta.publisher_session_id.as_deref(),
                     env.meta.publisher_sequence,
-                );
-            }
-            full_packet
-        } else {
-            packet
+                )),
+            );
+            validity_changed |= prepared.validity_changed;
+            let Some(kept) = prepared.packet else {
+                validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+                return if validity_changed {
+                    self.sync_all(world, now_ns)
+                } else {
+                    0
+                };
+            };
+            kept
         };
 
         self.dirty.clear();
