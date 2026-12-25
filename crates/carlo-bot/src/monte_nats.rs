@@ -7,7 +7,11 @@
 use crate::protocol::Event;
 use crate::runtime::EventSender;
 use crate::signals::{SignalDelta, SignalState, scoped_key};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use monte_core::nats_auth::{self, NatsAuth};
+use monte_core::signal_envelope::{SignalEnvelope, SignalOutputValue};
+pub use monte_core::strategy_subjects::default_status_subject;
+use monte_core::strategy_telemetry::{StrategyActorSnapshot, StrategyPositionSnapshot};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -30,29 +34,9 @@ struct MonteStrategyStatus {
     #[serde(default)]
     feeds_valid: bool,
     #[serde(default)]
-    actors: Vec<MonteActorStatus>,
+    actors: Vec<StrategyActorSnapshot>,
     #[serde(default)]
-    positions: Vec<MontePositionStatus>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MonteActorStatus {
-    #[serde(default)]
-    actor_id: String,
-    #[serde(default)]
-    instrument: String,
-    #[serde(default)]
-    valuation: String,
-    #[serde(default)]
-    fair_value_number: Option<f64>,
-    #[serde(default)]
-    fair_value_is_valid: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct MontePositionStatus {
-    instrument: String,
-    position: f64,
+    positions: Vec<StrategyPositionSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,32 +115,6 @@ struct DirectTakerRateBatch {
     valid: bool,
     #[serde(default)]
     timestamp_ns: Option<u64>,
-}
-
-/// Wire envelope published by Monte v0.4's headless `monte_signal_runner` service
-/// (`signal.<group>.<name>`).
-#[derive(Debug, Deserialize)]
-struct MonteSignalRunnerEnvelope {
-    #[allow(dead_code)]
-    schema_version: u32,
-    #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    sequence: Option<u64>,
-    #[serde(default)]
-    group: String,
-    name: String,
-    #[allow(dead_code)]
-    signal_id: String,
-    #[serde(default)]
-    value: Option<serde_json::Value>,
-    valid: bool,
-    #[serde(default)]
-    event_ts_ns: Option<u64>,
-    #[serde(default)]
-    received_ts_ns: Option<u64>,
-    #[serde(default)]
-    published_ts_ns: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -417,7 +375,7 @@ async fn run_nats_session(
             continue;
         }
         if trimmed.starts_with("-ERR") {
-            bail!("NATS server error: {trimmed}");
+            bail!("{}", nats_auth::server_error_message(trimmed));
         }
         if let Some(rest) = trimmed.strip_prefix("MSG ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -541,7 +499,7 @@ pub fn parse_nats_payload(
             if !tracker.accept_valuations {
                 return out;
             }
-            if let Ok(env) = serde_json::from_slice::<MonteSignalRunnerEnvelope>(payload) {
+            if let Ok(env) = serde_json::from_slice::<SignalEnvelope>(payload) {
                 parse_signal_runner_envelope(env, true, tracker, &mut out);
             } else if let Ok(DirectValuationBatch {
                 prices,
@@ -609,7 +567,7 @@ pub fn parse_nats_payload(
             }
         }
         SubjectKind::DirectTakerRate => {
-            if let Ok(env) = serde_json::from_slice::<MonteSignalRunnerEnvelope>(payload) {
+            if let Ok(env) = serde_json::from_slice::<SignalEnvelope>(payload) {
                 parse_signal_runner_envelope(env, false, tracker, &mut out);
             } else if let Ok(DirectTakerRateBatch {
                 rates,
@@ -714,7 +672,7 @@ fn parse_side_control_payload(
 }
 
 fn parse_signal_runner_envelope(
-    env: MonteSignalRunnerEnvelope,
+    env: SignalEnvelope,
     is_valuation: bool,
     tracker: &StrategyStreamTracker,
     out: &mut Vec<SignalDelta>,
@@ -724,14 +682,15 @@ fn parse_signal_runner_envelope(
         return;
     }
     let group = env.group.trim();
-    if !tracker.accept_signal_runner(group, name, env.session_id.trim(), env.sequence) {
+    let session_id = env.session_id.trim();
+    let sequence = (env.sequence > 0 || !session_id.is_empty()).then_some(env.sequence);
+    if !tracker.accept_signal_runner(group, name, session_id, sequence) {
         return;
     }
-    let ts_ns = env
-        .event_ts_ns
-        .or(env.received_ts_ns)
-        .or(env.published_ts_ns);
-    let numeric = env.value.as_ref().and_then(serde_json::Value::as_f64);
+    let ts_ns = [env.event_ts_ns, env.received_ts_ns, env.published_ts_ns]
+        .into_iter()
+        .find(|&ts| ts > 0);
+    let numeric = env.value.as_ref().and_then(SignalOutputValue::as_f64);
     let (val, ok) = match numeric {
         Some(v) if env.valid && v.is_finite() && v > 0.0 => (v, true),
         _ => (0.0, false),
@@ -768,174 +727,37 @@ fn parse_signal_runner_envelope(
     }
 }
 
-/// Parsed NATS endpoint with percent-decoded credentials and a credential-redacted display string.
+/// Parsed NATS endpoint backed by [`monte_core::nats_auth`], carrying percent-decoded credentials
+/// and a credential-redacted display string safe for logs and errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedNatsEndpoint {
     pub(crate) host: String,
-    pub(crate) auth_json: String,
-    pub(crate) has_auth: bool,
+    pub(crate) auth: Option<NatsAuth>,
     pub(crate) redacted: String,
 }
 
-/// Parses a NATS URL (`nats://`, `tcp://`, or bare `host:port`), percent-decoding any
-/// `user:pass@` or `token@` credentials, validating structure, and producing a redacted string
-/// safe for logs and error messages (matches Monte v0.4 `nats_auth` rules).
+/// Parses a NATS URL (`nats://`, `tcp://`, or bare `host:port`) via
+/// [`monte_core::nats_auth::parse_nats_url`].
 pub(crate) fn parse_nats_endpoint(raw: &str) -> Result<ParsedNatsEndpoint> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("NATS address is empty");
-    }
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some((s, r)) => {
-            if !(s.eq_ignore_ascii_case("nats") || s.eq_ignore_ascii_case("tcp")) {
-                let safe_scheme = if !s.is_empty()
-                    && s.len() <= 16
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-                {
-                    s
-                } else {
-                    "***"
-                };
-                bail!(
-                    "unsupported NATS URL scheme {safe_scheme}://: use nats:// or tcp:// (TLS/WebSocket not supported)"
-                );
-            }
-            (Some(s), r)
-        }
-        None => (None, trimmed),
-    };
-
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    if tail.contains(['?', '#']) || tail.contains('@') {
-        bail!(
-            "invalid NATS URL: percent-encode reserved characters in credentials (%20, %2F, %3F, %23, %40, %3A)"
-        );
-    }
-
-    let (userinfo, host) = match authority.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
-        None => (None, authority),
-    };
-    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '@') {
-        bail!("invalid NATS host");
-    }
-
-    let (auth_json, has_auth, redacted_userinfo) = if let Some(u) = userinfo {
-        if u.is_empty() {
-            bail!("NATS URL has '@' with empty credentials");
-        }
-        if u.chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
-            || u.matches(':').count() > 1
-        {
-            bail!(
-                "NATS URL credentials are not percent-encoded (encode space %20, / %2F, ? %3F, # %23, @ %40, : %3A)"
-            );
-        }
-        if let Some((raw_user, raw_pass)) = u.split_once(':') {
-            let user = percent_decode_nats_component(raw_user)?;
-            let pass = percent_decode_nats_component(raw_pass)?;
-            let json = format!(
-                ",\"user\":{},\"pass\":{}",
-                serde_json::to_string(&user)?,
-                serde_json::to_string(&pass)?
-            );
-            (json, true, Some(format!("{raw_user}:***")))
-        } else {
-            let token = percent_decode_nats_component(u)?;
-            let json = format!(",\"auth_token\":{}", serde_json::to_string(&token)?);
-            (json, true, Some("***".to_owned()))
-        }
-    } else {
-        (String::new(), false, None)
-    };
-
-    let mut redacted = String::new();
-    if let Some(s) = scheme {
-        redacted.push_str(s);
-        redacted.push_str("://");
-    }
-    if let Some(ru) = redacted_userinfo {
-        redacted.push_str(&ru);
-        redacted.push('@');
-    }
-    redacted.push_str(host);
-    redacted.push_str(tail);
-
+    let url = nats_auth::parse_nats_url(raw).map_err(|msg| anyhow!(msg))?;
+    let auth = url.auth().map_err(|msg| anyhow!(msg))?;
     Ok(ParsedNatsEndpoint {
-        host: host.to_owned(),
-        auth_json,
-        has_auth,
-        redacted,
+        host: url.host.to_owned(),
+        auth,
+        redacted: url.redacted(),
     })
 }
 
-/// Returns `raw` with any NATS password or auth token replaced by `***` so logs never expose
-/// credentials (even for malformed URLs).
+/// Returns `raw` with any NATS password or auth token replaced by `***` via
+/// [`monte_core::nats_auth::redact_nats_url`].
 pub fn redact_nats_addr(raw: &str) -> String {
-    if let Ok(ep) = parse_nats_endpoint(raw) {
-        return ep.redacted;
-    }
-    let trimmed = raw.trim();
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some((s, r))
-            if !s.is_empty()
-                && s.len() <= 16
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
-        {
-            (format!("{s}://"), r)
-        }
-        Some((_, r)) => ("***://".to_owned(), r),
-        None => (String::new(), trimmed),
-    };
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    if let Some((_, host)) = authority.rsplit_once('@')
-        && !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
-    {
-        return format!("{scheme}***@{host}");
-    }
-    format!("{scheme}***")
+    nats_auth::redact_nats_url(raw)
 }
 
-fn percent_decode_nats_component(input: &str) -> Result<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                bail!("truncated percent-escape in NATS credentials");
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| anyhow::anyhow!("non-UTF-8 percent-escape in NATS credentials"))
-}
-
-fn hex_nibble(b: u8) -> Result<u8> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => bail!("invalid hex digit in percent-encoded NATS credentials"),
-    }
-}
-
-/// Reads the initial NATS `INFO` line, sends `CONNECT`, and when credentials are present or the
-/// server sets `"auth_required": true`, sends `PING` and waits for `PONG` (failing immediately on
-/// `-ERR` or closed connection before issuing subscriptions).
+/// Reads the initial NATS `INFO` line via [`monte_core::nats_auth::read_server_info`] (refusing
+/// `tls_required: true` before sending credentials), sends [`monte_core::nats_auth::connect_line`],
+/// and when credentials are present or `auth_required` is advertised, sends `PING` and waits for
+/// `PONG` (failing immediately on `-ERR` or closed connection before issuing subscriptions).
 pub(crate) async fn complete_nats_connect_handshake(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -944,22 +766,18 @@ pub(crate) async fn complete_nats_connect_handshake(
 ) -> Result<()> {
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
-    if n == 0 || !line.starts_with("INFO ") {
-        bail!("expected NATS INFO handshake, got: {}", line.trim());
+    if n == 0 {
+        bail!("NATS server closed connection before INFO handshake");
     }
-    let auth_required = serde_json::from_str::<serde_json::Value>(line[5..].trim())
-        .ok()
-        .and_then(|v| v.get("auth_required").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false);
+    let server = nats_auth::read_server_info(&line).map_err(|msg| anyhow!(msg))?;
 
     let connect_cmd = format!(
-        "CONNECT {{\"verbose\":false,\"pedantic\":false,\"lang\":\"rust\",\"name\":{}{}}}\r\n",
-        serde_json::to_string(client_name)?,
-        endpoint.auth_json
+        "{}\r\n",
+        nats_auth::connect_line(client_name, endpoint.auth.as_ref())
     );
     write_half.write_all(connect_cmd.as_bytes()).await?;
 
-    if endpoint.has_auth || auth_required {
+    if endpoint.auth.is_some() || server.auth_required {
         write_half.write_all(b"PING\r\n").await?;
         write_half.flush().await?;
         let deadline = tokio::time::timeout(Duration::from_secs(5), async {
@@ -982,13 +800,13 @@ pub(crate) async fn complete_nats_connect_handshake(
                     continue;
                 }
                 if trimmed.starts_with("-ERR") {
-                    bail!("NATS authentication rejected: {trimmed}");
+                    bail!("{}", nats_auth::server_error_message(trimmed));
                 }
             }
         });
         deadline
             .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for NATS authentication response"))??;
+            .map_err(|_| anyhow!("timed out waiting for NATS authentication response"))??;
     }
     Ok(())
 }
@@ -1236,15 +1054,25 @@ mod tests {
 
     #[test]
     fn nats_endpoint_parses_percent_encoded_creds_redacts_secrets_and_verifies_auth_handshake() {
+        assert_eq!(
+            default_status_subject("My Strategy--1"),
+            "strategy.my_strategy_1.status"
+        );
+
         let ep = parse_nats_endpoint("nats://trader:p%40ss%3A1@127.0.0.1:4222").unwrap();
         assert_eq!(ep.host, "127.0.0.1:4222");
-        assert!(ep.has_auth);
-        assert_eq!(ep.auth_json, r#","user":"trader","pass":"p@ss:1""#);
+        assert_eq!(
+            ep.auth,
+            Some(NatsAuth::UserPassword {
+                user: "trader".to_owned(),
+                password: "p@ss:1".to_owned(),
+            })
+        );
         assert_eq!(ep.redacted, "nats://trader:***@127.0.0.1:4222");
 
         let tok = parse_nats_endpoint("tcp://tok%2Fsecret@nats.internal:4222").unwrap();
         assert_eq!(tok.host, "nats.internal:4222");
-        assert_eq!(tok.auth_json, r#","auth_token":"tok/secret""#);
+        assert_eq!(tok.auth, Some(NatsAuth::Token("tok/secret".to_owned())));
         assert_eq!(tok.redacted, "tcp://***@nats.internal:4222");
 
         // Unencoded `@` in password and unsupported TLS scheme are rejected without leaking secrets.
@@ -1258,7 +1086,8 @@ mod tests {
             "nats://***@127.0.0.1:4222"
         );
 
-        // Verify live async CONNECT + PING/PONG auth handshake acceptance and -ERR rejection!
+        // Verify live async CONNECT + PING/PONG auth handshake acceptance, -ERR rejection,
+        // and refusal to transmit credentials when server advertises `tls_required: true`.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1292,6 +1121,17 @@ mod tests {
                 let mut ping2 = String::new();
                 r2.read_line(&mut ping2).await.unwrap();
                 w2.write_all(b"-ERR 'Authorization Violation'\r\n").await.unwrap();
+
+                // Connection 3: server requires TLS -> client must refuse before sending CONNECT!
+                let (sock3, _) = listener.accept().await.unwrap();
+                let (r3, mut w3) = sock3.into_split();
+                let mut r3 = BufReader::new(r3);
+                w3.write_all(b"INFO {\"tls_required\":true,\"auth_required\":true}\r\n")
+                    .await
+                    .unwrap();
+                let mut connect3 = String::new();
+                let n = r3.read_line(&mut connect3).await.unwrap();
+                assert_eq!(n, 0, "client must not send credentials to a tls_required server");
             });
 
             let ep1 = parse_nats_endpoint(&format!("nats://trader:p%40ss%3A1@{addr}")).unwrap();
@@ -1310,6 +1150,17 @@ mod tests {
                 .await
                 .expect_err("rejected credentials must fail handshake immediately");
             assert!(err.to_string().contains("Authorization Violation"));
+
+            let ep3 = parse_nats_endpoint(&format!("nats://trader:secret-pw@{addr}")).unwrap();
+            let s3 = TcpStream::connect(&ep3.host).await.unwrap();
+            let (rh3, mut wh3) = s3.into_split();
+            let mut br3 = BufReader::new(rh3);
+            let tls_err = complete_nats_connect_handshake(&mut br3, &mut wh3, &ep3, "carlo-test")
+                .await
+                .expect_err("tls_required server must be refused before CONNECT");
+            assert!(tls_err.to_string().contains("requires TLS"));
+            assert!(!tls_err.to_string().contains("secret-pw"));
+            drop((br3, wh3));
 
             srv.await.unwrap();
         });

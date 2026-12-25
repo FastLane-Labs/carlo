@@ -37,7 +37,7 @@ The two binaries run **different** readiness checks:
 | Command | What It Verifies |
 | --- | --- |
 | **`carlo-inprocess --config ... --doctor --listen-secs 5`** | Verifies your **inline** Monte `SignalGraph`, raw `md.*` feeds (or direct feeds), `@root` / configured token valuations, taker rates, and required auxiliary signals. Use this whenever you run `carlo-inprocess`. |
-| **`carlo-bot doctor --config ... --listen-secs 5`** | Verifies Monad RPC, `PropAMMFactory`, onchain Page 0 parity, `.env` updater balances, FastLane API, Moose `/v1/config`, and **externally published** Monte NATS subjects (`strategy.*.status`, `prop_amm.valuation.*`). Do **not** expect external valuations here if you only run `carlo-inprocess`. |
+| **`carlo-bot doctor --config ... --listen-secs 5`** | Verifies Monad RPC, `PropAMMFactory`, onchain Page 0 parity, `.env` updater balances, FastLane API, Moose `/v1/config`, and **externally published** Monte NATS subjects (`signal.<group>.*` from `monte_signal_runner`, `strategy.*.status`, or `prop_amm.valuation.*`). Do **not** expect external valuations here if you only run `carlo-inprocess`. |
 
 ### Offline Validation & Local Sandbox Commands
 
@@ -53,8 +53,13 @@ cargo run -p carlo-bot -- plan-setup --config config/quickstart.toml --offline -
 # Local shadow sandbox with sibling ../monte Docker market-data feeds (zero keys, zero onchain txs)
 cd ../monte && docker compose -f docker/docker-compose.yml up -d
 cd ../carlo
+# Option A (Recommended — zero-hop inline signals):
 cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --doctor --listen-secs 5
 cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --shadow-mode local
+
+# Option B (Out-of-process headless signals via `monte_signal_runner` + `carlo-bot`):
+# (in ../monte) cargo run --release --bin monte_signal_runner -- --config ../carlo/config/monte_signals.example.json
+# (in ../carlo) cargo run --release -p carlo-bot -- run --config config/quickstart.toml --shadow-mode local
 ```
 
 ### Runtime Flags (`carlo-inprocess` & `carlo-bot run`)
@@ -69,7 +74,7 @@ cargo run --release -p carlo-inprocess -- \
   --busy-poll
 ```
 
-- **Auto-detected Monte JSON formats:** `runtime.json` (`RuntimeConfig`), `strategy.json` (`StrategyConfig`), and `valuation.json` (`monte.fitting.save_signal()`).
+- **Auto-detected Monte JSON formats:** `runtime.json` (`RuntimeConfig`), `signal_runner.json` (`SignalRunnerConfig`), `strategy.json` (`StrategyConfig`), and `valuation.json` (`monte.fitting.save_signal()`).
 - **`--pin-cpu <CORE>` / `--busy-poll`:** Pins Core's single OS thread on Linux (`sched_setaffinity`) and enables spin-polling (also configurable under `[runtime]` in TOML).
 - **Opt-in venue RPC batching (`[chain].venue_rpc_batch_size`):** Defaults to `1` (direct individual `eth_call`s). Set to a positive integer `> 1` to pack multi-call venue pool refreshes into JSON-RPC 2.0 batches pinned to the same EIP-1898 `blockHash` (`0` is rejected at config validation). Restore `venue_rpc_batch_size = 1` at any time to disable batching immediately if an RPC provider rejects JSON-RPC batches.
 - **Embedder wrapper configs with unknown-key diagnostics:** Downstream binaries that wrap `BotConfig` alongside custom top-level sections should avoid `#[serde(flatten)]` (which buffers through Serde's `FlatMapDeserializer` and blinds `serde_ignored`). Instead, parse to `toml::Table` or `serde_json::Map`, remove your custom section(s), and pass the remaining table/map directly to `BotConfig::from_toml_table_with_diagnostics` or `BotConfig::from_json_value_with_diagnostics`.

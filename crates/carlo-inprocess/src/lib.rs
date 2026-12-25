@@ -1178,8 +1178,12 @@ mod tests {
         ));
         let example_raw = std::fs::read_to_string(example_path).unwrap();
         let example = load_monte_config(&example_raw).unwrap();
-        assert_eq!(example.source_kind, "StrategyConfig");
+        assert_eq!(example.source_kind, "SignalRunnerConfig");
         assert_eq!(example.strategy.feeds.len(), 3);
+        assert_eq!(
+            example.named_outputs.get("mon_fair_usd").map(SignalId::as_str),
+            Some("mon_fair_usd")
+        );
     }
 
     #[test]
@@ -2619,6 +2623,24 @@ mod tests {
                 subjects.iter().any(|s| s == "md.ext.monadj.default"),
                 "off-chain feed must stay on default channel even with onchain_blocks=proposed, got {subjects:?}"
             );
+
+            // Multi-channel wildcard explicit subjects must be rejected by Monte's `resolve_subjects`.
+            let bad_wild_json = r#"{
+                "group": "fair_values",
+                "subjects": ["md.>"],
+                "signals": [{"id": "mon_fair_usd", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"}],
+                "outputs": [{"name": "mon_fair_usd", "signal_id": "mon_fair_usd"}],
+                "sink": {"type": "nats"}
+            }"#;
+            let err = MontePlan::from_json(&cfg, bad_wild_json, SignalRegistry::with_builtins())
+                .unwrap()
+                .validate()
+                .err()
+                .expect("multi-channel wildcard subject must fail Monte subject validation");
+            assert!(
+                err.to_string().contains("more than one channel"),
+                "unexpected error: {err}"
+            );
         }
 
         let (_, proc_cfg) =
@@ -3121,6 +3143,53 @@ mod tests {
         assert!(
             (px2 - 0.0500).abs() < 1e-6,
             "seeded Binance feed must skip periodic recorder snapshot without decoding or overwriting book"
+        );
+
+        // 2b. Publisher session restart where the first deferred image fails full JSON decode:
+        //     `prepare_deferred_preview` must NOT clear `reseeding`, so the next valid recorder
+        //     image in the new session still decodes and reseeds the book to 0.0750!
+        let make_image_sess = |sess: &str, seq: u64, ts: u64, mid: f64| -> Vec<u8> {
+            let bids: Vec<BookLevel> = (1..=500)
+                .map(|n| BookLevel::new(mid - n as f64 * 0.0001, 100.0))
+                .collect();
+            let asks: Vec<BookLevel> = (1..=500)
+                .map(|n| BookLevel::new(mid + n as f64 * 0.0001, 100.0))
+                .collect();
+            let snap = BookSnapshot::new(ts, id.clone(), bids, asks);
+            encode_envelope_payload(
+                &LiveEnvelopeMeta::new("binance", "MONUSDTP", seq as i64, sess, ts as i64, ts as i64),
+                &[LiveMarketDataUpdate::Update(Box::new(
+                    MarketDataUpdate::recorder_book_snapshot(snap),
+                ))],
+                ts,
+            )
+            .unwrap()
+        };
+        let restart_bad_bytes = make_image_sess("sess2", 0, base_ns + 65_000_000, 0.0700);
+        let restart_bad_preview = recorder_image_preview(&restart_bad_bytes).unwrap();
+        let dirty_bad = proc.apply_nats_envelope(
+            &mut world,
+            restart_bad_preview,
+            Some(b"{corrupt-full-payload".to_vec()),
+            base_ns + 65_001_000,
+        );
+        assert_eq!(dirty_bad, 0);
+        let restart_ok_bytes = make_image_sess("sess2", 1, base_ns + 66_000_000, 0.0750);
+        let restart_ok_preview = recorder_image_preview(&restart_ok_bytes).unwrap();
+        let dirty_ok = proc.apply_nats_envelope(
+            &mut world,
+            restart_ok_preview,
+            Some(restart_ok_bytes),
+            base_ns + 66_001_000,
+        );
+        assert!(dirty_ok > 0, "failed deferred decode must leave reseeding intact for next image");
+        let px_reseeded = world
+            .signals
+            .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            (px_reseeded - 0.0750).abs() < 1e-6,
+            "reseeded Binance feed must reflect new session book 0.0750 (got {px_reseeded})"
         );
 
         // 3. Unknown instrument & cross-instrument envelope defense (must not panic!).

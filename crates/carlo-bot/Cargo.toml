@@ -15,6 +15,7 @@ getrandom.workspace = true
 hex.workspace = true
 carlo-core = { path = "../carlo-core" }
 carlo-venues = { path = "../carlo-venues" }
+monte-core = { path = "../../../monte/crates/core" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

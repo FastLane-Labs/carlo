@@ -1,5 +1,5 @@
 {
-  "pnl_monitor_params": {},
+  "group": "carlo_quickstart",
   "feeds": [
     { "instrument": "COINBASE.MONUSD" },
     { "instrument": "HYPERLIQUID.MONUSDCP" },
@@ -38,5 +38,11 @@
       "metric": "ask",
       "invalid_if_out_of_size": false
     }
-  ]
+  ],
+  "outputs": [
+    { "name": "mon_fair_usd", "signal_id": "mon_fair_usd" },
+    { "name": "wmon_dex_bid_usd", "signal_id": "wmon_dex_bid_usd" },
+    { "name": "wmon_dex_ask_usd", "signal_id": "wmon_dex_ask_usd" }
+  ],
+  "sink": { "type": "nats" }
 }
