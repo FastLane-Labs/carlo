@@ -597,6 +597,8 @@ impl<S: Strategy> InProcessApp<S> {
             cfg.runtime.event_queue_capacity.max(256),
         );
         let wake_armed = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "nats-market-data")]
+        let expected_subjects = plan.expected_subjects().clone();
         let (nats_subjects, proc_cfg) = plan.into_processor_config(
             &cfg,
             signal_observer,
@@ -627,6 +629,7 @@ impl<S: Strategy> InProcessApp<S> {
                     Some(spawn_monte_nats_reader(
                         nats_addr,
                         nats_subjects,
+                        expected_subjects,
                         busy_poll,
                         ctx.event_tx.clone(),
                         Arc::clone(&stop_nats_c),
@@ -692,6 +695,8 @@ impl<S: Strategy> InProcessApp<S> {
             cfg.runtime.event_queue_capacity.max(256),
         );
         let wake_armed = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "nats-market-data")]
+        let expected_subjects = plan.expected_subjects().clone();
         let (nats_subjects, proc_cfg) = plan.into_processor_config(
             &cfg,
             signal_observer,
@@ -721,6 +726,7 @@ impl<S: Strategy> InProcessApp<S> {
                 Some(spawn_monte_nats_reader(
                     cfg.monte.nats_addr.clone(),
                     nats_subjects,
+                    expected_subjects,
                     busy_poll,
                     ev_tx.clone(),
                     Arc::clone(&stop),
@@ -3049,6 +3055,7 @@ mod tests {
 
         let mut cfg = quickstart_cfg();
         cfg.monte.tokens[1].monte_valuation_key = Some("bin_mid".to_owned());
+        cfg.runtime.feed_gap_hold_ms = 500;
         let json = r#"{
             "feeds": [{"instrument": "BINANCE.MONUSDTP"}],
             "signals": [{"id": "bin_mid", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"}]
@@ -3146,8 +3153,9 @@ mod tests {
         );
 
         // 2b. Publisher session restart where the first deferred image fails full JSON decode:
-        //     `prepare_deferred_preview` must NOT clear `reseeding`, so the next valid recorder
-        //     image in the new session still decodes and reseeds the book to 0.0750!
+        //     `fail_deferred_packet` must hold the feed gapped (invalidating valuations
+        //     immediately) AND preserve `reseeding`, so the next valid recorder image in the new
+        //     session decodes, reseeds the book to 0.0750, and recovers once the gap hold expires!
         let make_image_sess = |sess: &str, seq: u64, ts: u64, mid: f64| -> Vec<u8> {
             let bids: Vec<BookLevel> = (1..=500)
                 .map(|n| BookLevel::new(mid - n as f64 * 0.0001, 100.0))
@@ -3165,24 +3173,46 @@ mod tests {
             )
             .unwrap()
         };
-        let restart_bad_bytes = make_image_sess("sess2", 0, base_ns + 65_000_000, 0.0700);
+        let gap_hold_ns = cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000);
+        let restart_bad_ts = base_ns + 65_000_000;
+        let restart_bad_bytes = make_image_sess("sess2", 0, restart_bad_ts, 0.0700);
         let restart_bad_preview = recorder_image_preview(&restart_bad_bytes).unwrap();
         let dirty_bad = proc.apply_nats_envelope(
             &mut world,
             restart_bad_preview,
             Some(b"{corrupt-full-payload".to_vec()),
-            base_ns + 65_001_000,
+            restart_bad_ts + 1_000,
         );
-        assert_eq!(dirty_bad, 0);
-        let restart_ok_bytes = make_image_sess("sess2", 1, base_ns + 66_000_000, 0.0750);
+        assert!(
+            dirty_bad > 0,
+            "failed deferred decode must hold feed gapped and invalidate valuations immediately"
+        );
+        assert!(proc.engine().feed_is_gapped(&id));
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+                .is_none(),
+            "valuation must fail closed after corrupt deferred decode"
+        );
+
+        let restart_ok_ts = base_ns + 66_000_000;
+        let restart_ok_bytes = make_image_sess("sess2", 1, restart_ok_ts, 0.0750);
         let restart_ok_preview = recorder_image_preview(&restart_ok_bytes).unwrap();
-        let dirty_ok = proc.apply_nats_envelope(
+        let _ = proc.apply_nats_envelope(
             &mut world,
             restart_ok_preview,
             Some(restart_ok_bytes),
-            base_ns + 66_001_000,
+            restart_ok_ts + 1_000,
         );
-        assert!(dirty_ok > 0, "failed deferred decode must leave reseeding intact for next image");
+        // Book is reseeded to 0.0750; once the gap hold expires on the next tick, feed recovers.
+        world.now_unix_ns = restart_bad_ts + gap_hold_ns + 5_000_000;
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        assert!(
+            proc.on_tick(&mut world),
+            "expiring gap hold after valid reseed must publish recovered valuation"
+        );
+        assert!(proc.engine().feed_is_valid(&id));
         let px_reseeded = world
             .signals
             .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
@@ -3190,6 +3220,64 @@ mod tests {
         assert!(
             (px_reseeded - 0.0750).abs() < 1e-6,
             "reseeded Binance feed must reflect new session book 0.0750 (got {px_reseeded})"
+        );
+
+        // 2c. Deferred stale recovery on a restarted session (where the snapshot MUST be decoded):
+        //     a failing deferred decode must NOT clear staleness (Monte defers `Fresh` until
+        //     `complete_deferred_packet`), whereas a succeeding deferred decode commits stale
+        //     recovery via `complete_deferred_packet` and restores quoting once the gap hold clears.
+        let silence_ns = ((cfg.monte.max_feed_silence_secs.max(1.0) * 1e9).round() as u64) + 5_000_000_000;
+        let stale_ts = world.now_unix_ns + silence_ns;
+        world.now_unix_ns = stale_ts;
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        assert!(proc.on_tick(&mut world));
+        assert!(proc.engine().feed_is_stale(&id));
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+                .is_none()
+        );
+
+        let fresh_bad_ts = stale_ts + 1_000_000;
+        let fresh_bad_bytes = make_image_sess("sess3", 0, fresh_bad_ts, 0.0800);
+        let fresh_bad_preview = recorder_image_preview(&fresh_bad_bytes).unwrap();
+        let _ = proc.apply_nats_envelope(
+            &mut world,
+            fresh_bad_preview,
+            Some(b"{corrupt-stale-recovery".to_vec()),
+            fresh_bad_ts + 1_000,
+        );
+        assert!(
+            proc.engine().feed_is_stale(&id),
+            "corrupt deferred decode must NOT clear stale flag prematurely"
+        );
+        assert!(proc.engine().feed_is_gapped(&id));
+
+        let fresh_ok_ts = fresh_bad_ts + 1_000_000;
+        let fresh_ok_bytes = make_image_sess("sess3", 1, fresh_ok_ts, 0.0825);
+        let fresh_ok_preview = recorder_image_preview(&fresh_ok_bytes).unwrap();
+        let _ = proc.apply_nats_envelope(
+            &mut world,
+            fresh_ok_preview,
+            Some(fresh_ok_bytes),
+            fresh_ok_ts + 1_000,
+        );
+        assert!(
+            !proc.engine().feed_is_stale(&id),
+            "completing valid deferred image must commit deferred stale recovery"
+        );
+        world.now_unix_ns = fresh_bad_ts + gap_hold_ns + 5_000_000;
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        assert!(proc.on_tick(&mut world));
+        assert!(proc.engine().feed_is_valid(&id));
+        let px_recovered = world
+            .signals
+            .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            (px_recovered - 0.0825).abs() < 1e-6,
+            "recovered Binance feed must reflect 0.0825 (got {px_recovered})"
         );
 
         // 3. Unknown instrument & cross-instrument envelope defense (must not panic!).
@@ -3250,5 +3338,75 @@ mod tests {
             proc.apply_nats_envelope(&mut world, mismatched_env, None, base_ns + 80_000_000),
             0
         );
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    #[test]
+    fn plan_expected_subjects_isolate_cross_channel_messages() {
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("btc_mid".to_owned());
+        let json = r#"{
+            "group": "subject_isolation",
+            "feeds": [
+                { "instrument": "BINANCE.BTCUSDT" },
+                { "instrument": "COINBASE.ETH-USD" },
+                { "instrument": "BYBIT.MONUSDT" }
+            ],
+            "feed_overrides": {
+                "COINBASE.ETH-USD": { "channel": "bbo" },
+                "BYBIT.MONUSDT": { "subject": "md.custom.mon" }
+            },
+            "signals": [
+                { "id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT" },
+                { "id": "Midpoint:eth", "type": "Midpoint", "instrument": "COINBASE.ETH-USD" },
+                { "id": "Midpoint:mon", "type": "Midpoint", "instrument": "BYBIT.MONUSDT" }
+            ],
+            "outputs": [
+                { "name": "btc_mid", "signal_id": "Midpoint:btc" }
+            ],
+            "sink": { "type": "stdout" }
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let expected = plan.expected_subjects();
+        let btc = InstrumentId::from("BINANCE.BTCUSDT");
+        let eth = InstrumentId::from("COINBASE.ETH-USD");
+        let mon = InstrumentId::from("BYBIT.MONUSDT");
+        assert_eq!(
+            expected.get(&btc).map(String::as_str),
+            Some("md.binance.btcusdt.default")
+        );
+        assert_eq!(
+            expected.get(&eth).map(String::as_str),
+            Some("md.coinbase.eth_usd.bbo")
+        );
+        assert_eq!(expected.get(&mon).map(String::as_str), Some("md.custom.mon"));
+
+        assert!(crate::monte_processor::accepts_expected_subject(
+            expected,
+            &eth,
+            "md.coinbase.eth_usd.bbo"
+        ));
+        assert!(
+            !crate::monte_processor::accepts_expected_subject(
+                expected,
+                &eth,
+                "md.coinbase.eth_usd.default"
+            ),
+            "wrong channel for an instrument with concrete expected subject must be rejected"
+        );
+        assert!(crate::monte_processor::accepts_expected_subject(
+            expected,
+            &mon,
+            "md.custom.mon"
+        ));
+        assert!(!crate::monte_processor::accepts_expected_subject(
+            expected,
+            &mon,
+            "md.bybit.monusdt.default"
+        ));
     }
 }

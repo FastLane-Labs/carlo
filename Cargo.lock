@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "monte-actors"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "monte-core",
  "monte-signals",
@@ -1732,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "monte-config"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "monte-core"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "monte-engine"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "monte-config",
  "monte-core",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "monte-execution"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "monte-actors",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "monte-feed"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "monte-core",
  "serde",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "monte-market-data"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "monte-signals"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "libm",
  "monte-config",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "monte-venues"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "bcs",

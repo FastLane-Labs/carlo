@@ -156,6 +156,11 @@ impl FeedSequences {
         self.inner.next_hold_expiry_ns()
     }
 
+    /// Returns whether `inst` is waiting for a new publisher session's first snapshot.
+    pub fn is_reseeding(&self, inst: &InstrumentId) -> bool {
+        self.inner.reseeding().contains(inst)
+    }
+
     /// Marks every supplied instrument as requiring a fresh snapshot after reconnect.
     pub fn on_reconnect(&mut self, instruments: &[InstrumentId]) {
         for inst in instruments {
@@ -475,24 +480,67 @@ pub fn prepare_deferred_preview(
 }
 
 /// Phase 2 of deferred snapshot decoding via
-/// [`monte_engine::live_feed_health::complete_deferred_packet`].
+/// [`monte_engine::live_feed_health::complete_deferred_packet`]. Commits deferred stale recovery,
+/// snapshot filtering, publisher-restart reseeding/gap release, and strictly-older-guarded
+/// post-gap book-repair accounting on the fully decoded packet.
 pub fn complete_deferred_packet(
     engine: &mut MarketDataEngine,
     packet: MarketDataPacket,
     env_ref: Option<FeedEnvelopeRef<'_>>,
     token: DeferredPacketToken,
     sequences: &mut FeedSequences,
-) -> Option<MarketDataPacket> {
-    let (kept, drops) =
-        live_feed_health::complete_deferred_packet(engine, packet, env_ref, token, &mut sequences.inner);
-    for drop in drops {
+    silence: &mut FeedSilence,
+) -> PreparedPacket {
+    let completed = live_feed_health::complete_deferred_packet(
+        engine,
+        packet,
+        env_ref,
+        token,
+        &mut sequences.inner,
+        &mut silence.inner,
+    );
+    let validity_changed = log_age_change(completed.age_change);
+    for drop in completed.unexpected_snapshots {
         warn!(
             instrument = %drop.instrument,
             count = drop.count,
             "dropped unexpected venue book snapshot on seeded order-by-order feed"
         );
     }
-    kept
+    PreparedPacket {
+        packet: completed.packet,
+        validity_changed,
+    }
+}
+
+/// Phase 2 of deferred snapshot decoding when full decoding fails: treats the already-observed
+/// sequence as a lost message via [`monte_engine::live_feed_health::fail_deferred_packet`],
+/// holding the feed gapped until a later book update repairs it and the hold expires.
+pub fn fail_deferred_packet(
+    engine: &mut MarketDataEngine,
+    env_ref: Option<FeedEnvelopeRef<'_>>,
+    token: DeferredPacketToken,
+    now_ns: u64,
+    sequences: &mut FeedSequences,
+) -> bool {
+    let newly_gapped = live_feed_health::fail_deferred_packet(
+        engine,
+        env_ref,
+        token,
+        now_ns,
+        sequences.gap_hold_ns,
+        &mut sequences.inner,
+    );
+    if newly_gapped && let Some(meta) = env_ref {
+        warn!(
+            instrument = %meta.instrument,
+            sequence = ?meta.publisher_sequence,
+            session = %session_clause(meta.publisher_session_id),
+            hold_secs = sequences.gap_hold_ns as f64 / 1e9,
+            "deferred full decode failed; holding Monte feed gapped until repaired"
+        );
+    }
+    newly_gapped
 }
 
 fn log_age_change(change: Option<FeedAgeChange>) -> bool {
