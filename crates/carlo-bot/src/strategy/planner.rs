@@ -18,7 +18,7 @@ use crate::world::WorldState;
 use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use carlo_core::execution::compute_priority_fee;
+use carlo_core::execution::{ActionRejectReason, compute_priority_fee};
 use carlo_core::taker::{
     TakerFireInputs, TakerSizingParams, compute_taker_outer_gas_limit,
     evaluate_taker_required_out, moose_modeled_output_human, quantize_xstock_representable_amount,
@@ -80,6 +80,15 @@ pub trait TakerPlanner: 'static {
     fn on_dispatch_error(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_tx_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), _succeeded: bool, _now: Instant) {
     }
+    /// Invoked synchronously when Core rejects an emitted taker action before broadcast (e.g.
+    /// insufficient sender balance, EOA exhaustion, pool pause/shadow mode, expired block).
+    fn on_action_rejected(
+        &mut self,
+        _client_tag: u64,
+        _reason: ActionRejectReason,
+        _now: Instant,
+    ) {
+    }
 }
 
 /// No-op taker planner disabling all taking cleanly.
@@ -131,12 +140,25 @@ struct PendingQuoteMeta {
     fingerprint: OpportunityFingerprint,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingActionMeta {
+    pair_key: ([u8; 20], [u8; 20]),
+    fingerprint: Option<OpportunityFingerprint>,
+}
+
+/// Namespace bit tagging `TakerAction::client_tag` values emitted by [`MooseTakerPlanner`] so
+/// Core rejection callbacks map unambiguously back to the rejected pair without colliding with
+/// Maker client tags.
+const MOOSE_TAKER_TAG_BASE: u64 = 1u64 << 62;
+
 /// Built-in Moose taker planner: zero-lock local scoring + async quote fetch + synchronous
 /// post-quote re-validation & optional atomic `executeTakerWithPrices` bundling.
 #[derive(Default)]
 pub struct MooseTakerPlanner {
     next_request_id: u64,
+    next_action_tag: u64,
     in_flight_quotes: HashMap<([u8; 20], [u8; 20]), PendingQuoteMeta>,
+    pending_action_tags: HashMap<u64, PendingActionMeta>,
     max_concurrent_quotes: Option<usize>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
     suppressed_opportunities: HashMap<([u8; 20], [u8; 20]), (OpportunityFingerprint, Instant)>,
@@ -154,7 +176,9 @@ impl MooseTakerPlanner {
     pub fn new(backoff_base_ms: u64, backoff_max_ms: u64) -> Self {
         Self {
             next_request_id: 1,
+            next_action_tag: MOOSE_TAKER_TAG_BASE,
             in_flight_quotes: HashMap::new(),
+            pending_action_tags: HashMap::new(),
             max_concurrent_quotes: None,
             last_fire: HashMap::new(),
             suppressed_opportunities: HashMap::new(),
@@ -166,6 +190,29 @@ impl MooseTakerPlanner {
             resolved_cfg_len: 0,
             resolved_pairs: Vec::new(),
             pair_index: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn alloc_action_tag(&mut self) -> u64 {
+        let mut tag = self.next_action_tag.max(MOOSE_TAKER_TAG_BASE);
+        self.next_action_tag = tag.wrapping_add(1).max(MOOSE_TAKER_TAG_BASE);
+        if tag == 0 {
+            tag = MOOSE_TAKER_TAG_BASE;
+        }
+        tag
+    }
+
+    #[inline]
+    fn suppress_opportunity(
+        &mut self,
+        pair_key: ([u8; 20], [u8; 20]),
+        removed_meta: Option<PendingQuoteMeta>,
+        now: Instant,
+    ) {
+        if let Some(meta) = removed_meta {
+            self.suppressed_opportunities
+                .insert(pair_key, (meta.fingerprint, now));
         }
     }
 
@@ -447,7 +494,10 @@ impl TakerPlanner for MooseTakerPlanner {
     }
 
     fn is_enabled(&self, world: &WorldState) -> bool {
-        world.cfg.taker.enabled && !world.cfg.taker.pairs.is_empty()
+        world.cfg.taker.enabled
+            && !world.cfg.taker.pairs.is_empty()
+            && !(world.shadow_mode == ShadowMode::Off
+                && world.pool().is_some_and(|p| p.shadow_mode))
     }
 
     fn on_depth_updated(
@@ -763,11 +813,13 @@ impl TakerPlanner for MooseTakerPlanner {
             || notional_usd < pair_min_trade_usd
             || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
         {
+            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
             return;
         }
 
         // Resolve MON USD price via pre-resolved `taker.mon_valuation_key` slot, else WMON token.
         let Some(mon_usd) = world.resolve_taker_mon_usd(snap, &live_prices) else {
+            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
             return;
         };
 
@@ -782,6 +834,7 @@ impl TakerPlanner for MooseTakerPlanner {
             overlay.allow_risk_credit,
             overlay.max_risk_credit_bps,
         ) else {
+            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
             return;
         };
 
@@ -822,6 +875,7 @@ impl TakerPlanner for MooseTakerPlanner {
                 .is_some_and(|p| ((p - price_out).abs() / price_out) < 5e-5);
         let requires_bundled_prices = !prices_match;
         if requires_bundled_prices && !world.cfg.taker.bundle_fresh_prices {
+            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
             return;
         }
         let bundled_price_plan =
@@ -834,6 +888,7 @@ impl TakerPlanner for MooseTakerPlanner {
             && world.shadow_mode == ShadowMode::Off
             && bundled_price_plan.is_none()
         {
+            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
             return;
         }
 
@@ -891,6 +946,7 @@ impl TakerPlanner for MooseTakerPlanner {
             self.is_backed_off(world.now),
         );
         if !sched.allow_send {
+            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
             return;
         }
         if sched.target_block != default_target {
@@ -948,8 +1004,20 @@ impl TakerPlanner for MooseTakerPlanner {
         let bid_funded_by_contract =
             pricer.taker_bid_funded_by_contract(world, &resp.pair_label, &decision);
 
+        let client_tag = self.alloc_action_tag();
+        if self.pending_action_tags.len() >= 64 {
+            self.pending_action_tags.clear();
+        }
+        self.pending_action_tags.insert(
+            client_tag,
+            PendingActionMeta {
+                pair_key: resp.pair_key,
+                fingerprint: removed_meta.map(|m| m.fingerprint),
+            },
+        );
+
         out.push(Action::ExecuteTaker(Box::new(TakerAction {
-            client_tag: 0,
+            client_tag,
             pair_label: resp.pair_label.clone(),
             pair_key: resp.pair_key,
             tokens_touched: vec![resp.pair_key.0, resp.pair_key.1],
@@ -978,6 +1046,8 @@ impl TakerPlanner for MooseTakerPlanner {
 
     fn on_attempt_dispatched(&mut self, pair_key: ([u8; 20], [u8; 20]), now: Instant) {
         self.last_fire.insert(pair_key, now);
+        self.pending_action_tags
+            .retain(|_, meta| meta.pair_key != pair_key);
     }
 
     fn on_dispatch_error(&mut self, pair_key: ([u8; 20], [u8; 20]), now: Instant) {
@@ -991,6 +1061,35 @@ impl TakerPlanner for MooseTakerPlanner {
             self.backoff_until = None;
             self.last_fire.insert(pair_key, now);
         } else {
+            self.record_failure(now);
+        }
+    }
+
+    fn on_action_rejected(
+        &mut self,
+        client_tag: u64,
+        reason: ActionRejectReason,
+        now: Instant,
+    ) {
+        let Some(PendingActionMeta {
+            pair_key,
+            fingerprint: fp,
+        }) = self.pending_action_tags.remove(&client_tag)
+        else {
+            return;
+        };
+        self.last_fire.insert(pair_key, now);
+        if let Some(fp) = fp {
+            self.suppressed_opportunities.insert(pair_key, (fp, now));
+        }
+        if matches!(
+            reason,
+            ActionRejectReason::InsufficientFunds
+                | ActionRejectReason::NoTakerContract
+                | ActionRejectReason::PoolPaused
+                | ActionRejectReason::ShadowModeBlocked
+                | ActionRejectReason::TipCapExceeded
+        ) {
             self.record_failure(now);
         }
     }

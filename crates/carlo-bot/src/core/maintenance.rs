@@ -36,11 +36,20 @@ impl<S: Strategy> EngineCore<S> {
         };
         let timeout = Duration::from_secs(self.world.cfg.runtime.receipt_timeout_secs);
         let now = self.world.now;
+        let mut timed_out_unhashed: Vec<u64> = Vec::new();
         for tx in self.world.in_flight.values_mut() {
             if tx.receipt_poll_in_flight {
                 continue;
             }
-            let Some(tx_hash) = tx.tx_hash else { continue };
+            let Some(tx_hash) = tx.tx_hash else {
+                // Safety net: if a broadcast outcome never arrives (e.g. panicked/dropped custom
+                // transport), retire the stuck pre-broadcast reservation once `timeout` elapses so
+                // the EOA is never wedged in-flight forever.
+                if now.saturating_duration_since(tx.created_at) >= timeout {
+                    timed_out_unhashed.push(tx.dispatch_id);
+                }
+                continue;
+            };
             let age = now.saturating_duration_since(tx.broadcast_at.unwrap_or(tx.created_at));
             if age >= defer {
                 tx.receipt_poll_in_flight = true;
@@ -50,6 +59,41 @@ impl<S: Strategy> EngineCore<S> {
                     nonce: tx.nonce,
                     timed_out: age >= timeout,
                 });
+            }
+        }
+        if !timed_out_unhashed.is_empty() {
+            let poll_block = self.world.head().map(|h| h.block_number).unwrap_or(0);
+            for dispatch_id in timed_out_unhashed {
+                if let Some(meta) = self.world.in_flight.remove_by_id(dispatch_id) {
+                    if let Some(c) = meta.cancel.as_ref() {
+                        c.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if let Some(assign) = self.active_assignments.remove(&dispatch_id)
+                        && let Some(pool) = self.world.senders.as_mut()
+                    {
+                        let sibling_active = self
+                            .active_assignments
+                            .values()
+                            .any(|a| a.assignment_id == assign.assignment_id);
+                        if !sibling_active {
+                            pool.cancel_assignment(&assign);
+                        }
+                    }
+                    self.world.publications.remove_dispatch(dispatch_id);
+                    if let Some((pair_key, _)) = meta.taker_pair {
+                        self.strategy
+                            .on_taker_dispatch_error(pair_key, self.world.now);
+                    }
+                    if let Some(lane) = meta.publication_lane {
+                        self.world.publications.record_failure(lane, self.world.now);
+                    }
+                    if poll_block > 0 {
+                        cmds.push(Command::PollSenders {
+                            targets: vec![(meta.sender, None)],
+                            block_number: poll_block,
+                        });
+                    }
+                }
             }
         }
 

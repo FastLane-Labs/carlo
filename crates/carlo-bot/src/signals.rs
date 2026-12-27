@@ -206,6 +206,9 @@ pub struct SignalState {
     store_id: u64,
 
     valuations: Vec<SignalEntry>,
+    /// Per-valuation-slot flag set by explicit post-rebase invalidation so periodic heartbeats
+    /// (`sync_all`) cannot resurrect an invalidated pre-event mark before a genuine fresh update.
+    val_awaiting_fresh: Vec<bool>,
     val_index: HashMap<String, ValSlot>,
 
     aux: Vec<SignalEntry>,
@@ -238,6 +241,7 @@ impl SignalState {
         Self {
             store_id: NEXT_SIGNAL_STORE_ID.fetch_add(1, Ordering::Relaxed),
             valuations: Vec::new(),
+            val_awaiting_fresh: Vec::new(),
             val_index: HashMap::new(),
             aux: Vec::new(),
             aux_index: HashMap::new(),
@@ -293,6 +297,7 @@ impl SignalState {
         }
         let slot = ValSlot(self.valuations.len());
         self.valuations.push(SignalEntry::default());
+        self.val_awaiting_fresh.push(false);
         self.val_index.insert(key, slot);
         slot
     }
@@ -509,7 +514,7 @@ impl SignalState {
     }
 
     /// Writes a positive finite USD valuation into pre-resolved `slot` in ~1 ns (zero locks!).
-    /// Returns `true` if value or validity changed.
+    /// Clears any pending post-invalidation hold and returns `true` if value or validity changed.
     #[inline]
     pub fn set_valuation_slot(
         &mut self,
@@ -527,7 +532,32 @@ impl SignalState {
         entry.valid = ok;
         entry.updated_at = Some(now);
         entry.source_timestamp_ns = source_timestamp_ns;
+        self.val_awaiting_fresh[slot.0] = false;
         changed
+    }
+
+    /// Invalidates `slot` and marks it awaiting a genuine fresh signal update so periodic
+    /// heartbeat refreshes cannot resurrect a pre-invalidation value (e.g. across an xStock split).
+    #[inline]
+    pub fn invalidate_valuation_slot_until_update(&mut self, slot: ValSlot, now: Instant) -> bool {
+        let changed = self.set_valuation_slot(slot, 0.0, false, now, None);
+        self.val_awaiting_fresh[slot.0] = true;
+        changed
+    }
+
+    /// Key-based counterpart to [`Self::invalidate_valuation_slot_until_update`].
+    pub fn invalidate_valuation_until_update(&mut self, key: &str, now: Instant) -> bool {
+        let slot = match self.val_index.get(key) {
+            Some(&s) => s,
+            None => self.register_valuation_slot(key),
+        };
+        self.invalidate_valuation_slot_until_update(slot, now)
+    }
+
+    /// Returns `true` if `slot` was explicitly invalidated and has not yet received a fresh update.
+    #[inline]
+    pub fn is_valuation_awaiting_fresh_update(&self, slot: ValSlot) -> bool {
+        self.val_awaiting_fresh.get(slot.0).copied().unwrap_or(false)
     }
 
     /// Writes an arbitrary finite `f64` (including `0.0` or negative) into `slot` in ~1 ns.
@@ -803,6 +833,11 @@ impl SignalState {
     /// Applies a [`SignalDelta`] pushed from an async NATS / external feed and advances
     /// `generation` ONCE after all items in a delta (or `SignalDelta::Batch`) have committed.
     pub fn apply_delta(&mut self, delta: SignalDelta, now: Instant) -> bool {
+        self.apply_delta_ref(&delta, now)
+    }
+
+    /// Zero-clone counterpart to [`Self::apply_delta`] borrowing `delta` directly.
+    pub fn apply_delta_ref(&mut self, delta: &SignalDelta, now: Instant) -> bool {
         let changed = self.apply_delta_inner(delta, now);
         if changed {
             self.advance_generation();
@@ -810,18 +845,18 @@ impl SignalState {
         changed
     }
 
-    fn apply_delta_inner(&mut self, delta: SignalDelta, now: Instant) -> bool {
+    fn apply_delta_inner(&mut self, delta: &SignalDelta, now: Instant) -> bool {
         match delta {
             SignalDelta::Valuation {
                 key,
                 price_usd,
                 valid,
                 source_timestamp_ns,
-            } => self.set_valuation(&key, price_usd, valid, now, source_timestamp_ns),
+            } => self.set_valuation(key, *price_usd, *valid, now, *source_timestamp_ns),
             SignalDelta::ValuationBatch(items) => {
                 let mut any = false;
                 for (key, px, valid, ts) in items {
-                    any |= self.set_valuation(&key, px, valid, now, ts);
+                    any |= self.set_valuation(key, *px, *valid, now, *ts);
                 }
                 any
             }
@@ -830,19 +865,19 @@ impl SignalState {
                 value,
                 valid,
                 source_timestamp_ns,
-            } => self.set_aux(&key, value, valid, now, source_timestamp_ns),
+            } => self.set_aux(key, *value, *valid, now, *source_timestamp_ns),
             SignalDelta::MarketRate {
                 key,
                 rate,
                 valid,
                 source_timestamp_ns,
-            } => self.set_market_rate(&key, rate, valid, now, source_timestamp_ns),
+            } => self.set_market_rate(key, *rate, *valid, now, *source_timestamp_ns),
             SignalDelta::Short {
                 key,
                 position,
                 valid,
                 source_timestamp_ns,
-            } => self.set_short(&key, position, valid, now, source_timestamp_ns),
+            } => self.set_short(key, *position, *valid, now, *source_timestamp_ns),
             SignalDelta::SideControl {
                 key,
                 bid,
@@ -850,24 +885,24 @@ impl SignalState {
                 valid,
                 source_timestamp_ns,
             } => {
-                self.set_side_control_with_ts(&key, bid, ask, valid, now, source_timestamp_ns);
+                self.set_side_control_with_ts(key, *bid, *ask, *valid, now, *source_timestamp_ns);
                 true
             }
             SignalDelta::ClearSideControl { key } => {
-                self.clear_side_control(&key);
+                self.clear_side_control(key);
                 true
             }
             SignalDelta::InvalidateSourcePrefix { prefix } => {
                 let mut any = false;
                 for (k, &slot) in &self.val_index {
-                    if k.starts_with(&prefix) && self.valuations[slot.0].valid {
+                    if k.starts_with(prefix.as_str()) && self.valuations[slot.0].valid {
                         self.valuations[slot.0].valid = false;
                         self.valuations[slot.0].updated_at = Some(now);
                         any = true;
                     }
                 }
                 for (k, entry) in &mut self.shorts {
-                    if k.starts_with(&prefix) && entry.valid {
+                    if k.starts_with(prefix.as_str()) && entry.valid {
                         entry.valid = false;
                         entry.updated_at = Some(now);
                         self.shorts_rev = self.shorts_rev.saturating_add(1);

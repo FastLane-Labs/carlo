@@ -1439,15 +1439,11 @@ pub fn render_setup_plan(
 
             let mut pair_spread_vals = Vec::with_capacity(sim_tokens.len());
             for (prev_sym, _, _) in &sim_tokens {
-                let k1 = format!("{prev_sym}/{}", tok.symbol);
-                let k2 = format!("{}/{prev_sym}", tok.symbol);
-                let bps = cfg
-                    .monte
-                    .pair_spreads_bps
-                    .get(&k1)
-                    .or_else(|| cfg.monte.pair_spreads_bps.get(&k2))
-                    .copied()
-                    .unwrap_or(0.0);
+                let bps = crate::planning::lookup_pair_spread_bps(
+                    &cfg.monte.pair_spreads_bps,
+                    prev_sym,
+                    &tok.symbol,
+                );
                 pair_spread_vals.push(bps_to_u16_units(bps)?.to_string());
             }
             let ps_str = format!("[{}]", pair_spread_vals.join(","));

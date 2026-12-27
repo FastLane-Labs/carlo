@@ -485,11 +485,19 @@ impl EventReceiver {
     /// signal deltas superseded by an already-processed high-lane invalidation/update).
     #[inline]
     pub fn try_recv(&mut self) -> Result<Event, TryRecvError> {
+        self.try_recv_with_priority().map(|(ev, _)| ev)
+    }
+
+    /// Same as [`Self::try_recv`], also returning `true` when the event came from the internal
+    /// outcome or high-priority lane (so callers can flush urgent risk/disconnect updates
+    /// immediately rather than coalescing them behind normal-lane traffic).
+    #[inline]
+    pub(crate) fn try_recv_with_priority(&mut self) -> Result<(Event, bool), TryRecvError> {
         loop {
             match self.outcome_rx.try_recv() {
                 Ok(ev) => {
                     self.dequeued = self.dequeued.wrapping_add(1);
-                    return Ok(ev);
+                    return Ok((ev, true));
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
@@ -498,20 +506,20 @@ impl EventReceiver {
                 self.consecutive_high = 0;
                 if let Ok(q) = self.normal_rx.try_recv() {
                     if let Some(ev) = self.accept_normal(q) {
-                        return Ok(ev);
+                        return Ok((ev, false));
                     }
                     continue;
                 }
             }
             match self.high_rx.try_recv() {
-                Ok(q) => return Ok(self.accept_high(q)),
+                Ok(q) => return Ok((self.accept_high(q), true)),
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
             self.consecutive_high = 0;
             let q = self.normal_rx.try_recv()?;
             if let Some(ev) = self.accept_normal(q) {
-                return Ok(ev);
+                return Ok((ev, false));
             }
         }
     }
@@ -1620,12 +1628,19 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms.max(1));
 
                 while !stop_flag_c.load(Ordering::Acquire) {
-                    // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal).
+                    // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal),
+                    //    coalescing bursts of normal-lane `Event::SignalsUpdated` (up to
+                    //    `max_coalesce`) into one strategy pass while flushing immediately before
+                    //    any non-signal or high-priority event.
                     let mut drained = 0usize;
+                    let mut coalesced_sig_dirty = 0usize;
+                    let mut coalesced_sig_events = 0usize;
+                    let mut coalesced_sig_at = Instant::now();
+                    let mut coalesced_sig_unix_ns = 0u64;
                     while drained < max_drain && !stop_flag_c.load(Ordering::Acquire) {
-                        let ev = match event_rx.try_recv() {
-                            Ok(Event::Wake) => continue,
-                            Ok(ev) => ev,
+                        let (ev, is_high) = match event_rx.try_recv_with_priority() {
+                            Ok((Event::Wake, _)) => continue,
+                            Ok(pair) => pair,
                             Err(TryRecvError::Empty) => break,
                             Err(TryRecvError::Disconnected) => {
                                 stop_flag_c.store(true, Ordering::Release);
@@ -1649,6 +1664,60 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             Some(ev)
                         };
                         if let Some(ev_step) = ev_to_step {
+                            if !is_high
+                                && let Event::SignalsUpdated { dirty_count, .. } = ev_step
+                            {
+                                coalesced_sig_dirty = coalesced_sig_dirty.saturating_add(dirty_count);
+                                coalesced_sig_events += 1;
+                                coalesced_sig_at = now_inst;
+                                coalesced_sig_unix_ns = now_u;
+                                if coalesced_sig_events < max_coalesce {
+                                    continue;
+                                }
+                                let generation = core.world.signals.generation();
+                                let dirty = coalesced_sig_dirty;
+                                coalesced_sig_dirty = 0;
+                                coalesced_sig_events = 0;
+                                core.step_into(
+                                    Event::SignalsUpdated {
+                                        generation,
+                                        dirty_count: dirty,
+                                    },
+                                    coalesced_sig_at,
+                                    coalesced_sig_unix_ns,
+                                    &mut cmds_buf,
+                                );
+                                quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                                if let Some(err) = core.fatal_error() {
+                                    error!(error = %err, "carlo-core exiting on fail-closed violation");
+                                    broadcaster.shutdown();
+                                    bail!("{err}");
+                                }
+                                continue;
+                            }
+                            if coalesced_sig_dirty > 0 {
+                                let generation = core.world.signals.generation();
+                                let dirty = coalesced_sig_dirty;
+                                coalesced_sig_dirty = 0;
+                                coalesced_sig_events = 0;
+                                core.step_into(
+                                    Event::SignalsUpdated {
+                                        generation,
+                                        dirty_count: dirty,
+                                    },
+                                    coalesced_sig_at,
+                                    coalesced_sig_unix_ns,
+                                    &mut cmds_buf,
+                                );
+                                quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                                if let Some(err) = core.fatal_error() {
+                                    error!(error = %err, "carlo-core exiting on fail-closed violation");
+                                    broadcaster.shutdown();
+                                    bail!("{err}");
+                                }
+                            }
                             let is_begin_shutdown = matches!(ev_step, Event::BeginMakerShutdown);
                             core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
                             quiet_core.store(core.is_quiet_window(), Ordering::Release);
@@ -1662,6 +1731,25 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 broadcaster.shutdown();
                                 bail!("{err}");
                             }
+                        }
+                    }
+                    if coalesced_sig_dirty > 0 && !stop_flag_c.load(Ordering::Acquire) {
+                        let generation = core.world.signals.generation();
+                        core.step_into(
+                            Event::SignalsUpdated {
+                                generation,
+                                dirty_count: coalesced_sig_dirty,
+                            },
+                            coalesced_sig_at,
+                            coalesced_sig_unix_ns,
+                            &mut cmds_buf,
+                        );
+                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                        dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
+                        if let Some(err) = core.fatal_error() {
+                            error!(error = %err, "carlo-core exiting on fail-closed violation");
+                            broadcaster.shutdown();
+                            bail!("{err}");
                         }
                     }
 

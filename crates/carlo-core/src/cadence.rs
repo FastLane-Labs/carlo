@@ -52,7 +52,39 @@ pub struct CadenceSnapshot {
     pub target_validator_fastlane: Option<bool>,
 }
 
+/// Zero-allocation borrowed view of [`CadenceSnapshot`] for hot-path cadence evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct CadenceSnapshotRef<'a> {
+    pub current_block: u64,
+    pub last_sent_block: Option<u64>,
+    pub current_prices_usd: &'a [f64],
+    pub last_sent_prices_usd: Option<&'a [f64]>,
+    pub effective_spreads_bps: &'a [f64],
+    pub token_active: &'a [bool],
+    pub current_sides_mask: u64,
+    pub last_sides_mask: Option<u64>,
+    pub target_validator_fastlane: Option<bool>,
+}
+
 pub fn evaluate_cadence(cfg: &CadenceConfig, snap: &CadenceSnapshot) -> UpdateRoute {
+    evaluate_cadence_ref(
+        cfg,
+        &CadenceSnapshotRef {
+            current_block: snap.current_block,
+            last_sent_block: snap.last_sent_block,
+            current_prices_usd: &snap.current_prices_usd,
+            last_sent_prices_usd: snap.last_sent_prices_usd.as_deref(),
+            effective_spreads_bps: &snap.effective_spreads_bps,
+            token_active: &snap.token_active,
+            current_sides_mask: snap.current_sides_mask,
+            last_sides_mask: snap.last_sides_mask,
+            target_validator_fastlane: snap.target_validator_fastlane,
+        },
+    )
+}
+
+/// Allocation-free counterpart to [`evaluate_cadence`] borrowing slice fields directly.
+pub fn evaluate_cadence_ref(cfg: &CadenceConfig, snap: &CadenceSnapshotRef<'_>) -> UpdateRoute {
     // 0. Side-mask transitions ALWAYS take priority over heartbeat/price thresholds!
     //    - Pulling/disabling any previously live side (including going all-zero!) is URGENT
     //      so stale/invalidated quotes are pulled immediately rather than waiting for `maxAge`.
@@ -80,7 +112,7 @@ pub fn evaluate_cadence(cfg: &CadenceConfig, snap: &CadenceSnapshot) -> UpdateRo
     }
 
     // First publication always goes out immediately on the regular lane.
-    let (Some(last_block), Some(last_prices)) = (snap.last_sent_block, snap.last_sent_prices_usd.as_ref()) else {
+    let (Some(last_block), Some(last_prices)) = (snap.last_sent_block, snap.last_sent_prices_usd) else {
         if snap.current_sides_mask != 0 && snap.token_active.iter().any(|&a| a) {
             return UpdateRoute::RegularDirect {
                 reason: TriggerReason::InitialBootstrap,
@@ -118,7 +150,7 @@ pub fn evaluate_cadence(cfg: &CadenceConfig, snap: &CadenceSnapshot) -> UpdateRo
 fn check_thresholds(
     thresholds: &TriggerThresholds,
     elapsed_blocks: u64,
-    snap: &CadenceSnapshot,
+    snap: &CadenceSnapshotRef<'_>,
     last_prices: &[f64],
 ) -> Option<TriggerReason> {
     if let Some(max_blocks) = thresholds.max_blocks

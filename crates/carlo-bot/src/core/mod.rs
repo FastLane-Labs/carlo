@@ -194,7 +194,9 @@ impl<S: Strategy> EngineCore<S> {
     /// Next monotonic wakeup deadline requested by either the active [`Strategy`] or Core timers.
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.strategy.next_timer(&self.world);
-        if let Some(retry_at) = self.next_resnap_retry_at {
+        if !self.world.is_chain_ready()
+            && let Some(retry_at) = self.next_resnap_retry_at
+        {
             earliest = Some(earliest.map_or(retry_at, |e| e.min(retry_at)));
         }
         // If any tx is pending, wake on the anchored in-flight tick cadence.
@@ -316,7 +318,7 @@ impl<S: Strategy> EngineCore<S> {
 
             Event::SignalsUpdated { .. } => true,
 
-            Event::SignalDelta(delta) => self.world.signals.apply_delta(delta.clone(), self.world.now),
+            Event::SignalDelta(delta) => self.world.signals.apply_delta_ref(delta, self.world.now),
 
             Event::LeaderScheduleUpdated {
                 entries,

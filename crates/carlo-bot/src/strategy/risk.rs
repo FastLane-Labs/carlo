@@ -5,8 +5,9 @@
 //! [`DefaultRiskPolicy`].
 
 use crate::planning::{
-    PricePlan, allowed_side_bits, build_price_plan_bound, build_risk_input, build_wrapper_input,
-    compute_compromised_categories_bound, wrappers_need_publish,
+    PricePlan, allowed_side_bits, build_price_plan_bound, build_price_plan_bound_with_spreads,
+    build_risk_input, build_wrapper_input, compute_compromised_categories_bound,
+    compute_effective_spreads_bps, wrappers_need_publish,
 };
 use crate::signals::{SIDE_ASK, SIDE_BID, SIDES_BOTH};
 use crate::world::WorldState;
@@ -14,8 +15,9 @@ use anyhow::Result;
 use carlo_core::config::{BorrowsMode, BotConfig};
 use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use carlo_core::wire::{RiskParamsInput, WrapperParamsInput};
+use carlo_core::wire::{RiskParamsInput, Word, WrapperParamsInput};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Dynamic risk & pricing overlay returned by [`RiskPolicy::evaluate_taker_policy`].
@@ -275,10 +277,13 @@ pub fn default_should_push_risk(world: &WorldState, periodic_due: bool) -> RiskP
 }
 
 /// Built-in default risk & wrapper policy with fork-safe O(1) clean-wrapper caching keyed by
-/// `(registry_generation, wrapper_sequence, active_proposal_key)`.
+/// `(registry_generation, wrapper_sequence, active_proposal_key)` and cached signal-independent
+/// Maker effective spreads keyed by `(registry_generation, risk_sequence, token_count, pair_masks)`.
 #[derive(Default)]
 pub struct DefaultRiskPolicy {
     clean_wrapper_key: Option<(u32, u32, ProposalKey)>,
+    effective_spreads_key: Option<(u32, u32, usize, Word, Word, usize)>,
+    effective_spreads_bps: Vec<f64>,
 }
 
 impl DefaultRiskPolicy {
@@ -290,6 +295,36 @@ impl DefaultRiskPolicy {
 impl RiskPolicy for DefaultRiskPolicy {
     fn name(&self) -> &'static str {
         "default-risk-policy"
+    }
+
+    fn evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan> {
+        let snap = world
+            .pool()
+            .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
+        let key = (
+            snap.registry_generation,
+            snap.risk_sequence,
+            snap.token_count,
+            snap.pair_mask_0,
+            snap.pair_mask_1,
+            Arc::as_ptr(&world.cfg) as usize,
+        );
+        if self.effective_spreads_key != Some(key) {
+            self.effective_spreads_bps = compute_effective_spreads_bps(&world.cfg, snap);
+            self.effective_spreads_key = Some(key);
+        }
+        let compromised = self.compute_compromised_categories(world);
+        let mut plan = build_price_plan_bound_with_spreads(
+            &world.cfg,
+            world.signal_bindings(),
+            snap,
+            &world.signals,
+            world.now,
+            &compromised,
+            &self.effective_spreads_bps,
+        )?;
+        apply_xstock_holds_to_plan(world, snap, &mut plan);
+        Ok(plan)
     }
 
     fn should_push_wrappers(&mut self, world: &WorldState) -> Result<bool> {

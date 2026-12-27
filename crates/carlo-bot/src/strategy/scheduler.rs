@@ -2,7 +2,7 @@
 
 use crate::planning::PricePlan;
 use crate::world::WorldState;
-use carlo_core::cadence::{CadenceSnapshot, UpdateRoute, evaluate_cadence};
+use carlo_core::cadence::{CadenceSnapshotRef, UpdateRoute, evaluate_cadence_ref};
 use carlo_core::chain_feed::{ChainBlockHead, ChainTxInclusion};
 use carlo_core::execution::ActionRejectReason;
 use std::time::Instant;
@@ -121,18 +121,18 @@ impl SendScheduler for DefaultSendScheduler {
         baseline: MakerCadenceBaseline,
     ) -> MakerScheduleDecision {
         let head_block = world.head().map(|h| h.block_number).unwrap_or(0);
-        let snap = CadenceSnapshot {
+        let snap = CadenceSnapshotRef {
             current_block: head_block,
             last_sent_block: baseline.last_sent_block,
-            current_prices_usd: plan.prices_usd.clone(),
-            last_sent_prices_usd: baseline.last_sent_prices_usd,
-            effective_spreads_bps: plan.effective_spreads_bps.clone(),
-            token_active: plan.token_active.clone(),
+            current_prices_usd: &plan.prices_usd,
+            last_sent_prices_usd: baseline.last_sent_prices_usd.as_deref(),
+            effective_spreads_bps: &plan.effective_spreads_bps,
+            token_active: &plan.token_active,
             current_sides_mask: plan.sides_mask,
             last_sides_mask: baseline.last_sides_mask,
             target_validator_fastlane: baseline.target_fastlane,
         };
-        let route = evaluate_cadence(&world.cfg.cadence, &snap);
+        let route = evaluate_cadence_ref(&world.cfg.cadence, &snap);
         let lookahead = world.cfg.cadence.fastlane.lookahead_blocks.max(1);
         MakerScheduleDecision {
             route,

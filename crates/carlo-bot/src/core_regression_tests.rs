@@ -995,11 +995,12 @@ fn monte_nats_status_and_two_token_side_control_apply_atomically() {
         .collect();
     assert_eq!(txs.len(), 1, "must emit exactly one full close tx (zero partial close)");
     let payload_offset = 4 + 32 + 32;
-    let sides = u64::from_be_bytes(
-        txs[0].calldata[payload_offset + 4..payload_offset + 12]
+    let header = carlo_core::wire::Word(
+        txs[0].calldata[payload_offset..payload_offset + 32]
             .try_into()
             .unwrap(),
     );
+    let sides = header.get_u64(17, 64);
     assert_eq!(sides, 0, "atomic two-token halt must close all sides to 0");
 }
 
@@ -9791,4 +9792,393 @@ fn begin_maker_shutdown_halts_trading_bumps_epoch_cancels_in_flight_and_tracks_i
             (304, ActionRejectReason::ShuttingDown),
         ]
     );
+}
+
+#[test]
+fn stale_resnapshot_retry_deadline_clears_when_block_restores_sync() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(2, 0, 100);
+    let world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x09, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    // Force an unsynced resnapshot request via a gap block without snapshot, then fail it to arm
+    // `next_resnap_retry_at`.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(105, 0x15, 0x14, t0 + Duration::from_millis(50)),
+                snapshot: None,
+                logs: vec![],
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(50),
+        now_ns + 50_000_000,
+    );
+    assert!(!core.world.is_chain_ready());
+    let _ = core.step(
+        Event::ResnapshotFailed {
+            epoch: core.world.chain.chain_epoch(),
+            reason: "rpc timeout".to_owned(),
+        },
+        t0 + Duration::from_millis(60),
+        now_ns + 60_000_000,
+    );
+    assert!(core.next_deadline().is_some());
+
+    // A full-snapshot block restores sync BEFORE the retry timer runs -> the stale retry deadline
+    // must be cleared so `next_deadline()` never stays stuck in the past!
+    let t_restore = t0 + Duration::from_secs(10);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(106, 0x16, 0x15, t_restore),
+                snapshot: Some(Box::new(two_token_snap(106, 2))),
+                logs: vec![],
+            },
+            from_fallback: false,
+        },
+        t_restore,
+        now_ns + 10_000_000_000,
+    );
+    assert!(core.world.is_chain_ready());
+    if let Some(dl) = core.next_deadline() {
+        assert!(
+            dl >= t_restore,
+            "next_deadline() must not remain stuck in the past after sync recovery"
+        );
+    }
+}
+
+#[test]
+fn unencodable_fresh_valuation_pulls_sides_instead_of_freezing_price_lane() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let cfg = base_config();
+    // Feed a fresh, valid, finite valuation that exceeds the onchain u64 price encoding range!
+    for &bad_px in &[1e18_f64, 1e-13_f64] {
+        let (pool, _) = sender_pool(2, 0, 100);
+        let mut w = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        w.chain
+            .seed_canonical(
+                head_id(100, 0x10, 0x09, t0),
+                Arc::new(two_token_snap(100, 1)),
+                None,
+                false,
+            )
+            .unwrap();
+        seed_mon_val(&mut w, bad_px, t0, now_ns);
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let cmds = core.step(
+            Event::SignalsUpdated {
+                generation: 1,
+                dirty_count: 1,
+            },
+            t0,
+            now_ns,
+        );
+        let tx = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(t) if t.kind == carlo_core::execution::TxKind::MakerPrices => {
+                    Some(t)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("unencodable valuation {bad_px:e} must still publish urgent side pull")
+            });
+        // Decode real sides_mask at Word 0 bits 17..81 (pushPrices(bytes) ABI header starts at byte 68):
+        // USDC (token 0) stays open (bits 0..1 = 0b11), WMON (token 1) MUST be closed (bits 2..3 = 0b00)!
+        let payload_offset = 4 + 32 + 32;
+        assert!(tx.calldata.len() >= payload_offset + 32);
+        let mut hdr = [0u8; 32];
+        hdr.copy_from_slice(&tx.calldata[payload_offset..payload_offset + 32]);
+        let sides_mask = carlo_core::wire::Word(hdr).get_u64(17, 64);
+        assert_eq!(
+            sides_mask & 0b11,
+            0b11,
+            "healthy USDC sides must stay open for bad_px={bad_px:e}"
+        );
+        assert_eq!(
+            (sides_mask >> 2) & 0b11,
+            0b00,
+            "compromised WMON sides must be pulled closed for bad_px={bad_px:e}"
+        );
+    }
+}
+
+#[test]
+fn onchain_shadow_mode_blocks_live_taker_and_planner_stops_quote_loops() {
+    use crate::protocol::{RiskAction, WrapperAction};
+    use crate::strategy::TakerPlanner;
+    use carlo_core::execution::{ActionRejectReason, TxFeeQuote};
+
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(200.0),
+        depth_probe_usd: None,
+    };
+
+    // 1. Onchain `snap.shadow_mode == true` disables live taker planner & rejects live ExecuteTaker
+    //    with `ShadowModeBlocked`, while `ShadowMode::Onchain` keeps simulation enabled.
+    {
+        let mut cfg = base_config();
+        cfg.taker.cooldown_ms = 5_000;
+        let (mut w, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+        let mut snap = (**w.pool().unwrap()).clone();
+        snap.shadow_mode = true;
+        w.chain
+            .seed_canonical(head_id(101, 0x11, 0x10, t0), Arc::new(snap.clone()), None, true)
+            .unwrap();
+        let planner = crate::strategy::MooseTakerPlanner::default();
+        assert!(
+            !planner.is_enabled(&w),
+            "live taker planner must disable when onchain shadow_mode is true"
+        );
+        w.shadow_mode = ShadowMode::Onchain;
+        assert!(
+            planner.is_enabled(&w),
+            "onchain shadow simulation must stay enabled when onchain shadow_mode is true"
+        );
+    }
+
+    // 2. Underfunded sender EOAs reject ExecuteTaker with InsufficientFunds; with cooldown_ms = 5s,
+    //    6 subsequent passes MUST emit only 1 FetchMooseQuote total (not 6!).
+    {
+        let mut cfg = base_config();
+        cfg.taker.cooldown_ms = 5_000;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.use_onchain_sizing_call = false;
+        let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+        // Set all sender EOA balances to 0 wei -> Core rejects ExecuteTaker as InsufficientFunds!
+        if let Some(sp) = w.senders.as_mut() {
+            let addrs: Vec<[u8; 20]> = sp.addresses().to_vec();
+            for addr in addrs {
+                sp.reconcile_rpc_snapshot(SenderAccountSnapshot {
+                    address: addr,
+                    latest_nonce: 0,
+                    pending_nonce: 0,
+                    balance_wei: 0,
+                    block_number: 100,
+                });
+            }
+        }
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let mut quote_requests = 0usize;
+        for step_i in 0..6u64 {
+            let ts = t0 + Duration::from_millis(step_i * 50);
+            let ts_ns = now_ns + step_i * 50_000_000;
+            let cmds = core.step(
+                Event::SignalsUpdated {
+                    generation: step_i + 1,
+                    dirty_count: 1,
+                },
+                ts,
+                ts_ns,
+            );
+            for c in cmds {
+                if let Command::FetchMooseQuote(req) = c {
+                    quote_requests += 1;
+                    let _ = core.step(
+                        Event::MooseQuoteReady(MooseQuoteResponse {
+                            request_id: req.request_id,
+                            epoch: req.epoch,
+                            pair_label: req.pair_label,
+                            pair_key,
+                            in_idx: 0,
+                            out_idx: 1,
+                            result: Ok(MooseQuoteData {
+                                amount_in_raw: 100_000_000,
+                                planned_min_amount_out_raw: 1_000,
+                                expected_gross_out_human: 2_200.0,
+                                expected_net_out_human: 2_199.0,
+                                protocol_fee_usd: 0.01,
+                                taker_calldata: encode_moose_taker_swap_calldata(
+                                    &[0xbb; 64],
+                                    0,
+                                    1_000,
+                                ),
+                                est_tx_gas: 250_000,
+                                est_execution_gas: 180_000,
+                                used_onchain_sizing: false,
+                                depth: None,
+                            }),
+                            http_status: None,
+                            retry_after_ms: None,
+                        }),
+                        ts + Duration::from_millis(5),
+                        ts_ns + 5_000_000,
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            quote_requests, 1,
+            "planner must arm cooldown on Core rejection instead of re-requesting quotes every pass"
+        );
+    }
+
+    // 3. Post-quote discard when `bundle_fresh_prices = false` and onchain mark diverges from live
+    //    must suppress repeat quote requests for `cooldown_ms`.
+    {
+        let mut cfg = base_config();
+        cfg.taker.cooldown_ms = 5_000;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.use_onchain_sizing_call = false;
+        let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+        // Diverge live WMON mark (0.052) from onchain mark (0.05) while bundle_fresh_prices=false.
+        seed_mon_val(&mut w, 0.052, t0, now_ns);
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let mut quote_requests = 0usize;
+        for step_i in 0..4u64 {
+            let ts = t0 + Duration::from_millis(step_i * 50);
+            let ts_ns = now_ns + step_i * 50_000_000;
+            let cmds = core.step(Event::TimerTick, ts, ts_ns);
+            for c in cmds {
+                if let Command::FetchMooseQuote(req) = c {
+                    quote_requests += 1;
+                    let _ = core.step(
+                        Event::MooseQuoteReady(MooseQuoteResponse {
+                            request_id: req.request_id,
+                            epoch: req.epoch,
+                            pair_label: req.pair_label,
+                            pair_key,
+                            in_idx: 0,
+                            out_idx: 1,
+                            result: Ok(MooseQuoteData {
+                                amount_in_raw: 100_000_000,
+                                planned_min_amount_out_raw: 1_000,
+                                expected_gross_out_human: 2_200.0,
+                                expected_net_out_human: 2_199.0,
+                                protocol_fee_usd: 0.01,
+                                taker_calldata: encode_moose_taker_swap_calldata(
+                                    &[0xbb; 64],
+                                    0,
+                                    1_000,
+                                ),
+                                est_tx_gas: 250_000,
+                                est_execution_gas: 180_000,
+                                used_onchain_sizing: false,
+                                depth: None,
+                            }),
+                            http_status: None,
+                            retry_after_ms: None,
+                        }),
+                        ts + Duration::from_millis(5),
+                        ts_ns + 5_000_000,
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            quote_requests, 1,
+            "post-quote unbundled price mismatch discard must suppress repeat quotes"
+        );
+    }
+
+    // 4. Non-price maker lanes (PushRiskParams, PushWrappers, SyncXStocks) must report
+    //    `on_action_rejected` instead of dropping silently when the pool is paused!
+    {
+        struct NonPriceRejStrat {
+            reasons: Vec<ActionRejectReason>,
+        }
+        impl Strategy for NonPriceRejStrat {
+            fn name(&self) -> &'static str {
+                "non_price_rej"
+            }
+            fn on_event(&mut self, _: &WorldState, ev: &Event, out: &mut ActionBuf) {
+                if matches!(ev, Event::TimerTick) {
+                    let fee = TxFeeQuote {
+                        priority_fee_wei: 1_000_000_000,
+                        max_fee_per_gas_wei: 60_000_000_000,
+                    };
+                    out.push(Action::PushRisk(RiskAction {
+                        risk_sequence: 2,
+                        registry_generation: 1,
+                        payload: vec![0u8; 32],
+                        gas_limit: 500_000,
+                        fee,
+                        shorts_rev: None,
+                        clears_capital_refresh: false,
+                    }));
+                    out.push(Action::PushWrappers(WrapperAction {
+                        wrapper_sequence: 2,
+                        registry_generation: 1,
+                        payload: vec![0u8; 32],
+                        gas_limit: 500_000,
+                        fee,
+                    }));
+                    out.push(Action::SyncXStocks {
+                        updates: vec![([0x01; 20], 1_000_000_000_000_000_000)],
+                        fee,
+                        gas_limit: 200_000,
+                    });
+                }
+            }
+            fn on_action_rejected(&mut self, _: u64, reason: ActionRejectReason) {
+                self.reasons.push(reason);
+            }
+        }
+        let cfg = base_config();
+        let world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            None, // no sender pool -> SyncXStocks rejects with SenderUnavailable
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(world, NonPriceRejStrat { reasons: Vec::new() });
+        let mut paused_snap = two_token_snap(100, 1);
+        paused_snap.paused = true;
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(paused_snap))
+            .unwrap();
+        let _ = core.step(Event::TimerTick, t0, now_ns);
+        assert_eq!(
+            core.strategy.reasons,
+            vec![
+                ActionRejectReason::PoolPaused,
+                ActionRejectReason::PoolPaused,
+                ActionRejectReason::SenderUnavailable,
+            ]
+        );
+    }
 }

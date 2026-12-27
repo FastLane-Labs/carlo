@@ -360,7 +360,11 @@ fn run_single_dispatch(
                 execute_on_loss,
                 pay_bid_on_fail,
             );
-            let msg_val = if bid_funded_by_contract { 0 } else { bid_wei };
+            let msg_val = if bid_funded_by_contract {
+                job.value_wei
+            } else {
+                job.value_wei.saturating_add(bid_wei)
+            };
             (fastlane_auction, wrapped, msg_val, true)
         }
     };

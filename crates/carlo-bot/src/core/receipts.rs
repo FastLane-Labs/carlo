@@ -326,9 +326,14 @@ impl<S: Strategy> EngineCore<S> {
             return;
         }
 
-        let already_recorded_nonce = matched_id
+        let (already_recorded_nonce, may_spend_value) = matched_id
             .and_then(|id| self.world.in_flight.get_by_id(id))
-            .is_some_and(|t| t.early_booking.is_some());
+            .map_or((false, false), |t| {
+                (
+                    t.early_booking.is_some(),
+                    t.is_fastlane || t.kind == carlo_core::execution::TxKind::Custom,
+                )
+            });
 
         let billed_gas = inc.billed_gas();
         let mut balance_after = None;
@@ -342,6 +347,12 @@ impl<S: Strategy> EngineCore<S> {
                     inc.block_number,
                     inc.proposal_id,
                 );
+                if may_spend_value
+                    && (!self.world.feed_caps.provides_account_updates
+                        || self.world.using_fallback_rpc)
+                {
+                    pool.mark_needs_balance_refresh(inc.sender);
+                }
                 balance_after = pool.balance_of(inc.sender);
             }
         }

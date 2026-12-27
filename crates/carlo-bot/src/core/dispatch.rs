@@ -251,6 +251,10 @@ impl<S: Strategy> EngineCore<S> {
                 continue;
             }
 
+            if snap.shadow_mode {
+                self.reject_action(act.client_tag, ActionRejectReason::ShadowModeBlocked);
+                continue;
+            }
             if snap.taker_contract == [0u8; 20] {
                 self.reject_action(act.client_tag, ActionRejectReason::NoTakerContract);
                 continue;

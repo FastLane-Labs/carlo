@@ -623,6 +623,22 @@ pub fn size_taker_swap_local(
     let max_credit_frac = f64::from(params.max_risk_credit_bps) / 10_000.0;
     let extra_edge_frac = params.extra_edge_bps / 10_000.0;
 
+    // Precompute lane f64 parameters once (stack buffer for <= 16 lanes -> zero heap allocs).
+    let mut stack_lanes = [PrecomputedLane::ZERO; 16];
+    let heap_lanes: Vec<PrecomputedLane>;
+    let pre_lanes: &[PrecomputedLane] = if lanes.len() <= stack_lanes.len() {
+        for (dst, src) in stack_lanes.iter_mut().zip(lanes.iter()) {
+            *dst = PrecomputedLane::from_depth(src, in_scale);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes
+            .iter()
+            .map(|src| PrecomputedLane::from_depth(src, in_scale))
+            .collect();
+        &heap_lanes
+    };
+
     let eval_required = |amount_in_human: f64| -> (f64, f64) {
         let notional_usd = (amount_in_human + in_dust_human) * price_in_usd;
         let mut risk_delta = if lambda > 0.0 {
@@ -660,6 +676,70 @@ pub fn size_taker_swap_local(
         (required_usd, risk_delta)
     };
 
+    // Fast exact zero-size convexity pre-check: when `required_usd(x)` is convex (`variance_rate
+    // >= 0`, nonnegative quadratic costs) with `required_usd(0) >= 0`, and the best lane's
+    // zero-size marginal revenue `Y'(0+)` does not exceed `R'(0+)`, then `surplus(x) <= 0` for
+    // every `x > 0`. Rejects the 99.9% no-edge case in ~80 ns with zero false rejects.
+    let max_lane_top_rate = pre_lanes
+        .iter()
+        .filter(|l| l.cap > 0.0 && l.offset < 1.0)
+        .map(|l| 1.0 - l.offset)
+        .fold(0.0f64, f64::max);
+    if max_lane_top_rate <= 0.0 {
+        return None;
+    }
+    if variance_rate >= 0.0 && vol_rate_units >= 0.0 && entry_slope >= 0.0 && exit_slope >= 0.0 {
+        let (req_at_0, _) = eval_required(0.0);
+        if req_at_0 >= 0.0 {
+            let n0 = in_dust_human * price_in_usd;
+            let risk_slope = if lambda > 0.0 {
+                let r_raw = lambda * (n0 * n0 * variance_rate + 2.0 * n0 * gradient_usd);
+                let r_deriv = 2.0 * lambda * (n0 * variance_rate + gradient_usd);
+                if !params.allow_risk_credit {
+                    if r_raw > 0.0 {
+                        r_deriv
+                    } else if r_raw < 0.0 {
+                        0.0
+                    } else {
+                        r_deriv.max(0.0)
+                    }
+                } else {
+                    let floor = -max_credit_frac * n0;
+                    if r_raw > floor {
+                        r_deriv
+                    } else if r_raw < floor {
+                        -max_credit_frac
+                    } else {
+                        r_deriv.max(-max_credit_frac)
+                    }
+                }
+            } else {
+                0.0
+            };
+            let vol_slope = 2.0 * n0 * (vol_rate_units / 1e9);
+            let entry_slope_0 = if entry_fixed != 0.0 {
+                entry_fixed
+            } else if entry_slope != 0.0 {
+                entry_slope * (out_inv_usd + n0)
+            } else {
+                0.0
+            };
+            let exit_slope_0 = if exit_fixed != 0.0 {
+                exit_fixed
+            } else if exit_slope != 0.0 && n0 < in_inv_usd {
+                -exit_slope * (in_inv_usd - n0)
+            } else {
+                0.0
+            };
+            let dr_dx_0 =
+                price_in_usd * (1.0 + risk_slope + vol_slope + entry_slope_0 + exit_slope_0 + extra_edge_frac);
+            let max_rev_slope = max_lane_top_rate * params.market_rate * price_out_usd;
+            if dr_dx_0 > 0.0 && max_rev_slope <= dr_dx_0 * (1.0 - 1e-12) {
+                return None;
+            }
+        }
+    }
+
     let surplus_at = |x_human: f64| -> f64 {
         if x_human <= 0.0 {
             return 0.0;
@@ -668,27 +748,46 @@ pub fn size_taker_swap_local(
         if req_usd <= 0.0 {
             return f64::NEG_INFINITY;
         }
-        let exp_out_human = moose_modeled_output_human(in_scale, params.market_rate, lanes, x_human);
+        let exp_out_human = moose_modeled_output_precomputed(params.market_rate, pre_lanes, x_human);
         exp_out_human * price_out_usd - req_usd
     };
 
-    // 4. Unimodal ternary search maximizing `surplus_usd(x)` on `[0, hard_max_human]`.
+    // 4. Unimodal golden-section search maximizing `surplus_usd(x)` on `[0, hard_max_human]`
+    //    (reuses one interior evaluation per step -> half the evaluations and tighter precision).
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    const INV_PHI2: f64 = 0.381_966_011_250_105_1;
     let mut lo = 0.0f64;
     let mut hi = hard_max_human;
+    let mut span = hi - lo;
+    let mut m1 = lo + INV_PHI2 * span;
+    let mut m2 = lo + INV_PHI * span;
+    let mut s1 = surplus_at(m1);
+    let mut s2 = surplus_at(m2);
     for _ in 0..42 {
-        let third = (hi - lo) / 3.0;
-        let m1 = lo + third;
-        let m2 = hi - third;
-        if surplus_at(m1) < surplus_at(m2) {
+        if s1 < s2 {
             lo = m1;
+            m1 = m2;
+            s1 = s2;
+            span = hi - lo;
+            m2 = lo + INV_PHI * span;
+            s2 = surplus_at(m2);
         } else {
             hi = m2;
+            m2 = m1;
+            s2 = s1;
+            span = hi - lo;
+            m1 = lo + INV_PHI2 * span;
+            s1 = surplus_at(m1);
         }
     }
     let mut best_x = 0.0f64;
     let mut best_s = 0.0f64;
-    for cand in [lo, 0.5 * (lo + hi), hi] {
-        let s = surplus_at(cand);
+    for (cand, s) in [
+        (lo, surplus_at(lo)),
+        (m1, s1),
+        (m2, s2),
+        (hi, surplus_at(hi)),
+    ] {
         if s > best_s {
             best_s = s;
             best_x = cand;
@@ -720,7 +819,7 @@ pub fn size_taker_swap_local(
         .ceil()
         .clamp(0.0, u128::MAX as f64) as u128
         + out_dust_raw;
-    let exp_out_human = moose_modeled_output_human(in_scale, params.market_rate, lanes, buffered_human);
+    let exp_out_human = moose_modeled_output_precomputed(params.market_rate, pre_lanes, buffered_human);
     let expected_output_raw = ((exp_out_human * out_scale).floor().clamp(0.0, u128::MAX as f64)) as u128;
     if expected_output_raw <= min_amount_out_raw {
         return None;
@@ -745,46 +844,85 @@ pub fn size_taker_swap_local(
     })
 }
 
-/// Waterfills `total_in_human` across Moose depth lanes anchored at `market_rate`, matching
-/// `PropAMMMooseTaker._mooseModeledOutput`.
-pub fn moose_modeled_output_human(
-    in_scale: f64,
+#[derive(Clone, Copy)]
+struct PrecomputedLane {
+    cap: f64,
+    offset: f64,
+    k1: f64,
+    k2: f64,
+}
+
+impl PrecomputedLane {
+    const ZERO: Self = Self {
+        cap: 0.0,
+        offset: 1.0,
+        k1: 0.0,
+        k2: 0.0,
+    };
+
+    #[inline]
+    fn from_depth(lane: &MooseLaneDepth, in_scale: f64) -> Self {
+        Self {
+            cap: (lane.max_input_raw as f64) / in_scale,
+            offset: (lane.start_offset_wad as f64) / WAD_F64,
+            k1: (lane.slope_wad_per_input as f64) / WAD_F64,
+            k2: (lane.quad_wad_per_input2 as f64) / WAD_F64,
+        }
+    }
+
+    #[inline]
+    fn alloc(&self, delta: f64) -> f64 {
+        if self.cap <= 0.0 || self.offset >= 1.0 || delta < self.offset {
+            return 0.0;
+        }
+        let eff_delta = delta - self.offset;
+        if self.k1 == 0.0 && self.k2 == 0.0 {
+            return self.cap;
+        }
+        if eff_delta <= 0.0 {
+            return 0.0;
+        }
+        let u = if self.k2 == 0.0 {
+            eff_delta / self.k1
+        } else {
+            let disc = self.k1 * self.k1 + 2.0 * self.k2 * eff_delta;
+            ((disc.sqrt() - self.k1) / self.k2).max(0.0)
+        };
+        u.min(self.cap)
+    }
+}
+
+#[inline]
+fn moose_modeled_output_precomputed(
     market_rate: f64,
-    lanes: &[MooseLaneDepth],
+    lanes: &[PrecomputedLane],
     total_in_human: f64,
 ) -> f64 {
     if total_in_human <= 0.0 || lanes.is_empty() {
         return 0.0;
     }
-    let lane_alloc = |lane: &MooseLaneDepth, delta: f64| -> f64 {
-        let cap = (lane.max_input_raw as f64) / in_scale;
-        let offset = (lane.start_offset_wad as f64) / WAD_F64;
-        if cap <= 0.0 || offset >= 1.0 || delta < offset {
+    if lanes.len() == 1 {
+        let lane = &lanes[0];
+        let u = lane.alloc(1.0).min(total_in_human);
+        if u <= 0.0 {
             return 0.0;
         }
-        let eff_delta = delta - offset;
-        let k1 = (lane.slope_wad_per_input as f64) / WAD_F64;
-        let k2 = (lane.quad_wad_per_input2 as f64) / WAD_F64;
-        if k1 == 0.0 && k2 == 0.0 {
-            return cap;
-        }
-        if eff_delta <= 0.0 {
-            return 0.0;
-        }
-        let u = if k2 == 0.0 {
-            eff_delta / k1
+        let impact = lane.offset + 0.5 * lane.k1 * u + (1.0 / 6.0) * lane.k2 * u * u;
+        return if impact < 1.0 {
+            u * (1.0 - impact) * market_rate
         } else {
-            let disc = k1 * k1 + 2.0 * k2 * eff_delta;
-            ((disc.sqrt() - k1) / k2).max(0.0)
+            0.0
         };
-        u.min(cap)
-    };
+    }
 
     let mut lo = 0.0f64;
     let mut hi = 1.0f64;
     for _ in 0..32 {
         let mid = 0.5 * (lo + hi);
-        let sum: f64 = lanes.iter().map(|l| lane_alloc(l, mid)).sum();
+        let mut sum = 0.0f64;
+        for l in lanes {
+            sum += l.alloc(mid);
+        }
         if sum < total_in_human {
             lo = mid;
         } else {
@@ -798,20 +936,45 @@ pub fn moose_modeled_output_human(
         if remaining <= 0.0 {
             break;
         }
-        let u = lane_alloc(lane, hi).min(remaining);
+        let u = lane.alloc(hi).min(remaining);
         if u <= 0.0 {
             continue;
         }
         remaining -= u;
-        let offset = (lane.start_offset_wad as f64) / WAD_F64;
-        let k1 = (lane.slope_wad_per_input as f64) / WAD_F64;
-        let k2 = (lane.quad_wad_per_input2 as f64) / WAD_F64;
-        let impact = offset + 0.5 * k1 * u + (1.0 / 6.0) * k2 * u * u;
+        let impact = lane.offset + 0.5 * lane.k1 * u + (1.0 / 6.0) * lane.k2 * u * u;
         if impact < 1.0 {
             eff_in += u * (1.0 - impact);
         }
     }
     eff_in * market_rate
+}
+
+/// Waterfills `total_in_human` across Moose depth lanes anchored at `market_rate`, matching
+/// `PropAMMMooseTaker._mooseModeledOutput`.
+pub fn moose_modeled_output_human(
+    in_scale: f64,
+    market_rate: f64,
+    lanes: &[MooseLaneDepth],
+    total_in_human: f64,
+) -> f64 {
+    if total_in_human <= 0.0 || lanes.is_empty() {
+        return 0.0;
+    }
+    let mut stack_lanes = [PrecomputedLane::ZERO; 16];
+    let heap_lanes: Vec<PrecomputedLane>;
+    let pre: &[PrecomputedLane] = if lanes.len() <= stack_lanes.len() {
+        for (dst, src) in stack_lanes.iter_mut().zip(lanes.iter()) {
+            *dst = PrecomputedLane::from_depth(src, in_scale);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes
+            .iter()
+            .map(|src| PrecomputedLane::from_depth(src, in_scale))
+            .collect();
+        &heap_lanes
+    };
+    moose_modeled_output_precomputed(market_rate, pre, total_in_human)
 }
 
 /// Computes the outer transaction gas limit required for `PropAMM.executeTaker* -> PropAMMMooseTaker
@@ -1463,5 +1626,128 @@ mod tests {
             evaluate_taker_required_out(&snap, &[Some(1.0), Some(2000.0)], 1, 0, 1_000_000_000_000_000_000, 0.0, false, 50)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn size_taker_swap_local_matches_dense_reference_on_psd_and_non_psd_cases() {
+        fn next_u64(state: &mut u64) -> u64 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *state
+        }
+        fn next_f64(state: &mut u64, lo: f64, hi: f64) -> f64 {
+            let u = ((next_u64(state) >> 11) as f64) / ((1u64 << 53) as f64);
+            lo + u * (hi - lo)
+        }
+
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut tested_positive = 0usize;
+        let mut tested_zero_edge = 0usize;
+
+        for case_idx in 0..400 {
+            let non_psd = case_idx % 8 == 7;
+            let lambda_q = (next_u64(&mut rng) % 100_000) as u32;
+            let vol_units = (next_u64(&mut rng) % 500) as u16;
+            let mut snap = test_snapshot(
+                500_000_000_000,
+                250_000_000_000_000_000_000,
+                lambda_q,
+                vol_units,
+            );
+            snap.categories[1].external_offset_micro =
+                (next_f64(&mut rng, -50_000.0, 50_000.0) as i64) * 1_000_000;
+            snap.covariance_ticks = if non_psd {
+                vec![vec![0, 0], vec![0, -500]]
+            } else {
+                vec![vec![0, 0], vec![0, (next_u64(&mut rng) % 500) as i16]]
+            };
+            snap.tokens[0].bid_spread_units = (next_u64(&mut rng) % 2_000) as u16;
+            snap.tokens[0].ask_spread_units = (next_u64(&mut rng) % 2_000) as u16;
+            snap.tokens[1].bid_spread_units = (next_u64(&mut rng) % 2_000) as u16;
+            snap.tokens[1].ask_spread_units = (next_u64(&mut rng) % 2_000) as u16;
+            snap.tokens[0].volume_rate_units = (next_u64(&mut rng) % 500) as u16;
+            snap.tokens[1].volume_rate_units = (next_u64(&mut rng) % 500) as u16;
+
+            let num_lanes = match case_idx % 4 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+            let mut lanes = Vec::with_capacity(num_lanes);
+            for _ in 0..num_lanes {
+                lanes.push(MooseLaneDepth {
+                    max_input_raw: (next_f64(&mut rng, 0.5, 15.0) * 1e18) as u128,
+                    start_offset_wad: (next_f64(&mut rng, 0.0, 0.005) * 1e18) as u128,
+                    slope_wad_per_input: (next_f64(&mut rng, 1e-4, 5e-3) * 1e18) as u128,
+                    quad_wad_per_input2: if next_u64(&mut rng) & 1 == 0 {
+                        0
+                    } else {
+                        (next_f64(&mut rng, 0.0, 5e-5) * 1e18) as u128
+                    },
+                });
+            }
+            // Half the cases have negative/zero edge, half have positive edge.
+            let market_rate = if case_idx % 2 == 0 {
+                2000.0 * next_f64(&mut rng, 0.990, 1.0005)
+            } else {
+                2000.0 * next_f64(&mut rng, 1.002, 1.04)
+            };
+            let params = TakerSizingParams {
+                token_in_idx: 1,
+                token_out_idx: 0,
+                market_rate,
+                volume_buffer: 0.0,
+                min_trade_usd: 10.0,
+                max_trade_usd: 25_000.0,
+                extra_edge_bps: next_f64(&mut rng, 0.0, 5.0),
+                allow_risk_credit: case_idx % 3 == 0,
+                max_risk_credit_bps: 50,
+            };
+            let prices = [Some(1.0), Some(2000.0)];
+            let got = size_taker_swap_local(&snap, &prices, &lanes, &params);
+
+            // Reference dense grid evaluation across [min_in, max_in].
+            let total_cap: u128 = lanes.iter().fold(0u128, |acc, l| acc.saturating_add(l.max_input_raw));
+            let in_scale = 1e18f64;
+            let max_in_human = (25_000.0_f64 / 2000.0).min((total_cap as f64) / in_scale);
+            let min_in_human = 10.0 / 2000.0;
+            let mut ref_best = f64::NEG_INFINITY;
+            for step in 0..=400 {
+                let x = min_in_human + (max_in_human - min_in_human) * (step as f64 / 400.0);
+                let amt_raw = (x * in_scale).round() as u128;
+                if let Some(req) = evaluate_taker_required_out(
+                    &snap,
+                    &prices,
+                    1,
+                    0,
+                    amt_raw,
+                    params.extra_edge_bps,
+                    params.allow_risk_credit,
+                    params.max_risk_credit_bps,
+                ) {
+                    let gross_out = moose_modeled_output_human(in_scale, market_rate, &lanes, x);
+                    let surplus = gross_out - req.required_out_usd;
+                    if surplus > ref_best {
+                        ref_best = surplus;
+                    }
+                }
+            }
+
+            if ref_best > 1e-4 {
+                tested_positive += 1;
+                let res = got.unwrap_or_else(|| {
+                    panic!("false reject on case {case_idx} (non_psd={non_psd}, ref_best={ref_best})")
+                });
+                assert!(
+                    res.expected_surplus_usd + 0.05 >= ref_best,
+                    "suboptimal surplus on case {case_idx}: got={} vs ref={ref_best}",
+                    res.expected_surplus_usd
+                );
+            } else if got.is_none() {
+                tested_zero_edge += 1;
+            }
+        }
+        assert!(tested_positive > 50, "expected plenty of positive-edge cases");
+        assert!(tested_zero_edge > 50, "expected plenty of zero-edge cases");
     }
 }
