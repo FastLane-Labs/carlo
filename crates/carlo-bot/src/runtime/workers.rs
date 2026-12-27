@@ -112,6 +112,21 @@ impl DefaultLendingCapitalManager {
     }
 }
 
+#[derive(Debug)]
+struct LendingPartialFailure {
+    actions_executed: usize,
+    trigger_risk_republish: bool,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for LendingPartialFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.reason)
+    }
+}
+
+impl std::error::Error for LendingPartialFailure {}
+
 impl CapitalManager for DefaultLendingCapitalManager {
     fn name(&self) -> &'static str {
         "default-lending-capital"
@@ -136,6 +151,17 @@ impl CapitalManager for DefaultLendingCapitalManager {
                 input.protective_only,
             )
             .await?;
+            if out.had_error || out.critical_unrecoverable {
+                return Err(anyhow::Error::new(LendingPartialFailure {
+                    actions_executed: usize::from(out.executed_any),
+                    trigger_risk_republish: out.executed_any,
+                    reason: if out.had_error {
+                        "lending maintenance action failed during cycle"
+                    } else {
+                        "unrecoverable critical lending health/coverage"
+                    },
+                }));
+            }
             Ok(CapitalCycleOutcome {
                 actions_executed: usize::from(out.executed_any),
                 trigger_risk_republish: out.executed_any,
@@ -432,11 +458,15 @@ impl AsyncWorkers {
                             });
                         }
                         Err(err) => {
+                            let (actions_executed, trigger_risk_republish) = err
+                                .downcast_ref::<LendingPartialFailure>()
+                                .map(|pf| (pf.actions_executed, pf.trigger_risk_republish))
+                                .unwrap_or((0, false));
                             warn!(module, error = %err, "capital cycle failed");
                             let _ = w.event_tx.send(Event::CapitalCycleDone {
                                 module,
-                                actions_executed: 0,
-                                trigger_risk_republish: false,
+                                actions_executed,
+                                trigger_risk_republish,
                                 ok: false,
                             });
                         }

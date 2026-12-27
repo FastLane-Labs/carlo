@@ -182,20 +182,13 @@ pub async fn run_refill_cycle(
         cfg.gas.min_priority_fee_gwei,
     );
     let base_fee = compute_fee_cap(head.base_fee_wei, cfg.gas.base_fee_headroom_blocks, base_tip);
-
-    let (nonce, tip_wei, fee_cap_wei) = if let Some(pending) = &plan.pending_tx {
-        let prev_tip: u128 = pending.max_priority_fee_per_gas.parse().unwrap_or(0);
-        let prev_fee: u128 = pending.max_fee_per_gas.parse().unwrap_or(0);
-        let bumped_tip = prev_tip.saturating_mul(100 + bump_pct).div_ceil(100).max(base_tip);
-        let bumped_fee = prev_fee
-            .saturating_mul(100 + bump_pct)
-            .div_ceil(100)
-            .max(base_fee)
-            .max(bumped_tip);
-        (pending.nonce, bumped_tip, bumped_fee)
-    } else {
-        (acct.latest_nonce, base_tip, base_fee)
-    };
+    let (nonce, tip_wei, fee_cap_wei) = select_refill_nonce_and_fees(
+        plan.pending_tx.as_ref(),
+        acct.latest_nonce,
+        base_tip,
+        base_fee,
+        bump_pct,
+    );
 
     let signed = refiller.sign_eip1559(&Eip1559Tx {
         chain_id: cfg.chain.chain_id,
@@ -216,13 +209,28 @@ pub async fn run_refill_cycle(
         max_fee_per_gas: fee_cap_wei.to_string(),
         max_priority_fee_per_gas: tip_wei.to_string(),
         submitted_at_unix: chrono::Utc::now().timestamp(),
+        broadcast_accepted: false,
     });
     plan.save(&state_path)?;
 
     if let Err(err) = rpc.send_raw_transaction(&signed.raw_tx).await
         && !is_already_known_error(&err)
     {
+        // If a prior mid-send crash actually placed a tx into mempool at this nonce, mark it
+        // accepted so the next cycle bumps replacement fees once.
+        let msg = err.to_string().to_ascii_lowercase();
+        if (msg.contains("replacement transaction underpriced") || msg.contains("underpriced"))
+            && let Some(p) = plan.pending_tx.as_mut()
+        {
+            p.broadcast_accepted = true;
+            let _ = plan.save(&state_path);
+        }
         return Err(err);
+    }
+
+    if let Some(p) = plan.pending_tx.as_mut() {
+        p.broadcast_accepted = true;
+        plan.save(&state_path)?;
     }
 
     match wait_for_refill_receipt(rpc, signed.tx_hash, Duration::from_secs(15)).await {
@@ -313,4 +321,91 @@ fn parse_bytes32(hex_str: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn select_refill_nonce_and_fees(
+    pending: Option<&PendingRefillTx>,
+    latest_nonce: u64,
+    base_tip: u128,
+    base_fee: u128,
+    bump_pct: u128,
+) -> (u64, u128, u128) {
+    const MAX_REFILL_FEE_MULTIPLIER: u128 = 20;
+    let max_tip_cap = base_tip.saturating_mul(MAX_REFILL_FEE_MULTIPLIER).max(base_tip);
+    let max_fee_cap = base_fee
+        .saturating_mul(MAX_REFILL_FEE_MULTIPLIER)
+        .max(max_tip_cap);
+
+    if let Some(pending) = pending {
+        if pending.broadcast_accepted {
+            let prev_tip: u128 = pending.max_priority_fee_per_gas.parse().unwrap_or(0);
+            let prev_fee: u128 = pending.max_fee_per_gas.parse().unwrap_or(0);
+            let bumped_tip = prev_tip
+                .saturating_mul(100 + bump_pct)
+                .div_ceil(100)
+                .max(base_tip)
+                .min(max_tip_cap);
+            let bumped_fee = prev_fee
+                .saturating_mul(100 + bump_pct)
+                .div_ceil(100)
+                .max(base_fee)
+                .min(max_fee_cap)
+                .max(bumped_tip);
+            (pending.nonce, bumped_tip, bumped_fee)
+        } else {
+            // Previous attempt was never confirmed accepted by the RPC (e.g. rejected for
+            // insufficient funds or crashed pre-send); reuse the exact persisted nonce at fresh
+            // base fees instead of compounding fees on every failed cycle.
+            (pending.nonce, base_tip, base_fee)
+        }
+    } else {
+        (latest_nonce, base_tip, base_fee)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_refill_broadcast_never_compounds_fees_and_accepted_replacements_are_capped() {
+        let base_tip = 2_000_000_000u128; // 2 gwei
+        let base_fee = 60_000_000_000u128; // 60 gwei
+
+        // Unaccepted pending tx (e.g. RPC rejected for insufficient funds) must keep the exact
+        // same nonce and reset to fresh base fees rather than compounding 15% per retry cycle.
+        let rejected_pending = PendingRefillTx {
+            nonce: 7,
+            tx_hash: "0x00".to_owned(),
+            raw_tx_hex: "0x00".to_owned(),
+            max_fee_per_gas: (base_fee * 5).to_string(),
+            max_priority_fee_per_gas: (base_tip * 5).to_string(),
+            submitted_at_unix: 0,
+            broadcast_accepted: false,
+        };
+        let (nonce, tip, fee) =
+            select_refill_nonce_and_fees(Some(&rejected_pending), 7, base_tip, base_fee, 15);
+        assert_eq!(nonce, 7);
+        assert_eq!(tip, base_tip);
+        assert_eq!(fee, base_fee);
+
+        // Accepted pending tx bumps by 15% and caps strictly at 20x base fee / tip.
+        let mut accepted = PendingRefillTx {
+            broadcast_accepted: true,
+            max_fee_per_gas: base_fee.to_string(),
+            max_priority_fee_per_gas: base_tip.to_string(),
+            ..rejected_pending
+        };
+        for _ in 0..50 {
+            let (n, t, f) =
+                select_refill_nonce_and_fees(Some(&accepted), 7, base_tip, base_fee, 15);
+            assert_eq!(n, 7);
+            assert!(t <= base_tip * 20);
+            assert!(f <= base_fee * 20);
+            accepted.max_priority_fee_per_gas = t.to_string();
+            accepted.max_fee_per_gas = f.to_string();
+        }
+        assert_eq!(accepted.max_priority_fee_per_gas.parse::<u128>().unwrap(), base_tip * 20);
+        assert_eq!(accepted.max_fee_per_gas.parse::<u128>().unwrap(), base_fee * 20);
+    }
 }

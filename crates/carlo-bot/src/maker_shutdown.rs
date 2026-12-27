@@ -467,8 +467,8 @@ fn bump_wei(prev: u128, pct: u64) -> u128 {
 }
 
 /// Installs OS process signal handlers returning `(shutdown_rx, prepare_shutdown_rx)`:
-/// - `SIGINT` and (on Unix) `SIGTERM` trigger graceful shutdown (`shutdown_rx = true`). Repeated
-///   signals are logged and ignored so a second signal cannot bypass on-chain disable confirmation.
+/// - `SIGINT` and (on Unix) `SIGTERM` / `SIGHUP` trigger graceful shutdown (`shutdown_rx = true`).
+///   Repeated signals are logged and ignored so a second signal cannot bypass on-chain disable confirmation.
 /// - On Unix, `SIGUSR1` triggers two-phase prepare-shutdown (`prepare_shutdown_rx = true`) on a
 ///   separate channel so a pending `SIGUSR1` can never displace `SIGTERM`.
 pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiver<bool>) {
@@ -483,6 +483,8 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             let mut sigint =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+            let mut sighup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
             let mut triggered = false;
             loop {
                 tokio::select! {
@@ -498,6 +500,13 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                             let _ = s.recv().await;
                         } else {
                             let _ = tokio::signal::ctrl_c().await;
+                        }
+                    } => {}
+                    _ = async {
+                        if let Some(s) = sighup.as_mut() {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
                         }
                     } => {}
                 }

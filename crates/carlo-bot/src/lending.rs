@@ -36,6 +36,8 @@ use tracing::{error, info, warn};
 #[derive(Clone, Debug)]
 pub struct LendingCycleOutcome {
     pub executed_any: bool,
+    pub had_error: bool,
+    pub critical_unrecoverable: bool,
     pub latest_head: BlockHead,
     pub latest_snapshot: DecodedPoolSnapshot,
 }
@@ -56,6 +58,8 @@ pub async fn run_lending_cycle(
     if !cfg.lending.enabled {
         return Ok(LendingCycleOutcome {
             executed_any: false,
+            had_error: false,
+            critical_unrecoverable: false,
             latest_head: initial_head.clone(),
             latest_snapshot: initial_snap.clone(),
         });
@@ -77,6 +81,7 @@ pub async fn run_lending_cycle(
     let mut head = initial_head.clone();
     let mut snap = initial_snap.clone();
     let mut executed_any = false;
+    let mut critical_unrecoverable = false;
     let max_phases = cfg.runtime.lending_max_phases_per_cycle.max(1);
 
     for phase in 0..max_phases {
@@ -96,6 +101,7 @@ pub async fn run_lending_cycle(
             {
                 let hf = (nv.health_factor_wad as f64) / (WAD_18 as f64);
                 if hf <= cfg.lending.neverland.critical_health_factor {
+                    critical_unrecoverable = true;
                     error!(
                         health_factor = format!("{hf:.3}"),
                         critical_hf = cfg.lending.neverland.critical_health_factor,
@@ -109,6 +115,7 @@ pub async fn run_lending_cycle(
                 if v.debt_assets > 0 && v.liability_value > 0 {
                     let cov = (v.collateral_value as f64) / (v.liability_value as f64);
                     if cov <= cfg.lending.euler.critical_coverage {
+                        critical_unrecoverable = true;
                         error!(
                             liability_vault = %format_address(&v.liability_vault),
                             coverage = format!("{cov:.3}"),
@@ -144,6 +151,8 @@ pub async fn run_lending_cycle(
                     // Stop this cycle safely; next tick re-reads canonical state from scratch.
                     return Ok(LendingCycleOutcome {
                         executed_any,
+                        had_error: true,
+                        critical_unrecoverable,
                         latest_head: head,
                         latest_snapshot: snap,
                     });
@@ -167,6 +176,8 @@ pub async fn run_lending_cycle(
 
     Ok(LendingCycleOutcome {
         executed_any,
+        had_error: false,
+        critical_unrecoverable,
         latest_head: head,
         latest_snapshot: snap,
     })

@@ -245,6 +245,31 @@ impl Default for RpcClientConfig {
     }
 }
 
+/// Redacts embedded credentials (`user:pass@`), path segments (e.g. API keys like `/v2/<key>`),
+/// and query parameters from an HTTP/HTTPS RPC URL before writing it to logs or error strings.
+pub fn redact_rpc_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted-rpc-url>".to_owned();
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    let has_sensitive_tail = tail.len() > 1 && tail != "/";
+    if has_sensitive_tail {
+        format!("{scheme}://{host_port}/<redacted>")
+    } else if tail == "/" {
+        format!("{scheme}://{host_port}/")
+    } else {
+        format!("{scheme}://{host_port}")
+    }
+}
+
 /// Single entry inside a JSON-RPC 2.0 batch submitted via [`RpcClient::call_batch`].
 #[derive(Clone, Debug)]
 pub struct RpcBatchRequest {
@@ -389,13 +414,14 @@ impl RpcClient {
 
         let mut last_err = None;
         for url in &self.urls {
+            let safe_url = redact_rpc_url(url);
             match self.http.post(url).json(&body).send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     let parsed: Value = match resp.json().await {
                         Ok(v) => v,
                         Err(e) => {
-                            last_err = Some(anyhow!("{url} HTTP {status} decode error: {e}"));
+                            last_err = Some(anyhow!("{safe_url} HTTP {status} decode error: {e}"));
                             continue;
                         }
                     };
@@ -406,22 +432,24 @@ impl RpcClient {
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown rpc error");
                         if is_failover_rpc_error(status, code, msg) {
-                            last_err = Some(anyhow!("{url} rpc {method} (HTTP {status}, code={code:?}): {msg}"));
+                            last_err = Some(anyhow!(
+                                "{safe_url} rpc {method} (HTTP {status}, code={code:?}): {msg}"
+                            ));
                             continue;
                         }
                         return Err(anyhow!("rpc {method}: {msg}"));
                     }
                     if status.as_u16() == 429 || status.is_server_error() {
-                        last_err = Some(anyhow!("{url} HTTP {status} for {method}"));
+                        last_err = Some(anyhow!("{safe_url} HTTP {status} for {method}"));
                         continue;
                     }
                     if let Some(res) = parsed.get("result") {
                         return Ok(res.clone());
                     }
-                    last_err = Some(anyhow!("{url}: missing result field"));
+                    last_err = Some(anyhow!("{safe_url}: missing result field"));
                 }
                 Err(e) => {
-                    last_err = Some(anyhow!("{url} transport error: {e}"));
+                    last_err = Some(anyhow!("{safe_url} transport error: {}", e.without_url()));
                 }
             }
         }
@@ -475,17 +503,18 @@ impl RpcClient {
         }
         let mut last_err = None;
         for url in &self.urls {
+            let safe_url = redact_rpc_url(url);
             match self.http.post(url).json(&batch).send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     if !status.is_success() {
-                        last_err = Some(anyhow!("{url} HTTP {status} for batch"));
+                        last_err = Some(anyhow!("{safe_url} HTTP {status} for batch"));
                         continue;
                     }
                     let items: Vec<Value> = match resp.json().await {
                         Ok(v) => v,
                         Err(e) => {
-                            last_err = Some(anyhow!("{url} batch decode error: {e}"));
+                            last_err = Some(anyhow!("{safe_url} batch decode error: {e}"));
                             continue;
                         }
                     };
@@ -529,7 +558,12 @@ impl RpcClient {
                         .collect();
                     return Ok(out);
                 }
-                Err(e) => last_err = Some(anyhow!("{url} batch transport error: {e}")),
+                Err(e) => {
+                    last_err = Some(anyhow!(
+                        "{safe_url} batch transport error: {}",
+                        e.without_url()
+                    ));
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("all RPC endpoints failed for batch")))
@@ -2228,5 +2262,25 @@ mod tests {
         assert_eq!(logs102[0].topics, vec![*topics::XSTOCK_MULTIPLIER_SCHEDULED]);
         assert_eq!(filter_changes_hits.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn redact_rpc_url_strips_userinfo_api_paths_and_query_strings() {
+        assert_eq!(
+            redact_rpc_url("https://user:secret@rpc.example.com:8545/v2/my-api-key?token=abc"),
+            "https://rpc.example.com:8545/<redacted>"
+        );
+        assert_eq!(
+            redact_rpc_url("https://rpc.monad.xyz"),
+            "https://rpc.monad.xyz"
+        );
+        assert_eq!(
+            redact_rpc_url("http://127.0.0.1:8545/"),
+            "http://127.0.0.1:8545/"
+        );
+        assert_eq!(
+            redact_rpc_url("https://rpc.example.com?key=secret"),
+            "https://rpc.example.com/<redacted>"
+        );
     }
 }
