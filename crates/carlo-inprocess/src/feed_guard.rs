@@ -261,6 +261,12 @@ impl FeedSilence {
             .heard_envelope(engine, env.as_feed_health_ref(), env.packet.as_ref(), now_ns);
     }
 
+    /// Maximum time `inst` may go without a fresh envelope before being marked stale.
+    #[inline]
+    pub fn limit_for(&self, inst: &InstrumentId) -> u64 {
+        self.inner.limit_ns(inst)
+    }
+
     /// Earliest deadline at which any live feed exceeds its silence limit.
     pub fn next_check_ns(&self) -> Option<u64> {
         self.inner.next_check_ns()

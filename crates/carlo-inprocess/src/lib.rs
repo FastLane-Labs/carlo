@@ -1183,13 +1183,28 @@ mod tests {
             "/../../config/monte_signals.example.json"
         ));
         let example_raw = std::fs::read_to_string(example_path).unwrap();
+        // Must pass Monte's own semantic `SignalRunnerConfig` validator (including qualified
+        // `SignalName:identifier` IDs) so `monte_signal_runner --validate-only` succeeds verbatim.
+        let validated_sr = monte_config::SignalRunnerConfig::from_json(&example_raw)
+            .expect("config/monte_signals.example.json must pass Monte SignalRunnerConfig::from_json");
+        assert_eq!(validated_sr.stale_feed_age_seconds, Some(10.0));
         let example = load_monte_config(&example_raw).unwrap();
         assert_eq!(example.source_kind, "SignalRunnerConfig");
         assert_eq!(example.strategy.feeds.len(), 3);
         assert_eq!(
             example.named_outputs.get("mon_fair_usd").map(SignalId::as_str),
-            Some("mon_fair_usd")
+            Some("LinearCombination:mon_fair_usd")
         );
+        // Must also validate cleanly with quickstart.toml in inline `carlo-inprocess` mode,
+        // including both taker pairs (enabled explicitly here).
+        let mut qs_cfg = quickstart_cfg();
+        qs_cfg.taker.enabled = true;
+        let qs_plan = MontePlan::from_json(&qs_cfg, &example_raw, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .expect("quickstart.toml + config/monte_signals.example.json must validate cleanly");
+        assert_eq!(qs_plan.valuation_count(), 1);
+        assert_eq!(qs_plan.rate_count(), 2);
     }
 
     #[test]

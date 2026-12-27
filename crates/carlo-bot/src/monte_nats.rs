@@ -121,12 +121,14 @@ fn default_true() -> bool {
     true
 }
 
+type UnscopedOwner = (&'static str, String);
+
 #[derive(Clone, Default)]
 pub struct StrategyStreamTracker {
     sessions: Arc<Mutex<HashMap<String, (String, u64)>>>,
     allowed_strategies: Arc<HashSet<String>>,
     accept_valuations: bool,
-    unscoped_owners: Arc<Mutex<HashMap<String, Option<String>>>>,
+    unscoped_owners: Arc<Mutex<HashMap<String, Option<UnscopedOwner>>>>,
     known_valuation_keys: Arc<HashSet<String>>,
 }
 
@@ -154,7 +156,13 @@ impl StrategyStreamTracker {
         }
     }
 
-    fn check_unscoped_write(&self, kind_tag: &str, key: &str, sid: &str) -> std::result::Result<bool, bool> {
+    fn check_unscoped_write(
+        &self,
+        kind_tag: &str,
+        key: &str,
+        source_kind: &'static str,
+        source_id: &str,
+    ) -> std::result::Result<bool, bool> {
         if self.allowed_strategies.len() == 1 {
             return Ok(true);
         }
@@ -165,17 +173,21 @@ impl StrategyStreamTracker {
         let mut guard = self.unscoped_owners.lock().expect("unscoped owners lock");
         match guard.get_mut(&owner_key) {
             None => {
-                guard.insert(owner_key, Some(sid.to_owned()));
+                guard.insert(owner_key, Some((source_kind, source_id.to_owned())));
                 Ok(true)
             }
-            Some(Some(existing)) if existing == sid => Ok(true),
+            Some(Some((existing_kind, existing_id)))
+                if *existing_kind == source_kind && existing_id == source_id =>
+            {
+                Ok(true)
+            }
             Some(slot @ Some(_)) => {
-                let prev = slot.take().unwrap_or_default();
+                let (prev_kind, prev_id) = slot.take().unwrap_or(("", String::new()));
                 warn!(
                     key = %key,
-                    first_strategy = %prev,
-                    second_strategy = %sid,
-                    "wildcard Monte NATS subscription saw multiple strategies publishing the same key; invalidating ambiguous unscoped key"
+                    first_source = %format!("{prev_kind}:{prev_id}"),
+                    second_source = %format!("{source_kind}:{source_id}"),
+                    "wildcard Monte NATS subscription saw multiple publishers for the same key; invalidating ambiguous unscoped key"
                 );
                 Err(true)
             }
@@ -442,7 +454,8 @@ pub fn parse_nats_payload(
                         .collect();
                         for k in keys {
                             let sk = scoped_key(Some(sid), k);
-                            let unscoped_perm = tracker.check_unscoped_write("val", k, sid);
+                            let unscoped_perm =
+                                tracker.check_unscoped_write("val", k, "strategy", sid);
                             match actor.fair_value_number {
                                 Some(fv) if valid && fv.is_finite() && fv > 0.0 => {
                                     batch.push((sk, fv, true, status.timestamp_ns));
@@ -476,7 +489,7 @@ pub fn parse_nats_payload(
                             valid: true,
                             source_timestamp_ns: status.timestamp_ns,
                         });
-                        match tracker.check_unscoped_write("pos", &pos.instrument, sid) {
+                        match tracker.check_unscoped_write("pos", &pos.instrument, "strategy", sid) {
                             Ok(true) => out.push(SignalDelta::Short {
                                 key: pos.instrument.clone(),
                                 position: pos.position,
@@ -683,7 +696,8 @@ fn parse_signal_runner_envelope(
     }
     let group = env.group.trim();
     let session_id = env.session_id.trim();
-    let sequence = (env.sequence > 0 || !session_id.is_empty()).then_some(env.sequence);
+    // `monte_signal_runner` numbers sequences starting at 1; 0 means omitted/unsequenced.
+    let sequence = (env.sequence > 0).then_some(env.sequence);
     if !tracker.accept_signal_runner(group, name, session_id, sequence) {
         return;
     }
@@ -719,8 +733,10 @@ fn parse_signal_runner_envelope(
     }
 
     push_one(out, scoped_key(Some(group), name), val, ok, ts_ns);
-    let tag = if is_valuation { "sr_val" } else { "sr_rate" };
-    match tracker.check_unscoped_write(tag, name, group) {
+    // Share the `"val"` unscoped namespace with `StrategyStatus` so mixed wildcard publishers
+    // writing to the same valuation key fail closed instead of silently overwriting each other.
+    let tag = if is_valuation { "val" } else { "rate" };
+    match tracker.check_unscoped_write(tag, name, "signal_runner", group) {
         Ok(true) => push_one(out, name.to_owned(), val, ok, ts_ns),
         Err(_) => push_one(out, name.to_owned(), 0.0, false, None),
         Ok(false) => {}
@@ -1164,5 +1180,257 @@ mod tests {
 
             srv.await.unwrap();
         });
+    }
+
+    #[test]
+    fn quickstart_out_of_process_subjects_route_valuations_and_taker_rates_disjointly() {
+        use carlo_core::config::BotConfig;
+        use std::path::Path;
+
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/quickstart.toml"
+        ));
+        let cfg = BotConfig::load_with_options(path, true).unwrap();
+
+        // Valuation and taker rate subscriptions must be disjoint so each runner output routes
+        // into its intended store without sequence-tracker shadowing.
+        assert!(
+            cfg.monte
+                .valuation_subjects
+                .iter()
+                .any(|s| s == "signal.carlo_quickstart.mon_fair_usd")
+        );
+        assert!(
+            !cfg.monte
+                .valuation_subjects
+                .iter()
+                .any(|s| s == "signal.carlo_quickstart.*"),
+            "valuation_subjects must not wildcard-capture taker rate outputs"
+        );
+        assert!(
+            cfg.taker
+                .rate_subjects
+                .iter()
+                .any(|s| s == "signal.carlo_quickstart.wmon_dex_bid_usd")
+        );
+        assert!(
+            cfg.taker
+                .rate_subjects
+                .iter()
+                .any(|s| s == "signal.carlo_quickstart.wmon_dex_ask_usd")
+        );
+
+        let tracker = StrategyStreamTracker::new(&[], true);
+        let mut state = SignalState::new();
+        let now = Instant::now();
+        let ts = 1_750_000_000_000_000_000u64;
+        state.set_clock_unix_ns(ts);
+
+        let val_payload = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "sr-qs",
+            "sequence": 1,
+            "group": "carlo_quickstart",
+            "name": "mon_fair_usd",
+            "signal_id": "LinearCombination:mon_fair_usd",
+            "value": 0.050,
+            "valid": true,
+            "event_ts_ns": ts
+        })
+        .to_string();
+        let ask_payload = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "sr-qs",
+            "sequence": 1,
+            "group": "carlo_quickstart",
+            "name": "wmon_dex_ask_usd",
+            "signal_id": "PriceForNotional:wmon_dex_ask_usd",
+            "value": 0.049,
+            "valid": true,
+            "event_ts_ns": ts
+        })
+        .to_string();
+        let bid_payload = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "sr-qs",
+            "sequence": 1,
+            "group": "carlo_quickstart",
+            "name": "wmon_dex_bid_usd",
+            "signal_id": "PriceForNotional:wmon_dex_bid_usd",
+            "value": 0.051,
+            "valid": true,
+            "event_ts_ns": ts
+        })
+        .to_string();
+
+        apply_nats_payload_to_state(
+            SubjectKind::DirectValuation,
+            "signal.carlo_quickstart.mon_fair_usd",
+            val_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+        apply_nats_payload_to_state(
+            SubjectKind::DirectTakerRate,
+            "signal.carlo_quickstart.wmon_dex_ask_usd",
+            ask_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+        apply_nats_payload_to_state(
+            SubjectKind::DirectTakerRate,
+            "signal.carlo_quickstart.wmon_dex_bid_usd",
+            bid_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+
+        let ttl = Duration::from_secs(5);
+        assert_eq!(
+            state.get_valuation_scoped(None, "mon_fair_usd", now, ttl),
+            Some(0.050)
+        );
+        assert_eq!(
+            state.get_market_rate_scoped(None, "wmon_dex_ask_usd", now, ttl),
+            Some(0.049)
+        );
+        assert_eq!(
+            state.get_market_rate_scoped(None, "wmon_dex_bid_usd", now, ttl),
+            Some(0.051)
+        );
+    }
+
+    #[test]
+    fn mixed_strategy_status_and_signal_runner_publishers_fail_closed_on_wildcard_collision() {
+        let tracker = StrategyStreamTracker::new(&[], true);
+        let mut state = SignalState::new();
+        let now = Instant::now();
+        let ts = 1_750_000_000_000_000_000u64;
+        state.set_clock_unix_ns(ts);
+        let ttl = Duration::from_secs(5);
+
+        let status_payload = serde_json::json!({
+            "strategy_id": "carlo_quickstart",
+            "session_id": "bot-1",
+            "sequence": 1,
+            "timestamp_ns": ts,
+            "feeds_valid": true,
+            "actors": [{
+                "actor_id": "mon_fair_usd",
+                "actor_type": "Quoter",
+                "instrument": "COINBASE.MONUSD",
+                "valuation": "mon_fair_usd",
+                "fair_value": 24.0,
+                "fair_value_number": 24.0,
+                "fair_value_is_valid": true
+            }],
+            "positions": []
+        })
+        .to_string();
+        let runner_payload = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "sr-1",
+            "sequence": 1,
+            "group": "carlo_quickstart",
+            "name": "mon_fair_usd",
+            "signal_id": "LinearCombination:mon_fair_usd",
+            "value": 25.0,
+            "valid": true,
+            "event_ts_ns": ts
+        })
+        .to_string();
+
+        apply_nats_payload_to_state(
+            SubjectKind::StrategyStatus,
+            "strategy.carlo_quickstart.status",
+            status_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+        assert_eq!(
+            state.get_valuation_scoped(None, "mon_fair_usd", now, ttl),
+            Some(24.0)
+        );
+
+        // Even when strategy_id and signal_runner group share the same name, two distinct
+        // publisher sources writing the same unscoped valuation key must fail closed.
+        apply_nats_payload_to_state(
+            SubjectKind::DirectValuation,
+            "signal.carlo_quickstart.mon_fair_usd",
+            runner_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+        assert_eq!(
+            state.get_valuation_scoped(None, "mon_fair_usd", now, ttl),
+            None,
+            "ambiguous unscoped valuation from mixed strategy_status and signal_runner must fail closed"
+        );
+    }
+
+    #[test]
+    fn unsequenced_signal_runner_envelope_with_session_id_still_delivers_invalidations() {
+        let tracker = StrategyStreamTracker::new(&[], true);
+        let mut state = SignalState::new();
+        let now = Instant::now();
+        let ts = 1_750_000_000_000_000_000u64;
+        state.set_clock_unix_ns(ts);
+        let ttl = Duration::from_secs(5);
+
+        let valid_payload = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "custom-pub-1",
+            "group": "g",
+            "name": "mon_fair_usd",
+            "signal_id": "LinearCombination:mon_fair_usd",
+            "value": 25.0,
+            "valid": true,
+            "event_ts_ns": ts
+        })
+        .to_string();
+        let invalid_payload = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "custom-pub-1",
+            "group": "g",
+            "name": "mon_fair_usd",
+            "signal_id": "LinearCombination:mon_fair_usd",
+            "value": null,
+            "valid": false,
+            "event_ts_ns": ts + 1_000
+        })
+        .to_string();
+
+        apply_nats_payload_to_state(
+            SubjectKind::DirectValuation,
+            "signal.g.mon_fair_usd",
+            valid_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+        assert_eq!(
+            state.get_valuation_scoped(None, "mon_fair_usd", now, ttl),
+            Some(25.0)
+        );
+
+        apply_nats_payload_to_state(
+            SubjectKind::DirectValuation,
+            "signal.g.mon_fair_usd",
+            invalid_payload.as_bytes(),
+            &tracker,
+            &mut state,
+            now,
+        );
+        assert_eq!(
+            state.get_valuation_scoped(None, "mon_fair_usd", now, ttl),
+            None,
+            "omitted sequence with session_id must not suppress subsequent valid=false invalidations"
+        );
     }
 }

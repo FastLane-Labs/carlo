@@ -57,8 +57,9 @@ cd ../carlo
 cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --doctor --listen-secs 5
 cargo run --release -p carlo-inprocess -- --config config/quickstart.toml --shadow-mode local
 
-# Option B (Out-of-process headless signals via `monte_signal_runner` + `carlo-bot`):
-# (in ../monte) cargo run --release --bin monte_signal_runner -- --config ../carlo/config/monte_signals.example.json
+# Option B (Out-of-process headless signals via `monte_signal_runner` + `carlo-bot`;
+# `--allow-unauthenticated-nats` is ONLY for the zero-credential local Docker sandbox):
+# (in ../monte) cargo run --release --bin monte_signal_runner -- --config ../carlo/config/monte_signals.example.json --allow-unauthenticated-nats
 # (in ../carlo) cargo run --release -p carlo-bot -- run --config config/quickstart.toml --shadow-mode local
 ```
 
