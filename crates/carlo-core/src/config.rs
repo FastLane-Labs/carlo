@@ -1328,6 +1328,68 @@ impl BotConfig {
             })?;
         }
 
+        if !self.monte.pair_spreads_bps.is_empty() {
+            let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+            for (raw_key, &bps) in &self.monte.pair_spreads_bps {
+                let parts: Vec<&str> = raw_key.split('/').collect();
+                if parts.len() != 2 {
+                    bail!(
+                        "monte.pair_spreads_bps key '{raw_key}' must have the format \"SYMA/SYMB\""
+                    );
+                }
+                let (sym_a, sym_b) = (parts[0].trim(), parts[1].trim());
+                if sym_a.is_empty() || sym_b.is_empty() {
+                    bail!(
+                        "monte.pair_spreads_bps key '{raw_key}' contains an empty token symbol"
+                    );
+                }
+                if !self.monte.tokens.is_empty() {
+                    let tok_a = self
+                        .monte
+                        .tokens
+                        .iter()
+                        .find(|t| t.symbol.eq_ignore_ascii_case(sym_a))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "monte.pair_spreads_bps key '{raw_key}' references unknown token symbol '{sym_a}'"
+                            )
+                        })?;
+                    let tok_b = self
+                        .monte
+                        .tokens
+                        .iter()
+                        .find(|t| t.symbol.eq_ignore_ascii_case(sym_b))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "monte.pair_spreads_bps key '{raw_key}' references unknown token symbol '{sym_b}'"
+                            )
+                        })?;
+                    if tok_a.symbol.eq_ignore_ascii_case(&tok_b.symbol) {
+                        bail!(
+                            "monte.pair_spreads_bps key '{raw_key}' cannot pair a token with itself"
+                        );
+                    }
+                    let la = tok_a.symbol.to_ascii_lowercase();
+                    let lb = tok_b.symbol.to_ascii_lowercase();
+                    let canonical = if la <= lb { (la, lb) } else { (lb, la) };
+                    if !seen_pairs.insert(canonical) {
+                        bail!(
+                            "duplicate unordered pair in monte.pair_spreads_bps: '{raw_key}'"
+                        );
+                    }
+                } else if sym_a.eq_ignore_ascii_case(sym_b) {
+                    bail!(
+                        "monte.pair_spreads_bps key '{raw_key}' cannot pair a token with itself"
+                    );
+                }
+                if !bps.is_finite() || !(0.0..=655.35).contains(&bps) {
+                    bail!(
+                        "monte.pair_spreads_bps['{raw_key}']={bps} out of range [0, 655.35]"
+                    );
+                }
+            }
+        }
+
         if !self.monte.max_feed_silence_secs.is_finite() || self.monte.max_feed_silence_secs <= 0.0 {
             bail!("monte.max_feed_silence_secs must be finite and > 0");
         }
@@ -1351,6 +1413,16 @@ impl BotConfig {
         }
         if self.cadence.max_price_tx_age_blocks == 0 {
             bail!("cadence.max_price_tx_age_blocks must be >= 1");
+        }
+        let max_age_u32 = u32::from(self.risk.max_age_blocks);
+        if (max_age_u32 > 1 && self.cadence.max_price_tx_age_blocks >= max_age_u32)
+            || (max_age_u32 == 1 && self.cadence.max_price_tx_age_blocks > 1)
+        {
+            bail!(
+                "cadence.max_price_tx_age_blocks ({}) must be strictly less than risk.max_age_blocks ({}) so delayed mempool price txs cannot revive expired pools",
+                self.cadence.max_price_tx_age_blocks,
+                self.risk.max_age_blocks
+            );
         }
         if self.cadence.fastlane.enabled && self.cadence.fastlane.bid_mon <= 0.0 {
             bail!("cadence.fastlane.bid_mon must be > 0 when FastLane is enabled");
@@ -2156,6 +2228,16 @@ mod tests {
         let base_toml = std::fs::read_to_string(&quickstart_path).unwrap();
         let aliased_toml = format!(
             "{}\n\
+             [[monte.tokens]]\n\
+             symbol = \"WETH\"\n\
+             address = \"0x5555555555555555555555555555555555555555\"\n\
+             decimals = 18\n\
+             category = 1\n\
+             is_rebasing = false\n\
+             fixed_price_usd = 2500.0\n\
+             bid_spread_bps = 2.0\n\
+             ask_spread_bps = 2.0\n\
+             volume_rate_bps_per_1000_usd = 0.0\n\n\
              [senders]\n\
              admin_key_env = \"CUSTOM_REFILLER_KEY\"\n\n\
              [lending.neverland.target_borrows_usd]\n\
@@ -2165,7 +2247,7 @@ mod tests {
             base_toml
                 .replace(
                     "\"USDC/WMON\" = 5.0",
-                    "\"USDC/WMON\" = 12.5\n\"WMON/USDC\" = 7.5"
+                    "\"USDC/WMON\" = 12.5\n\"WMON/WETH\" = 7.5"
                 )
                 .replace(
                     "target_mon = 44.0",
@@ -2257,5 +2339,49 @@ mod tests {
         let (_clean_cfg, clean_ignored) =
             BotConfig::from_json_value_with_diagnostics(clean_val, true).unwrap();
         assert!(clean_ignored.is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_bad_pair_spread_keys_and_unsafe_price_tx_age() {
+        let quickstart_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        let base_toml = std::fs::read_to_string(&quickstart_path).unwrap();
+        let base_table: toml::Table = toml::from_str(&base_toml).unwrap();
+        let (base_cfg, _) = BotConfig::from_toml_table_with_diagnostics(base_table, true).unwrap();
+
+        // Case-insensitive valid pair key passes.
+        let mut ok_ci = base_cfg.clone();
+        ok_ci.monte.pair_spreads_bps.clear();
+        ok_ci.monte.pair_spreads_bps.insert("usdc/wmon".to_owned(), 5.0);
+        assert!(ok_ci.validate_with_options(true).is_ok());
+
+        // Unknown token symbol fails.
+        let mut bad_sym = base_cfg.clone();
+        bad_sym.monte.pair_spreads_bps.insert("USDC/BOGUS".to_owned(), 5.0);
+        assert!(bad_sym.validate_with_options(true).is_err());
+
+        // Self-pair fails.
+        let mut self_pair = base_cfg.clone();
+        self_pair.monte.pair_spreads_bps.insert("USDC/USDC".to_owned(), 5.0);
+        assert!(self_pair.validate_with_options(true).is_err());
+
+        // Duplicate unordered pair fails.
+        let mut dup_pair = base_cfg.clone();
+        dup_pair.monte.pair_spreads_bps.insert("wmon/usdc".to_owned(), 8.0);
+        assert!(dup_pair.validate_with_options(true).is_err());
+
+        // Out-of-range spread fails.
+        let mut bad_range = base_cfg.clone();
+        bad_range.monte.pair_spreads_bps.insert("USDC/WMON".to_owned(), 700.0);
+        assert!(bad_range.validate_with_options(true).is_err());
+
+        // max_price_tx_age_blocks >= risk.max_age_blocks fails (risk of reviving expired pool).
+        let mut bad_age = base_cfg.clone();
+        bad_age.risk.max_age_blocks = 10;
+        bad_age.cadence.max_price_tx_age_blocks = 10;
+        assert!(bad_age.validate_with_options(true).is_err());
+
+        bad_age.cadence.max_price_tx_age_blocks = 9;
+        assert!(bad_age.validate_with_options(true).is_ok());
     }
 }

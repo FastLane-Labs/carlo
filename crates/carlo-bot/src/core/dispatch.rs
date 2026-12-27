@@ -251,6 +251,10 @@ impl<S: Strategy> EngineCore<S> {
                 continue;
             }
 
+            if snap.shadow_mode {
+                self.reject_action(act.client_tag, ActionRejectReason::ShadowModeBlocked);
+                continue;
+            }
             if snap.taker_contract == [0u8; 20] {
                 self.reject_action(act.client_tag, ActionRejectReason::NoTakerContract);
                 continue;
@@ -407,6 +411,9 @@ impl<S: Strategy> EngineCore<S> {
             });
             self.active_assignments
                 .insert(dispatch_id, assignment.clone());
+            if let Some(send_at) = act.send_at {
+                self.scheduled_send_at.insert(dispatch_id, send_at);
+            }
             self.strategy
                 .on_taker_dispatched(act.pair_key, self.world.now);
             self.world.telemetry.on_taker_attempt(
@@ -512,6 +519,9 @@ impl<S: Strategy> EngineCore<S> {
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
+        if let Some(send_at) = act.send_at {
+            self.scheduled_send_at.insert(dispatch_id, send_at);
+        }
         cmds.push(Command::SubmitTx(Box::new(TxDispatch {
             dispatch_id,
             client_tag: act.client_tag,
@@ -624,6 +634,9 @@ impl<S: Strategy> EngineCore<S> {
             });
             self.active_assignments
                 .insert(dispatch_id, leg_assign.clone());
+            if let Some(send_at) = leg.send_at {
+                self.scheduled_send_at.insert(dispatch_id, send_at);
+            }
             batch.push(TxDispatch {
                 dispatch_id,
                 client_tag: leg.client_tag,

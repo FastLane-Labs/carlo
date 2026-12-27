@@ -935,7 +935,7 @@ impl WorldState {
             && let Some(slot) = binding.val_slot()
         {
             self.signals
-                .set_valuation_slot(slot, 0.0, false, self.now, None);
+                .invalidate_valuation_slot_until_update(slot, self.now);
             return;
         }
         if let Some(ct) = self.cfg.find_token_by_address(&token)
@@ -947,7 +947,7 @@ impl WorldState {
         {
             let scoped = crate::signals::scoped_key(ct.monte_strategy_id.as_deref(), key);
             self.signals
-                .set_valuation(&scoped, 0.0, false, self.now, None);
+                .invalidate_valuation_until_update(&scoped, self.now);
         }
     }
 

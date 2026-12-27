@@ -8,8 +8,8 @@ use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS, PendingLaneTx, Pendi
 use crate::world::InFlightTx;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
 use carlo_core::proposal_tree::{
-    BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, RejectionOutcome,
-    SenderProposalOverlay,
+    BlockApplyOutcome, FinalizationOutcome, ProposalKey, ProposalNode, REASON_TREE_UNSYNCED,
+    RejectionOutcome, SenderProposalOverlay,
 };
 use carlo_core::sender_pool::SenderAccountSnapshot;
 use carlo_core::snapshot::DecodedPoolSnapshot;
@@ -164,6 +164,7 @@ impl<S: Strategy> EngineCore<S> {
         self.world
             .chain
             .seed_canonical(head.clone(), Arc::clone(&snap), sender_overlays, true)?;
+        self.clear_resnap_retry_state();
         if let Some(venues) = self.world.venues.as_mut() {
             venues.seed_canonical(&head);
         }
@@ -227,9 +228,7 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(venues) = self.world.venues.as_mut() {
             venues.seed_canonical(head);
         }
-        self.retry_resnap = None;
-        self.next_resnap_retry_at = None;
-        self.resnap_failures = 0;
+        self.clear_resnap_retry_state();
         self.buffered_inclusions.clear();
         self.world.using_fallback_rpc = from_fallback;
         self.world.xstock_multipliers.seed_from_snapshot(snap);
@@ -399,6 +398,9 @@ impl<S: Strategy> EngineCore<S> {
                         drained_accounts,
                         ..
                     } => {
+                        if self.world.is_chain_ready() {
+                            self.clear_resnap_retry_state();
+                        }
                         if reorg_detected {
                             if let Some(new_tip) = self.world.chain.active().cloned() {
                                 let reverted = diff_sender_overlays(
@@ -544,9 +546,7 @@ impl<S: Strategy> EngineCore<S> {
                     } => {
                         let epoch = self.world.chain.chain_epoch();
                         cmds.push(Command::BumpEpoch(epoch));
-                        if !self.world.prop_amm_bootstrap
-                            && reason != "tree_unsynced_needs_resnapshot"
-                        {
+                        if !self.world.prop_amm_bootstrap && reason != REASON_TREE_UNSYNCED {
                             let placeholder = Arc::new(DecodedPoolSnapshot::empty_placeholder(
                                 head.block_number,
                             ));
@@ -561,6 +561,7 @@ impl<S: Strategy> EngineCore<S> {
                                 sender_overlays,
                                 reorg_detected,
                             );
+                            self.clear_resnap_retry_state();
                             if let Some(venues) = self.world.venues.as_mut() {
                                 // Reseed marks pre-gap pools stale fail-closed; applying this
                                 // block's logs clears staleness only for pools with authoritative
@@ -942,12 +943,19 @@ impl<S: Strategy> EngineCore<S> {
         }
     }
 
+    #[inline]
+    fn clear_resnap_retry_state(&mut self) {
+        self.retry_resnap = None;
+        self.next_resnap_retry_at = None;
+        self.resnap_failures = 0;
+    }
+
     pub(super) fn request_resnapshot(&mut self, req: QueuedResnap, cmds: &mut Vec<Command>) {
         if self.resnap_in_flight {
             self.queued_resnap = Some(req);
             return;
         }
-        if req.reason == "chain_unsynced_awaiting_resnapshot"
+        if req.reason == REASON_TREE_UNSYNCED
             && self
                 .next_resnap_retry_at
                 .is_some_and(|retry_at| self.world.now < retry_at)

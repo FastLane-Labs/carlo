@@ -27,8 +27,54 @@ pub static TOPIC_CURVE_TOKEN_EXCHANGE: LazyLock<[u8; 32]> = LazyLock::new(|| {
 pub static TOPIC_CURVE_TOKEN_EXCHANGE_UINT256: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("TokenExchange(address,uint256,uint256,uint256,uint256)")
 });
+pub static TOPIC_CURVE_ADD_LIQUIDITY_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("AddLiquidity(address,uint256[],uint256[],uint256,uint256)")
+});
+pub static TOPIC_CURVE_REMOVE_LIQUIDITY_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidity(address,uint256[],uint256[],uint256)")
+});
+pub static TOPIC_CURVE_REMOVE_LIQUIDITY_IMBALANCE_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidityImbalance(address,uint256[],uint256[],uint256,uint256)")
+});
+pub static TOPIC_CURVE_REMOVE_LIQUIDITY_ONE: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidityOne(address,uint256,uint256)")
+});
+pub static TOPIC_CURVE_REMOVE_LIQUIDITY_ONE_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidityOne(address,int128,uint256,uint256,uint256)")
+});
+pub static TOPIC_CURVE_REMOVE_LIQUIDITY_ONE_UINT: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidityOne(address,uint256,uint256,uint256)")
+});
+pub static TOPIC_CURVE_RAMP_A: LazyLock<[u8; 32]> =
+    LazyLock::new(|| event_topic("RampA(uint256,uint256,uint256,uint256)"));
+pub static TOPIC_CURVE_STOP_RAMP_A: LazyLock<[u8; 32]> =
+    LazyLock::new(|| event_topic("StopRampA(uint256,uint256)"));
 pub static SEL_CURVE_A: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("A()"));
 pub static SEL_CURVE_BALANCES: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("balances(uint256)"));
+
+fn stableswap_liquidity_topics(n: usize) -> Vec<[u8; 32]> {
+    vec![
+        *TOPIC_CURVE_TOKEN_EXCHANGE,
+        *TOPIC_CURVE_TOKEN_EXCHANGE_UINT256,
+        event_topic(&format!(
+            "AddLiquidity(address,uint256[{n}],uint256[{n}],uint256,uint256)"
+        )),
+        event_topic(&format!(
+            "RemoveLiquidity(address,uint256[{n}],uint256[{n}],uint256)"
+        )),
+        event_topic(&format!(
+            "RemoveLiquidityImbalance(address,uint256[{n}],uint256[{n}],uint256,uint256)"
+        )),
+        *TOPIC_CURVE_ADD_LIQUIDITY_NG,
+        *TOPIC_CURVE_REMOVE_LIQUIDITY_NG,
+        *TOPIC_CURVE_REMOVE_LIQUIDITY_IMBALANCE_NG,
+        *TOPIC_CURVE_REMOVE_LIQUIDITY_ONE,
+        *TOPIC_CURVE_REMOVE_LIQUIDITY_ONE_NG,
+        *TOPIC_CURVE_REMOVE_LIQUIDITY_ONE_UINT,
+        *TOPIC_CURVE_RAMP_A,
+        *TOPIC_CURVE_STOP_RAMP_A,
+    ]
+}
 
 /// N-token Curve StableSwap pool model.
 #[derive(Clone, Debug)]
@@ -59,18 +105,15 @@ impl StableSwapPool {
         if tokens.len() < 2 || tokens.len() > 8 {
             bail!("StableSwapPool supports 2..=8 tokens");
         }
+        let n = tokens.len();
         let meta = PoolMetadata::new(
             PoolKey::Address(address),
             VenueKind::StableSwap,
             label,
             tokens.clone(),
         )
-        .with_subscribed_topics(vec![
-            *TOPIC_CURVE_TOKEN_EXCHANGE,
-            *TOPIC_CURVE_TOKEN_EXCHANGE_UINT256,
-        ])
+        .with_subscribed_topics(stableswap_liquidity_topics(n))
         .with_update_mode(update_mode);
-        let n = tokens.len();
         Ok(Self {
             meta,
             tokens,
@@ -468,6 +511,11 @@ impl VenuePool for StableSwapPool {
             return VenueDeltaOutcome::Ignored;
         };
         if topic0 != *TOPIC_CURVE_TOKEN_EXCHANGE && topic0 != *TOPIC_CURVE_TOKEN_EXCHANGE_UINT256 {
+            if self.meta.subscribed_topics.contains(&topic0) {
+                return VenueDeltaOutcome::NeedsRpcRefresh(
+                    "Curve StableSwap liquidity or parameter event",
+                );
+            }
             return VenueDeltaOutcome::Ignored;
         }
         // TokenExchange(address indexed buyer, int128|uint256 sold_id, uint256 tokens_sold,

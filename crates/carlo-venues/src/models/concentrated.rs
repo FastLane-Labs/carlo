@@ -18,7 +18,7 @@ use anyhow::{Result, bail};
 use carlo_core::chain_feed::ChainLog;
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 pub const RPC_TAG_SLOT0: u32 = 1;
 pub const RPC_TAG_LIQUIDITY: u32 = 2;
@@ -71,6 +71,10 @@ pub struct ConcentratedLiquidityPool {
     max_ticks_walked: usize,
     ready: bool,
     last_block: u64,
+    /// Per-state lazy caches for `compute_capacity_raw(true)` and `compute_capacity_raw(false)`.
+    /// Immutable once committed into an `Arc<dyn VenuePool>` and reset on any state/tick mutation.
+    cap_cache_0_to_1: OnceLock<(u128, u128)>,
+    cap_cache_1_to_0: OnceLock<(u128, u128)>,
 }
 
 impl ConcentratedLiquidityPool {
@@ -113,6 +117,8 @@ impl ConcentratedLiquidityPool {
             max_ticks_walked: DEFAULT_MAX_TICKS_WALKED,
             ready: false,
             last_block: 0,
+            cap_cache_0_to_1: OnceLock::new(),
+            cap_cache_1_to_0: OnceLock::new(),
         }
     }
 
@@ -158,6 +164,8 @@ impl ConcentratedLiquidityPool {
             max_ticks_walked: DEFAULT_MAX_TICKS_WALKED,
             ready: false,
             last_block: 0,
+            cap_cache_0_to_1: OnceLock::new(),
+            cap_cache_1_to_0: OnceLock::new(),
         }
     }
 
@@ -172,17 +180,25 @@ impl ConcentratedLiquidityPool {
         self
     }
 
+    #[inline]
+    fn invalidate_capacity_cache(&mut self) {
+        self.cap_cache_0_to_1 = OnceLock::new();
+        self.cap_cache_1_to_0 = OnceLock::new();
+    }
+
     pub fn with_ticks(mut self, ticks: impl IntoIterator<Item = (i32, i128)>) -> Self {
         for (t, net) in ticks {
             if net != 0 {
                 self.ticks.insert(t, net);
             }
         }
+        self.invalidate_capacity_cache();
         self
     }
 
     pub fn with_max_ticks_walked(mut self, max_ticks: usize) -> Self {
         self.max_ticks_walked = max_ticks.max(1);
+        self.invalidate_capacity_cache();
         self
     }
 
@@ -198,6 +214,7 @@ impl ConcentratedLiquidityPool {
         self.liquidity = liquidity;
         self.ready = !sqrt_price_x96.is_zero();
         self.last_block = block_number;
+        self.invalidate_capacity_cache();
     }
 
     pub fn set_tick_net(&mut self, tick: i32, liquidity_net: i128) {
@@ -206,6 +223,7 @@ impl ConcentratedLiquidityPool {
         } else {
             self.ticks.insert(tick, liquidity_net);
         }
+        self.invalidate_capacity_cache();
     }
 
     #[inline]
@@ -295,6 +313,12 @@ impl ConcentratedLiquidityPool {
             };
             let (target_tick, net_delta, has_boundary) = match next_tick_entry {
                 Some((t, net)) => (t, net, true),
+                None if !self.ticks.is_empty() => {
+                    // When an initialized tick window is populated, stop at the loaded tick
+                    // horizon rather than extrapolating active liquidity to MIN_TICK/MAX_TICK
+                    // (staying consistent with `compute_capacity_raw` / `capacity()`).
+                    break;
+                }
                 None => {
                     let bound = if zero_for_one { MIN_TICK } else { MAX_TICK };
                     (bound, 0, false)
@@ -397,6 +421,16 @@ impl ConcentratedLiquidityPool {
         }
         let consumed = amount_in_raw.saturating_sub(remaining);
         Ok((consumed, total_out, sqrt_p, crossed))
+    }
+
+    #[inline]
+    fn cached_capacity_raw(&self, zero_for_one: bool) -> (u128, u128) {
+        let slot = if zero_for_one {
+            &self.cap_cache_0_to_1
+        } else {
+            &self.cap_cache_1_to_0
+        };
+        *slot.get_or_init(|| self.compute_capacity_raw(zero_for_one))
     }
 
     /// Computes total fillable capacity across initialized ticks (or active virtual reserves if
@@ -526,6 +560,8 @@ impl VenuePool for ConcentratedLiquidityPool {
             max_ticks_walked: self.max_ticks_walked,
             ready: false,
             last_block: 0,
+            cap_cache_0_to_1: OnceLock::new(),
+            cap_cache_1_to_0: OnceLock::new(),
         }))
     }
 
@@ -596,7 +632,7 @@ impl VenuePool for ConcentratedLiquidityPool {
         }
         let (zero_for_one, dec_in, dec_out) = self.resolve_dir(token_in, token_out)?;
         let (vr_in, vr_out) = self.local_virtual_reserves_human(zero_for_one);
-        let (max_in_raw, max_out_raw) = self.compute_capacity_raw(zero_for_one);
+        let (max_in_raw, max_out_raw) = self.cached_capacity_raw(zero_for_one);
         let in_scale = pow10_f64(dec_in);
         let gamma = 1.0 - f64::from(self.fee_pips) / 1_000_000.0;
 
@@ -638,7 +674,7 @@ impl VenuePool for ConcentratedLiquidityPool {
         }
         let (zero_for_one, dec_in, dec_out) = self.resolve_dir(token_in, token_out)?;
         let (vr_in, vr_out) = self.local_virtual_reserves_human(zero_for_one);
-        let (max_in_raw, max_out_raw) = self.compute_capacity_raw(zero_for_one);
+        let (max_in_raw, max_out_raw) = self.cached_capacity_raw(zero_for_one);
         let in_scale = pow10_f64(dec_in);
         let out_scale = pow10_f64(dec_out);
         let gamma = 1.0 - f64::from(self.fee_pips) / 1_000_000.0;

@@ -169,6 +169,7 @@ pub struct StandardStrategy {
     last_risk_periodic_check: Option<Instant>,
     risk_build_in_flight: bool,
     last_xstock_sync_attempt_block: Option<u64>,
+    last_price_plan_err: Option<(String, Instant)>,
 }
 
 impl StandardStrategy {
@@ -184,6 +185,7 @@ impl StandardStrategy {
             last_risk_periodic_check: None,
             risk_build_in_flight: false,
             last_xstock_sync_attempt_block: None,
+            last_price_plan_err: None,
         }
     }
 
@@ -308,8 +310,22 @@ impl StandardStrategy {
         let Some(snap) = world.pool() else {
             return;
         };
-        let Ok(mut plan) = self.risk.evaluate_maker_prices(world) else {
-            return;
+        let mut plan = match self.risk.evaluate_maker_prices(world) {
+            Ok(p) => {
+                self.last_price_plan_err = None;
+                p
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let should_log = self.last_price_plan_err.as_ref().is_none_or(|(prev, at)| {
+                    prev != &msg || world.now.saturating_duration_since(*at) >= Duration::from_secs(10)
+                });
+                if should_log {
+                    warn!(error = %msg, "Maker price plan unavailable; skipping Lane 1 price evaluation");
+                    self.last_price_plan_err = Some((msg, world.now));
+                }
+                return;
+            }
         };
         risk::apply_xstock_holds_to_plan(world, snap, &mut plan);
         // Urgent side pulls (closing currently active onchain sides) MUST bypass ordinary Lane 1
@@ -713,5 +729,16 @@ impl Strategy for StandardStrategy {
         if reason == ActionRejectReason::SenderUnavailable {
             self.last_xstock_sync_attempt_block = None;
         }
+    }
+
+    fn on_action_rejected_with_actions(
+        &mut self,
+        world: &WorldState,
+        client_tag: u64,
+        reason: ActionRejectReason,
+        _out: &mut ActionBuf,
+    ) {
+        self.taker.on_action_rejected(client_tag, reason, world.now);
+        self.on_action_rejected(client_tag, reason);
     }
 }

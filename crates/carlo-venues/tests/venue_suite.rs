@@ -1949,3 +1949,341 @@ fn non_active_sole_proposal_rejects_stateful_registration() {
     assert!(store.register_pool(Box::new(pool)).is_err());
     assert!(store.is_empty());
 }
+
+#[test]
+fn knuth_d_mul_div_matches_bit_by_bit_reference() {
+    fn sub256(a: U256, b: U256) -> U256 {
+        let mut out = [0u64; 4];
+        let mut borrow = 0i128;
+        for i in 0..4 {
+            let diff = (a.0[i] as i128) - (b.0[i] as i128) - borrow;
+            if diff < 0 {
+                out[i] = (diff + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                out[i] = diff as u64;
+                borrow = 0;
+            }
+        }
+        U256(out)
+    }
+
+    fn ref_div_rem_u512_by_u256(rem: [u64; 8], d: U256) -> ([u64; 8], U256) {
+        let mut q = [0u64; 8];
+        let mut cur = U256::ZERO;
+        for bit in (0..512).rev() {
+            let carry_bit = (rem[bit / 64] >> (bit % 64)) & 1;
+            let top = cur.0[3] >> 63;
+            cur = U256([
+                (cur.0[0] << 1) | carry_bit,
+                (cur.0[1] << 1) | (cur.0[0] >> 63),
+                (cur.0[2] << 1) | (cur.0[1] >> 63),
+                (cur.0[3] << 1) | (cur.0[2] >> 63),
+            ]);
+            if top != 0 || cur >= d {
+                cur = sub256(cur, d);
+                q[bit / 64] |= 1u64 << (bit % 64);
+            }
+        }
+        (q, cur)
+    }
+
+    fn ref_mul_div(a: U256, b: U256, d: U256, round_up: bool) -> Option<U256> {
+        if d.is_zero() {
+            return None;
+        }
+        let mut prod = [0u64; 8];
+        for i in 0..4 {
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let sum = (a.0[i] as u128) * (b.0[j] as u128) + (prod[i + j] as u128) + carry;
+                prod[i + j] = sum as u64;
+                carry = sum >> 64;
+            }
+            prod[i + 4] = carry as u64;
+        }
+        let (q, r) = ref_div_rem_u512_by_u256(prod, d);
+        if q[4] != 0 || q[5] != 0 || q[6] != 0 || q[7] != 0 {
+            return None;
+        }
+        let mut out = U256([q[0], q[1], q[2], q[3]]);
+        if round_up && !r.is_zero() {
+            out = out.checked_add(U256::ONE)?;
+        }
+        Some(out)
+    }
+
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    let edge_triples = [
+        (U256::MAX, U256::ONE, U256::ONE),
+        (U256::MAX, U256::MAX, U256::MAX),
+        (U256::MAX, U256::from_u128(2), U256::ONE),
+        (U256::Q96, U256::Q96, U256::from_u128(1_000_000_000_000_000_000)),
+        (
+            U256([u64::MAX, u64::MAX, u64::MAX, 0]),
+            U256([u64::MAX, 1, 0, 0]),
+            U256([u64::MAX, u64::MAX, 1, 0]),
+        ),
+        // Classic D6 add-back trigger: divisor leading limb 0x8000...0000 with 0xffff... next limb.
+        (
+            U256([0, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff]),
+            U256([0, 0, 1, 0]),
+            U256([u64::MAX, u64::MAX, 0x8000_0000_0000_0000, 0]),
+        ),
+        (
+            U256([u64::MAX, u64::MAX, u64::MAX, 0]),
+            U256([u64::MAX, u64::MAX, 0, 0]),
+            U256([1, u64::MAX, 0x8000_0000_0000_0000, 0]),
+        ),
+    ];
+    for (a, b, d) in edge_triples {
+        assert_eq!(U256::mul_div(a, b, d), ref_mul_div(a, b, d, false));
+        assert_eq!(U256::mul_div_ceil(a, b, d), ref_mul_div(a, b, d, true));
+    }
+
+    for i in 0..2_000 {
+        let a_limbs = (i % 4) + 1;
+        let b_limbs = ((i / 4) % 4) + 1;
+        let d_limbs = ((i / 16) % 4) + 1;
+        let mut a = [0u64; 4];
+        let mut b = [0u64; 4];
+        let mut d = [0u64; 4];
+        for limb in a.iter_mut().take(a_limbs) {
+            *limb = next_u64();
+        }
+        for limb in b.iter_mut().take(b_limbs) {
+            *limb = next_u64();
+        }
+        for limb in d.iter_mut().take(d_limbs) {
+            *limb = next_u64();
+        }
+        if d == [0; 4] {
+            d[0] = 1;
+        }
+        let ua = U256(a);
+        let ub = U256(b);
+        let ud = U256(d);
+        assert_eq!(
+            U256::mul_div(ua, ub, ud),
+            ref_mul_div(ua, ub, ud, false),
+            "mul_div mismatch on case {i}: a={ua:?}, b={ub:?}, d={ud:?}"
+        );
+        assert_eq!(
+            U256::mul_div_ceil(ua, ub, ud),
+            ref_mul_div(ua, ub, ud, true),
+            "mul_div_ceil mismatch on case {i}: a={ua:?}, b={ub:?}, d={ud:?}"
+        );
+    }
+}
+
+#[test]
+fn stableswap_and_cryptoswap_liquidity_events_request_rpc_refresh() {
+    use carlo_venues::models::cryptoswap::{CryptoSwapPool, TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE};
+    use carlo_venues::models::stableswap::{StableSwapPool, TOPIC_CURVE_ADD_LIQUIDITY_NG};
+
+    let ss_addr = [0x81; 20];
+    let mut ss = StableSwapPool::new(
+        ss_addr,
+        "curve-2pool",
+        vec![TokenInfo::new(TOK_USDC, 6), TokenInfo::new(TOK_USDT, 6)],
+        200,
+        4_000_000,
+        UpdateMode::EventsOnly,
+    )
+    .unwrap()
+    .with_balances(vec![1_000_000_000, 1_000_000_000], 100)
+    .unwrap();
+    let add_liq_log = ChainLog {
+        address: ss_addr,
+        topics: vec![*TOPIC_CURVE_ADD_LIQUIDITY_NG],
+        data: vec![],
+    };
+    assert!(ss.metadata().subscribed_topics.contains(&TOPIC_CURVE_ADD_LIQUIDITY_NG));
+    assert!(matches!(
+        ss.apply_log(&add_liq_log, &BlockContext { block_number: 101, ..Default::default() }),
+        VenueDeltaOutcome::NeedsRpcRefresh(_)
+    ));
+
+    let cs_addr = [0x82; 20];
+    let mut cs = CryptoSwapPool::new(
+        cs_addr,
+        "twocrypto",
+        vec![TokenInfo::new(TOK_USDC, 6), TokenInfo::new(TOK_WMON, 18)],
+        400_000,
+        145_000_000_000_000,
+        3_000_000,
+        30_000_000,
+        230_000_000_000_000,
+        UpdateMode::EventsOnly,
+    )
+    .unwrap()
+    .with_state(vec![1_000_000_000, 1_000_000_000_000_000_000_000], vec![WAD_U128], 100)
+    .unwrap();
+    let rem_one_log = ChainLog {
+        address: cs_addr,
+        topics: vec![*TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE],
+        data: vec![],
+    };
+    assert!(
+        cs.metadata()
+            .subscribed_topics
+            .contains(&TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE)
+    );
+    assert!(matches!(
+        cs.apply_log(&rem_one_log, &BlockContext { block_number: 101, ..Default::default() }),
+        VenueDeltaOutcome::NeedsRpcRefresh(_)
+    ));
+}
+
+#[test]
+fn fit_orderbook_curve_fails_closed_when_first_rung_fails_and_hanji_bounds_decode() {
+    use carlo_venues::models::hanji::{HanjiPool, RPC_TAG_HANJI_BIDS};
+    use carlo_venues::models::sampled::fit_orderbook_curve;
+
+    #[derive(Clone, Debug)]
+    struct FailingQuoteBook(PoolMetadata);
+    impl VenuePool for FailingQuoteBook {
+        fn metadata(&self) -> &PoolMetadata {
+            &self.0
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn last_updated_block(&self) -> u64 {
+            100
+        }
+        fn quote(&self, _req: &QuoteRequest) -> Result<VenueQuote> {
+            anyhow::bail!("simulated quote failure")
+        }
+        fn curve(&self, _: [u8; 20], _: [u8; 20], _: &QuoteContext) -> Result<PoolCurve> {
+            unreachable!()
+        }
+        fn capacity(&self, _: [u8; 20], _: [u8; 20], _: &QuoteContext) -> Result<PoolCapacity> {
+            Ok(PoolCapacity {
+                max_input_raw: 1_000_000,
+                max_input_human: 1.0,
+                max_output_raw: 1_000_000,
+                max_output_human: 1.0,
+                virtual_reserve_in: 1.0,
+                virtual_reserve_out: 1.0,
+                spot_rate: 1.0,
+            })
+        }
+        fn clone_box(&self) -> Box<dyn VenuePool> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let meta = PoolMetadata::new(
+        PoolKey::Address([0x83; 20]),
+        VenueKind::OrderBook,
+        "failing-book",
+        vec![TokenInfo::new(TOK_USDC, 6), TokenInfo::new(TOK_USDT, 6)],
+    );
+    let pool = FailingQuoteBook(meta);
+    let cap = pool.capacity(TOK_USDC, TOK_USDT, &QuoteContext::direct()).unwrap();
+    let curve = fit_orderbook_curve(
+        &pool,
+        TOK_USDC,
+        TOK_USDT,
+        &QuoteContext::direct(),
+        cap,
+        6,
+        6,
+        1,
+        100_000,
+        0,
+    );
+    assert_eq!(curve.max_input_raw, 0);
+    assert_eq!(curve.max_output_raw, 0);
+    assert_eq!(curve.r0, 0.0);
+
+    // Malformed Hanji RPC payload claiming huge array length (100_000_000) in a 128-byte buffer
+    // must fail cleanly with Err rather than attempting a huge Vec::with_capacity allocation!
+    let mut hanji = HanjiPool::new(
+        [0x84; 20],
+        "hanji-bounds",
+        TokenInfo::new(TOK_WMON, 18),
+        TokenInfo::new(TOK_USDC, 6),
+        1_000_000_000_000,
+        1_000,
+        5,
+        UpdateMode::EventsOnly,
+    )
+    .unwrap();
+    let mut payload = Vec::with_capacity(128);
+    payload.extend_from_slice(&u256_word(64)); // prices_off
+    payload.extend_from_slice(&u256_word(96)); // shares_off
+    payload.extend_from_slice(&u256_word(100_000_000)); // absurd n_prices
+    payload.extend_from_slice(&u256_word(100_000_000)); // absurd n_shares
+    let err = hanji.apply_rpc_responses(
+        &[(RPC_TAG_HANJI_BIDS, payload)],
+        &BlockContext { block_number: 100, ..Default::default() },
+    );
+    assert!(err.is_err(), "oversized Hanji length must be rejected cleanly");
+}
+
+#[test]
+fn concentrated_swap_stops_at_loaded_tick_bound_and_invalidates_capacity_cache() {
+    let addr = [0x86; 20];
+    let mut pool = ConcentratedLiquidityPool::new_v3(
+        addr,
+        "v3-bound",
+        TokenInfo::new(TOK_USDC, 6),
+        TokenInfo::new(TOK_USDT, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 1_000_000_000, 100)
+    .with_ticks([(-60, 1_000_000_000), (60, -1_000_000_000)]);
+
+    let cap = pool.capacity(TOK_USDC, TOK_USDT, &QuoteContext::direct()).unwrap();
+    assert!(cap.max_input_raw > 0);
+    let huge = cap.max_input_raw.saturating_mul(100);
+    let q = pool
+        .quote(&QuoteRequest::new(TOK_USDC, TOK_USDT, huge, QuoteContext::direct()))
+        .unwrap();
+    assert!(q.partial_fill);
+    assert!(
+        q.consumed_in_raw <= cap.max_input_raw + 2,
+        "consumed {} exceeded loaded-tick capacity {}",
+        q.consumed_in_raw,
+        cap.max_input_raw
+    );
+
+    let mint = ChainLog {
+        address: addr,
+        topics: vec![
+            *TOPIC_V3_MINT,
+            addr_word([0x01; 20]),
+            i256_word(-60),
+            i256_word(60),
+        ],
+        data: [
+            addr_word([0x01; 20]).as_slice(),
+            u256_word(1_000_000_000).as_slice(),
+            u256_word(0).as_slice(),
+            u256_word(0).as_slice(),
+        ]
+        .concat(),
+    };
+    let _ = pool.apply_log(&mint, &BlockContext { block_number: 101, ..Default::default() });
+    let cap_after = pool.capacity(TOK_USDC, TOK_USDT, &QuoteContext::direct()).unwrap();
+    assert!(
+        cap_after.max_input_raw >= cap.max_input_raw.saturating_mul(2) - 4,
+        "capacity cache must refresh after liquidity mutation: before={}, after={}",
+        cap.max_input_raw,
+        cap_after.max_input_raw
+    );
+}

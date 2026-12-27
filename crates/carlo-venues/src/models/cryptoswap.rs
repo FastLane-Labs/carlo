@@ -38,6 +38,39 @@ pub static TOPIC_CRYPTO_TOKEN_EXCHANGE: LazyLock<[u8; 32]> = LazyLock::new(|| {
 pub static TOPIC_CRYPTO_TOKEN_EXCHANGE_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
     event_topic("TokenExchange(address,uint256,uint256,uint256,uint256,uint256,uint256)")
 });
+pub static TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidityOne(address,uint256,uint256,uint256)")
+});
+pub static TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE_NG: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RemoveLiquidityOne(address,uint256,uint256,uint256,uint256)")
+});
+pub static TOPIC_CRYPTO_CLAIM_ADMIN_FEES: LazyLock<[u8; 32]> =
+    LazyLock::new(|| event_topic("ClaimAdminFees(address,uint256)"));
+pub static TOPIC_CRYPTO_RAMP_AGAMMA: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic("RampAgamma(uint256,uint256,uint256,uint256,uint256,uint256)")
+});
+pub static TOPIC_CRYPTO_STOP_RAMP_A: LazyLock<[u8; 32]> =
+    LazyLock::new(|| event_topic("StopRampA(uint256,uint256,uint256)"));
+
+fn cryptoswap_subscribed_topics(n: usize) -> Vec<[u8; 32]> {
+    vec![
+        *TOPIC_CRYPTO_TOKEN_EXCHANGE_NG,
+        *TOPIC_CRYPTO_TOKEN_EXCHANGE,
+        event_topic(&format!("AddLiquidity(address,uint256[{n}],uint256,uint256)")),
+        event_topic(&format!(
+            "AddLiquidity(address,uint256[{n}],uint256,uint256,uint256)"
+        )),
+        event_topic(&format!("RemoveLiquidity(address,uint256[{n}],uint256)")),
+        event_topic(&format!(
+            "RemoveLiquidity(address,uint256[{n}],uint256,uint256)"
+        )),
+        *TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE,
+        *TOPIC_CRYPTO_REMOVE_LIQUIDITY_ONE_NG,
+        *TOPIC_CRYPTO_CLAIM_ADMIN_FEES,
+        *TOPIC_CRYPTO_RAMP_AGAMMA,
+        *TOPIC_CRYPTO_STOP_RAMP_A,
+    ]
+}
 pub static SEL_CRYPTO_A: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("A()"));
 pub static SEL_CRYPTO_GAMMA: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("gamma()"));
 pub static SEL_CRYPTO_MID_FEE: LazyLock<[u8; 4]> = LazyLock::new(|| fn_selector("mid_fee()"));
@@ -99,10 +132,7 @@ impl CryptoSwapPool {
             label,
             tokens.clone(),
         )
-        .with_subscribed_topics(vec![
-            *TOPIC_CRYPTO_TOKEN_EXCHANGE_NG,
-            *TOPIC_CRYPTO_TOKEN_EXCHANGE,
-        ])
+        .with_subscribed_topics(cryptoswap_subscribed_topics(n))
         .with_update_mode(update_mode);
         Ok(Self {
             meta,
@@ -526,6 +556,11 @@ impl VenuePool for CryptoSwapPool {
         };
         let is_ng = topic0 == *TOPIC_CRYPTO_TOKEN_EXCHANGE_NG;
         if !is_ng && topic0 != *TOPIC_CRYPTO_TOKEN_EXCHANGE {
+            if self.meta.subscribed_topics.contains(&topic0) {
+                return VenueDeltaOutcome::NeedsRpcRefresh(
+                    "Curve CryptoSwap liquidity or parameter event",
+                );
+            }
             return VenueDeltaOutcome::Ignored;
         }
         let (Some(si), Some(tokens_sold), Some(bi), Some(tokens_bought)) = (

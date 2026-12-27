@@ -370,6 +370,12 @@ impl MontePlan {
         let default_silence_secs = self
             .max_feed_silence_override
             .unwrap_or(self.cfg.monte.max_feed_silence_secs);
+        // Explicit `--max-feed-silence-secs` / `with_max_feed_silence_secs` overrides Monte JSON's
+        // `stale_feed_age_seconds` default (matching `BotConfig::monte::max_feed_silence_secs`).
+        let default_stale_age_seconds = match self.max_feed_silence_override {
+            Some(ov) => Some(ov),
+            None => self.loaded.default_stale_age_seconds,
+        };
         let config_fingerprint = PlanConfigFingerprint::from_config(&self.cfg);
 
         Ok(ValidatedMontePlan {
@@ -383,7 +389,7 @@ impl MontePlan {
             max_feed_silence_seconds: self.loaded.max_feed_silence_seconds,
             feed_overrides: self.loaded.feed_overrides,
             default_max_book_depth_bps: self.loaded.default_max_book_depth_bps,
-            default_stale_age_seconds: self.loaded.default_stale_age_seconds,
+            default_stale_age_seconds,
             default_silence_secs,
             batch_packet_valuations: self.batch_packet_valuations,
             channel,

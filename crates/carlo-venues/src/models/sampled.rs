@@ -351,6 +351,21 @@ pub fn fit_orderbook_curve<P: VenuePool + ?Sized>(
         prev_out = quote.amount_out_raw;
     }
 
+    if prefix.is_empty() {
+        return PoolCurve {
+            r0: 0.0,
+            r1: 0.0,
+            r2: 0.0,
+            max_input_raw: 0,
+            max_input_human: 0.0,
+            max_output_raw: 0,
+            input_decimals: in_decimals,
+            output_decimals: out_decimals,
+            gas_base,
+            gas_per_step,
+        };
+    }
+
     let (r1, r2) = if prefix.len() >= 2 {
         let (x1_raw, y1_raw) = prefix[0];
         let (x2_raw, y2_raw) = prefix[prefix.len() - 1];

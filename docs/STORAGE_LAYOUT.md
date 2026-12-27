@@ -24,7 +24,7 @@ To avoid cold `0 → nonzero` `SSTORE` penalties on Monad:
 | --- | --- | ---: | --- |
 | `0` | `__reservedSlotZero` | 1 | Reserved empty-word marker (`ZERO`) |
 | `1` | `NATIVE` | 1 | `paused:1` (0), `nativeBidReserveFloor:120` (8..127), `nativeBidReserveTarget:120` (128..247), `initialized:1` (248) |
-| `2` | `CONTROL` | 1 | `layoutVersion:8` (=9), `tokenCount:6`, `categoryCount:6`, `sequence:16`, `postedBlock:32`, `sides:64` (2 bits/token: bid `2*i`, ask `2*i+1`), `paused:1`, `enabled:1`, `riskReady:1`, `wrapperReady:1`, `maxAge:8`, `widenPerBlock:16`, `lambda:32` |
+| `2` | `CONTROL` | 1 | `layoutVersion:8` (=9), `tokenCount:6`, `categoryCount:6`, `sequence:16`, `postedBlock:32`, `sides:64` (2 bits/token: bid `2*i`, ask `2*i+1`), `paused:1` (132), `enabled:1` (133), `riskReady:1` (134), `wrapperReady:1` (135), `reserved:2` (136..137), `maxAge:8` (138..145), `widenPerBlock:16` (146..161), `lambda:32` (162..193) |
 | `3` | `DEFENSE_CONFIG` | 1 | `enabled:1`, `fastlaneEnabled:1`, `priorityFeeEnabled:1`, `sameBlockDiscountEnabled:1`, `fastlaneFrictionUnits:16`, `tier1..3RatioBps:16` + `FrictionUnits:16`, `sameBlockDivisor:8`, `sameBlockSubtractUnits:16`, `zeroBaseFeeFrictionUnits:16` |
 | `4` | `METADATA` | 1 | `layoutVersion:8` (=9), `wireVersion:8` (=9), `modelVersion:8` (=4), `registryGeneration:32`, `maxTokens:8` (=20), `riskSequence:32`, `wrapperSequence:32` |
 | `5` | `ADMIN` | 1 | `admin:160` |

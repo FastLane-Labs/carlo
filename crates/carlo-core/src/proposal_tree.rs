@@ -26,6 +26,10 @@ use crate::wire::sequence_advances;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// `BlockApplyOutcome::NeedsResnapshot` reason emitted when incremental blocks arrive while
+/// `ProposalTree` is unsynced and awaiting a canonical resnapshot.
+pub const REASON_TREE_UNSYNCED: &str = "tree_unsynced_needs_resnapshot";
+
 /// Stable key identifying a consensus proposal node in [`ProposalTree`].
 ///
 /// Uses `head.proposal_id` (e.g. Monad permanent `BlockID` available at `BlockStart` before
@@ -294,7 +298,9 @@ impl ProposalTree {
             return Err("ignoring stale canonical snapshot below active block height");
         }
 
-        let parent_key = self.resolve_parent_key(&head);
+        let parent_key = self
+            .resolve_parent_key(&head)
+            .or_else(|| self.nodes.get(&key).and_then(|n| n.parent_key));
         let senders = match sender_overlays {
             Some(map) => Arc::new(map),
             None => parent_key
@@ -302,6 +308,12 @@ impl ProposalTree {
                 .map(|p| Arc::clone(&p.senders))
                 .unwrap_or_else(|| Arc::new(self.finalized_senders.clone())),
         };
+        if parent_key.is_none() {
+            // Re-seeding at a rootless canonical snapshot disconnects all previously cached nodes
+            // from the new tip; drop them so a later finality event for an older cached node can
+            // never prune the new canonical head and rewind state backwards.
+            self.clear_cached_nodes_except(key);
+        }
         let highest_seq = pool.price_sequence;
         let seq = self.alloc_seq();
         let mut node = ProposalNode {
@@ -347,12 +359,17 @@ impl ProposalTree {
             if reorg_detected {
                 self.bump_epoch();
             }
-            let parent_key = self.resolve_parent_key(&head);
+            let parent_key = self
+                .resolve_parent_key(&head)
+                .or_else(|| self.nodes.get(&key).and_then(|n| n.parent_key));
             let senders = parent_key
                 .and_then(|pk| self.nodes.get(&pk))
                 .map(|p| Arc::clone(&p.senders))
                 .or_else(|| self.active().map(|a| Arc::clone(&a.senders)))
                 .unwrap_or_else(|| Arc::new(self.finalized_senders.clone()));
+            if parent_key.is_none() {
+                self.clear_cached_nodes_except(key);
+            }
             let highest_seq = snap.price_sequence;
             let seq = self.alloc_seq();
             let mut node = ProposalNode {
@@ -412,7 +429,7 @@ impl ProposalTree {
                 reason: if self.nodes.is_empty() {
                     "initial_snapshot_missing"
                 } else {
-                    "tree_unsynced_needs_resnapshot"
+                    REASON_TREE_UNSYNCED
                 },
                 reorg_detected: false,
             };
@@ -772,11 +789,15 @@ impl ProposalTree {
 
         // If no cached node matched an identified rejection:
         if to_remove.is_empty() {
+            if block_number <= self.finalized_block {
+                return RejectionOutcome::InactiveBranchPruned { pruned_count: 0 };
+            }
             // Check whether the rejection could possibly affect our active branch.
             let active_safe = self.active().is_some_and(|cur| {
                 // If active height is strictly below rejected height, active is safe.
                 // Or if we have explicit identity and active (plus all its cached ancestors at
-                // `block_number`) has a different identity/hash, active is on a proven sibling!
+                // `block_number`, or the root's `parent_hash`) has a different identity/hash,
+                // active is on a proven sibling!
                 if cur.head.block_number < block_number {
                     return true;
                 }
@@ -933,6 +954,7 @@ impl ProposalTree {
                 .collect();
             for k in to_prune {
                 self.pending_receipts.remove(&k);
+                self.pending_account_updates.remove(&k);
                 if let Some(n) = self.nodes.remove(&k) {
                     if n.head.block_hash != [0u8; 32] {
                         self.by_block_hash.remove(&n.head.block_hash);
@@ -943,6 +965,9 @@ impl ProposalTree {
                         }
                     }
                 }
+            }
+            if let Some(fin_node) = self.nodes.get_mut(&fk) {
+                fin_node.parent_key = None;
             }
             if active_conflicted {
                 self.bump_epoch();
@@ -957,11 +982,14 @@ impl ProposalTree {
             return FinalizationOutcome::Unchanged;
         }
 
-        // Finalized node is not in cache: check if active branch conflicts with finalized identity.
+        // Finalized node is not in cache: check whether active branch conflicts with finalized
+        // identity. Finality strictly below the oldest cached ancestor (common immediately after
+        // startup or resnapshot because finality trails head) is already final unless the root's
+        // direct `parent_hash` contradicts `block_hash`.
         if has_identity
             && let Some(cur) = self.active()
             && cur.head.block_number >= block_number
-            && !self.active_branch_matches_identity(block_number, block_hash, proposal_id)
+            && self.active_branch_conflicts_with_finality(block_number, block_hash, proposal_id)
         {
             self.bump_epoch();
             self.synced = false;
@@ -993,6 +1021,7 @@ impl ProposalTree {
             .collect();
         for k in stale {
             self.pending_receipts.remove(&k);
+            self.pending_account_updates.remove(&k);
             if let Some(n) = self.nodes.remove(&k)
                 && n.head.block_hash != [0u8; 32]
             {
@@ -1038,6 +1067,76 @@ impl ProposalTree {
     ) -> Option<&BTreeMap<[u8; 20], SenderProposalOverlay>> {
         let pk = self.nodes.get(&key)?.parent_key?;
         self.nodes.get(&pk).map(|n| n.senders.as_ref())
+    }
+
+    /// Returns `true` iff an uncached finality event at `(block_number, block_hash, proposal_id)`
+    /// contradicts the cached active lineage.
+    ///
+    /// - If the active lineage contains a cached node at `block_number`, returns `true` unless
+    ///   both `proposal_id` and `block_hash` (when non-zero) match.
+    /// - If the active lineage has a cached ancestor strictly below `block_number` without
+    ///   containing `block_number`, returns `true` (active lineage skipped the finalized block).
+    /// - If `block_number` lies strictly below the oldest cached ancestor (`root`), returns `true`
+    ///   only when `block_number + 1 == root.head.block_number` and `root.head.parent_hash` is
+    ///   non-zero and differs from a non-zero `block_hash`; older blocks below our cached window
+    ///   are treated as already final (`false`).
+    fn active_branch_conflicts_with_finality(
+        &self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        proposal_id: Option<[u8; 32]>,
+    ) -> bool {
+        let mut cursor = self.active_key;
+        let mut oldest: Option<&ProposalNode> = None;
+        let mut hops = 0usize;
+        while let Some(ck) = cursor {
+            let Some(node) = self.nodes.get(&ck) else {
+                break;
+            };
+            if node.head.block_number == block_number {
+                let id_ok = proposal_id
+                    .filter(|p| *p != [0u8; 32])
+                    .is_none_or(|p| node.head.proposal_id == Some(p) || node.key == ProposalKey(p));
+                let hash_ok = block_hash == [0u8; 32] || node.head.block_hash == block_hash;
+                return !(id_ok && hash_ok);
+            }
+            if node.head.block_number < block_number {
+                return true;
+            }
+            oldest = Some(node);
+            cursor = node.parent_key;
+            hops += 1;
+            if hops > self.capacity + 4 {
+                break;
+            }
+        }
+        if let Some(root) = oldest
+            && block_number.saturating_add(1) == root.head.block_number
+            && block_hash != [0u8; 32]
+            && let Some(ph) = root.head.parent_hash
+            && ph != [0u8; 32]
+        {
+            return ph != block_hash;
+        }
+        false
+    }
+
+    fn clear_cached_nodes_except(&mut self, keep_key: ProposalKey) {
+        let removed_keys: Vec<ProposalKey> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&k| k != keep_key)
+            .collect();
+        for k in removed_keys {
+            self.pending_receipts.remove(&k);
+            self.pending_account_updates.remove(&k);
+            if let Some(n) = self.nodes.remove(&k)
+                && n.head.block_hash != [0u8; 32]
+            {
+                self.by_block_hash.remove(&n.head.block_hash);
+            }
+        }
     }
 
     fn active_branch_matches_identity(
@@ -1176,6 +1275,7 @@ impl ProposalTree {
     ) -> bool {
         // Walk ancestors of active tip looking for the node at `rejected_block`.
         let mut cursor = self.active_key;
+        let mut oldest: Option<&ProposalNode> = None;
         while let Some(ck) = cursor {
             let Some(node) = self.nodes.get(&ck) else {
                 break;
@@ -1190,7 +1290,16 @@ impl ProposalTree {
             if node.head.block_number < rejected_block {
                 break;
             }
+            oldest = Some(node);
             cursor = node.parent_key;
+        }
+        if let Some(root) = oldest
+            && rejected_block.saturating_add(1) == root.head.block_number
+            && rejected_hash != [0u8; 32]
+            && let Some(ph) = root.head.parent_hash
+            && ph != [0u8; 32]
+        {
+            return ph != rejected_hash;
         }
         false
     }
@@ -1472,5 +1581,106 @@ mod tests {
         tree.apply_block([0xAA; 20], head_with(101, 11, Some(100), Some(11)), &[], None);
         assert_eq!(tree.active().unwrap().senders[&sender].next_nonce, 3);
         assert_eq!(tree.active().unwrap().senders[&sender].balance_wei, Some(9_500));
+    }
+
+    #[test]
+    fn finality_below_cached_root_stays_synced_and_parent_mismatch_conflicts() {
+        let mut tree = ProposalTree::new(16);
+        tree.seed_canonical(
+            head_with(100, 100, Some(99), Some(100)),
+            snap_at(100, [100; 32], 1),
+            None,
+            false,
+        )
+        .unwrap();
+        let _ = tree.apply_block([0xAA; 20], head_with(101, 101, Some(100), Some(101)), &[], None);
+        let epoch_before = tree.chain_epoch();
+
+        // Lagged finality at 99 matching root's parent_hash and older 98 below root must NOT
+        // trigger a spurious conflict or epoch bump.
+        assert!(matches!(
+            tree.mark_finalized(99, [99; 32], None),
+            FinalizationOutcome::Unchanged
+        ));
+        assert!(tree.is_synced());
+        assert_eq!(tree.chain_epoch(), epoch_before);
+        assert_eq!(tree.finalized_block(), 99);
+
+        assert!(matches!(
+            tree.mark_finalized(98, [98; 32], None),
+            FinalizationOutcome::Unchanged
+        ));
+        assert!(tree.is_synced());
+        assert_eq!(tree.chain_epoch(), epoch_before);
+
+        // Contradicting block_hash at root - 1 MUST still conflict and force resnapshot!
+        let mut tree2 = ProposalTree::new(16);
+        tree2
+            .seed_canonical(
+                head_with(100, 100, Some(99), Some(100)),
+                snap_at(100, [100; 32], 1),
+                None,
+                false,
+            )
+            .unwrap();
+        let _ = tree2.apply_block([0xAA; 20], head_with(101, 101, Some(100), Some(101)), &[], None);
+        assert!(matches!(
+            tree2.mark_finalized(99, [0xEE; 32], None),
+            FinalizationOutcome::NeedsResnapshot { .. }
+        ));
+        assert!(!tree2.is_synced());
+    }
+
+    #[test]
+    fn reseed_and_disconnected_snapshot_drop_old_nodes_preventing_finality_rewind() {
+        let mut tree = ProposalTree::new(16);
+        tree.seed_canonical(
+            head_with(100, 100, None, Some(100)),
+            snap_at(100, [100; 32], 1),
+            None,
+            false,
+        )
+        .unwrap();
+        let _ = tree.apply_block(
+            [0xAA; 20],
+            head_with(101, 101, Some(100), Some(101)),
+            &[],
+            Some(snap_at(101, [101; 32], 2)),
+        );
+
+        // Recovery re-seed at disconnected RPC head 102 (no parent_hash link to 100/101).
+        tree.seed_canonical(
+            head_with(102, 102, None, Some(102)),
+            snap_at(102, [102; 32], 3),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(tree.active().unwrap().head.block_number, 102);
+        assert_eq!(tree.active().unwrap().pool.price_sequence, 3);
+
+        // Late finality for old block 100 MUST NOT rewind active head back to 100!
+        assert!(matches!(
+            tree.mark_finalized(100, [100; 32], None),
+            FinalizationOutcome::Unchanged
+        ));
+        assert!(tree.is_synced());
+        assert_eq!(tree.active().unwrap().head.block_number, 102);
+        assert_eq!(tree.active().unwrap().pool.price_sequence, 3);
+
+        // Same invariant when a disconnected full snapshot arrives via `apply_block`:
+        let _ = tree.apply_block(
+            [0xAA; 20],
+            head_with(105, 105, None, Some(105)),
+            &[],
+            Some(snap_at(105, [105; 32], 7)),
+        );
+        assert!(matches!(
+            tree.mark_finalized(102, [102; 32], None),
+            FinalizationOutcome::Unchanged
+        ));
+        assert!(tree.is_synced());
+        assert_eq!(tree.active().unwrap().head.block_number, 105);
+        assert_eq!(tree.active().unwrap().pool.price_sequence, 7);
     }
 }

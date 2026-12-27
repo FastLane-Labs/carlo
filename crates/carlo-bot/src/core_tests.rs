@@ -313,14 +313,15 @@ fn custom_risk_policy_category_halt_closes_maker_sides_to_zero() {
             _ => None,
         })
         .expect("must emit urgent side-pull pushPrices");
-    // In `pushPrices(bytes)` ABI encoding, bytes [68..] hold packed payload where bytes [4..12]
-    // are `sides` (big-endian u64) — verify sides == 0!
+    // In `pushPrices(bytes)` ABI encoding, bytes [68..100] hold Word 0 of the packed payload,
+    // where bits [17..81] carry `sides_mask` (u64) — verify sides == 0!
     let payload_offset = 4 + 32 + 32;
-    let sides = u64::from_be_bytes(
-        tx.calldata[payload_offset + 4..payload_offset + 12]
+    let header = carlo_core::wire::Word(
+        tx.calldata[payload_offset..payload_offset + 32]
             .try_into()
             .unwrap(),
     );
+    let sides = header.get_u64(17, 64);
     assert_eq!(sides, 0, "custom RiskPolicy halt must close ALL Maker sides");
 }
 

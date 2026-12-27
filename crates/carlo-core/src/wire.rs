@@ -732,6 +732,66 @@ pub fn encode_psd_covariance(matrix: &[Vec<f64>]) -> Result<Vec<i16>> {
         encoded[a][a] = bumped as i16;
     }
 
+    // Full positive semi-definiteness check via LDL^T factorization with pivoting-free
+    // zero-pivot handling (n <= 20 -> <= 1,333 flops). Catches 3+ category non-PSD matrices that
+    // pass pairwise 2x2 variance checks before they ever reach onchain risk publication.
+    let mut a = vec![vec![0.0f64; n]; n];
+    for r in 0..n {
+        for c in 0..n {
+            a[r][c] = f64::from(encoded[r][c]);
+        }
+    }
+    let psd_eps = 1e-6 * f64::from(encoded.iter().enumerate().map(|(i, row)| row[i]).max().unwrap_or(1).max(1));
+    for k in 0..n {
+        // Choose maximum remaining diagonal pivot for numerical stability on rank-deficient PSD matrices.
+        let mut piv = k;
+        let mut max_diag = a[k][k];
+        for (i, row) in a.iter().enumerate().skip(k + 1) {
+            if row[i] > max_diag {
+                max_diag = row[i];
+                piv = i;
+            }
+        }
+        if max_diag < -psd_eps {
+            bail!("encoded covariance matrix is not positive semi-definite (negative pivot {max_diag:.4})");
+        }
+        if max_diag <= psd_eps {
+            // Remaining principal submatrix has max diagonal <= 0; for PSD, every remaining
+            // diagonal must be >= -psd_eps and every remaining off-diagonal must be ~0.
+            for (r, row) in a.iter().enumerate().skip(k) {
+                if row[r] < -psd_eps {
+                    bail!(
+                        "encoded covariance matrix is not positive semi-definite (negative residual diagonal {:.4})",
+                        row[r]
+                    );
+                }
+                for &val in row.iter().skip(r + 1) {
+                    if val.abs() > psd_eps {
+                        bail!(
+                            "encoded covariance matrix is not positive semi-definite (non-zero off-diagonal {val:.4} with zero diagonal)"
+                        );
+                    }
+                }
+            }
+            break;
+        }
+        if piv != k {
+            a.swap(k, piv);
+            for row in &mut a {
+                row.swap(k, piv);
+            }
+        }
+        let diag = a[k][k];
+        for i in (k + 1)..n {
+            let factor = a[i][k] / diag;
+            for j in i..n {
+                let updated = a[i][j] - factor * a[k][j];
+                a[i][j] = updated;
+                a[j][i] = updated;
+            }
+        }
+    }
+
     let mut triangle = Vec::with_capacity(n * (n + 1) / 2);
     for b in 0..n {
         for a in 0..=b {
@@ -2174,5 +2234,54 @@ mod tests {
         assert_eq!(pword.get_u64(0, 64), p0);
         assert_eq!(pword.get_u64(64, 64), encode_price_usd(1.0).unwrap());
         assert_eq!(pword.get_u64(128, 64), encode_price_usd(1.0).unwrap());
+    }
+
+    #[test]
+    fn encode_psd_covariance_rejects_non_psd_3x3_passing_pairwise_checks() {
+        // Every 2x2 principal minor is (1e-5)^2 - (8e-6)^2 > 0 (passes pairwise Cauchy-Schwarz
+        // and fits cleanly inside COVARIANCE_SCALE = 1e9 -> 10_000 / 8_000 ticks), yet the 3x3
+        // determinant is negative (indefinite!). Must be rejected specifically by LDL^T PSD check.
+        let indefinite = vec![
+            vec![1e-5, 8e-6, 8e-6],
+            vec![8e-6, 1e-5, -8e-6],
+            vec![8e-6, -8e-6, 1e-5],
+        ];
+        let err = encode_psd_covariance(&indefinite)
+            .expect_err("3x3 non-PSD matrix passing pairwise Cauchy-Schwarz must be rejected");
+        assert!(
+            err.to_string().contains("positive semi-definite"),
+            "expected PSD rejection error, got: {err}"
+        );
+
+        // Extending the indefinite 3x3 matrix with an independent zero-variance 4th category
+        // (e.g. a stablecoin category) must STILL be rejected instead of exiting early on max_diag == 0!
+        let indefinite_with_zero_cat = vec![
+            vec![1e-5, 8e-6, 8e-6, 0.0],
+            vec![8e-6, 1e-5, -8e-6, 0.0],
+            vec![8e-6, -8e-6, 1e-5, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0],
+        ];
+        let err4 = encode_psd_covariance(&indefinite_with_zero_cat)
+            .expect_err("indefinite 3x3 + zero-variance 4th category must be rejected");
+        assert!(
+            err4.to_string().contains("positive semi-definite"),
+            "expected PSD rejection error, got: {err4}"
+        );
+
+        // Positive semi-definite rank-deficient 3x3 matrix (eigenvalues 2e-5, 1e-5, 0) must pass.
+        let psd_rank2 = vec![
+            vec![1e-5, 1e-5, 0.0],
+            vec![1e-5, 1e-5, 0.0],
+            vec![0.0, 0.0, 1e-5],
+        ];
+        assert!(encode_psd_covariance(&psd_rank2).is_ok());
+
+        // Genuine strictly positive-definite 3x3 covariance matrix must pass.
+        let pd = vec![
+            vec![1e-5, 5e-6, 2.5e-6],
+            vec![5e-6, 1e-5, 5e-6],
+            vec![2.5e-6, 5e-6, 1e-5],
+        ];
+        assert!(encode_psd_covariance(&pd).is_ok());
     }
 }

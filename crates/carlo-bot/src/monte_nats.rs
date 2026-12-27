@@ -369,40 +369,146 @@ async fn run_nats_session(
     write_half.flush().await?;
     info!(host = %endpoint.redacted, count = subjects.len(), "connected to Monte NATS");
 
-    let mut line = String::new();
+    const NATS_IDLE_PING_SECS: u64 = 15;
+    const NATS_PONG_TIMEOUT_SECS: u64 = 5;
+    const NATS_PAYLOAD_TIMEOUT_SECS: u64 = 5;
+
+    run_nats_session_loop(
+        &mut reader,
+        &mut write_half,
+        &sid_kinds,
+        tracker,
+        event_tx,
+        Duration::from_secs(NATS_IDLE_PING_SECS),
+        Duration::from_secs(NATS_PONG_TIMEOUT_SECS),
+        Duration::from_secs(NATS_PAYLOAD_TIMEOUT_SECS),
+    )
+    .await
+}
+
+const MAX_NATS_HEADER_LINE_BYTES: usize = 64 * 1024;
+
+/// Cancellation-safe NATS header line reader built on `BufReader::fill_buf` + `consume`.
+///
+/// Unlike `AsyncBufReadExt::read_line` wrapped in `tokio::time::timeout`, any bytes already
+/// received before `timeout` elapses are preserved in `line_buf` so an idle keepalive `PING`
+/// never splits or silently drops a partially received `MSG` header.
+async fn read_nats_line_preserving_partial(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    line_buf: &mut Vec<u8>,
+    timeout: Duration,
+) -> std::result::Result<Result<bool>, ()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(rem) = deadline.checked_duration_since(now) else {
+            return Err(());
+        };
+        let avail = match tokio::time::timeout(rem, reader.fill_buf()).await {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(err)) => return Ok(Err(err.into())),
+            Err(_) => return Err(()),
+        };
+        if avail.is_empty() {
+            return Ok(Ok(false));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if line_buf.len().saturating_add(pos + 1) > MAX_NATS_HEADER_LINE_BYTES {
+                return Ok(Err(anyhow!("NATS protocol line exceeded maximum length")));
+            }
+            line_buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(Ok(true));
+        }
+        let n = avail.len();
+        if line_buf.len().saturating_add(n) > MAX_NATS_HEADER_LINE_BYTES {
+            return Ok(Err(anyhow!("NATS protocol line exceeded maximum length")));
+        }
+        line_buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_nats_session_loop(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    sid_kinds: &HashMap<u64, SubjectKind>,
+    tracker: &StrategyStreamTracker,
+    event_tx: &EventSender,
+    idle_ping_timeout: Duration,
+    pong_timeout: Duration,
+    payload_timeout: Duration,
+) -> Result<()> {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut awaiting_pong = false;
 
     loop {
-        line.clear();
-        let bytes_read = reader.read_line(&mut line).await?;
-        if bytes_read == 0 {
+        let read_timeout = if awaiting_pong {
+            pong_timeout
+        } else {
+            idle_ping_timeout
+        };
+        let got_line = match read_nats_line_preserving_partial(reader, &mut line_buf, read_timeout).await
+        {
+            Ok(res) => res?,
+            Err(()) if !awaiting_pong => {
+                awaiting_pong = true;
+                tokio::time::timeout(pong_timeout, async {
+                    write_half.write_all(b"PING\r\n").await?;
+                    write_half.flush().await
+                })
+                .await
+                .map_err(|_| anyhow!("NATS keepalive PING write timed out"))??;
+                continue;
+            }
+            Err(()) => {
+                bail!("NATS keepalive PONG timed out after {pong_timeout:?}");
+            }
+        };
+        if !got_line {
             bail!("NATS EOF");
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        awaiting_pong = false;
+        let line_str = std::str::from_utf8(&line_buf)
+            .context("invalid UTF-8 in NATS protocol header line")?;
+        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
         if trimmed == "PING" {
+            line_buf.clear();
             write_half.write_all(b"PONG\r\n").await?;
             write_half.flush().await?;
             continue;
         }
         if trimmed == "PONG" || trimmed == "+OK" || trimmed.starts_with("INFO ") {
+            line_buf.clear();
             continue;
         }
         if trimmed.starts_with("-ERR") {
-            bail!("{}", nats_auth::server_error_message(trimmed));
+            let err_msg = nats_auth::server_error_message(trimmed);
+            line_buf.clear();
+            bail!("{err_msg}");
         }
-        if let Some(rest) = trimmed.strip_prefix("MSG ") {
+        let parsed_msg = trimmed.strip_prefix("MSG ").and_then(|rest| {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() < 3 {
-                continue;
+                return None;
             }
-            let subject = parts[0];
+            let subject = parts[0].to_owned();
             let sid: u64 = parts[1].parse().unwrap_or(0);
             let payload_len: usize = parts[parts.len() - 1].parse().unwrap_or(0);
+            Some((subject, sid, payload_len))
+        });
+        line_buf.clear();
+
+        if let Some((subject, sid, payload_len)) = parsed_msg {
             let mut payload = vec![0u8; payload_len + 2];
-            reader.read_exact(&mut payload).await?;
+            tokio::time::timeout(payload_timeout, reader.read_exact(&mut payload))
+                .await
+                .map_err(|_| anyhow!("NATS MSG payload read timed out"))??;
             payload.truncate(payload_len);
 
             if let Some(&kind) = sid_kinds.get(&sid) {
-                for delta in parse_nats_payload(kind, subject, &payload, tracker) {
+                for delta in parse_nats_payload(kind, &subject, &payload, tracker) {
                     let urgent = matches!(kind, SubjectKind::DirectSideControl);
                     let pushed = if urgent {
                         event_tx.try_send_high(Event::SignalDelta(delta))
@@ -411,10 +517,11 @@ async fn run_nats_session(
                     };
                     if !pushed {
                         warn!(
-                            subject,
+                            subject = %subject,
                             "Core event queue saturated dropping Monte NATS envelope; invalidating NATS signals"
                         );
-                        let _ = event_tx.send_high(Event::SignalDelta(SignalDelta::InvalidateAllNats));
+                        let _ =
+                            event_tx.send_high(Event::SignalDelta(SignalDelta::InvalidateAllNats));
                     }
                 }
             }
@@ -781,7 +888,9 @@ pub(crate) async fn complete_nats_connect_handshake(
     client_name: &str,
 ) -> Result<()> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .map_err(|_| anyhow!("timed out waiting for NATS INFO handshake"))??;
     if n == 0 {
         bail!("NATS server closed connection before INFO handshake");
     }
@@ -1432,5 +1541,86 @@ mod tests {
             None,
             "omitted sequence with session_id must not suppress subsequent valid=false invalidations"
         );
+    }
+
+    #[test]
+    fn keepalive_ping_preserves_split_msg_header_across_idle_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let payload = serde_json::json!({
+                "schema_version": 1,
+                "session_id": "s-split",
+                "sequence": 1,
+                "group": "g",
+                "name": "mon_fair_usd",
+                "signal_id": "Midpoint:mon",
+                "value": 0.088,
+                "valid": true,
+                "event_ts_ns": 1_750_000_000_000_000_000u64
+            })
+            .to_string();
+            let payload_c = payload.clone();
+
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (r, mut w) = sock.into_split();
+                let mut r = BufReader::new(r);
+                // Send only the first half of the MSG header, then pause until client sends idle PING!
+                w.write_all(b"MSG signal.g.mon_fair_usd 1 ").await.unwrap();
+                w.flush().await.unwrap();
+
+                let mut ping = String::new();
+                r.read_line(&mut ping).await.unwrap();
+                assert_eq!(ping.trim(), "PING", "client must send idle keepalive PING");
+
+                // Finish the split MSG header + payload + PONG, then close cleanly.
+                let tail = format!("{}\r\n{}\r\nPONG\r\n", payload_c.len(), payload_c);
+                w.write_all(tail.as_bytes()).await.unwrap();
+                w.flush().await.unwrap();
+                let _ = w.shutdown().await;
+            });
+
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (rh, mut wh) = stream.into_split();
+            let mut reader = BufReader::new(rh);
+            let sid_kinds = HashMap::from([(1u64, SubjectKind::DirectValuation)]);
+            let tracker = StrategyStreamTracker::new(&[], true);
+            let (tx, mut rx) = crate::runtime::event_channel(16);
+
+            let res = run_nats_session_loop(
+                &mut reader,
+                &mut wh,
+                &sid_kinds,
+                &tracker,
+                &tx,
+                Duration::from_millis(60),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await;
+            let err_str = res.expect_err("server EOF ends loop cleanly").to_string();
+            assert!(err_str.contains("NATS EOF"), "expected NATS EOF, got: {err_str}");
+            server.await.unwrap();
+
+            let mut state = SignalState::new();
+            let now = Instant::now();
+            state.set_clock_unix_ns(1_750_000_000_000_000_000u64);
+            while let Ok(ev) = rx.try_recv() {
+                if let Event::SignalDelta(d) = ev {
+                    state.apply_delta(d, now);
+                }
+            }
+            assert_eq!(
+                state.get_valuation_scoped(None, "mon_fair_usd", now, Duration::from_secs(5)),
+                Some(0.088),
+                "split MSG header across idle keepalive PING must still deliver valuation"
+            );
+        });
     }
 }

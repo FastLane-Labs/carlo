@@ -36,11 +36,28 @@ impl<S: Strategy> EngineCore<S> {
         };
         let timeout = Duration::from_secs(self.world.cfg.runtime.receipt_timeout_secs);
         let now = self.world.now;
+        let mut timed_out_unhashed: Vec<u64> = Vec::new();
         for tx in self.world.in_flight.values_mut() {
             if tx.receipt_poll_in_flight {
                 continue;
             }
-            let Some(tx_hash) = tx.tx_hash else { continue };
+            let Some(tx_hash) = tx.tx_hash else {
+                // Safety net: if a broadcast outcome never arrives past `max(created_at, send_at) +
+                // timeout`, quarantine the sender for RPC reconciliation while keeping the in-flight
+                // dispatch intact so a slow transport cannot cause premature nonce reuse or lose
+                // late `TxBroadcast` tracking.
+                if !self.pre_broadcast_timed_out.contains(&tx.dispatch_id) {
+                    let wait_from = self
+                        .scheduled_send_at
+                        .get(&tx.dispatch_id)
+                        .copied()
+                        .map_or(tx.created_at, |s| s.max(tx.created_at));
+                    if now.saturating_duration_since(wait_from) >= timeout {
+                        timed_out_unhashed.push(tx.dispatch_id);
+                    }
+                }
+                continue;
+            };
             let age = now.saturating_duration_since(tx.broadcast_at.unwrap_or(tx.created_at));
             if age >= defer {
                 tx.receipt_poll_in_flight = true;
@@ -50,6 +67,37 @@ impl<S: Strategy> EngineCore<S> {
                     nonce: tx.nonce,
                     timed_out: age >= timeout,
                 });
+            }
+        }
+        if !timed_out_unhashed.is_empty() {
+            let poll_block = self.world.head().map(|h| h.block_number).unwrap_or(0);
+            for dispatch_id in timed_out_unhashed {
+                let Some(meta) = self.world.in_flight.get_by_id(dispatch_id).cloned() else {
+                    continue;
+                };
+                self.pre_broadcast_timed_out.insert(dispatch_id);
+                if let Some(c) = meta.cancel.as_ref() {
+                    c.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let assign_id = self
+                    .active_assignments
+                    .get(&dispatch_id)
+                    .map(|a| a.assignment_id);
+                if let Some(assign) = self.active_assignments.get(&dispatch_id).cloned()
+                    && let Some(pool) = self.world.senders.as_mut()
+                {
+                    pool.mark_broadcast_timed_out(
+                        &assign,
+                        meta.effective_fee_cap,
+                        meta.effective_tip_cap,
+                    );
+                }
+                if poll_block > 0 {
+                    cmds.push(Command::PollSenders {
+                        targets: vec![(meta.sender, assign_id)],
+                        block_number: poll_block,
+                    });
+                }
             }
         }
 

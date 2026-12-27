@@ -210,7 +210,15 @@ impl PublicationTracker {
     /// Rewinds speculative sequence bookkeeping to the surviving ancestor node on rollback.
     pub fn on_rollback(&mut self, snap: &DecodedPoolSnapshot, highest_applied_seq: u16) {
         self.last_seen_gen = snap.registry_generation;
-        self.highest_applied_price_seq = highest_applied_seq.max(snap.price_sequence);
+        self.highest_applied_price_seq = if snap.price_sequence == 0 {
+            highest_applied_seq
+        } else if highest_applied_seq == 0
+            || !sequence_advances(snap.price_sequence, highest_applied_seq)
+        {
+            snap.price_sequence
+        } else {
+            highest_applied_seq
+        };
         self.pending_prices
             .retain(|p| p.registry_generation == snap.registry_generation);
     }
@@ -507,5 +515,39 @@ impl PublicationTracker {
             }
             _ => (applied, None, None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_rollback_preserves_wrapped_u16_price_sequence() {
+        let tuning = carlo_core::config::RuntimeTuningConfig::default();
+        let mut tracker = PublicationTracker::from_tuning(&tuning);
+        tracker.highest_applied_price_seq = 1;
+        // Rollback snapshot is at 65535 (just before wrap to 1), while highest_applied_price_seq
+        // is 1; circular comparison must NOT pick numeric max 65535 over newer wrapped 1, AND
+        // rolling back from 1 to 65535 must pick the rollback snapshot's 65535 when canon_seq
+        // represents the post-rollback canonical chain!
+        let mut snap_before_wrap = DecodedPoolSnapshot::empty_placeholder(100);
+        snap_before_wrap.price_sequence = u16::MAX;
+        tracker.on_rollback(&snap_before_wrap, 1);
+        assert_eq!(
+            tracker.highest_applied_price_seq, 1,
+            "wrapped sequence 1 is ahead of 65535 and must not be overwritten by numeric max"
+        );
+
+        // Conversely, if highest_applied is 65535 and snapshot already wrapped to 2, pick 2!
+        let mut tracker2 = PublicationTracker::from_tuning(&tuning);
+        tracker2.highest_applied_price_seq = u16::MAX;
+        let mut snap_after_wrap = DecodedPoolSnapshot::empty_placeholder(101);
+        snap_after_wrap.price_sequence = 2;
+        tracker2.on_rollback(&snap_after_wrap, 2);
+        assert_eq!(
+            tracker2.highest_applied_price_seq, 2,
+            "wrapped sequence 2 must advance past 65535 on rollback"
+        );
     }
 }

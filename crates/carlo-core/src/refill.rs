@@ -33,6 +33,10 @@ pub struct RefillInputs {
     pub updaters: Vec<([u8; 20], u128)>,
 }
 
+fn default_broadcast_accepted() -> bool {
+    true
+}
+
 /// Write-ahead pending `gasRefiller` transaction persisted BEFORE broadcast so restarts after a
 /// lost receipt/network error reconcile the exact nonce & tx hash (and can replace the exact same
 /// nonce with bumped fees if baseFee spiked) without ever sending a duplicate payment.
@@ -44,6 +48,11 @@ pub struct PendingRefillTx {
     pub max_fee_per_gas: String,
     pub max_priority_fee_per_gas: String,
     pub submitted_at_unix: i64,
+    /// `true` once the RPC accepted the transaction into mempool (or returned `already known`);
+    /// `false` while persisted pre-broadcast so rejected sends (e.g. temporary insufficient funds)
+    /// do not compound replacement fees without limit across cycles.
+    #[serde(default = "default_broadcast_accepted")]
+    pub broadcast_accepted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

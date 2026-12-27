@@ -87,7 +87,7 @@ pub fn default_defense_config() -> DefenseConfig {
 }
 
 #[inline]
-fn lookup_pair_spread_bps(map: &BTreeMap<String, f64>, sa: &str, sb: &str) -> f64 {
+pub(crate) fn lookup_pair_spread_bps(map: &BTreeMap<String, f64>, sa: &str, sb: &str) -> f64 {
     if map.is_empty() {
         return 0.0;
     }
@@ -105,9 +105,21 @@ fn lookup_pair_spread_bps(map: &BTreeMap<String, f64>, sa: &str, sb: &str) -> f6
             map.get(&format!("{x}/{y}")).copied()
         }
     };
-    get_pair(sa, sb)
-        .or_else(|| get_pair(sb, sa))
-        .unwrap_or(0.0)
+    if let Some(v) = get_pair(sa, sb).or_else(|| get_pair(sb, sa)) {
+        return v;
+    }
+    // Case-insensitive fallback matching the documented contract in `prop_amm.example.toml`.
+    for (k, &v) in map {
+        if let Some((a, b)) = k.split_once('/') {
+            let (a, b) = (a.trim(), b.trim());
+            if (a.eq_ignore_ascii_case(sa) && b.eq_ignore_ascii_case(sb))
+                || (a.eq_ignore_ascii_case(sb) && b.eq_ignore_ascii_case(sa))
+            {
+                return v;
+            }
+        }
+    }
+    0.0
 }
 
 /// Computes which categories have compromised valuation or offchain-hedge dependencies
@@ -177,7 +189,8 @@ fn compute_compromised_categories_inner(
             compromised[c] = true;
         }
 
-        if fresh_px.is_none() {
+        let fresh_encodable = fresh_px.is_some_and(|px| encode_price_usd(px).is_ok());
+        if !fresh_encodable {
             let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
             let is_offset_anchor = snap.categories.get(c).is_some_and(|cat| {
                 cat.anchor_token_index == tok.index && cat.external_offset_micro != 0
@@ -189,14 +202,33 @@ fn compute_compromised_categories_inner(
     }
 
     if snap.lambda_q > 0 && snap.covariance_ticks.len() == cats {
-        let initial = compromised.clone();
-        for (c, &comp) in initial.iter().enumerate() {
-            if !comp {
-                continue;
+        if cats <= 64 {
+            let mut initial_mask = 0u64;
+            for (c, &comp) in compromised.iter().enumerate() {
+                if comp {
+                    initial_mask |= 1u64 << c;
+                }
             }
-            for (other, other_flag) in compromised.iter_mut().enumerate() {
-                if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
-                    *other_flag = true;
+            let mut rem = initial_mask;
+            while rem != 0 {
+                let c = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                for (other, other_flag) in compromised.iter_mut().enumerate() {
+                    if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
+                        *other_flag = true;
+                    }
+                }
+            }
+        } else {
+            let initial = compromised.clone();
+            for (c, &comp) in initial.iter().enumerate() {
+                if !comp {
+                    continue;
+                }
+                for (other, other_flag) in compromised.iter_mut().enumerate() {
+                    if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
+                        *other_flag = true;
+                    }
                 }
             }
         }
@@ -225,121 +257,58 @@ pub fn build_price_plan_with_compromised(
     now: Instant,
     compromised_cats: &[bool],
 ) -> Result<PricePlan> {
-    build_price_plan_inner(cfg, None, snap, signals, now, compromised_cats)
+    build_price_plan_inner(cfg, None, snap, signals, now, compromised_cats, None)
 }
 
-/// Fast slot-bound version of [`build_price_plan_with_compromised`] using pre-resolved
-/// [`SignalBindings`] (zero string allocations, zero hash lookups, zero hex parsing).
-///
-/// Custom plan builders that manage their own side-selection pass should call
-/// [`crate::strategy::risk::apply_xstock_holds_to_plan`] after finalizing side choices and before
-/// submitting the [`PricePlan`] so held rebasing xStocks never quote through imminent or unsynced
-/// multiplier updates:
-///
-/// ```no_run
-/// # use carlo_bot::planning::PricePlan;
-/// # use carlo_bot::world::WorldState;
-/// # use carlo_core::snapshot::DecodedPoolSnapshot;
-/// # fn finalize(world: &WorldState, snap: &DecodedPoolSnapshot, mut plan: PricePlan) -> PricePlan {
-/// use carlo_bot::strategy::risk::apply_xstock_holds_to_plan;
-///
-/// apply_xstock_holds_to_plan(world, snap, &mut plan);
-/// # plan
-/// # }
-/// ```
-pub fn build_price_plan_bound(
-    cfg: &BotConfig,
-    bindings: &SignalBindings,
-    snap: &DecodedPoolSnapshot,
-    signals: &SignalState,
-    now: Instant,
-    compromised_cats: &[bool],
-) -> Result<PricePlan> {
-    let b = bindings.matches_store(signals).then_some(bindings);
-    build_price_plan_inner(cfg, b, snap, signals, now, compromised_cats)
-}
-
-fn build_price_plan_inner(
-    cfg: &BotConfig,
-    bindings: Option<&SignalBindings>,
-    snap: &DecodedPoolSnapshot,
-    signals: &SignalState,
-    now: Instant,
-    compromised_cats: &[bool],
-) -> Result<PricePlan> {
-    let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+/// Computes the signal-independent effective one-way spread (bps) per active token for Maker
+/// `cadence.*.spread_move_pct` evaluation. Safe to cache across signal ticks until
+/// `(registry_generation, risk_sequence, pair_mask_0, pair_mask_1)` changes.
+pub fn compute_effective_spreads_bps(cfg: &BotConfig, snap: &DecodedPoolSnapshot) -> Vec<f64> {
     let n = snap.token_count;
-    let cats = snap.category_count;
     if n == 0 {
-        bail!("no active tokens in registry");
+        return Vec::new();
     }
-
-    let mut packed_prices = Vec::with_capacity(n);
-    let mut prices_usd = Vec::with_capacity(n);
-    let mut is_fresh = vec![false; n];
-    let mut bid_bps_vec = Vec::with_capacity(n);
-    let mut ask_bps_vec = Vec::with_capacity(n);
-    let mut cat_bps_vec = Vec::with_capacity(n);
-    let mut cfg_toks: Vec<Option<&TokenConfig>> = Vec::with_capacity(n);
-
-    for (i, tok) in snap.tokens.iter().enumerate() {
-        let (cfg_tok, fresh_px) = if let Some(b) = bindings {
-            match b.token_binding(&tok.address) {
-                Some(tb) => (
-                    cfg.monte.tokens.get(tb.config_index()),
-                    b.resolve_token_binding(tb, signals, now, max_age),
-                ),
-                None => (None, None),
-            }
-        } else {
-            let ct = cfg.find_token_by_address(&tok.address);
-            let px = ct.and_then(|t| resolve_explicit_valuation(t, signals, now, max_age));
-            (ct, px)
-        };
-
-        match fresh_px {
-            Some(px) => {
-                packed_prices.push(encode_price_usd(px)?);
-                prices_usd.push(px);
-                is_fresh[i] = true;
-            }
-            None => {
-                if tok.packed_price != 0 {
-                    if let Some(onchain_px) = tok.price_usd {
-                        packed_prices.push(tok.packed_price);
-                        prices_usd.push(onchain_px);
-                    } else {
-                        bail!(
-                            "token index {i} ({}) has no fresh valuation and invalid onchain mark",
-                            format_address(&tok.address)
-                        );
-                    }
-                } else {
-                    let c = usize::from(tok.category);
-                    let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
-                    let is_offset_anchor = snap.categories.get(c).is_some_and(|cat| {
-                        cat.anchor_token_index == tok.index && cat.external_offset_micro != 0
-                    });
-                    if !has_inventory && !is_offset_anchor {
-                        packed_prices.push(encode_price_usd(1.0)?);
-                        prices_usd.push(1.0);
-                    } else {
-                        bail!(
-                            "token index {i} ({}) has no fresh valuation and no onchain mark",
-                            format_address(&tok.address)
-                        );
-                    }
-                }
-            }
-        }
-
-        let bid_bps = cfg_tok
+    let mut bid_bps_arr = [0.0f64; 32];
+    let mut ask_bps_arr = [0.0f64; 32];
+    let mut cat_bps_arr = [0.0f64; 32];
+    let mut cfg_toks_arr: [Option<&TokenConfig>; 32] = [None; 32];
+    let mut bid_bps_heap = Vec::new();
+    let mut ask_bps_heap = Vec::new();
+    let mut cat_bps_heap = Vec::new();
+    let mut cfg_toks_heap = Vec::new();
+    let bid_bps_slice: &mut [f64] = if n <= 32 {
+        &mut bid_bps_arr[..n]
+    } else {
+        bid_bps_heap.resize(n, 0.0);
+        &mut bid_bps_heap
+    };
+    let ask_bps_slice: &mut [f64] = if n <= 32 {
+        &mut ask_bps_arr[..n]
+    } else {
+        ask_bps_heap.resize(n, 0.0);
+        &mut ask_bps_heap
+    };
+    let cat_bps_slice: &mut [f64] = if n <= 32 {
+        &mut cat_bps_arr[..n]
+    } else {
+        cat_bps_heap.resize(n, 0.0);
+        &mut cat_bps_heap
+    };
+    let cfg_toks_slice: &mut [Option<&TokenConfig>] = if n <= 32 {
+        &mut cfg_toks_arr[..n]
+    } else {
+        cfg_toks_heap.resize(n, None);
+        &mut cfg_toks_heap
+    };
+    for (i, tok) in snap.tokens.iter().take(n).enumerate() {
+        let cfg_tok = cfg.find_token_by_address(&tok.address);
+        bid_bps_slice[i] = cfg_tok
             .map(|c| c.bid_spread_bps)
             .unwrap_or_else(|| f64::from(tok.bid_spread_units) / 100.0);
-        let ask_bps = cfg_tok
+        ask_bps_slice[i] = cfg_tok
             .map(|c| c.ask_spread_bps)
             .unwrap_or_else(|| f64::from(tok.ask_spread_units) / 100.0);
-        let cat_bps = cfg_tok
+        cat_bps_slice[i] = cfg_tok
             .and_then(|c| find_category_config(cfg, c.category))
             .map(|cat| cat.category_spread_bps)
             .or_else(|| {
@@ -348,12 +317,27 @@ fn build_price_plan_inner(
                     .map(|cat| f64::from(cat.category_spread_units) / 100.0)
             })
             .unwrap_or(0.0);
-        bid_bps_vec.push(bid_bps);
-        ask_bps_vec.push(ask_bps);
-        cat_bps_vec.push(cat_bps);
-        cfg_toks.push(cfg_tok);
+        cfg_toks_slice[i] = cfg_tok;
     }
+    compute_effective_spreads_from_slices(
+        cfg,
+        snap,
+        bid_bps_slice,
+        ask_bps_slice,
+        cat_bps_slice,
+        cfg_toks_slice,
+    )
+}
 
+fn compute_effective_spreads_from_slices(
+    cfg: &BotConfig,
+    snap: &DecodedPoolSnapshot,
+    bid_bps_vec: &[f64],
+    ask_bps_vec: &[f64],
+    cat_bps_vec: &[f64],
+    cfg_toks: &[Option<&TokenConfig>],
+) -> Vec<f64> {
+    let n = bid_bps_vec.len();
     let has_pair_spreads = !cfg.monte.pair_spreads_bps.is_empty();
     let mut eff_spreads = Vec::with_capacity(n);
     for i in 0..n {
@@ -391,6 +375,197 @@ fn build_price_plan_inner(
         };
         eff_spreads.push(chosen.max(1.0));
     }
+    eff_spreads
+}
+
+/// Fast slot-bound version of [`build_price_plan_with_compromised`] using pre-resolved
+/// [`SignalBindings`] (zero string allocations, zero hash lookups, zero hex parsing).
+///
+/// Custom plan builders that manage their own side-selection pass should call
+/// [`crate::strategy::risk::apply_xstock_holds_to_plan`] after finalizing side choices and before
+/// submitting the [`PricePlan`] so held rebasing xStocks never quote through imminent or unsynced
+/// multiplier updates:
+///
+/// ```no_run
+/// # use carlo_bot::planning::PricePlan;
+/// # use carlo_bot::world::WorldState;
+/// # use carlo_core::snapshot::DecodedPoolSnapshot;
+/// # fn finalize(world: &WorldState, snap: &DecodedPoolSnapshot, mut plan: PricePlan) -> PricePlan {
+/// use carlo_bot::strategy::risk::apply_xstock_holds_to_plan;
+///
+/// apply_xstock_holds_to_plan(world, snap, &mut plan);
+/// # plan
+/// # }
+/// ```
+pub fn build_price_plan_bound(
+    cfg: &BotConfig,
+    bindings: &SignalBindings,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+    compromised_cats: &[bool],
+) -> Result<PricePlan> {
+    let b = bindings.matches_store(signals).then_some(bindings);
+    build_price_plan_inner(cfg, b, snap, signals, now, compromised_cats, None)
+}
+
+/// Same as [`build_price_plan_bound`], reusing precomputed `cached_effective_spreads` to skip the
+/// signal-independent O(n²) pair-spread scan on every signal tick.
+pub fn build_price_plan_bound_with_spreads(
+    cfg: &BotConfig,
+    bindings: &SignalBindings,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+    compromised_cats: &[bool],
+    cached_effective_spreads: &[f64],
+) -> Result<PricePlan> {
+    let b = bindings.matches_store(signals).then_some(bindings);
+    let cached = (cached_effective_spreads.len() == snap.token_count)
+        .then_some(cached_effective_spreads);
+    build_price_plan_inner(cfg, b, snap, signals, now, compromised_cats, cached)
+}
+
+fn build_price_plan_inner(
+    cfg: &BotConfig,
+    bindings: Option<&SignalBindings>,
+    snap: &DecodedPoolSnapshot,
+    signals: &SignalState,
+    now: Instant,
+    compromised_cats: &[bool],
+    cached_effective_spreads: Option<&[f64]>,
+) -> Result<PricePlan> {
+    let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let n = snap.token_count;
+    let cats = snap.category_count;
+    if n == 0 {
+        bail!("no active tokens in registry");
+    }
+
+    let mut packed_prices = Vec::with_capacity(n);
+    let mut prices_usd = Vec::with_capacity(n);
+    let mut is_fresh_arr = [false; 32];
+    let mut cfg_toks_arr: [Option<&TokenConfig>; 32] = [None; 32];
+    let mut is_fresh_heap = Vec::new();
+    let mut cfg_toks_heap = Vec::new();
+    let (is_fresh, cfg_toks): (&mut [bool], &mut [Option<&TokenConfig>]) = if n <= 32 {
+        (&mut is_fresh_arr[..n], &mut cfg_toks_arr[..n])
+    } else {
+        is_fresh_heap.resize(n, false);
+        cfg_toks_heap.resize(n, None);
+        (&mut is_fresh_heap, &mut cfg_toks_heap)
+    };
+
+    let need_spreads = cached_effective_spreads.is_none();
+    let mut bid_bps_arr = [0.0f64; 32];
+    let mut ask_bps_arr = [0.0f64; 32];
+    let mut cat_bps_arr = [0.0f64; 32];
+    let mut bid_bps_heap = Vec::new();
+    let mut ask_bps_heap = Vec::new();
+    let mut cat_bps_heap = Vec::new();
+    let (bid_bps_slice, ask_bps_slice, cat_bps_slice): (&mut [f64], &mut [f64], &mut [f64]) =
+        if !need_spreads {
+            (&mut [], &mut [], &mut [])
+        } else if n <= 32 {
+            (
+                &mut bid_bps_arr[..n],
+                &mut ask_bps_arr[..n],
+                &mut cat_bps_arr[..n],
+            )
+        } else {
+            bid_bps_heap.resize(n, 0.0);
+            ask_bps_heap.resize(n, 0.0);
+            cat_bps_heap.resize(n, 0.0);
+            (&mut bid_bps_heap, &mut ask_bps_heap, &mut cat_bps_heap)
+        };
+
+    for (i, tok) in snap.tokens.iter().enumerate() {
+        let (cfg_tok, fresh_px) = if let Some(b) = bindings {
+            match b.token_binding(&tok.address) {
+                Some(tb) => (
+                    cfg.monte.tokens.get(tb.config_index()),
+                    b.resolve_token_binding(tb, signals, now, max_age),
+                ),
+                None => (None, None),
+            }
+        } else {
+            let ct = cfg.find_token_by_address(&tok.address);
+            let px = ct.and_then(|t| resolve_explicit_valuation(t, signals, now, max_age));
+            (ct, px)
+        };
+
+        let encoded_fresh = fresh_px.and_then(|px| encode_price_usd(px).ok().map(|p| (p, px)));
+        match encoded_fresh {
+            Some((packed, px)) => {
+                packed_prices.push(packed);
+                prices_usd.push(px);
+                is_fresh[i] = true;
+            }
+            None => {
+                // Missing, invalid, or out-of-range unencodable valuation: fail closed on this
+                // token (`is_fresh[i] = false`, sides pulled to 0) while preserving the last valid
+                // onchain mark so healthy uncorrelated tokens keep publishing and urgent side
+                // pulls are never frozen.
+                if tok.packed_price != 0 {
+                    if let Some(onchain_px) = tok.price_usd {
+                        packed_prices.push(tok.packed_price);
+                        prices_usd.push(onchain_px);
+                    } else {
+                        bail!(
+                            "token index {i} ({}) has no encodable fresh valuation and invalid onchain mark",
+                            format_address(&tok.address)
+                        );
+                    }
+                } else {
+                    let c = usize::from(tok.category);
+                    let has_inventory = tok.physical_balance > 0 || tok.accounted_units > 0;
+                    let is_offset_anchor = snap.categories.get(c).is_some_and(|cat| {
+                        cat.anchor_token_index == tok.index && cat.external_offset_micro != 0
+                    });
+                    if !has_inventory && !is_offset_anchor {
+                        packed_prices.push(encode_price_usd(1.0)?);
+                        prices_usd.push(1.0);
+                    } else {
+                        bail!(
+                            "token index {i} ({}) has no encodable fresh valuation and no onchain mark",
+                            format_address(&tok.address)
+                        );
+                    }
+                }
+            }
+        }
+
+        cfg_toks[i] = cfg_tok;
+        if need_spreads {
+            bid_bps_slice[i] = cfg_tok
+                .map(|c| c.bid_spread_bps)
+                .unwrap_or_else(|| f64::from(tok.bid_spread_units) / 100.0);
+            ask_bps_slice[i] = cfg_tok
+                .map(|c| c.ask_spread_bps)
+                .unwrap_or_else(|| f64::from(tok.ask_spread_units) / 100.0);
+            cat_bps_slice[i] = cfg_tok
+                .and_then(|c| find_category_config(cfg, c.category))
+                .map(|cat| cat.category_spread_bps)
+                .or_else(|| {
+                    snap.categories
+                        .get(usize::from(tok.category))
+                        .map(|cat| f64::from(cat.category_spread_units) / 100.0)
+                })
+                .unwrap_or(0.0);
+        }
+    }
+
+    let eff_spreads = match cached_effective_spreads {
+        Some(cached) => cached.to_vec(),
+        None => compute_effective_spreads_from_slices(
+            cfg,
+            snap,
+            bid_bps_slice,
+            ask_bps_slice,
+            cat_bps_slice,
+            cfg_toks,
+        ),
+    };
 
     let mut sides_mask = 0u64;
     let mut token_active = Vec::with_capacity(n);
@@ -654,13 +829,7 @@ pub fn build_risk_input_from_slices(
                 if sym_l.is_empty() {
                     continue;
                 }
-                let bps = cfg
-                    .monte
-                    .pair_spreads_bps
-                    .get(&format!("{sym_l}/{sym_r}"))
-                    .or_else(|| cfg.monte.pair_spreads_bps.get(&format!("{sym_r}/{sym_l}")))
-                    .copied()
-                    .unwrap_or(0.0);
+                let bps = lookup_pair_spread_bps(&cfg.monte.pair_spreads_bps, sym_l, sym_r);
                 pair_spreads[right * (right - 1) / 2 + left] = bps;
             }
         }

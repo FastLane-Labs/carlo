@@ -168,6 +168,9 @@ impl<S: Strategy> EngineCore<S> {
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
+        if let Some(send_at) = act.send_at {
+            self.scheduled_send_at.insert(dispatch_id, send_at);
+        }
         self.world.telemetry.on_maker_price_push(
             act.lane_name,
             act.gas_limit,
@@ -208,16 +211,27 @@ impl<S: Strategy> EngineCore<S> {
     }
 
     pub(super) fn handle_push_risk(&mut self, act: RiskAction, cmds: &mut Vec<Command>) {
-        if self.world.shadow_mode == ShadowMode::Local || !self.world.is_chain_ready() {
+        if self.world.shadow_mode == ShadowMode::Local {
+            return;
+        }
+        if !self.world.is_chain_ready() {
+            self.reject_action(0, ActionRejectReason::ChainNotReady);
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {
+            self.reject_action(0, ActionRejectReason::ChainNotReady);
             return;
         };
-        if snap.paused || snap.registry_generation != act.registry_generation {
+        if snap.paused {
+            self.reject_action(0, ActionRejectReason::PoolPaused);
+            return;
+        }
+        if snap.registry_generation != act.registry_generation {
+            self.reject_action(0, ActionRejectReason::InvalidAction);
             return;
         }
         let Some(pool) = self.world.senders.as_mut() else {
+            self.reject_action(0, ActionRejectReason::SenderUnavailable);
             return;
         };
         let assignment = match pool.acquire_for_tx_tiered_typed(
@@ -301,16 +315,27 @@ impl<S: Strategy> EngineCore<S> {
     }
 
     pub(super) fn handle_push_wrappers(&mut self, act: WrapperAction, cmds: &mut Vec<Command>) {
-        if self.world.shadow_mode == ShadowMode::Local || !self.world.is_chain_ready() {
+        if self.world.shadow_mode == ShadowMode::Local {
+            return;
+        }
+        if !self.world.is_chain_ready() {
+            self.reject_action(0, ActionRejectReason::ChainNotReady);
             return;
         }
         let (Some(head), Some(snap)) = (self.world.head().cloned(), self.world.pool().cloned()) else {
+            self.reject_action(0, ActionRejectReason::ChainNotReady);
             return;
         };
-        if snap.paused || snap.registry_generation != act.registry_generation {
+        if snap.paused {
+            self.reject_action(0, ActionRejectReason::PoolPaused);
+            return;
+        }
+        if snap.registry_generation != act.registry_generation {
+            self.reject_action(0, ActionRejectReason::InvalidAction);
             return;
         }
         let Some(pool) = self.world.senders.as_mut() else {
+            self.reject_action(0, ActionRejectReason::SenderUnavailable);
             return;
         };
         let assignment = match pool.acquire_for_tx_tiered_typed(
@@ -395,16 +420,19 @@ impl<S: Strategy> EngineCore<S> {
         gas_limit: u64,
         cmds: &mut Vec<Command>,
     ) {
-        if updates.is_empty()
-            || self.world.shadow_mode == ShadowMode::Local
-            || !self.world.is_chain_ready()
-        {
+        if updates.is_empty() || self.world.shadow_mode == ShadowMode::Local {
+            return;
+        }
+        if !self.world.is_chain_ready() {
+            self.reject_action(0, ActionRejectReason::ChainNotReady);
             return;
         }
         let Some(head) = self.world.head().cloned() else {
+            self.reject_action(0, ActionRejectReason::ChainNotReady);
             return;
         };
         let Some(pool) = self.world.senders.as_mut() else {
+            self.reject_action(0, ActionRejectReason::SenderUnavailable);
             return;
         };
         let assignment = match pool.acquire_for_tx_tiered_typed(
