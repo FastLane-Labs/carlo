@@ -13,6 +13,8 @@
 //!   expire under continuous busy market data.
 
 use crate::feed_guard::{FeedAgePolicy, FeedSequences, FeedSilence, prepare_packet};
+#[cfg(feature = "nats-market-data")]
+use crate::feed_guard::{complete_deferred_packet, fail_deferred_packet, prepare_deferred_preview};
 use crate::plan::{DoctorReport, FeedHealthStatus, SignalHealthStatus, SignalReadiness};
 use anyhow::{Result, anyhow};
 use carlo_bot::protocol::Event;
@@ -28,12 +30,12 @@ use monte_engine::{
     merge_feed_policy_overrides,
 };
 #[cfg(feature = "nats-market-data")]
+use monte_core::nats_auth::redact_nats_url;
+#[cfg(feature = "nats-market-data")]
 use monte_market_data::live_consume::{
     NatsClient, ParsedEnvelope, PermissionsViolation, parse_market_data_envelope,
     recorder_image_preview,
 };
-#[cfg(feature = "nats-market-data")]
-use monte_market_data::nats_auth::redact_nats_url;
 use monte_signals::{OwnRestingOrders, SignalNotification, SignalRegistry, SignalSnapshot};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -794,7 +796,6 @@ impl MonteSignalProcessor {
             &mut self.sequences,
             &mut self.silence,
             None,
-            false,
         );
         let mut validity_changed = prepared.validity_changed;
         let Some(packet) = prepared.packet else {
@@ -858,35 +859,29 @@ impl MonteSignalProcessor {
             };
         };
 
-        let is_deferred = deferred_payload.is_some();
-        let prepared = prepare_packet(
-            &mut self.engine,
-            packet,
-            env.meta.event_ts_ns,
-            None,
-            now_ns,
-            &mut self.sequences,
-            &mut self.silence,
-            Some((
-                &env.meta.instrument,
-                env.meta.publisher_session_id.as_deref(),
-                env.meta.publisher_sequence,
-            )),
-            is_deferred,
-        );
-        validity_changed |= prepared.validity_changed;
-        let Some(packet) = prepared.packet else {
-            validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
-            return if validity_changed {
-                self.sync_all(world, now_ns)
-            } else {
-                0
-            };
-        };
-
-        // If `packet` was a 1-level Binance `recorder_image_preview` that survived filtering
-        // (initial seeding or reseeding), decode the full payload now — NEVER apply the preview!
         let packet = if let Some(raw) = deferred_payload {
+            // Phase 1: pre-check the 1-level Binance preview without mutating reseeding,
+            // restart-gap, or post-gap book-repair holds.
+            let pre = prepare_deferred_preview(
+                &mut self.engine,
+                &packet,
+                Some(env.meta.as_feed_health_ref()),
+                now_ns,
+                &mut self.sequences,
+                &mut self.silence,
+            );
+            validity_changed |= pre.validity_changed;
+            let Some(token) = pre.token else {
+                validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+                return if validity_changed {
+                    self.sync_all(world, now_ns)
+                } else {
+                    0
+                };
+            };
+            // Decode the full payload — NEVER apply the 1-level preview! If decoding fails,
+            // `fail_deferred_packet` treats the observed sequence as lost and holds the feed
+            // gapped while preserving stale / reseeding / book-repair holds.
             let full_packet = match parse_market_data_envelope(&raw) {
                 Ok(Some(ParsedEnvelope {
                     packet: Some(full), ..
@@ -895,6 +890,13 @@ impl MonteSignalProcessor {
                     warn!(
                         instrument = %inst,
                         "deferred full decode of Binance recorder image produced empty or mismatched packet"
+                    );
+                    validity_changed |= fail_deferred_packet(
+                        &mut self.engine,
+                        Some(env.meta.as_feed_health_ref()),
+                        token,
+                        now_ns,
+                        &mut self.sequences,
                     );
                     validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
                     return if validity_changed {
@@ -909,6 +911,13 @@ impl MonteSignalProcessor {
                         error = %err,
                         "failed deferred full decode of Binance recorder image"
                     );
+                    validity_changed |= fail_deferred_packet(
+                        &mut self.engine,
+                        Some(env.meta.as_feed_health_ref()),
+                        token,
+                        now_ns,
+                        &mut self.sequences,
+                    );
                     validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
                     return if validity_changed {
                         self.sync_all(world, now_ns)
@@ -917,17 +926,51 @@ impl MonteSignalProcessor {
                     };
                 }
             };
-            if !self.silence.last_envelope_was_strictly_older(&inst) {
-                self.sequences.note_packet_for_sequence(
-                    &full_packet,
+            // Phase 2: commit deferred stale recovery, snapshot filtering, reseeding release,
+            // and guarded gap recovery.
+            let completed = complete_deferred_packet(
+                &mut self.engine,
+                full_packet,
+                Some(env.meta.as_feed_health_ref()),
+                token,
+                &mut self.sequences,
+                &mut self.silence,
+            );
+            validity_changed |= completed.validity_changed;
+            let Some(kept) = completed.packet else {
+                validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+                return if validity_changed {
+                    self.sync_all(world, now_ns)
+                } else {
+                    0
+                };
+            };
+            kept
+        } else {
+            let prepared = prepare_packet(
+                &mut self.engine,
+                packet,
+                env.meta.event_ts_ns,
+                None,
+                now_ns,
+                &mut self.sequences,
+                &mut self.silence,
+                Some((
                     &env.meta.instrument,
                     env.meta.publisher_session_id.as_deref(),
                     env.meta.publisher_sequence,
-                );
-            }
-            full_packet
-        } else {
-            packet
+                )),
+            );
+            validity_changed |= prepared.validity_changed;
+            let Some(kept) = prepared.packet else {
+                validity_changed |= was_valid != self.engine.feed_is_valid(&inst);
+                return if validity_changed {
+                    self.sync_all(world, now_ns)
+                } else {
+                    0
+                };
+            };
+            kept
         };
 
         self.dirty.clear();
@@ -1245,15 +1288,31 @@ impl InlineEventProcessor for MonteSignalProcessor {
     }
 }
 
+/// Defense-in-depth concrete subject filter matching `monte_signal_runner::accepts_subject`:
+/// returns `false` if `instrument` has a concrete expected subject that differs from `subject`.
+#[cfg(feature = "nats-market-data")]
+#[inline]
+pub(crate) fn accepts_expected_subject(
+    expected_subjects: &BTreeMap<InstrumentId, String>,
+    instrument: &InstrumentId,
+    subject: &str,
+) -> bool {
+    expected_subjects
+        .get(instrument)
+        .is_none_or(|expected| expected == subject)
+}
+
 /// Spawns a thin dedicated OS thread reading Monte `md.*` NATS subjects and pushing parsed
 /// envelopes straight into Core's single ingress channel (skipped when `disable_nats_market_data`).
 ///
-/// Uses Monte v0.4's `recorder_image_preview` to avoid decoding periodic multi-hundred-KB Binance
-/// recorder snapshots on already-seeded feeds, and redacts any NATS credentials from logs.
+/// Uses Monte's `recorder_image_preview` to avoid decoding periodic multi-hundred-KB Binance
+/// recorder snapshots on already-seeded feeds, filters envelopes against `expected_subjects`,
+/// and redacts any NATS credentials from logs.
 #[cfg(feature = "nats-market-data")]
 pub(crate) fn spawn_monte_nats_reader(
     nats_addr: String,
     subjects: Vec<String>,
+    expected_subjects: BTreeMap<InstrumentId, String>,
     busy_poll: bool,
     event_tx: EventSender,
     stop_flag: Arc<AtomicBool>,
@@ -1301,7 +1360,13 @@ pub(crate) fn spawn_monte_nats_reader(
                                             }
                                             None => (parse_market_data_envelope(&msg.payload), None),
                                         };
-                                    if let Ok(Some(env)) = env_res {
+                                    if let Ok(Some(env)) = env_res
+                                        && accepts_expected_subject(
+                                            &expected_subjects,
+                                            &env.meta.instrument,
+                                            &msg.subject,
+                                        )
+                                    {
                                         let _ = event_tx.try_send(Event::Custom(Box::new(
                                             MonteInbound::Envelope {
                                                 env,

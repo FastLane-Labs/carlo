@@ -1,5 +1,6 @@
 {
-  "pnl_monitor_params": {},
+  "group": "carlo_quickstart",
+  "stale_feed_age_seconds": 10.0,
   "feeds": [
     { "instrument": "COINBASE.MONUSD" },
     { "instrument": "HYPERLIQUID.MONUSDCP" },
@@ -7,23 +8,23 @@
   ],
   "signals": [
     {
-      "id": "coinbase_mon_mid",
+      "id": "Midpoint:coinbase_mon_mid",
       "type": "Midpoint",
       "instrument": "COINBASE.MONUSD"
     },
     {
-      "id": "hl_mon_mid",
+      "id": "Midpoint:hl_mon_mid",
       "type": "Midpoint",
       "instrument": "HYPERLIQUID.MONUSDCP"
     },
     {
-      "id": "mon_fair_usd",
+      "id": "LinearCombination:mon_fair_usd",
       "type": "LinearCombination",
-      "signals": ["coinbase_mon_mid", "hl_mon_mid"],
+      "signals": ["Midpoint:coinbase_mon_mid", "Midpoint:hl_mon_mid"],
       "weights": [0.5, 0.5]
     },
     {
-      "id": "wmon_dex_bid_usd",
+      "id": "PriceForNotional:wmon_dex_bid_usd",
       "type": "PriceForNotional",
       "instrument": "KURU2.MONUSDC",
       "target_notional": 250.0,
@@ -31,12 +32,18 @@
       "invalid_if_out_of_size": false
     },
     {
-      "id": "wmon_dex_ask_usd",
+      "id": "PriceForNotional:wmon_dex_ask_usd",
       "type": "PriceForNotional",
       "instrument": "KURU2.MONUSDC",
       "target_notional": 250.0,
       "metric": "ask",
       "invalid_if_out_of_size": false
     }
-  ]
+  ],
+  "outputs": [
+    { "name": "mon_fair_usd", "signal_id": "LinearCombination:mon_fair_usd" },
+    { "name": "wmon_dex_bid_usd", "signal_id": "PriceForNotional:wmon_dex_bid_usd" },
+    { "name": "wmon_dex_ask_usd", "signal_id": "PriceForNotional:wmon_dex_ask_usd" }
+  ],
+  "sink": { "type": "nats" }
 }

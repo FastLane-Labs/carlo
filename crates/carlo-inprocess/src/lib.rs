@@ -597,6 +597,8 @@ impl<S: Strategy> InProcessApp<S> {
             cfg.runtime.event_queue_capacity.max(256),
         );
         let wake_armed = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "nats-market-data")]
+        let expected_subjects = plan.expected_subjects().clone();
         let (nats_subjects, proc_cfg) = plan.into_processor_config(
             &cfg,
             signal_observer,
@@ -627,6 +629,7 @@ impl<S: Strategy> InProcessApp<S> {
                     Some(spawn_monte_nats_reader(
                         nats_addr,
                         nats_subjects,
+                        expected_subjects,
                         busy_poll,
                         ctx.event_tx.clone(),
                         Arc::clone(&stop_nats_c),
@@ -692,6 +695,8 @@ impl<S: Strategy> InProcessApp<S> {
             cfg.runtime.event_queue_capacity.max(256),
         );
         let wake_armed = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "nats-market-data")]
+        let expected_subjects = plan.expected_subjects().clone();
         let (nats_subjects, proc_cfg) = plan.into_processor_config(
             &cfg,
             signal_observer,
@@ -721,6 +726,7 @@ impl<S: Strategy> InProcessApp<S> {
                 Some(spawn_monte_nats_reader(
                     cfg.monte.nats_addr.clone(),
                     nats_subjects,
+                    expected_subjects,
                     busy_poll,
                     ev_tx.clone(),
                     Arc::clone(&stop),
@@ -1177,9 +1183,28 @@ mod tests {
             "/../../config/monte_signals.example.json"
         ));
         let example_raw = std::fs::read_to_string(example_path).unwrap();
+        // Must pass Monte's own semantic `SignalRunnerConfig` validator (including qualified
+        // `SignalName:identifier` IDs) so `monte_signal_runner --validate-only` succeeds verbatim.
+        let validated_sr = monte_config::SignalRunnerConfig::from_json(&example_raw)
+            .expect("config/monte_signals.example.json must pass Monte SignalRunnerConfig::from_json");
+        assert_eq!(validated_sr.stale_feed_age_seconds, Some(10.0));
         let example = load_monte_config(&example_raw).unwrap();
-        assert_eq!(example.source_kind, "StrategyConfig");
+        assert_eq!(example.source_kind, "SignalRunnerConfig");
         assert_eq!(example.strategy.feeds.len(), 3);
+        assert_eq!(
+            example.named_outputs.get("mon_fair_usd").map(SignalId::as_str),
+            Some("LinearCombination:mon_fair_usd")
+        );
+        // Must also validate cleanly with quickstart.toml in inline `carlo-inprocess` mode,
+        // including both taker pairs (enabled explicitly here).
+        let mut qs_cfg = quickstart_cfg();
+        qs_cfg.taker.enabled = true;
+        let qs_plan = MontePlan::from_json(&qs_cfg, &example_raw, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .expect("quickstart.toml + config/monte_signals.example.json must validate cleanly");
+        assert_eq!(qs_plan.valuation_count(), 1);
+        assert_eq!(qs_plan.rate_count(), 2);
     }
 
     #[test]
@@ -2619,6 +2644,24 @@ mod tests {
                 subjects.iter().any(|s| s == "md.ext.monadj.default"),
                 "off-chain feed must stay on default channel even with onchain_blocks=proposed, got {subjects:?}"
             );
+
+            // Multi-channel wildcard explicit subjects must be rejected by Monte's `resolve_subjects`.
+            let bad_wild_json = r#"{
+                "group": "fair_values",
+                "subjects": ["md.>"],
+                "signals": [{"id": "mon_fair_usd", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"}],
+                "outputs": [{"name": "mon_fair_usd", "signal_id": "mon_fair_usd"}],
+                "sink": {"type": "nats"}
+            }"#;
+            let err = MontePlan::from_json(&cfg, bad_wild_json, SignalRegistry::with_builtins())
+                .unwrap()
+                .validate()
+                .err()
+                .expect("multi-channel wildcard subject must fail Monte subject validation");
+            assert!(
+                err.to_string().contains("more than one channel"),
+                "unexpected error: {err}"
+            );
         }
 
         let (_, proc_cfg) =
@@ -3027,6 +3070,7 @@ mod tests {
 
         let mut cfg = quickstart_cfg();
         cfg.monte.tokens[1].monte_valuation_key = Some("bin_mid".to_owned());
+        cfg.runtime.feed_gap_hold_ms = 500;
         let json = r#"{
             "feeds": [{"instrument": "BINANCE.MONUSDTP"}],
             "signals": [{"id": "bin_mid", "type": "Midpoint", "instrument": "BINANCE.MONUSDTP"}]
@@ -3123,6 +3167,134 @@ mod tests {
             "seeded Binance feed must skip periodic recorder snapshot without decoding or overwriting book"
         );
 
+        // 2b. Publisher session restart where the first deferred image fails full JSON decode:
+        //     `fail_deferred_packet` must hold the feed gapped (invalidating valuations
+        //     immediately) AND preserve `reseeding`, so the next valid recorder image in the new
+        //     session decodes, reseeds the book to 0.0750, and recovers once the gap hold expires!
+        let make_image_sess = |sess: &str, seq: u64, ts: u64, mid: f64| -> Vec<u8> {
+            let bids: Vec<BookLevel> = (1..=500)
+                .map(|n| BookLevel::new(mid - n as f64 * 0.0001, 100.0))
+                .collect();
+            let asks: Vec<BookLevel> = (1..=500)
+                .map(|n| BookLevel::new(mid + n as f64 * 0.0001, 100.0))
+                .collect();
+            let snap = BookSnapshot::new(ts, id.clone(), bids, asks);
+            encode_envelope_payload(
+                &LiveEnvelopeMeta::new("binance", "MONUSDTP", seq as i64, sess, ts as i64, ts as i64),
+                &[LiveMarketDataUpdate::Update(Box::new(
+                    MarketDataUpdate::recorder_book_snapshot(snap),
+                ))],
+                ts,
+            )
+            .unwrap()
+        };
+        let gap_hold_ns = cfg.runtime.feed_gap_hold_ms.saturating_mul(1_000_000);
+        let restart_bad_ts = base_ns + 65_000_000;
+        let restart_bad_bytes = make_image_sess("sess2", 0, restart_bad_ts, 0.0700);
+        let restart_bad_preview = recorder_image_preview(&restart_bad_bytes).unwrap();
+        let dirty_bad = proc.apply_nats_envelope(
+            &mut world,
+            restart_bad_preview,
+            Some(b"{corrupt-full-payload".to_vec()),
+            restart_bad_ts + 1_000,
+        );
+        assert!(
+            dirty_bad > 0,
+            "failed deferred decode must hold feed gapped and invalidate valuations immediately"
+        );
+        assert!(proc.engine().feed_is_gapped(&id));
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+                .is_none(),
+            "valuation must fail closed after corrupt deferred decode"
+        );
+
+        let restart_ok_ts = base_ns + 66_000_000;
+        let restart_ok_bytes = make_image_sess("sess2", 1, restart_ok_ts, 0.0750);
+        let restart_ok_preview = recorder_image_preview(&restart_ok_bytes).unwrap();
+        let _ = proc.apply_nats_envelope(
+            &mut world,
+            restart_ok_preview,
+            Some(restart_ok_bytes),
+            restart_ok_ts + 1_000,
+        );
+        // Book is reseeded to 0.0750; once the gap hold expires on the next tick, feed recovers.
+        world.now_unix_ns = restart_bad_ts + gap_hold_ns + 5_000_000;
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        assert!(
+            proc.on_tick(&mut world),
+            "expiring gap hold after valid reseed must publish recovered valuation"
+        );
+        assert!(proc.engine().feed_is_valid(&id));
+        let px_reseeded = world
+            .signals
+            .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            (px_reseeded - 0.0750).abs() < 1e-6,
+            "reseeded Binance feed must reflect new session book 0.0750 (got {px_reseeded})"
+        );
+
+        // 2c. Deferred stale recovery on a restarted session (where the snapshot MUST be decoded):
+        //     a failing deferred decode must NOT clear staleness (Monte defers `Fresh` until
+        //     `complete_deferred_packet`), whereas a succeeding deferred decode commits stale
+        //     recovery via `complete_deferred_packet` and restores quoting once the gap hold clears.
+        let silence_ns = ((cfg.monte.max_feed_silence_secs.max(1.0) * 1e9).round() as u64) + 5_000_000_000;
+        let stale_ts = world.now_unix_ns + silence_ns;
+        world.now_unix_ns = stale_ts;
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        assert!(proc.on_tick(&mut world));
+        assert!(proc.engine().feed_is_stale(&id));
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+                .is_none()
+        );
+
+        let fresh_bad_ts = stale_ts + 1_000_000;
+        let fresh_bad_bytes = make_image_sess("sess3", 0, fresh_bad_ts, 0.0800);
+        let fresh_bad_preview = recorder_image_preview(&fresh_bad_bytes).unwrap();
+        let _ = proc.apply_nats_envelope(
+            &mut world,
+            fresh_bad_preview,
+            Some(b"{corrupt-stale-recovery".to_vec()),
+            fresh_bad_ts + 1_000,
+        );
+        assert!(
+            proc.engine().feed_is_stale(&id),
+            "corrupt deferred decode must NOT clear stale flag prematurely"
+        );
+        assert!(proc.engine().feed_is_gapped(&id));
+
+        let fresh_ok_ts = fresh_bad_ts + 1_000_000;
+        let fresh_ok_bytes = make_image_sess("sess3", 1, fresh_ok_ts, 0.0825);
+        let fresh_ok_preview = recorder_image_preview(&fresh_ok_bytes).unwrap();
+        let _ = proc.apply_nats_envelope(
+            &mut world,
+            fresh_ok_preview,
+            Some(fresh_ok_bytes),
+            fresh_ok_ts + 1_000,
+        );
+        assert!(
+            !proc.engine().feed_is_stale(&id),
+            "completing valid deferred image must commit deferred stale recovery"
+        );
+        world.now_unix_ns = fresh_bad_ts + gap_hold_ns + 5_000_000;
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        assert!(proc.on_tick(&mut world));
+        assert!(proc.engine().feed_is_valid(&id));
+        let px_recovered = world
+            .signals
+            .get_valuation_scoped(None, "bin_mid", t0, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            (px_recovered - 0.0825).abs() < 1e-6,
+            "recovered Binance feed must reflect 0.0825 (got {px_recovered})"
+        );
+
         // 3. Unknown instrument & cross-instrument envelope defense (must not panic!).
         let unknown_env = ParsedEnvelope {
             meta: EnvelopeMeta {
@@ -3181,5 +3353,75 @@ mod tests {
             proc.apply_nats_envelope(&mut world, mismatched_env, None, base_ns + 80_000_000),
             0
         );
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    #[test]
+    fn plan_expected_subjects_isolate_cross_channel_messages() {
+        let mut cfg = quickstart_cfg();
+        cfg.monte.tokens[1].monte_valuation_key = Some("btc_mid".to_owned());
+        let json = r#"{
+            "group": "subject_isolation",
+            "feeds": [
+                { "instrument": "BINANCE.BTCUSDT" },
+                { "instrument": "COINBASE.ETH-USD" },
+                { "instrument": "BYBIT.MONUSDT" }
+            ],
+            "feed_overrides": {
+                "COINBASE.ETH-USD": { "channel": "bbo" },
+                "BYBIT.MONUSDT": { "subject": "md.custom.mon" }
+            },
+            "signals": [
+                { "id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT" },
+                { "id": "Midpoint:eth", "type": "Midpoint", "instrument": "COINBASE.ETH-USD" },
+                { "id": "Midpoint:mon", "type": "Midpoint", "instrument": "BYBIT.MONUSDT" }
+            ],
+            "outputs": [
+                { "name": "btc_mid", "signal_id": "Midpoint:btc" }
+            ],
+            "sink": { "type": "stdout" }
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let expected = plan.expected_subjects();
+        let btc = InstrumentId::from("BINANCE.BTCUSDT");
+        let eth = InstrumentId::from("COINBASE.ETH-USD");
+        let mon = InstrumentId::from("BYBIT.MONUSDT");
+        assert_eq!(
+            expected.get(&btc).map(String::as_str),
+            Some("md.binance.btcusdt.default")
+        );
+        assert_eq!(
+            expected.get(&eth).map(String::as_str),
+            Some("md.coinbase.eth_usd.bbo")
+        );
+        assert_eq!(expected.get(&mon).map(String::as_str), Some("md.custom.mon"));
+
+        assert!(crate::monte_processor::accepts_expected_subject(
+            expected,
+            &eth,
+            "md.coinbase.eth_usd.bbo"
+        ));
+        assert!(
+            !crate::monte_processor::accepts_expected_subject(
+                expected,
+                &eth,
+                "md.coinbase.eth_usd.default"
+            ),
+            "wrong channel for an instrument with concrete expected subject must be rejected"
+        );
+        assert!(crate::monte_processor::accepts_expected_subject(
+            expected,
+            &mon,
+            "md.custom.mon"
+        ));
+        assert!(!crate::monte_processor::accepts_expected_subject(
+            expected,
+            &mon,
+            "md.bybit.monusdt.default"
+        ));
     }
 }

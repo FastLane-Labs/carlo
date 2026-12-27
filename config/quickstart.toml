@@ -43,11 +43,15 @@ probe_interval_secs = 5
 [monte]
 nats_addr = "127.0.0.1:4222"
 strategy_status_subjects = ["strategy.*.status"]
-valuation_subjects = ["prop_amm.valuation.*"]
+# Consumes headless `monte_signal_runner` valuation outputs (`signal.<group>.<name>`) as well as direct JSON valuations.
+# For out-of-process local sandbox `carlo-bot` mode, launch:
+#   monte_signal_runner --config config/monte_signals.example.json --allow-unauthenticated-nats
+# Keep valuation and `[taker].rate_subjects` disjoint so each runner output routes to its store cleanly.
+valuation_subjects = ["signal.carlo_quickstart.mon_fair_usd", "prop_amm.valuation.*"]
 offchain_short_subjects = ["prop_amm.shorts.*"]
-# Points `carlo-inprocess` at any Monte `runtime.json`, `strategy.json`, or `valuation.json`.
+# Points `carlo-inprocess` at any Monte `runtime.json`, `signal_runner.json`, `strategy.json`, or `valuation.json`.
 # NOTE: `monte_signals.example.json` is a zero-API-key local sandbox demo (50/50 Coinbase spot +
-# Hyperliquid perp). Replace with your own fitted Monte valuation signal before live trading.
+# Hyperliquid perp) formatted as a `SignalRunnerConfig` usable by both `carlo-inprocess` and `monte_signal_runner`.
 monte_strategy_json = "config/monte_signals.example.json"
 max_feed_silence_secs = 10.0
 
@@ -127,6 +131,12 @@ max_fastlane_bid_mon = 10.0
 max_pga_tip_mon = 2.0
 min_trade_usd = 50.0
 max_trade_usd = 5000.0
+# Keep taker rate subjects disjoint from `[monte].valuation_subjects` for out-of-process `monte_signal_runner`.
+rate_subjects = [
+  "signal.carlo_quickstart.wmon_dex_bid_usd",
+  "signal.carlo_quickstart.wmon_dex_ask_usd",
+  "prop_amm.taker_rate.*",
+]
 
 # Buy WMON with USDC when Monte fair value > onchain DEX ask (USDC uses fixed_price_usd = 1.0 automatically!).
 [[taker.pairs]]

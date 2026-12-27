@@ -207,15 +207,17 @@ allowed_strategy_ids = []
 #   Default: 10.0 (tighten to 2.0-5.0s for high-frequency liquid CEX feeds; raise for illiquid venues).
 max_feed_silence_secs = 10.0
 
-# valuation_subjects — Optional direct JSON valuation subjects (`{"symbol":..., "price_usd":...,
-#   "valid":true, "timestamp_ns":...}` or batch `{"prices":{...}}`), e.g. for custom price feeds
-#   or bridges alongside Monte.
-#   Depends on: any external publisher writing to these NATS subjects.
+# valuation_subjects — Out-of-process valuation subjects consumed by `carlo-bot`.
+#   Natively decodes Monte's headless `monte_signal_runner` `SignalEnvelope` payloads
+#   (`signal.<group>.<name>`, the recommended out-of-process valuation publisher — replacing custom
+#   bridge scripts or dummy `monte_bot` instances) as well as direct JSON payloads
+#   (`{"symbol":..., "price_usd":..., "valid":true, "timestamp_ns":...}` or `{"prices":{...}}`).
+#   Depends on: `monte_signal_runner` or an external publisher writing to these NATS subjects.
 #   Depended on by: WorldState.signals (merged with strategy_status_subjects).
-#   Default: [] (empty in Rust Default; template includes ["prop_amm.valuation.*"]).
-#   Range: 0 or more NATS subject patterns.
+#   Default: [] (empty in Rust Default; template includes ["signal.carlo_quickstart.mon_fair_usd", "prop_amm.valuation.*"]).
+#   Range: 0 or more NATS subject patterns (keep disjoint from `[taker].rate_subjects`).
 #   WARNING: Ensure no untrusted publisher can publish to these subjects; set to [] if unused.
-valuation_subjects = ["prop_amm.valuation.*"]
+valuation_subjects = ["signal.carlo_quickstart.mon_fair_usd", "prop_amm.valuation.*"]
 
 # offchain_short_subjects — Optional direct JSON offchain-position subjects
 #   (`{"instrument":..., "position":..., "valid":true}` or batch `{"positions":{...}}`).
@@ -1760,10 +1762,17 @@ stale_market_rate_ms = 5000
 # mon_valuation_key — Optional explicit Monte key for MON/USD (defaults to configured WMON token).
 # mon_valuation_key = "mon_fair_usd"
 
-# rate_subjects — Optional direct JSON NATS subjects supplying Monte-tracked onchain market rates
-#   (`{"pair": "...", "rate": 123.45, "valid": true}` or `{"rates": {...}}`). Signals published
-#   via `strategy.*.status` or `carlo-inprocess` SignalGraph are also resolved automatically!
-rate_subjects = ["prop_amm.taker_rate.*"]
+# rate_subjects — Optional NATS subjects supplying Monte-tracked onchain market rates:
+#   natively decodes headless `monte_signal_runner` `SignalEnvelope` payloads (`signal.<group>.<name>`)
+#   as well as direct JSON payloads (`{"pair": "...", "rate": 123.45, "valid": true}` or
+#   `{"rates": {...}}`). Keep disjoint from `[monte].valuation_subjects`. Signals published via
+#   `carlo-inprocess` SignalGraph are also resolved automatically!
+#   Default: ["prop_amm.taker_rate.*"] (template also includes the quickstart DEX rate outputs).
+rate_subjects = [
+  "signal.carlo_quickstart.wmon_dex_bid_usd",
+  "signal.carlo_quickstart.wmon_dex_ask_usd",
+  "prop_amm.taker_rate.*",
+]
 
 # --- Example directed taker pairs (uncomment when enabling `[taker]`) ---
 # Provide EITHER:
