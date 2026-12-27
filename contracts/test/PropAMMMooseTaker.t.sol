@@ -948,4 +948,29 @@ contract PropAMMMooseTakerTest is Test {
         amm.executeTaker(touched, xCall);
         assertEq(spyx.sharesOf(address(mooseTaker)), 0, "zero xStock shares may remain in taker");
     }
+
+    function testRejectsOutOfRangeExtraSpreadUnitsInMinOutAndExecution() public {
+        _bootstrapUsdcWeth(500_000e6, 200e18, 0, 0, 0);
+        // An unbounded `extraSpreadUnits` previously overflowed the `int256(...)` cast inside
+        // `_minAmountOut`, collapsing the required output floor toward zero.
+        uint256 wrapAttack = uint256(type(int256).max) / 1000e18 * 1_000_000 + 2_000_000;
+        vm.expectRevert(bytes("taker: invalid spread"));
+        mooseTaker.computeMinAmountOut(address(usdc), address(weth), 1000e6, 1_000_000);
+
+        vm.expectRevert(bytes("taker: invalid spread"));
+        mooseTaker.computeMinAmountOut(address(usdc), address(weth), 1000e6, wrapAttack);
+
+        moose.setLiveMarket(address(usdc), address(weth), 0.00055e18, 0);
+        IMooseAggregator.Trade memory trade = _dummyTrade(address(usdc), address(weth), 1000e6, 1);
+        bytes memory takerCall = abi.encodeCall(
+            PropAMMMooseTaker.executeMooseSwapCalldata,
+            (abi.encodeCall(IMooseAggregator.swapDirect, (trade, hex"ab")), wrapAttack, 0)
+        );
+        address[] memory touched = new address[](2);
+        touched[0] = address(usdc);
+        touched[1] = address(weth);
+        vm.prank(updater);
+        vm.expectRevert();
+        amm.executeTaker(touched, takerCall);
+    }
 }

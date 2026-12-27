@@ -335,6 +335,8 @@ contract MyCustomTaker is ReentrancyGuardTransient {
 
 Inside an active `executeTaker*` session, your contract can call `PropAMM.takerPricingContext(tokenIn, tokenOut)` to read live Page 0 marks, Kelly risk parameters, caps, wrappers, and xStock multipliers.
 
+> **Security:** The minimal snippet above is illustrative only and enforces only a caller-supplied `minAmountOut`. Production taker contracts MUST derive their onchain minimum output floor from `PropAMM.takerPricingContext(tokenIn, tokenOut)` (as [`PropAMMMooseTaker.sol`](../contracts/src/PropAMMMooseTaker.sol) does) so a compromised updater key or stale calldata cannot drain inventory below the pool's risk-adjusted reservation price.
+
 ---
 
 ## 8. Deterministic Offline Testing & Validation Ladder

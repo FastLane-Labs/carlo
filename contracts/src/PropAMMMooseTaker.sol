@@ -479,6 +479,7 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
             + M.exitCost(ctx.curve, notionalInUsdWad);
         {
             uint256 spreadUnits = extraSpreadUnits != 0 ? extraSpreadUnits : defaultExtraSpreadUnits;
+            require(spreadUnits < M.SPREAD_DENOMINATOR, "taker: invalid spread");
             if (spreadUnits != 0) {
                 requiredSigned +=
                     int256(Math.mulDiv(notionalInUsdWad, spreadUnits, M.SPREAD_DENOMINATOR, Math.Rounding.Ceil));
