@@ -532,7 +532,9 @@ impl SignalState {
         entry.valid = ok;
         entry.updated_at = Some(now);
         entry.source_timestamp_ns = source_timestamp_ns;
-        self.val_awaiting_fresh[slot.0] = false;
+        if ok {
+            self.val_awaiting_fresh[slot.0] = false;
+        }
         changed
     }
 

@@ -369,14 +369,44 @@ async fn run_nats_session(
     write_half.flush().await?;
     info!(host = %endpoint.redacted, count = subjects.len(), "connected to Monte NATS");
 
+    const NATS_IDLE_PING_SECS: u64 = 15;
+    const NATS_PONG_TIMEOUT_SECS: u64 = 5;
+    const NATS_PAYLOAD_TIMEOUT_SECS: u64 = 5;
+
     let mut line = String::new();
+    let mut awaiting_pong = false;
 
     loop {
         line.clear();
-        let bytes_read = reader.read_line(&mut line).await?;
+        let read_timeout = if awaiting_pong {
+            Duration::from_secs(NATS_PONG_TIMEOUT_SECS)
+        } else {
+            Duration::from_secs(NATS_IDLE_PING_SECS)
+        };
+        let bytes_read = match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await
+        {
+            Ok(res) => res?,
+            Err(_) if !awaiting_pong => {
+                awaiting_pong = true;
+                tokio::time::timeout(
+                    Duration::from_secs(NATS_PONG_TIMEOUT_SECS),
+                    async {
+                        write_half.write_all(b"PING\r\n").await?;
+                        write_half.flush().await
+                    },
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("NATS keepalive PING write timed out"))??;
+                continue;
+            }
+            Err(_) => {
+                bail!("NATS keepalive PONG timed out after {NATS_PONG_TIMEOUT_SECS}s");
+            }
+        };
         if bytes_read == 0 {
             bail!("NATS EOF");
         }
+        awaiting_pong = false;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed == "PING" {
             write_half.write_all(b"PONG\r\n").await?;
@@ -398,7 +428,12 @@ async fn run_nats_session(
             let sid: u64 = parts[1].parse().unwrap_or(0);
             let payload_len: usize = parts[parts.len() - 1].parse().unwrap_or(0);
             let mut payload = vec![0u8; payload_len + 2];
-            reader.read_exact(&mut payload).await?;
+            tokio::time::timeout(
+                Duration::from_secs(NATS_PAYLOAD_TIMEOUT_SECS),
+                reader.read_exact(&mut payload),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("NATS MSG payload read timed out"))??;
             payload.truncate(payload_len);
 
             if let Some(&kind) = sid_kinds.get(&sid) {
@@ -781,7 +816,9 @@ pub(crate) async fn complete_nats_connect_handshake(
     client_name: &str,
 ) -> Result<()> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .map_err(|_| anyhow!("timed out waiting for NATS INFO handshake"))??;
     if n == 0 {
         bail!("NATS server closed connection before INFO handshake");
     }
