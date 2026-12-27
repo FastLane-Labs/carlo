@@ -3690,4 +3690,269 @@ mod tests {
         assert_eq!(proc_override.default_stale_age_secs, Some(7.0));
         assert_eq!(proc_override.default_silence_secs, 7.0);
     }
+
+    #[test]
+    fn consecutive_identical_impulse_batches_emit_updates_without_observer() {
+        use monte_core::Side;
+        use monte_feed::TradeUpdate;
+
+        let strat_json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [
+                {"id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"},
+                {"id": "trade_qty", "type": "TradeAttrImpulse", "instrument": "COINBASE.MONUSD", "attr": "quantity"}
+            ]
+        }"#;
+        let loaded = load_monte_config(strat_json).unwrap();
+        let cfg = quickstart_cfg();
+        let t0 = Instant::now();
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            base_ns,
+        )
+        .unwrap();
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        let proc_cfg = MonteProcessorConfig {
+            strategy: loaded.strategy,
+            registry: SignalRegistry::with_builtins(),
+            feed_instruments: vec![inst.clone()],
+            watched_outputs: vec![
+                WatchedOutputSpec {
+                    signal_id: SignalId::from("mon_mid"),
+                    store_key: "mon_mid".to_owned(),
+                    alias_keys: vec![],
+                    role: WatchedRole::Valuation,
+                    feed_deps: vec![inst.clone()],
+                    required: true,
+                    max_age: None,
+                },
+                WatchedOutputSpec {
+                    signal_id: SignalId::from("trade_qty"),
+                    store_key: "trade_qty".to_owned(),
+                    alias_keys: vec![],
+                    role: WatchedRole::Aux,
+                    feed_deps: vec![inst.clone()],
+                    required: false,
+                    max_age: None,
+                },
+            ],
+            per_instrument_silence_secs: BTreeMap::new(),
+            feed_overrides: BTreeMap::new(),
+            default_max_book_depth_bps: None,
+            default_stale_age_secs: None,
+            default_silence_secs: 60.0,
+            gap_hold_ns: 10_000_000_000,
+            fresh_feed_age_ns: 2_000_000_000,
+            heartbeat_interval: Duration::from_secs(60),
+            batch_packet_valuations: Some(false),
+            signal_observer: None, // explicitly NO observer
+            batch_observer: None,
+            direct_rx: None,
+            wake_armed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+
+        // Seed book.
+        proc.ingest_and_flush_direct(
+            &mut world,
+            [DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                    BookSnapshot::new(
+                        base_ns,
+                        inst.clone(),
+                        vec![BookLevel::new(0.99, 100.0)],
+                        vec![BookLevel::new(1.01, 100.0)],
+                    ),
+                )]),
+                received_ns: Some(base_ns),
+                stale_override: Some(false),
+            }],
+        );
+        let gen0 = world.signals.generation();
+
+        // Batch 1: impulse quantity 12.5 -> must advance generation and report dirty > 0.
+        let d1 = proc.ingest_and_flush_direct(
+            &mut world,
+            [DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::trade_update(
+                    inst.clone(),
+                    TradeUpdate::new(base_ns + 10_000_000, Side::Buy, 1.0, 12.5),
+                )]),
+                received_ns: Some(base_ns + 10_000_000),
+                stale_override: Some(false),
+            }],
+        );
+        assert!(d1 > 0);
+        let gen1 = world.signals.generation();
+        assert!(gen1 > gen0);
+
+        // Batch 2: second independent impulse with IDENTICAL quantity 12.5 -> MUST ALSO advance
+        // generation and report dirty > 0 (not suppressed by stale value in world.signals)!
+        let d2 = proc.ingest_and_flush_direct(
+            &mut world,
+            [DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::trade_update(
+                    inst.clone(),
+                    TradeUpdate::new(base_ns + 20_000_000, Side::Buy, 1.0, 12.5),
+                )]),
+                received_ns: Some(base_ns + 20_000_000),
+                stale_override: Some(false),
+            }],
+        );
+        assert!(
+            d2 > 0,
+            "second identical impulse batch must report dirty > 0 even without SignalObserver"
+        );
+        let gen2 = world.signals.generation();
+        assert!(gen2 > gen1);
+
+        // Batch 3: unrelated identical book snapshot -> persistent Midpoint deduplicates (dirty == 0).
+        let d3 = proc.ingest_and_flush_direct(
+            &mut world,
+            [DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                    BookSnapshot::new(
+                        base_ns + 30_000_000,
+                        inst,
+                        vec![BookLevel::new(0.99, 100.0)],
+                        vec![BookLevel::new(1.01, 100.0)],
+                    ),
+                )]),
+                received_ns: Some(base_ns + 30_000_000),
+                stale_override: Some(false),
+            }],
+        );
+        assert_eq!(d3, 0, "persistent identical book snapshot must stay deduplicated");
+        assert_eq!(world.signals.generation(), gen2);
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    #[test]
+    fn high_priority_disconnect_fences_older_queued_normal_envelopes() {
+        use crate::monte_processor::MonteInbound;
+        use carlo_bot::runtime::InlineEventProcessor;
+        use monte_market_data::live_consume::{EnvelopeMeta, ParsedEnvelope};
+
+        let strat_json = r#"{
+            "feeds": [{"instrument": "COINBASE.MONUSD"}],
+            "signals": [
+                {"id": "mon_mid", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+            ]
+        }"#;
+        let loaded = load_monte_config(strat_json).unwrap();
+        let cfg = quickstart_cfg();
+        let t0 = Instant::now();
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            base_ns,
+        )
+        .unwrap();
+        let inst = InstrumentId::from("COINBASE.MONUSD");
+        let proc_cfg = MonteProcessorConfig {
+            strategy: loaded.strategy,
+            registry: SignalRegistry::with_builtins(),
+            feed_instruments: vec![inst.clone()],
+            watched_outputs: vec![WatchedOutputSpec {
+                signal_id: SignalId::from("mon_mid"),
+                store_key: "mon_mid".to_owned(),
+                alias_keys: vec![],
+                role: WatchedRole::Valuation,
+                feed_deps: vec![inst.clone()],
+                required: true,
+                max_age: None,
+            }],
+            per_instrument_silence_secs: BTreeMap::new(),
+            feed_overrides: BTreeMap::new(),
+            default_max_book_depth_bps: None,
+            default_stale_age_secs: None,
+            default_silence_secs: 60.0,
+            gap_hold_ns: 10_000_000_000,
+            fresh_feed_age_ns: 2_000_000_000,
+            heartbeat_interval: Duration::from_secs(60),
+            batch_packet_valuations: Some(false),
+            signal_observer: None,
+            batch_observer: None,
+            direct_rx: None,
+            wake_armed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world).unwrap();
+
+        let make_env = |seq: u64, mid: f64, ts_ns: u64| ParsedEnvelope {
+            meta: EnvelopeMeta {
+                feed_id: "COINBASE.MONUSD.default".to_owned(),
+                exchange: "COINBASE".to_owned(),
+                instrument: inst.clone(),
+                channel: "default".to_owned(),
+                market_type: None,
+                source_sequence: None,
+                publisher_sequence: Some(seq),
+                publisher_session_id: Some("sess-1".to_owned()),
+                event_ts_ns: Some(ts_ns),
+                received_ts_ns: Some(ts_ns),
+                normalized_ts_ns: Some(ts_ns),
+                published_ts_ns: Some(ts_ns),
+            },
+            packet: Some(MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    ts_ns,
+                    inst.clone(),
+                    vec![BookLevel::new(mid - 0.001, 100.0)],
+                    vec![BookLevel::new(mid + 0.001, 100.0)],
+                ),
+            )])),
+        };
+
+        let (tx, mut rx) = event_channel(16);
+        // 1. Valid book snapshot (gen 1) enters normal lane.
+        assert!(tx.try_send(Event::Custom(Box::new(MonteInbound::Envelope {
+            generation: 1,
+            env: make_env(1, 0.09, base_ns),
+            deferred_payload: None,
+            received_ns: base_ns,
+        }))));
+        // 2. Disconnect bumps generation to 2 on high-priority lane (overtaking the normal lane!).
+        assert!(tx.send_high(Event::Custom(Box::new(MonteInbound::Disconnected {
+            generation: 2,
+        }))));
+
+        // Drain via EventReceiver: Disconnected arrives FIRST, then the older gen-1 snapshot.
+        while let Ok(ev) = rx.try_recv() {
+            let _ = proc.preprocess(&mut world, ev);
+        }
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "mon_mid", t0, Duration::from_secs(5))
+                .is_none(),
+            "older gen-1 envelope must not undo high-priority gen-2 Disconnected"
+        );
+
+        // 3. A post-reconnect gen-2 snapshot cleanly restores the valuation.
+        let _ = proc.preprocess(
+            &mut world,
+            Event::Custom(Box::new(MonteInbound::Envelope {
+                generation: 2,
+                env: make_env(2, 0.11, base_ns + 10_000_000),
+                deferred_payload: None,
+                received_ns: base_ns + 10_000_000,
+            })),
+        );
+        let restored = world
+            .signals
+            .get_valuation_scoped(None, "mon_mid", t0, Duration::from_secs(5))
+            .expect("gen-2 envelope after reconnect must restore valuation");
+        assert!((restored - 0.11).abs() < 1e-9);
+    }
 }

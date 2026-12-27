@@ -168,6 +168,9 @@ impl<S: Strategy> EngineCore<S> {
         });
         self.active_assignments
             .insert(dispatch_id, assignment.clone());
+        if let Some(send_at) = act.send_at {
+            self.scheduled_send_at.insert(dispatch_id, send_at);
+        }
         self.world.telemetry.on_maker_price_push(
             act.lane_name,
             act.gas_limit,

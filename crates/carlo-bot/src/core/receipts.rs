@@ -22,6 +22,8 @@ impl<S: Strategy> EngineCore<S> {
         effective_fee_cap: u128,
         effective_tip_cap: u128,
     ) -> bool {
+        self.scheduled_send_at.remove(&dispatch_id);
+        self.pre_broadcast_timed_out.remove(&dispatch_id);
         let already_mined = self
             .world
             .in_flight
@@ -80,6 +82,8 @@ impl<S: Strategy> EngineCore<S> {
         sent_at: Option<Instant>,
         cmds: &mut Vec<Command>,
     ) -> bool {
+        self.scheduled_send_at.remove(&dispatch_id);
+        self.pre_broadcast_timed_out.remove(&dispatch_id);
         let assign = self.active_assignments.remove(&dispatch_id);
         if let Some(assign) = assign
             && let Some(pool) = self.world.senders.as_mut()
@@ -171,6 +175,8 @@ impl<S: Strategy> EngineCore<S> {
             // remove a newer replacement tx with hash B on the same (sender, nonce)!
             if let Some(meta) = self.world.in_flight.take_by_hash(tx_hash) {
                 self.active_assignments.remove(&meta.dispatch_id);
+                self.scheduled_send_at.remove(&meta.dispatch_id);
+                self.pre_broadcast_timed_out.remove(&meta.dispatch_id);
                 self.world.publications.remove_dispatch(meta.dispatch_id);
                 if let Some((pair_key, _)) = meta.taker_pair {
                     self.strategy
@@ -204,6 +210,44 @@ impl<S: Strategy> EngineCore<S> {
                 snap.balance_wei,
                 snap.block_number,
             );
+            // Retire any timed-out unhashed dispatches for this sender now that RPC reconciliation
+            // has established canonical nonce/mempool state and released the quarantine.
+            if !self.pre_broadcast_timed_out.is_empty()
+                && self
+                    .world
+                    .senders
+                    .as_ref()
+                    .is_some_and(|p| p.is_sender_idle_and_synced(snap.address))
+            {
+                let to_retire: Vec<u64> = self
+                    .pre_broadcast_timed_out
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.world
+                            .in_flight
+                            .get_by_id(*id)
+                            .is_some_and(|t| t.sender == snap.address && t.tx_hash.is_none())
+                    })
+                    .collect();
+                for dispatch_id in to_retire {
+                    self.pre_broadcast_timed_out.remove(&dispatch_id);
+                    self.scheduled_send_at.remove(&dispatch_id);
+                    self.active_assignments.remove(&dispatch_id);
+                    if let Some(meta) = self.world.in_flight.remove_by_id(dispatch_id) {
+                        self.world.publications.remove_dispatch(dispatch_id);
+                        if snap.latest_nonce <= meta.nonce {
+                            if let Some((pair_key, _)) = meta.taker_pair {
+                                self.strategy
+                                    .on_taker_dispatch_error(pair_key, self.world.now);
+                            }
+                            if let Some(lane) = meta.publication_lane {
+                                self.world.publications.record_failure(lane, self.world.now);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.emit_sender_metrics();
         false
@@ -506,6 +550,8 @@ impl<S: Strategy> EngineCore<S> {
             None => (billed_gas, inc.effective_gas_price),
         };
         self.active_assignments.remove(&meta.dispatch_id);
+        self.scheduled_send_at.remove(&meta.dispatch_id);
+        self.pre_broadcast_timed_out.remove(&meta.dispatch_id);
 
         if let Some(lane) = meta.publication_lane
             && let Some(snap) = self.world.pool().cloned()

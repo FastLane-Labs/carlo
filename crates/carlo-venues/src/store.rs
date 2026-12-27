@@ -652,6 +652,11 @@ struct PollState {
     last_polled_block: u64,
     last_polled_ms: u64,
     needs_refresh: bool,
+    /// Active block height & proposal key at the moment this slot was registered.
+    /// Ancestor snapshots strictly predating registration cannot prove untouched lineage across
+    /// intervening blocks that were applied before this pool existed in the store.
+    registered_at_block: u64,
+    registered_at_proposal: Option<ProposalKey>,
 }
 
 /// Poll request emitted for one pool requiring an `eth_call` refresh.
@@ -929,6 +934,8 @@ impl VenueStore {
             last_polled_block: 0,
             last_polled_ms: 0,
             needs_refresh: !pool_arc.is_ready(),
+            registered_at_block: self.active_block_number,
+            registered_at_proposal: self.active_key,
         });
 
         // Append the new pool slot across active baseline, cached proposals, and any active
@@ -2452,6 +2459,14 @@ impl VenueStore {
             }
             return Ok(false);
         }
+        if !self.snapshot_covers_registration(idx, block) {
+            if was_stale {
+                let ps = &mut self.poll_states[idx.0 as usize];
+                ps.needs_refresh = true;
+                ps.last_polled_ms = 0;
+            }
+            return Ok(false);
+        }
         if let Some(pk) = block.proposal_key
             && let Some(origin) = self.nodes.get(&pk)
             && !Arc::ptr_eq(&origin.pools[idx.0 as usize], &prev_pool)
@@ -2593,6 +2608,9 @@ impl VenueStore {
         if prev_updated > 0 && block.block_number < prev_updated {
             return Ok(false);
         }
+        if !self.snapshot_covers_registration(idx, block) {
+            return Ok(false);
+        }
         if let Some(pk) = block.proposal_key
             && let Some(origin) = self.nodes.get(&pk)
             && !Arc::ptr_eq(&origin.pools[idx.0 as usize], &prev_pool)
@@ -2687,20 +2705,37 @@ impl VenueStore {
             );
         }
         let idx = self.register_pool(blank)?;
-        // A newly registered slot was absent during any blocks applied after `block`, so pointer
-        // equality against the freshly inserted blank shell cannot prove those blocks didn't touch
-        // this pool. Require the hydration snapshot to match the active tip; otherwise leave the
-        // new slot stale (`applied = false`) for re-hydration at the active head.
-        let at_active_tip = match (block.proposal_key, self.active_key) {
-            (Some(pk), Some(ak)) => pk == ak,
-            (Some(_), None) => false,
-            (None, _) => self.active_block_number == 0 || block.block_number >= self.active_block_number,
-        };
-        if !at_active_tip {
-            return Ok((idx, false));
-        }
         let applied = self.update_pool_snapshot(pool_key, pool, block, now_ms)?;
         Ok((idx, applied))
+    }
+
+    /// Returns `true` iff `block` is either pinned directly to the active tip OR lies at or after
+    /// the proposal where `idx` was registered (ensuring every intervening block between `block`
+    /// and `active_key` was actually processed while this slot existed in the store).
+    fn snapshot_covers_registration(&self, idx: PoolIdx, block: &BlockContext) -> bool {
+        let ps = self.poll_states[idx.0 as usize];
+        if let Some(pk) = block.proposal_key {
+            if Some(pk) == self.active_key {
+                return true;
+            }
+            match ps.registered_at_proposal {
+                None => true,
+                Some(reg_pk) if self.nodes.contains_key(&reg_pk) => {
+                    pk == reg_pk || self.is_contiguous_descendant(pk, reg_pk)
+                }
+                Some(_) => {
+                    let block_num = self
+                        .nodes
+                        .get(&pk)
+                        .map_or(block.block_number, |n| n.block_number);
+                    block_num >= ps.registered_at_block
+                }
+            }
+        } else {
+            self.active_block_number == 0
+                || block.block_number >= self.active_block_number
+                || block.block_number >= ps.registered_at_block
+        }
     }
 
     fn commit_pool_update_on_lineage(
@@ -2864,6 +2899,12 @@ impl VenueStore {
         if let Some(parent_k) = surviving_parent
             && let Some(parent_node) = self.nodes.get(&parent_k).cloned()
         {
+            for ps in &mut self.poll_states {
+                if ps.registered_at_proposal.is_some_and(|rp| to_prune.contains(&rp)) {
+                    ps.registered_at_proposal = Some(parent_node.key);
+                    ps.registered_at_block = parent_node.block_number;
+                }
+            }
             self.active_key = Some(parent_node.key);
             self.active_block_number = parent_node.block_number;
             self.active_timestamp = parent_node.block_timestamp;
@@ -2886,6 +2927,10 @@ impl VenueStore {
         self.active_timestamp = 0;
         Arc::make_mut(&mut self.active_stale).fill(true);
         for (i, ps) in self.poll_states.iter_mut().enumerate() {
+            if ps.registered_at_proposal.is_some_and(|rp| to_prune.contains(&rp)) {
+                ps.registered_at_proposal = None;
+                ps.registered_at_block = 0;
+            }
             if !self.retired[i] {
                 ps.needs_refresh = true;
                 ps.last_polled_ms = 0;

@@ -17,7 +17,7 @@ use crate::strategy::Strategy;
 use crate::world::{CachedPairDepth, WorldState};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::proposal_tree::ProposalKey;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +46,13 @@ pub struct EngineCore<S: Strategy> {
     /// Pending `SenderAssignment`s indexed by `dispatch_id` so broadcast errors can feed back into
     /// `SenderPool::on_rpc_send_error` / `cancel_assignment` accurately.
     active_assignments: HashMap<u64, carlo_core::sender_pool::SenderAssignment>,
+    /// Optional future `send_at` release times indexed by `dispatch_id` (populated only when a
+    /// dispatch specifies `send_at: Some(...)`) so the pre-broadcast watchdog never cancels a
+    /// legitimately scheduled transaction before its release window.
+    scheduled_send_at: HashMap<u64, Instant>,
+    /// Dispatches whose pre-broadcast outcome timed out and quarantined their sender for RPC
+    /// reconciliation while preserving dispatch identity for any late `TxBroadcast` or receipt.
+    pre_broadcast_timed_out: HashSet<u64>,
     /// Pre-`BlockEnd` `TxnEnd` inclusions that arrived for an unseen or inactive `proposal_id`,
     /// replayed cleanly once that proposal becomes active (or discarded on rejection/finality).
     buffered_inclusions: BTreeMap<ProposalKey, Vec<ChainTxInclusion>>,
@@ -105,6 +112,8 @@ impl<S: Strategy> EngineCore<S> {
             followup_buf: ActionBuf::with_capacity(8),
             next_dispatch_id,
             active_assignments: HashMap::new(),
+            scheduled_send_at: HashMap::new(),
+            pre_broadcast_timed_out: HashSet::new(),
             buffered_inclusions: BTreeMap::new(),
             resnap_in_flight: false,
             active_resnap: None,

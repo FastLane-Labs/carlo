@@ -140,6 +140,9 @@ impl DirectPacketSender {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum MonteInbound {
     Envelope {
+        /// Monotonic reader disconnect/stream generation so high-priority `Disconnected`
+        /// notifications fence off older normal-priority envelopes already queued before disconnect.
+        generation: u64,
         env: ParsedEnvelope,
         /// Raw NATS payload retained only when `env` is a lightweight Binance
         /// `recorder_image_preview`; decoded in full ONLY if `prepare_packet` keeps the image
@@ -147,8 +150,12 @@ pub(crate) enum MonteInbound {
         deferred_payload: Option<Vec<u8>>,
         received_ns: u64,
     },
-    Disconnected,
-    Reconnected,
+    Disconnected {
+        generation: u64,
+    },
+    Reconnected {
+        generation: u64,
+    },
 }
 
 /// Role determining validation & slot storage semantics for a watched Monte signal.
@@ -388,6 +395,7 @@ struct GraphApplyHandler<'a> {
     batch_synced: &'a mut DirtyTracker,
     batch_obs_dirty: &'a mut DirtyTracker,
     batch_obs_snaps: &'a mut [Option<(SignalSnapshot, u64)>],
+    reset_after_cleanup: &'a mut [bool],
     notif_scratch: &'a mut Vec<SignalNotification>,
     packet_now_ns: u64,
     changed: usize,
@@ -405,17 +413,25 @@ impl GraphApplyHandler<'_> {
             let Some(snap) = self.engine.signal_snapshot_by_index(sig_idx) else {
                 continue;
             };
+            let was_reset = self
+                .reset_after_cleanup
+                .get_mut(sig_idx)
+                .map(std::mem::take)
+                .unwrap_or(false);
             if let Some(positions) = self.outputs_by_sig_idx.get(sig_idx) {
                 for &p in positions {
-                    if sync_output_in_engine(
+                    let out = &self.outputs[p];
+                    let wrote = sync_output_in_engine(
                         self.engine,
-                        &self.outputs[p],
+                        out,
                         Some(snap),
                         self.world,
                         now,
                         ts_ns,
                         false,
-                    ) {
+                    );
+                    if wrote || (was_reset && snap.is_valid && deps_valid_in_engine(self.engine, out))
+                    {
                         self.changed += 1;
                     }
                 }
@@ -430,6 +446,17 @@ impl GraphApplyHandler<'_> {
             }
         }
         self.step_dirty.clear();
+    }
+
+    #[inline]
+    fn mark_cleanup_resets(&mut self, notifs: &[SignalNotification]) {
+        for n in notifs {
+            if let Some(idx) = self.engine.signal_index(&n.id)
+                && let Some(flag) = self.reset_after_cleanup.get_mut(idx)
+            {
+                *flag = true;
+            }
+        }
     }
 }
 
@@ -449,9 +476,18 @@ impl EventLoopHandler for GraphApplyHandler<'_> {
             // Sample watched outputs & observers BEFORE `on_time_clock_cleanup` / `on_after_packet`
             // reset impulse-style signals (matching Monte's `SignalRunnerCore`).
             self.flush_step_dirty(ts_ns);
-            let _ = self.engine.on_time_clock_cleanup();
+            let cleanup_notifs = self.engine.on_time_clock_cleanup();
+            self.mark_cleanup_resets(&cleanup_notifs);
             self.notif_scratch.clear();
             self.engine.on_after_packet_into(self.notif_scratch);
+            for i in 0..self.notif_scratch.len() {
+                let id = &self.notif_scratch[i].id;
+                if let Some(idx) = self.engine.signal_index(id)
+                    && let Some(flag) = self.reset_after_cleanup.get_mut(idx)
+                {
+                    *flag = true;
+                }
+            }
         }
         Ok(())
     }
@@ -469,6 +505,14 @@ impl EventLoopHandler for GraphApplyHandler<'_> {
         self.flush_step_dirty(self.packet_now_ns);
         self.notif_scratch.clear();
         self.engine.on_after_packet_into(self.notif_scratch);
+        for i in 0..self.notif_scratch.len() {
+            let id = &self.notif_scratch[i].id;
+            if let Some(idx) = self.engine.signal_index(id)
+                && let Some(flag) = self.reset_after_cleanup.get_mut(idx)
+            {
+                *flag = true;
+            }
+        }
         Ok(())
     }
 }
@@ -512,6 +556,14 @@ pub struct MonteSignalProcessor {
     /// delivery at the end of the current batch (empty when `signal_observer` is `None`).
     batch_obs_dirty: DirtyTracker,
     batch_obs_snaps: Vec<Option<(SignalSnapshot, u64)>>,
+    /// Per-signal flag set whenever `on_time_clock_cleanup` / `on_after_packet_into` resets a
+    /// signal after pre-cleanup sampling, so a consecutive identical impulse value in a later
+    /// independent batch still advances signal generation and emits `Event::SignalsUpdated`.
+    reset_after_cleanup: Vec<bool>,
+    /// Minimum accepted NATS reader generation; bumped on high-priority `Disconnected` events so
+    /// older queued normal-priority envelopes cannot undo a disconnect and revive stale books.
+    #[cfg(feature = "nats-market-data")]
+    min_nats_generation: u64,
     /// Recycled notification scratch buffer reused across packets/clocks (zero per-packet Vec allocs).
     notif_scratch: Vec<SignalNotification>,
     signal_observer: Option<SignalObserver>,
@@ -719,6 +771,9 @@ impl MonteSignalProcessor {
             batch_synced: DirtyTracker::new(num_signals),
             batch_obs_dirty: DirtyTracker::new(num_signals),
             batch_obs_snaps,
+            reset_after_cleanup: vec![false; num_signals],
+            #[cfg(feature = "nats-market-data")]
+            min_nats_generation: 0,
             notif_scratch: Vec::with_capacity(32),
             signal_observer: cfg.signal_observer,
             batch_observer: cfg.batch_observer,
@@ -965,6 +1020,7 @@ impl MonteSignalProcessor {
             batch_synced: &mut self.batch_synced,
             batch_obs_dirty: &mut self.batch_obs_dirty,
             batch_obs_snaps: &mut self.batch_obs_snaps,
+            reset_after_cleanup: &mut self.reset_after_cleanup,
             notif_scratch: &mut self.notif_scratch,
             packet_now_ns: now_ns,
             changed: 0,
@@ -1068,6 +1124,7 @@ impl MonteSignalProcessor {
                 batch_synced: &mut self.batch_synced,
                 batch_obs_dirty: &mut self.batch_obs_dirty,
                 batch_obs_snaps: &mut self.batch_obs_snaps,
+                reset_after_cleanup: &mut self.reset_after_cleanup,
                 notif_scratch: &mut self.notif_scratch,
                 packet_now_ns: now_ns,
                 changed: 0,
@@ -1250,6 +1307,7 @@ impl MonteSignalProcessor {
                 batch_synced: &mut self.batch_synced,
                 batch_obs_dirty: &mut self.batch_obs_dirty,
                 batch_obs_snaps: &mut self.batch_obs_snaps,
+                reset_after_cleanup: &mut self.reset_after_cleanup,
                 notif_scratch: &mut self.notif_scratch,
                 packet_now_ns: now_ns,
                 changed: 0,
@@ -1389,18 +1447,31 @@ impl InlineEventProcessor for MonteSignalProcessor {
 
         let dirty = match inbound {
             MonteInbound::Envelope {
+                generation,
                 env,
                 deferred_payload,
                 received_ns,
-            } => self.apply_nats_envelope(world, env, deferred_payload, received_ns),
-            MonteInbound::Disconnected => {
+            } => {
+                if generation < self.min_nats_generation {
+                    return None;
+                }
+                self.apply_nats_envelope(world, env, deferred_payload, received_ns)
+            }
+            MonteInbound::Disconnected { generation } => {
+                if generation < self.min_nats_generation {
+                    return None;
+                }
+                self.min_nats_generation = generation;
                 for inst in &self.feed_instruments {
                     self.engine.set_feed_stale(inst, true);
                 }
                 self.sequences.on_reconnect(&self.feed_instruments);
                 self.sync_all(world, world.now_unix_ns)
             }
-            MonteInbound::Reconnected => {
+            MonteInbound::Reconnected { generation } => {
+                if generation < self.min_nats_generation {
+                    return None;
+                }
                 self.sequences.on_reconnect(&self.feed_instruments);
                 0
             }
@@ -1558,6 +1629,7 @@ pub(crate) fn spawn_monte_nats_reader(
         .spawn(move || {
             let redacted_addr = redact_nats_url(&nats_addr);
             let mut connected_once = false;
+            let mut stream_gen: u64 = 1;
             while !stop_flag.load(Ordering::Acquire) {
                 match NatsClient::connect_with_timeouts(
                     &nats_addr,
@@ -1570,7 +1642,9 @@ pub(crate) fn spawn_monte_nats_reader(
                         info!(addr = %redacted_addr, subjects = subjects.len(), "connected to Monte NATS market data");
                         if connected_once {
                             let _ = event_tx.send_high(Event::Custom(Box::new(
-                                MonteInbound::Reconnected,
+                                MonteInbound::Reconnected {
+                                    generation: stream_gen,
+                                },
                             )));
                         }
                         connected_once = true;
@@ -1608,6 +1682,7 @@ pub(crate) fn spawn_monte_nats_reader(
                                             }
                                             if !event_tx.try_send(Event::Custom(Box::new(
                                                 MonteInbound::Envelope {
+                                                    generation: stream_gen,
                                                     env,
                                                     deferred_payload,
                                                     received_ns,
@@ -1627,8 +1702,11 @@ pub(crate) fn spawn_monte_nats_reader(
                                                     );
                                                     last_drop_warn = Some(now);
                                                 }
+                                                stream_gen = stream_gen.saturating_add(1);
                                                 let _ = event_tx.send_high(Event::Custom(Box::new(
-                                                    MonteInbound::Disconnected,
+                                                    MonteInbound::Disconnected {
+                                                        generation: stream_gen,
+                                                    },
                                                 )));
                                             }
                                         }
@@ -1669,8 +1747,11 @@ pub(crate) fn spawn_monte_nats_reader(
                                             "Monte NATS read error; marking feeds stale and reconnecting in 1s"
                                         );
                                     }
+                                    stream_gen = stream_gen.saturating_add(1);
                                     let _ = event_tx.send_high(Event::Custom(Box::new(
-                                        MonteInbound::Disconnected,
+                                        MonteInbound::Disconnected {
+                                            generation: stream_gen,
+                                        },
                                     )));
                                     break;
                                 }

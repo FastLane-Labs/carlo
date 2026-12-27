@@ -10182,3 +10182,271 @@ fn onchain_shadow_mode_blocks_live_taker_and_planner_stops_quote_loops() {
         );
     }
 }
+
+#[test]
+fn pre_broadcast_timeout_quarantines_sender_preserves_late_broadcast_and_respects_send_at() {
+    use crate::protocol::RawTxAction;
+    use carlo_core::execution::{ActionRejectReason, SenderTier, TxRouteIntent};
+
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+
+    struct RawSchedStrat {
+        next_action: Option<RawTxAction>,
+        broadcasts: Vec<[u8; 32]>,
+        rejections: Vec<(u64, ActionRejectReason)>,
+    }
+    impl Strategy for RawSchedStrat {
+        fn name(&self) -> &'static str {
+            "raw_sched"
+        }
+        fn on_event(&mut self, _: &WorldState, _: &Event, out: &mut ActionBuf) {
+            if let Some(a) = self.next_action.take() {
+                out.push(Action::RawTx(a));
+            }
+        }
+        fn on_tx_broadcast(&mut self, tx_hash: [u8; 32], _: u64, _: Instant, _: bool) {
+            self.broadcasts.push(tx_hash);
+        }
+        fn on_action_rejected(&mut self, tag: u64, reason: ActionRejectReason) {
+            self.rejections.push((tag, reason));
+        }
+    }
+
+    let make_raw = |tag: u64, send_at: Option<Instant>| RawTxAction {
+        client_tag: tag,
+        label: "custom-raw",
+        to: [0x99; 20],
+        calldata: vec![0xde, 0xad, 0xbe, 0xef],
+        value_wei: 0,
+        gas_limit: 100_000,
+        priority_fee_wei: 1_000_000_000,
+        max_fee_per_gas_wei: 60_000_000_000,
+        max_effective_tip_cap: None,
+        route: TxRouteIntent::DirectPga,
+        access_list: Vec::new(),
+        target_block: 101,
+        send_at,
+        sender_tier: SenderTier::Any,
+        cancel: None,
+    };
+
+    // Part A: Single sender at nonce 9, receipt_timeout_secs = 1.
+    // Timed-out unhashed tx MUST quarantine sender (no nonce-9 reuse before reconciliation!)
+    // and preserve dispatch tracking so a late TxBroadcast still attaches cleanly.
+    {
+        let mut cfg = base_config();
+        cfg.runtime.receipt_timeout_secs = 1;
+        let (pool, addrs) = sender_pool(1, 9, 100);
+        let sender = addrs[0];
+        let world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(
+            world,
+            RawSchedStrat {
+                next_action: Some(make_raw(1, None)),
+                broadcasts: Vec::new(),
+                rejections: Vec::new(),
+            },
+        );
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(two_token_snap(100, 1)))
+            .unwrap();
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let d1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("first raw tx dispatches on nonce 9");
+        assert_eq!(d1.assignment.nonce, 9);
+
+        // At t0 + 2s (> 1s timeout), sweeper quarantines sender & requests assignment-scoped poll.
+        let t2 = t0 + Duration::from_secs(2);
+        let c2 = core.step(Event::TimerTick, t2, now_ns + 2_000_000_000);
+        assert!(
+            c2.iter().any(|c| matches!(
+                c,
+                Command::PollSenders { targets, .. }
+                    if targets.iter().any(|&(a, obs)| a == sender && obs == Some(d1.assignment.assignment_id))
+            )),
+            "pre-broadcast timeout must request assignment-scoped PollSenders"
+        );
+
+        // Before reconciliation returns, a second action MUST NOT acquire nonce 9!
+        core.strategy.next_action = Some(make_raw(2, None));
+        let c3 = core.step(Event::TimerTick, t2 + Duration::from_millis(50), now_ns + 2_050_000_000);
+        assert!(
+            !c3.iter().any(|c| matches!(c, Command::SubmitTx(_))),
+            "quarantined sender must not reuse nonce 9 before reconciliation"
+        );
+        assert!(
+            core.strategy.rejections.iter().any(|&(tag, _)| tag == 2),
+            "second action must be rejected while sender is quarantined"
+        );
+
+        // Late TxBroadcast arrives for dispatch 1: original tracking MUST still be intact!
+        let late_hash = [0xab; 32];
+        let _ = core.step(
+            Event::TxBroadcast {
+                dispatch_id: d1.dispatch_id,
+                client_tag: 1,
+                sender,
+                nonce: 9,
+                tx_hash: late_hash,
+                sent_at: t2 + Duration::from_millis(100),
+                returned_at: t2 + Duration::from_millis(100),
+                effective_fee_cap: d1.assignment.effective_fee_cap,
+                effective_tip_cap: d1.assignment.effective_tip_cap,
+            },
+            t2 + Duration::from_millis(100),
+            now_ns + 2_100_000_000,
+        );
+        assert_eq!(core.strategy.broadcasts, vec![late_hash]);
+        assert_eq!(
+            core.world
+                .in_flight
+                .get_by_id(d1.dispatch_id)
+                .and_then(|t| t.tx_hash),
+            Some(late_hash)
+        );
+    }
+
+    // Part B: If TxBroadcast NEVER arrives and PollSenders reports pending_nonce=10 (tx reached
+    // mempool), reconciliation retires the timed-out entry AND enforces replacement bump on nonce 9!
+    {
+        let mut cfg = base_config();
+        cfg.runtime.receipt_timeout_secs = 1;
+        let (pool, addrs) = sender_pool(1, 9, 100);
+        let sender = addrs[0];
+        let world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(
+            world,
+            RawSchedStrat {
+                next_action: Some(make_raw(1, None)),
+                broadcasts: Vec::new(),
+                rejections: Vec::new(),
+            },
+        );
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(two_token_snap(100, 1)))
+            .unwrap();
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let d1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) => Some(d.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let t2 = t0 + Duration::from_secs(2);
+        let _ = core.step(Event::TimerTick, t2, now_ns + 2_000_000_000);
+        // Reconcile with pending_nonce = 10 > latest_nonce = 9 (mempool has the timed-out tx).
+        let _ = core.step(
+            Event::SendersPolled {
+                snapshots: vec![(
+                    SenderAccountSnapshot {
+                        address: sender,
+                        latest_nonce: 9,
+                        pending_nonce: 10,
+                        balance_wei: 100_000_000_000_000_000_000,
+                        block_number: 101,
+                    },
+                    Some(d1.assignment.assignment_id),
+                )],
+            },
+            t2 + Duration::from_millis(50),
+            now_ns + 2_050_000_000,
+        );
+        assert!(core.world.in_flight.get_by_id(d1.dispatch_id).is_none());
+        core.strategy.next_action = Some(make_raw(2, None));
+        let c_repl = core.step(
+            Event::TimerTick,
+            t2 + Duration::from_millis(100),
+            now_ns + 2_100_000_000,
+        );
+        let d2 = c_repl
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("after reconciliation sender can submit replacement");
+        assert!(
+            d2.assignment.effective_fee_cap > d1.assignment.effective_fee_cap,
+            "replacement after mempool-confirmed timeout must enforce fee bump"
+        );
+    }
+
+    // Part C: Legitimately scheduled tx (`send_at = t0 + 3s`, `receipt_timeout_secs = 1`) MUST NOT
+    // be cancelled or quarantined at `t0 + 2s` before its scheduled release time!
+    {
+        let mut cfg = base_config();
+        cfg.runtime.receipt_timeout_secs = 1;
+        let (pool, _) = sender_pool(1, 9, 100);
+        let world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(
+            world,
+            RawSchedStrat {
+                next_action: Some(make_raw(1, Some(t0 + Duration::from_secs(3)))),
+                broadcasts: Vec::new(),
+                rejections: Vec::new(),
+            },
+        );
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::new(two_token_snap(100, 1)))
+            .unwrap();
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let d1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) => Some(d.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let cancel_flag = d1.cancel.clone().unwrap();
+
+        // At t0 + 2s (before send_at = t0 + 3s), cancel flag MUST stay false!
+        let _ = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_secs(2),
+            now_ns + 2_000_000_000,
+        );
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "pre-broadcast watchdog must not cancel a scheduled tx before its send_at + timeout"
+        );
+
+        // Past send_at + timeout (t0 + 4.1s), watchdog DOES engage.
+        let _ = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(4_100),
+            now_ns + 4_100_000_000,
+        );
+        assert!(cancel_flag.load(Ordering::Acquire));
+    }
+}

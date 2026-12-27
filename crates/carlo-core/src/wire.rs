@@ -756,9 +756,15 @@ pub fn encode_psd_covariance(matrix: &[Vec<f64>]) -> Result<Vec<i16>> {
             bail!("encoded covariance matrix is not positive semi-definite (negative pivot {max_diag:.4})");
         }
         if max_diag <= psd_eps {
-            // Remaining principal submatrix has zero diagonal; for PSD, all remaining off-diagonals
-            // must also be ~0.
+            // Remaining principal submatrix has max diagonal <= 0; for PSD, every remaining
+            // diagonal must be >= -psd_eps and every remaining off-diagonal must be ~0.
             for (r, row) in a.iter().enumerate().skip(k) {
+                if row[r] < -psd_eps {
+                    bail!(
+                        "encoded covariance matrix is not positive semi-definite (negative residual diagonal {:.4})",
+                        row[r]
+                    );
+                }
                 for &val in row.iter().skip(r + 1) {
                     if val.abs() > psd_eps {
                         bail!(
@@ -2245,6 +2251,21 @@ mod tests {
         assert!(
             err.to_string().contains("positive semi-definite"),
             "expected PSD rejection error, got: {err}"
+        );
+
+        // Extending the indefinite 3x3 matrix with an independent zero-variance 4th category
+        // (e.g. a stablecoin category) must STILL be rejected instead of exiting early on max_diag == 0!
+        let indefinite_with_zero_cat = vec![
+            vec![1e-5, 8e-6, 8e-6, 0.0],
+            vec![8e-6, 1e-5, -8e-6, 0.0],
+            vec![8e-6, -8e-6, 1e-5, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0],
+        ];
+        let err4 = encode_psd_covariance(&indefinite_with_zero_cat)
+            .expect_err("indefinite 3x3 + zero-variance 4th category must be rejected");
+        assert!(
+            err4.to_string().contains("positive semi-definite"),
+            "expected PSD rejection error, got: {err4}"
         );
 
         // Positive semi-definite rank-deficient 3x3 matrix (eigenvalues 2e-5, 1e-5, 0) must pass.

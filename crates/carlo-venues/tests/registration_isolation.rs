@@ -1356,6 +1356,23 @@ fn register_and_hydrate_rejects_stale_pre_block_snapshot() {
         "newly registered pool rejected on stale snapshot must stay fail-closed stale"
     );
 
+    // Retrying with the exact same stale block-100 snapshot (via register_and_hydrate_pool OR
+    // update_pool_snapshot) MUST ALSO be rejected because the pool did not exist when 101 ran!
+    let (idx2, applied2) = s
+        .register_and_hydrate_pool(funded(100, 2_000), &context(&h100), 1_500)
+        .unwrap();
+    assert_eq!(idx2, idx);
+    assert!(
+        !applied2,
+        "retrying stale pre-registration snapshot must remain rejected"
+    );
+    assert!(
+        !s.update_pool_snapshot(KEY, funded(100, 2_000), &context(&h100), 1_600)
+            .unwrap(),
+        "direct update_pool_snapshot with pre-registration ancestor must also be rejected"
+    );
+    assert!(s.quote(KEY, &request()).is_err());
+
     // Hydrating pinned to the active tip (101) succeeds cleanly.
     assert!(
         s.update_pool_snapshot(KEY, funded(101, 4_000), &context(&h101), 2_000)

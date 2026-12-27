@@ -143,7 +143,14 @@ struct SenderSlot {
     /// Prevents concurrent background RPC polls from expiring an in-progress submission based on
     /// the sender's previous `last_target_block`!
     broadcast_pending: bool,
+    /// True when a pre-broadcast watchdog timed out while transport outcome was still unknown,
+    /// quarantining this sender (`needs_resync = true`) until either a late `mark_submitted` or an
+    /// assignment-scoped RPC reconciliation establishes canonical nonce/mempool state.
+    broadcast_timed_out: bool,
     needs_resync: bool,
+    /// True when an explicit RPC balance refresh was requested (e.g. after a FastLane/value tx on
+    /// a feed without account updates) without weakening `last_synced_block` stale-RPC protection.
+    needs_balance_refresh: bool,
     initialized: bool,
     assignment_id: u64,
     last_tx_hash: Option<[u8; 32]>,
@@ -199,7 +206,9 @@ impl SenderPool {
                 balance_wei: 0,
                 in_use: false,
                 broadcast_pending: false,
+                broadcast_timed_out: false,
                 needs_resync: true,
+                needs_balance_refresh: false,
                 initialized: false,
                 assignment_id: 0,
                 last_tx_hash: None,
@@ -282,10 +291,42 @@ impl SenderPool {
     }
 
     /// Flag an EOA so the next poll refreshes its canonical RPC balance/nonce
-    /// (e.g. after a FastLane bid or external/refill transfer).
+    /// (e.g. after a FastLane bid or external/refill transfer) while preserving
+    /// `last_synced_block` stale-RPC protection.
     pub fn mark_needs_balance_refresh(&mut self, address: [u8; 20]) {
         if let Some(&idx) = self.by_address.get(&address) {
-            self.slots[idx].last_synced_block = 0;
+            self.slots[idx].needs_balance_refresh = true;
+        }
+    }
+
+    /// Returns `true` iff `address` is initialized, idle, and not quarantined for resync.
+    #[inline]
+    pub fn is_sender_idle_and_synced(&self, address: [u8; 20]) -> bool {
+        self.by_address.get(&address).is_some_and(|&idx| {
+            let s = &self.slots[idx];
+            s.initialized && !s.in_use && !s.needs_resync
+        })
+    }
+
+    /// Quarantines a sender whose pre-broadcast transport outcome timed out without releasing the
+    /// nonce for reuse, preserving replacement fee floors until canonical RPC reconciliation or a
+    /// late `mark_submitted` resolves the dispatch.
+    pub fn mark_broadcast_timed_out(
+        &mut self,
+        assignment: &SenderAssignment,
+        fee_cap: u128,
+        tip_cap: u128,
+    ) {
+        if let Some(&idx) = self.by_address.get(&assignment.address) {
+            let slot = &mut self.slots[idx];
+            if slot.assignment_id == assignment.assignment_id {
+                slot.broadcast_pending = false;
+                slot.broadcast_timed_out = true;
+                slot.needs_resync = true;
+                slot.was_last_mined = false;
+                slot.last_fee_cap = slot.last_fee_cap.max(fee_cap);
+                slot.last_tip_cap = slot.last_tip_cap.max(tip_cap);
+            }
         }
     }
 
@@ -346,6 +387,7 @@ impl SenderPool {
                 include_all
                     || !s.initialized
                     || s.needs_resync
+                    || (!s.in_use && s.needs_balance_refresh)
                     || (s.in_use
                         && !s.broadcast_pending
                         && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
@@ -364,6 +406,7 @@ impl SenderPool {
             include_all
                 || !s.initialized
                 || s.needs_resync
+                || (!s.in_use && s.needs_balance_refresh)
                 || (s.in_use
                     && !s.broadcast_pending
                     && head_block >= s.last_target_block.saturating_add(self.reuse_after_blocks))
@@ -393,11 +436,20 @@ impl SenderPool {
             return;
         };
         let slot = &mut self.slots[idx];
+        // Ignore stale pre-acquisition RPC polls while a timed-out pre-broadcast assignment is
+        // quarantined awaiting reconciliation for this exact assignment.
+        if slot.in_use
+            && slot.broadcast_timed_out
+            && observed_assignment_id.is_some_and(|obs| obs != slot.assignment_id)
+        {
+            return;
+        }
         if snap.block_number < slot.last_synced_block && slot.initialized && !slot.needs_resync {
             return;
         }
         slot.last_synced_block = snap.block_number;
         slot.balance_wei = snap.balance_wei;
+        slot.needs_balance_refresh = false;
         slot.pending_nonce = snap.pending_nonce.max(snap.latest_nonce);
 
         if !slot.initialized {
@@ -454,6 +506,7 @@ impl SenderPool {
             slot.confirmed_nonce = slot.confirmed_nonce.max(snap.latest_nonce);
             slot.in_use = false;
             slot.broadcast_pending = false;
+            slot.broadcast_timed_out = false;
             slot.needs_resync = false;
             slot.last_mined_proposal_id = None;
             slot.was_last_mined = true;
@@ -475,6 +528,7 @@ impl SenderPool {
             slot.confirmed_nonce = snap.latest_nonce;
             slot.in_use = false;
             slot.broadcast_pending = false;
+            slot.broadcast_timed_out = false;
             slot.needs_resync = false;
             slot.last_mined_proposal_id = None;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
@@ -488,6 +542,7 @@ impl SenderPool {
             slot.last_mined_proposal_id = None;
             slot.in_use = false;
             slot.broadcast_pending = false;
+            slot.broadcast_timed_out = false;
             slot.was_last_mined = snap.pending_nonce <= snap.latest_nonce;
             slot.desync_recoveries += 1;
             return;
@@ -989,6 +1044,10 @@ impl SenderPool {
             let slot = &mut self.slots[idx];
             if slot.assignment_id == assignment.assignment_id {
                 slot.broadcast_pending = false;
+                if slot.broadcast_timed_out {
+                    slot.broadcast_timed_out = false;
+                    slot.needs_resync = false;
+                }
                 slot.last_tx_hash = Some(tx_hash);
                 slot.last_target_block = target_block;
                 slot.last_fee_cap = fee_cap;
@@ -1028,6 +1087,7 @@ impl SenderPool {
                 slot.balance_wei = slot.balance_wei.saturating_sub(gas_spent_wei);
                 slot.in_use = false;
                 slot.broadcast_pending = false;
+                slot.broadcast_timed_out = false;
                 slot.needs_resync = false;
                 slot.was_last_mined = true;
                 slot.last_tx_hash = None;
@@ -1116,6 +1176,7 @@ impl SenderPool {
                 }
                 slot.in_use = false;
                 slot.broadcast_pending = false;
+                slot.broadcast_timed_out = false;
                 slot.needs_resync = false;
                 slot.was_last_mined = true;
                 slot.last_tx_hash = None;
@@ -1141,6 +1202,7 @@ impl SenderPool {
             if slot.assignment_id == assignment.assignment_id {
                 slot.in_use = false;
                 slot.broadcast_pending = false;
+                slot.broadcast_timed_out = false;
             }
         }
     }
@@ -1163,6 +1225,8 @@ impl SenderPool {
         }
 
         // Exact tx is already live in the mempool (do NOT release or treat as a nonce failure!).
+        let was_timed_out = slot.broadcast_timed_out;
+        slot.broadcast_timed_out = false;
         if lower.contains("already known")
             || lower.contains("known transaction")
             || lower.contains("already imported")
@@ -1170,6 +1234,9 @@ impl SenderPool {
             || lower.contains("already in mempool")
         {
             slot.broadcast_pending = false;
+            if was_timed_out {
+                slot.needs_resync = false;
+            }
             return RpcErrorAction::AlreadyKnown;
         }
         slot.broadcast_pending = false;
@@ -1194,6 +1261,9 @@ impl SenderPool {
             || lower.contains("tx fee")
         {
             slot.in_use = false;
+            if was_timed_out {
+                slot.needs_resync = false;
+            }
             slot.was_last_mined = false;
             slot.last_fee_cap = slot.last_fee_cap.max(attempted_fee_cap);
             slot.last_tip_cap = slot.last_tip_cap.max(attempted_tip_cap);
@@ -1209,6 +1279,9 @@ impl SenderPool {
         }
 
         slot.in_use = false;
+        if was_timed_out {
+            slot.needs_resync = false;
+        }
         RpcErrorAction::TransientRelease
     }
 }
@@ -1683,5 +1756,58 @@ mod tests {
             .unwrap();
         assert_eq!(p_flat.effective_fee_cap, 2_300);
         assert_eq!(p_flat.effective_tip_cap, 200);
+    }
+
+    #[test]
+    fn mark_needs_balance_refresh_preserves_stale_block_guard_and_schedules_poll() {
+        let mut pool = SenderPool::new(test_signers(), 3).unwrap();
+        let addr = pool.addresses()[0];
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 5,
+            pending_nonce: 5,
+            balance_wei: 1_000_000,
+            block_number: 100,
+        });
+        // Block 101 inclusion deducts 21_000 wei gas and requests balance refresh.
+        pool.mark_mined_for_proposal(addr, 5, 21_000, 101, None);
+        pool.mark_needs_balance_refresh(addr);
+        assert_eq!(pool.balance_of(addr), Some(979_000));
+        assert!(
+            pool.poll_targets_with_options(101, false, false)
+                .iter()
+                .any(|&(a, _)| a == addr),
+            "needs_balance_refresh must schedule an RPC poll even when poll_idle=false"
+        );
+
+        // Delayed block-100 RPC snapshot MUST be ignored rather than restoring pre-inclusion balance!
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 5,
+            pending_nonce: 5,
+            balance_wei: 1_000_000,
+            block_number: 100,
+        });
+        assert_eq!(
+            pool.balance_of(addr),
+            Some(979_000),
+            "stale block-100 RPC snapshot must not overwrite block-101 post-gas balance"
+        );
+
+        // Fresh block-101 RPC snapshot updates canonical balance and clears needs_balance_refresh.
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: addr,
+            latest_nonce: 6,
+            pending_nonce: 6,
+            balance_wei: 950_000,
+            block_number: 101,
+        });
+        assert_eq!(pool.balance_of(addr), Some(950_000));
+        assert!(
+            !pool
+                .poll_targets_with_options(101, false, false)
+                .iter()
+                .any(|&(a, _)| a == addr)
+        );
     }
 }
