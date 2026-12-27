@@ -337,23 +337,8 @@ pub fn pow10_u256(exp: u8) -> Option<U256> {
     Some(acc)
 }
 
-#[inline]
-fn bit_len_u512(v: &[u64; 8]) -> u32 {
-    for i in (0..8).rev() {
-        if v[i] != 0 {
-            return (i as u32) * 64 + (64 - v[i].leading_zeros());
-        }
-    }
-    0
-}
-
-#[inline]
-fn get_bit_u512(v: &[u64; 8], bit: u32) -> u64 {
-    let idx = (bit / 64) as usize;
-    (v[idx] >> (bit % 64)) & 1
-}
-
-/// Divides a 512-bit unsigned integer by a non-zero 256-bit denominator.
+/// Divides a 512-bit unsigned integer by a non-zero 256-bit denominator using Knuth Algorithm D
+/// (64-bit limb-wise division via native `u128` arithmetic).
 /// Returns `None` if `denom == 0` or the quotient overflows 256 bits.
 pub fn div_rem_u512_by_u256(num: [u64; 8], denom: U256) -> Option<(U256, U256)> {
     if denom.is_zero() {
@@ -363,7 +348,7 @@ pub fn div_rem_u512_by_u256(num: [u64; 8], denom: U256) -> Option<(U256, U256)> 
     if hi >= denom {
         return None; // Quotient >= 2^256
     }
-    // Fast path when dividend fits in u128 and denom fits in u128.
+    // Fast path when dividend and divisor both fit in u128.
     if (num[2] | num[3] | num[4] | num[5] | num[6] | num[7]) == 0
         && denom.0[2] == 0
         && denom.0[3] == 0
@@ -372,48 +357,115 @@ pub fn div_rem_u512_by_u256(num: [u64; 8], denom: U256) -> Option<(U256, U256)> 
         let d = (denom.0[0] as u128) | ((denom.0[1] as u128) << 64);
         return Some((U256::from_u128(n / d), U256::from_u128(n % d)));
     }
-    let n_bits = bit_len_u512(&num);
-    if n_bits == 0 {
-        return Some((U256::ZERO, U256::ZERO));
+
+    // Determine number of significant 64-bit limbs in `denom` (1..=4).
+    let n = if denom.0[3] != 0 {
+        4
+    } else if denom.0[2] != 0 {
+        3
+    } else if denom.0[1] != 0 {
+        2
+    } else {
+        1
+    };
+
+    // Single-limb divisor fast path (4 native u128 divisions).
+    if n == 1 {
+        let d = denom.0[0] as u128;
+        let mut quot = [0u64; 4];
+        let mut rem = num[4] as u128;
+        for i in (0..4).rev() {
+            let cur = (rem << 64) | (num[i] as u128);
+            quot[i] = (cur / d) as u64;
+            rem = cur % d;
+        }
+        return Some((U256(quot), U256([rem as u64, 0, 0, 0])));
     }
+
+    // Knuth Algorithm D in base B = 2^64 for n in 2..=4.
+    // Since `hi < denom`, `num[4 + n .. 8]` are all zero, so `u` has at most `4 + n + 1 <= 9` limbs.
+    let shift = denom.0[n - 1].leading_zeros();
+    let mut v = [0u64; 4];
+    let mut u = [0u64; 9];
+    let u_top = 4 + n;
+    if shift == 0 {
+        v[..n].copy_from_slice(&denom.0[..n]);
+        u[..u_top].copy_from_slice(&num[..u_top]);
+    } else {
+        let rshift = 64 - shift;
+        for i in (1..n).rev() {
+            v[i] = (denom.0[i] << shift) | (denom.0[i - 1] >> rshift);
+        }
+        v[0] = denom.0[0] << shift;
+        u[u_top] = num[u_top - 1] >> rshift;
+        for i in (1..u_top).rev() {
+            u[i] = (num[i] << shift) | (num[i - 1] >> rshift);
+        }
+        u[0] = num[0] << shift;
+    }
+
+    let v_hi = v[n - 1] as u128;
+    let v_lo = v[n - 2] as u128;
     let mut quot = [0u64; 4];
-    let mut rem = [0u64; 5]; // 257 bits so shifting left never drops a bit before subtract
-    for bit in (0..n_bits).rev() {
-        // rem = (rem << 1) | bit_i(num)
-        let mut carry = get_bit_u512(&num, bit);
-        for limb in &mut rem {
-            let next_carry = *limb >> 63;
-            *limb = (*limb << 1) | carry;
-            carry = next_carry;
-        }
-        // Check if rem >= denom
-        let ge = if rem[4] != 0 {
-            true
+
+    for j in (0..4).rev() {
+        let u_hi = u[j + n] as u128;
+        let u_mid = u[j + n - 1] as u128;
+        let u_lo = u[j + n - 2] as u128;
+
+        let (mut qhat, mut rhat) = if u_hi == v_hi {
+            (u64::MAX as u128, u_mid + v_hi)
         } else {
-            U256([rem[0], rem[1], rem[2], rem[3]]) >= denom
+            let top = (u_hi << 64) | u_mid;
+            (top / v_hi, top % v_hi)
         };
-        if ge {
-            let mut borrow = 0i128;
-            for i in 0..4 {
-                let diff = (rem[i] as i128) - (denom.0[i] as i128) - borrow;
-                if diff < 0 {
-                    rem[i] = (diff + (1i128 << 64)) as u64;
-                    borrow = 1;
-                } else {
-                    rem[i] = diff as u64;
-                    borrow = 0;
-                }
+
+        while qhat >= (1u128 << 64) || (rhat < (1u128 << 64) && qhat * v_lo > ((rhat << 64) | u_lo))
+        {
+            qhat -= 1;
+            rhat += v_hi;
+            if rhat >= (1u128 << 64) {
+                break;
             }
-            if borrow != 0 {
-                rem[4] = rem[4].wrapping_sub(1);
-            }
-            if bit >= 256 {
-                return None;
-            }
-            quot[(bit / 64) as usize] |= 1u64 << (bit % 64);
         }
+
+        // Multiply and subtract: u[j..=j+n] -= qhat * v[0..n].
+        let mut borrow: u128 = 0;
+        for i in 0..n {
+            let p = qhat * (v[i] as u128) + borrow;
+            let (diff, b) = u[j + i].overflowing_sub(p as u64);
+            u[j + i] = diff;
+            borrow = (p >> 64) + u128::from(b);
+        }
+        let (top_diff, negative) = u[j + n].overflowing_sub(borrow as u64);
+        u[j + n] = top_diff;
+
+        // Add back if qhat was 1 too large (occurs with probability <= 2 / 2^64).
+        if negative {
+            qhat -= 1;
+            let mut carry: u128 = 0;
+            for i in 0..n {
+                let sum = (u[j + i] as u128) + (v[i] as u128) + carry;
+                u[j + i] = sum as u64;
+                carry = sum >> 64;
+            }
+            u[j + n] = u[j + n].wrapping_add(carry as u64);
+        }
+        quot[j] = qhat as u64;
     }
-    Some((U256(quot), U256([rem[0], rem[1], rem[2], rem[3]])))
+
+    // Unnormalize remainder `u[0..n] >> shift`.
+    let mut rem = [0u64; 4];
+    if shift == 0 {
+        rem[..n].copy_from_slice(&u[..n]);
+    } else {
+        let lshift = 64 - shift;
+        for i in 0..(n - 1) {
+            rem[i] = (u[i] >> shift) | (u[i + 1] << lshift);
+        }
+        rem[n - 1] = u[n - 1] >> shift;
+    }
+    Some((U256(quot), U256(rem)))
 }
 
 /// Computes `10^decimals` as `f64`.

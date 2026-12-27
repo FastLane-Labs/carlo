@@ -702,6 +702,25 @@ fn decode_hanji_levels(raw: &[u8]) -> Result<Vec<HanjiLevel>> {
     if n_prices != n_shares {
         bail!("mismatched Hanji price/share array lengths");
     }
+    let array_bytes = n_prices
+        .checked_mul(32)
+        .ok_or_else(|| anyhow::anyhow!("Hanji array length overflow"))?;
+    let prices_end = prices_off
+        .checked_add(32)
+        .and_then(|v| v.checked_add(array_bytes))
+        .ok_or_else(|| anyhow::anyhow!("Hanji prices range overflow"))?;
+    let shares_end = shares_off
+        .checked_add(32)
+        .and_then(|v| v.checked_add(array_bytes))
+        .ok_or_else(|| anyhow::anyhow!("Hanji shares range overflow"))?;
+    if prices_end > raw.len() || shares_end > raw.len() {
+        bail!(
+            "Hanji orderbook payload truncated (len={}, need prices_end={}, shares_end={})",
+            raw.len(),
+            prices_end,
+            shares_end
+        );
+    }
     let mut out = Vec::with_capacity(n_prices);
     for i in 0..n_prices {
         let p = read_abi_u256(raw, prices_off + 32 + i * 32)

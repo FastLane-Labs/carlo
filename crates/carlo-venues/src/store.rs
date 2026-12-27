@@ -1543,7 +1543,9 @@ impl VenueStore {
                 return Some(found.key);
             }
         }
-        if block_number > 0 {
+        let has_identity =
+            proposal_id.is_some_and(|p| p != [0u8; 32]) || block_hash != [0u8; 32];
+        if !has_identity && block_number > 0 {
             let mut matches = self.nodes.values().filter(|n| n.block_number == block_number);
             if let Some(first) = matches.next()
                 && matches.next().is_none()
@@ -1829,6 +1831,14 @@ impl VenueStore {
             if !self.mid_block_anchors.is_empty() {
                 self.mid_block_anchors.remove(&key);
             }
+        }
+        if gap_detected && activate && parent_key.is_none() {
+            // Re-rooting across a block gap disconnects all pre-gap cached nodes from the new
+            // tip; clear them so a later finality event for a pre-gap node cannot prune the new
+            // active tip and rewind VenueStore backwards.
+            self.nodes.clear();
+            self.mid_block.clear();
+            self.mid_block_anchors.clear();
         }
         self.node_seq = self.node_seq.saturating_add(1);
         self.nodes.insert(
@@ -2677,6 +2687,18 @@ impl VenueStore {
             );
         }
         let idx = self.register_pool(blank)?;
+        // A newly registered slot was absent during any blocks applied after `block`, so pointer
+        // equality against the freshly inserted blank shell cannot prove those blocks didn't touch
+        // this pool. Require the hydration snapshot to match the active tip; otherwise leave the
+        // new slot stale (`applied = false`) for re-hydration at the active head.
+        let at_active_tip = match (block.proposal_key, self.active_key) {
+            (Some(pk), Some(ak)) => pk == ak,
+            (Some(_), None) => false,
+            (None, _) => self.active_block_number == 0 || block.block_number >= self.active_block_number,
+        };
+        if !at_active_tip {
+            return Ok((idx, false));
+        }
         let applied = self.update_pool_snapshot(pool_key, pool, block, now_ms)?;
         Ok((idx, applied))
     }

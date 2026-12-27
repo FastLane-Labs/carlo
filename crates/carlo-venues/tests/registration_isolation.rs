@@ -1339,3 +1339,54 @@ fn mid_block_overlay_respects_sibling_parent_gap_staleness_and_rejection_cleanup
     assert!(gap_view.quote(v3_key, &request()).is_err());
     assert_eq!(gap_view.quote(KEY, &request()).unwrap().amount_out_raw, 363);
 }
+
+#[test]
+fn register_and_hydrate_rejects_stale_pre_block_snapshot() {
+    // Store advances 100 -> 101 before registration; registering & hydrating with a snapshot
+    // pinned to older block 100 must NOT accept the stale reserves as fresh on block 101!
+    let (mut s, h101) = at_child();
+    let h100 = head(100, 1, None);
+    let (idx, applied) = s
+        .register_and_hydrate_pool(funded(100, 2_000), &context(&h100), 1_000)
+        .unwrap();
+    assert!(!applied, "stale pre-block snapshot for newly registered pool must be rejected");
+    assert_eq!(s.index_of(KEY), Some(idx));
+    assert!(
+        s.quote(KEY, &request()).is_err(),
+        "newly registered pool rejected on stale snapshot must stay fail-closed stale"
+    );
+
+    // Hydrating pinned to the active tip (101) succeeds cleanly.
+    assert!(
+        s.update_pool_snapshot(KEY, funded(101, 4_000), &context(&h101), 2_000)
+            .unwrap()
+    );
+    assert_eq!(s.quote(KEY, &request()).unwrap().amount_out_raw, 363);
+}
+
+#[test]
+fn explicit_unknown_proposal_id_does_not_reject_sibling_and_gap_blocks_prevent_finality_rewind() {
+    let mut s = at_parent();
+    s.register_pool(funded(100, 2_000)).unwrap();
+    let h101 = head(101, 2, Some(1));
+    s.apply_block(&h101, &[]);
+    assert_eq!(s.active_block_number(), 101);
+
+    // Rejecting block 101 with an explicit DIFFERENT proposal_id must NOT fall back to the sole
+    // cached node at height 101 and wipe out the valid proposal!
+    s.reject_proposal_by_ref(101, [0xee; 32], Some([0xee; 32]));
+    assert_eq!(s.active_block_number(), 101);
+    assert_eq!(s.active_proposal(), Some(ProposalKey::from_head(&h101)));
+
+    // Applying a disconnected gap block 105 drops pre-gap cached nodes so a late finality notice
+    // for old block 100 never rewinds the active tip backwards from 105 to 100!
+    let h105_gap = head(105, 9, Some(8));
+    s.apply_block(&h105_gap, &[]);
+    assert_eq!(s.active_block_number(), 105);
+    s.finalize_proposal_by_ref(100, [1; 32], Some([1; 32]));
+    assert_eq!(
+        s.active_block_number(),
+        105,
+        "late finality for pre-gap block must not rewind VenueStore active tip"
+    );
+}
