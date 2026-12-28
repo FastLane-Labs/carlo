@@ -4,8 +4,7 @@
 
 use crate::core::EngineCore;
 use crate::protocol::{
-    Action, ActionBuf, BoxFuture, Command, Event, MooseQuoteData, MooseQuoteResponse,
-    SignedTxEnvelope, TakerAction,
+    Action, ActionBuf, BoxFuture, Command, Event, SignedTxEnvelope, TakerAction,
 };
 use crate::replay::ReplayRunner;
 use crate::runtime::{TxBroadcaster, TxTransport, event_channel};
@@ -740,11 +739,11 @@ fn stale_resnapshot_is_discarded_and_resync_suspends_trading_until_recovered() {
 }
 
 // -----------------------------------------------------------------------------
-// 7. Stale MooseQuoteReady from superseded epoch is discarded
+// 7. Stale MooseDepthUpdated from superseded epoch is discarded
 // -----------------------------------------------------------------------------
 
 #[test]
-fn stale_moose_quote_from_superseded_epoch_is_discarded() {
+fn stale_moose_depth_from_superseded_epoch_is_discarded() {
     let mut cfg = test_config();
     cfg.taker.enabled = true;
     let t0 = Instant::now();
@@ -772,37 +771,37 @@ fn stale_moose_quote_from_superseded_epoch_is_discarded() {
     world.chain.bump_epoch();
     let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
 
+    let pair = ([0x01; 20], [0x02; 20]);
     let cmds = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: 1,
+        Event::MooseDepthUpdated {
+            pair,
             epoch: old_epoch, // stale!
-            pair_label: "MON->USDC".to_owned(),
-            pair_key: ([0x01; 20], [0x02; 20]),
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: 1_000,
-                planned_min_amount_out_raw: 900,
-                expected_gross_out_human: 10.0,
-                expected_net_out_human: 9.9,
-                protocol_fee_usd: 0.01,
-                taker_calldata: vec![0xaa, 0xbb],
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: None,
+            depth: Arc::new(crate::moose::MooseDepthSnapshot {
+                lanes: vec![carlo_core::taker::MooseLaneDepth {
+                    max_input_raw: 1_000_000,
+                    start_offset_wad: 0,
+                    slope_wad_per_input: 0,
+                    quad_wad_per_input2: 0,
+                }],
+                routes: vec![],
+                simulation_block: 100,
+                est_tx_gas: 1_600_000,
+                est_execution_gas: 600_000,
+                stream: None,
             }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
+        },
         t0,
         1_001,
+    );
+    assert!(
+        !core.world.moose_depths.contains_key(&pair),
+        "stale MooseDepthUpdated from superseded epoch must not enter cache"
     );
     assert!(
         !cmds
             .iter()
             .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
-        "stale Moose quote from superseded epoch must never broadcast"
+        "stale Moose depth from superseded epoch must never broadcast"
     );
 }
 
@@ -986,7 +985,6 @@ fn parallel_taker_batch_allocates_distinct_tiered_eoas_and_broadcaster_aborts_st
                 bid_funded_by_contract: false,
                 sender_tier: tier,
                 taker_calldata: vec![0xaa, 0xbb, 0xcc, 0xdd],
-                used_onchain_sizing: false,
                 target_block: 101,
                 valid_until_block: 105,
                 min_pga_tip_wei: 1_000_000_000,

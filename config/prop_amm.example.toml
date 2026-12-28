@@ -1632,10 +1632,11 @@ excess_withdraw_coverage = 1.85
 # using the exact same formulae as the Maker side.
 #
 # CRITICAL ARCHITECTURE PRINCIPLES:
-#   1. NEVER uses Moose quotes (`quote.amountOut` / `r0Wad`) as price signals!
-#      Moose quotes are treated as stale and used ONLY for:
+#   1. NEVER uses Moose curve spot rates (`r0Wad`) as price signals!
+#      Moose's executable `POST /v1/depth/stream` is used ONLY for:
 #        - route liquidity depth (`maxInput`, normalized `-r1/r0`, `-r2/r0`)
-#        - verbatim EIP-191 signed adaptive routing calldata (`swapDirect`)
+#        - signed 97-byte size-independent `DirectPlan` route/xStocks commitments
+#          executed directly on `MooseAggregator.swapDirect` (zero `/v1/quote` round-trips!)
 #   2. Market rates for sizing come strictly from Monte's live onchain liquidity
 #      tracking (`monte_market_rate_key` or `monte_onchain_price_in/out_key`).
 #   3. Onchain `minAmountOut` intentionally excludes sunk inclusion gas (on Monad
@@ -1653,29 +1654,19 @@ excess_withdraw_coverage = 1.85
 #   Range: false | true.
 enabled = true
 
-# moose_api_url — Moose Spot Trading API base URL (`GET /v1/config`, `POST /v1/depth/stream`, `POST /v1/quote`).
+# moose_api_url — Moose Spot Trading API base URL (`GET /v1/config`, `POST /v1/depth/stream`).
 #   Default: "https://api.moose.trade".
 moose_api_url = "https://api.moose.trade"
 
 # moose_aggregator_address — Expected `MooseAggregator` proxy verified against `/v1/config`
-#   and every `/v1/quote` response (must match `PropAMMMooseTaker.MOOSE_AGGREGATOR`).
+#   (must match `PropAMMMooseTaker.MOOSE_AGGREGATOR`).
 #   Default: "0xD1B844a2443704BCB2f737A7434513437438B65e" (Monad mainnet).
 moose_aggregator_address = "0xD1B844a2443704BCB2f737A7434513437438B65e"
 
-# moose_timeout_ms — Per-request HTTP timeout (ms) for Moose `/v1/config` and `/v1/quote` calls.
+# moose_timeout_ms — Per-request HTTP timeout (ms) for Moose `/v1/config` and `/v1/depth/stream`
+#   connect/header negotiation.
 #   Default: 2500. Range: min 50 (runtime clamp `.max(50)`).
 moose_timeout_ms = 2500
-
-# max_concurrent_quotes — Maximum concurrent in-flight Moose `/v1/quote` requests across distinct
-#   directed pairs in the default `MooseTakerPlanner`.
-#   Default: 1 (single-pair serial quoting; raise to enable parallel multi-pair quote fetches).
-max_concurrent_quotes = 1
-
-# moose_slippage_bps — Wide slippage requested on Moose `/v1/quote` so Moose's stale-simulation
-#   `trade.minAmountOut` does not block trades that pass our live onchain `PropAMMMooseTaker`
-#   `minAmountOut` check (Moose surplus fees are measured against quotedOutput, not minAmountOut).
-#   Default: 1000 (10%). Range: min 0 | max 5000 (Moose API limit).
-moose_slippage_bps = 1000
 
 # taker_volume_buffer — Fractional volume haircut in [0.0, 0.95] applied to the ideal volume:
 #   `buffered_amount_in = ideal_amount_in * (1 - taker_volume_buffer)`.
@@ -1726,30 +1717,19 @@ max_pga_tip_mon = 2.0
 #   Default: true.
 bundle_fresh_prices = true
 
-# use_onchain_sizing_call — Call `PropAMMMooseTaker.estimateIdealVolume` via pinned `eth_call`
-#   to verify exact onchain volume sizing before requesting final Moose calldata (automatically
-#   falls back to local sizing evaluated at new prices when bundling a price move).
-#   Default: true.
-use_onchain_sizing_call = true
-
-# wrapper_gas_overhead — Extra gas limit headroom on top of Moose's `transaction.gas` for
-#   `PropAMM` + `PropAMMMooseTaker` + `pushPrices` frames (Monad bills gas_limit!).
+# wrapper_gas_overhead — Extra gas limit headroom on top of Moose's `swapDirect` transaction gas
+#   for `PropAMM` + `PropAMMMooseTaker` + `pushPrices` frames (Monad bills gas_limit!).
 #   Default: 650000.
 wrapper_gas_overhead = 650000
 
-# use_depth_stream — Subscribe to Moose's low-latency `POST /v1/depth/stream` NDJSON push feed
-#   (up to 1,024 directed pairs per connection, zero `/v1/quote` simulation budget spent on depth
-#   monitoring, 12s independent direction expiry). Set false to fall back to periodic `/v1/quote`
-#   depth polling every `depth_refresh_secs`.
-#   Default: true.
-use_depth_stream = true
-
-# depth_refresh_secs / depth_probe_usd — Fallback polling interval (`use_depth_stream = false`)
-#   and USD probe size (used for gas-band indexing in stream mode or probe sizing in poll mode;
-#   never used for price signals).
-#   Defaults: depth_refresh_secs = 30, depth_probe_usd = 1000.0.
-depth_refresh_secs = 30
-depth_probe_usd = 1000.0
+# execution_gas_headroom_pct / min_execution_gas / max_execution_gas — Tuning knobs for the
+#   `Trade.executionGas` engine budget selected from Moose's streamed `gasBands` (automatically
+#   bounded to Moose `DirectSwapPolicy`'s [500_000, 20_000_000] limits; orders triggering Moose's
+#   shared direct+multi-hop corridor receive a 12,500,000 engine gas floor up to `max_execution_gas`).
+#   Defaults: execution_gas_headroom_pct = 0.0, min_execution_gas = 500000, max_execution_gas = 20000000.
+execution_gas_headroom_pct = 0.0
+min_execution_gas = 500000
+max_execution_gas = 20000000
 
 # min_trade_usd / max_trade_usd / cooldown_ms / stale_market_rate_ms — Per-shot notional bounds,
 #   per-pair fire cooldown, and max age for Monte's onchain market-rate signal.
@@ -1899,12 +1879,6 @@ taker_backoff_max_ms = 30000
 valuation_heartbeat_ms = 250
 feed_gap_hold_ms = 10000
 fresh_feed_age_ms = 2000
-
-# Fallback Moose gas estimates when `/v1/quote` omits gas numbers (deliberately conservative
-# upper bounds matching `carlo-core` defaults so multi-hop Monad aggregator routes do not OOG and
-# profitability checks stay conservative; lower if you only route simple swaps).
-moose_fallback_tx_gas = 12000000
-moose_fallback_exec_gas = 10000000
 
 # Maintenance operational thresholds & batching limits.
 maintenance_low_balance_warn_mon = 0.5

@@ -28,16 +28,20 @@ use std::time::Instant;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Compact in-place anchor refresh emitted by Moose `POST /v1/depth/stream` (`kind: "anchor"`)
-/// when a pair's block advances without changing its route curves (`material_id`).
+/// when a pair's block advances without changing its route curves (`material_id`), refreshing the
+/// signed `DirectPlan`'s `quoteId`, `deadline`, `blockNumber`, `blockHash`, and 97-byte signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MooseDepthAnchorUpdate {
     pub pair: ([u8; 20], [u8; 20]),
     /// Chain epoch fence (`0` for push-stream updates bound to Core's current epoch on arrival).
     pub epoch: u64,
     pub material_id: [u8; 32],
+    pub quote_id: [u8; 32],
+    pub deadline: u64,
     pub block_number: u64,
     pub block_hash: [u8; 32],
     pub head_time_unix_ms: u64,
+    pub plan_signature: [u8; 97],
 }
 
 /// Completed `eth_call` response batch for one pool inside [`carlo_venues::VenueStore`].
@@ -169,19 +173,16 @@ pub enum Event {
         epoch: u64,
         depth: Arc<MooseDepthSnapshot>,
     },
-    /// Live Moose depth stream `kind: "anchor"` update refreshing block number and expiry in place
-    /// without cloning route vectors or firing a redundant full strategy pass.
-    MooseDepthAnchorUpdated(MooseDepthAnchorUpdate),
+    /// Live Moose depth stream `kind: "anchor"` update refreshing block number, expiry, and signed
+    /// `DirectPlan` credentials in place without cloning route vectors or firing a redundant full
+    /// strategy pass (boxed to keep `size_of::<Event>()` compact).
+    MooseDepthAnchorUpdated(Box<MooseDepthAnchorUpdate>),
     /// Live Moose depth stream `kind: "unavailable"` withdrawal removing one direction immediately.
     MooseDepthUnavailable { pair: ([u8; 20], [u8; 20]) },
     /// Live Moose depth stream `kind: "reset"` or disconnect clearing all cached depth fail-closed.
     MooseDepthReset,
-    /// Background Moose depth refresh pass finished (clears in-flight guard even if all pairs failed).
-    MooseDepthRefreshDone,
     /// Background onchain shadow swap probes finished (clears in-flight guard).
     ShadowProbesDone,
-    /// Background Moose exact quote + optional `estimateIdealVolume` call completed.
-    MooseQuoteReady(MooseQuoteResponse),
     /// Background `eth_call` poll response batch for one pool in `WorldState.venues` (boxed to keep
     /// `size_of::<Event>()` unchanged).
     VenueRpcUpdated(Box<VenueRpcUpdate>),
@@ -238,8 +239,6 @@ pub enum Action {
     /// epoch, selecting explicitly by [`CancelSelector::ByDispatchId`] or
     /// [`CancelSelector::ByClientTag`].
     CancelDispatch(CancelSelector),
-    /// Ask the async Moose worker to fetch exact calldata / onchain sizing for a candidate trade.
-    RequestMooseQuote(MooseQuoteRequest),
     /// Ask the async maintenance worker to read Neverland/Euler lending exposures and build Lane 2.
     RequestLendingRiskBuild {
         risk_sequence: u32,
@@ -378,7 +377,6 @@ pub struct TakerAction {
     pub bid_funded_by_contract: bool,
     pub sender_tier: SenderTier,
     pub taker_calldata: Vec<u8>,
-    pub used_onchain_sizing: bool,
     pub target_block: u64,
     pub valid_until_block: u64,
     pub min_pga_tip_wei: u128,
@@ -404,65 +402,6 @@ pub struct RawTxAction {
     pub sender_tier: SenderTier,
     /// Optional caller-owned cancellation flag checked by `TxBroadcaster` before broadcast.
     pub cancel: Option<Arc<AtomicBool>>,
-}
-
-/// Request from Core/MooseTakerPlanner to fetch an exact Moose `/v1/quote` (plus optional onchain
-/// `PropAMMMooseTaker.estimateIdealVolume` sizing) off the hot thread.
-#[derive(Clone, Debug)]
-pub struct MooseQuoteRequest {
-    pub request_id: u64,
-    pub epoch: u64,
-    pub registry_generation: u32,
-    pub pair_label: String,
-    pub pair_key: ([u8; 20], [u8; 20]),
-    pub in_idx: usize,
-    pub out_idx: usize,
-    pub amount_in_raw: u128,
-    /// Optional advertised direction-wide raw input cap (`maxInput` from `POST /v1/depth/stream`)
-    /// enforced on both initial and onchain-resized quote requests.
-    pub direction_max_input_raw: Option<u128>,
-    pub market_rate: f64,
-    pub extra_edge_bps: f64,
-    pub allow_risk_credit: bool,
-    pub max_risk_credit_bps: u16,
-    pub taker_volume_buffer: f64,
-    pub min_trade_usd: f64,
-    pub max_trade_usd: f64,
-    pub head: ChainBlockHead,
-    pub snap: Arc<DecodedPoolSnapshot>,
-    pub live_prices: Vec<Option<f64>>,
-    pub use_onchain_sizing: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct MooseQuoteResponse {
-    pub request_id: u64,
-    pub epoch: u64,
-    pub pair_label: String,
-    pub pair_key: ([u8; 20], [u8; 20]),
-    pub in_idx: usize,
-    pub out_idx: usize,
-    pub result: Result<MooseQuoteData, String>,
-    /// HTTP status code when `result` failed due to a Moose HTTP error (e.g. `Some(429)` / `Some(503)`).
-    pub http_status: Option<u16>,
-    /// Server-instructed retry delay parsed from `Retry-After` (in milliseconds) on HTTP 429/503.
-    pub retry_after_ms: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct MooseQuoteData {
-    pub amount_in_raw: u128,
-    pub planned_min_amount_out_raw: u128,
-    pub expected_gross_out_human: f64,
-    pub expected_net_out_human: f64,
-    pub protocol_fee_usd: f64,
-    pub taker_calldata: Vec<u8>,
-    pub est_tx_gas: u64,
-    pub est_execution_gas: u64,
-    pub used_onchain_sizing: bool,
-    /// Immutable coherent depth snapshot (lanes + raw routes + `simulation_block` + gas estimates)
-    /// derived from this exact quote, shared via `Arc` without deep cloning on Core.
-    pub depth: Option<Arc<MooseDepthSnapshot>>,
 }
 
 /// Pre-assigned, ready-to-sign transaction dispatched from [`crate::core::EngineCore`] to the
@@ -575,14 +514,6 @@ pub enum Command {
         head: ChainBlockHead,
         snap: Arc<DecodedPoolSnapshot>,
     },
-    /// Refresh cached Moose depth profiles off-loop.
-    RefreshMooseDepths {
-        epoch: u64,
-        head: ChainBlockHead,
-        snap: Arc<DecodedPoolSnapshot>,
-    },
-    /// Fetch exact Moose quote + optional `estimateIdealVolume` off-loop.
-    FetchMooseQuote(MooseQuoteRequest),
     /// Poll declarative `eth_call` specifications for pools inside `WorldState.venues`.
     PollVenues {
         block_number: u64,

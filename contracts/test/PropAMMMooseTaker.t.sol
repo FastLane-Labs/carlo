@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ERC20} from "solmate/tokens/ERC20.sol";
 import {SafeTransferLib} from "solmate/utils/SafeTransferLib.sol";
@@ -18,8 +20,15 @@ import {MockERC20, MockWMON, MockXStock, MockFastLaneAuction} from "./Mocks.sol"
 /// @notice Realistic mock of `MooseAggregator.swapDirect` enforcing signature immutability,
 ///         fixed `trade.amountIn`, `trade.minAmountOut`, and live configurable onchain execution rate.
 contract MockMooseAggregator is IMooseAggregator {
+    using MessageHashUtils for bytes32;
+
     uint256 private constant WAD = 1e18;
+    bytes32 private constant _PLAN_TYPEHASH = keccak256(
+        "MooseDirectSwapPlan(uint256 chainId,address aggregator,address tokenIn,address tokenOut,uint256 maxInput,bytes32 quoteId,uint64 deadline,uint64 blockNumber,bytes32 blockHash,bytes32 routesHash,bytes32 xStocksHash)"
+    );
     error InsufficientGas();
+    error InvalidPlanSignature();
+    error InvalidPlanTrade();
 
     /// @notice Live onchain execution rate (`outputHuman / inputHuman` in WAD) and linear slope per human input.
     mapping(bytes32 => uint256) public liveRateWad;
@@ -27,9 +36,27 @@ contract MockMooseAggregator is IMooseAggregator {
     bytes32 public expectedSigHash;
     /// @notice Optional test toggle mirroring Moose's `XStockRounding.exactDebit` strict balance check.
     bool public requireExactCallerInputBalance;
+    /// @notice Optional EIP-191 signer mirroring `DirectSwapPolicy` 97-byte `DirectPlan` verification.
+    address public planSigner;
+    /// @notice Optional surplus fee parameters mirroring `SurplusFee.calculate` against `trade.minAmountOut`.
+    uint16 public surplusFeeBps;
+    uint16 public surplusFeeCapBps;
+    uint256 public quotedBaselineOut;
+    uint256 public lastTradeMinAmountOut;
+    uint256 public lastProtocolFee;
 
     function setRequireExactCallerInputBalance(bool enabled) external {
         requireExactCallerInputBalance = enabled;
+    }
+
+    function setPlanSigner(address signer) external {
+        planSigner = signer;
+    }
+
+    function setSurplusFeeConfig(uint16 feeBps, uint16 capBps, uint256 baselineOut) external {
+        surplusFeeBps = feeBps;
+        surplusFeeCapBps = capBps;
+        quotedBaselineOut = baselineOut;
     }
 
     function setLiveMarket(address tokenIn, address tokenOut, uint256 rateWad, uint256 slopeWad) external {
@@ -42,13 +69,72 @@ contract MockMooseAggregator is IMooseAggregator {
         expectedSigHash = keccak256(sig);
     }
 
+    function quoteHash(Trade calldata trade) external view override returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256("MooseDirectSwapQuote(uint256 chainId,address aggregator,bytes32 tradeHash)"),
+                block.chainid,
+                address(this),
+                keccak256(abi.encode(trade))
+            )
+        );
+    }
+
+    function planHash(DirectPlan calldata plan) external view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                _PLAN_TYPEHASH,
+                block.chainid,
+                address(this),
+                plan.tokenIn,
+                plan.tokenOut,
+                plan.maxInput,
+                plan.quoteId,
+                plan.deadline,
+                plan.blockNumber,
+                plan.blockHash,
+                keccak256(abi.encode(plan.routes)),
+                keccak256(abi.encode(plan.xStocks))
+            )
+        );
+    }
+
+    function _verifyPlanSig(Trade calldata trade, bytes calldata signature) private view {
+        uint256 maxInput = uint256(bytes32(signature[:32]));
+        if (trade.routes.length == 0 || maxInput < 20 || trade.amountIn > maxInput) revert InvalidPlanTrade();
+        if (trade.blockNumber >= block.number || block.number - trade.blockNumber > 67) revert InvalidPlanTrade();
+        bytes32 digest = keccak256(
+            abi.encode(
+                _PLAN_TYPEHASH,
+                block.chainid,
+                address(this),
+                trade.tokenIn,
+                trade.tokenOut,
+                maxInput,
+                trade.quoteId,
+                trade.deadline,
+                trade.blockNumber,
+                trade.blockHash,
+                keccak256(abi.encode(trade.routes)),
+                keccak256(abi.encode(trade.xStocks))
+            )
+        );
+        (address recovered, ECDSA.RecoverError err,) =
+            ECDSA.tryRecover(digest.toEthSignedMessageHash(), signature[32:97]);
+        if (err != ECDSA.RecoverError.NoError || recovered != planSigner) revert InvalidPlanSignature();
+    }
+
     function swapDirect(Trade calldata trade, bytes calldata signature)
         external
         payable
         override
-        returns (uint256 amountOut, uint256, ExecutionAmounts memory)
+        returns (uint256 amountOut, uint256 protocolFee, ExecutionAmounts memory)
     {
-        require(expectedSigHash == bytes32(0) || keccak256(signature) == expectedSigHash, "moose: invalid sig");
+        if (planSigner != address(0) && signature.length == 97) {
+            _verifyPlanSig(trade, signature);
+        } else {
+            require(expectedSigHash == bytes32(0) || keccak256(signature) == expectedSigHash, "moose: invalid sig");
+        }
         require(trade.amountIn >= 20 && trade.minAmountOut > 0, "moose: invalid trade");
         require(block.timestamp <= trade.deadline, "moose: expired");
         // Mirror live MooseAggregator.sol line 253 hard gasleft() requirement!
@@ -62,24 +148,42 @@ contract MockMooseAggregator is IMooseAggregator {
         }
         SafeTransferLib.safeTransferFrom(ERC20(trade.tokenIn), msg.sender, address(this), trade.amountIn);
 
-        uint256 inScale = 10 ** ERC20(trade.tokenIn).decimals();
-        uint256 outScale = 10 ** ERC20(trade.tokenOut).decimals();
-        bytes32 k = keccak256(abi.encode(trade.tokenIn, trade.tokenOut));
-        uint256 rate = liveRateWad[k];
-        uint256 slope = liveSlopeWad[k];
-        require(rate > 0, "moose: no route");
-
-        uint256 uWad = Math.mulDiv(trade.amountIn, WAD, inScale);
-        uint256 impact = Math.mulDiv(slope, uWad, 2 * WAD);
-        require(impact < WAD, "moose: depth exhausted");
-        uint256 effInWad = Math.mulDiv(uWad, WAD - impact, WAD);
-        uint256 outHumanWad = Math.mulDiv(effInWad, rate, WAD);
-        amountOut = Math.mulDiv(outHumanWad, outScale, WAD);
+        uint256 grossOut = _calcGrossOut(trade.tokenIn, trade.tokenOut, trade.amountIn);
+        protocolFee = _calcSurplusFee(grossOut, trade.minAmountOut);
+        amountOut = grossOut - protocolFee;
+        lastTradeMinAmountOut = trade.minAmountOut;
+        lastProtocolFee = protocolFee;
 
         require(amountOut >= trade.minAmountOut, "moose: minAmountOut");
         SafeTransferLib.safeTransfer(ERC20(trade.tokenOut), msg.sender, amountOut);
         ExecutionAmounts memory empty;
-        return (amountOut, 0, empty);
+        return (amountOut, protocolFee, empty);
+    }
+
+    function _calcGrossOut(address tokenIn, address tokenOut, uint256 amountIn) private view returns (uint256) {
+        uint256 inScale = 10 ** ERC20(tokenIn).decimals();
+        uint256 outScale = 10 ** ERC20(tokenOut).decimals();
+        bytes32 k = keccak256(abi.encode(tokenIn, tokenOut));
+        uint256 rate = liveRateWad[k];
+        uint256 slope = liveSlopeWad[k];
+        require(rate > 0, "moose: no route");
+
+        uint256 uWad = Math.mulDiv(amountIn, WAD, inScale);
+        uint256 impact = Math.mulDiv(slope, uWad, 2 * WAD);
+        require(impact < WAD, "moose: depth exhausted");
+        uint256 effInWad = Math.mulDiv(uWad, WAD - impact, WAD);
+        uint256 outHumanWad = Math.mulDiv(effInWad, rate, WAD);
+        return Math.mulDiv(outHumanWad, outScale, WAD);
+    }
+
+    function _calcSurplusFee(uint256 grossOut, uint256 minOut) private view returns (uint256) {
+        if (surplusFeeBps == 0 || grossOut <= quotedBaselineOut || grossOut <= minOut) return 0;
+        uint256 surplus = grossOut - quotedBaselineOut;
+        uint256 cap = Math.mulDiv(quotedBaselineOut, surplusFeeCapBps, 10_000);
+        uint256 feeable = surplus < cap ? surplus : cap;
+        uint256 uncapped = Math.mulDiv(feeable, surplusFeeBps, 10_000);
+        uint256 maxAllowed = grossOut - minOut;
+        return uncapped < maxAllowed ? uncapped : maxAllowed;
     }
 }
 
@@ -972,5 +1076,311 @@ contract PropAMMMooseTakerTest is Test {
         vm.prank(updater);
         vm.expectRevert();
         amm.executeTaker(touched, takerCall);
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Signed 97-Byte DirectPlan Execution & Live SurplusFee Floor Sync
+    // -------------------------------------------------------------------------
+
+    function _dummyDirectPlan(address tokenIn, address tokenOut, uint256 maxInput)
+        internal
+        view
+        returns (IMooseAggregator.DirectPlan memory p)
+    {
+        p.tokenIn = tokenIn;
+        p.tokenOut = tokenOut;
+        p.maxInput = maxInput;
+        p.quoteId = keccak256(abi.encode("plan", tokenIn, tokenOut, maxInput, block.number));
+        p.deadline = uint64(block.timestamp + 20);
+        p.blockNumber = uint64(block.number - 1);
+        p.blockHash = blockhash(block.number - 1);
+        p.routes = new IMooseAggregator.Route[](1);
+        p.routes[0].curve = IMooseAggregator.Curve({
+            inputScale: 10 ** ERC20(tokenIn).decimals(),
+            outputScale: 10 ** ERC20(tokenOut).decimals(),
+            r0Wad: 5e14,
+            r1Wad: -1e9,
+            r2Wad: 0,
+            maxInput: maxInput
+        });
+        p.routes[0].hops = new IMooseAggregator.Hop[](1);
+        p.routes[0].hops[0].tokenIn = tokenIn;
+        p.routes[0].hops[0].tokenOut = tokenOut;
+        p.routes[0].hops[0].pools = new IMooseAggregator.Pool[](1);
+        p.routes[0].hops[0].pools[0] = IMooseAggregator.Pool({
+            dex: address(0x1111),
+            pool: address(0x2222),
+            inputTarget: address(0x2222),
+            codeHash: keccak256("adapter"),
+            data: hex"010203",
+            curve: p.routes[0].curve
+        });
+        p.xStocks = new address[](0);
+    }
+
+    function _signDirectPlan(uint256 pk, IMooseAggregator.DirectPlan memory plan) internal view returns (bytes memory) {
+        bytes32 digest = MessageHashUtils.toEthSignedMessageHash(moose.planHash(plan));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return abi.encodePacked(plan.maxInput, r, s, v);
+    }
+
+    function testExecuteMoosePlanWithSignedDirectPlanAndSurplusFeeFloorProtection() public {
+        _bootstrapUsdcWeth(200_000e6, 50e18, 0, 0, 0);
+        uint256 signerPk = 0x5151;
+        moose.setPlanSigner(vm.addr(signerPk));
+
+        IMooseAggregator.DirectPlan memory plan = _dummyDirectPlan(address(usdc), address(weth), 50_000e6);
+        bytes memory planSig = _signDirectPlan(signerPk, plan);
+        assertEq(planSig.length, 97);
+
+        // Live rate is 0.000501 WETH/USDC (+20 bps vs $2000 fair -> 5.01 WETH for $10k USDC).
+        // Moose baseline is 4.90 WETH with 20% surplus fee (cap 5%): uncapped fee = 0.022 WETH!
+        // Without setting Trade.minAmountOut = liveMinOut (5.00 WETH), netOut would be 4.988 < 5.00 -> REVERT!
+        // With executeMoosePlan injecting liveMinOut = 5.00 WETH, Moose caps fee at 0.01 WETH and settles cleanly!
+        moose.setLiveMarket(address(usdc), address(weth), 5.01e14, 0);
+        moose.setSurplusFeeConfig(2000, 500, 4.90e18);
+
+        address[] memory touched = new address[](2);
+        touched[0] = address(usdc);
+        touched[1] = address(weth);
+
+        // Reuse the SAME signed 97-byte plan at $10,000 USDC:
+        {
+            (uint256 expectedMin1,,) = mooseTaker.computeMinAmountOut(address(usdc), address(weth), 10_000e6, 0);
+            bytes memory call1 = abi.encodeCall(
+                PropAMMMooseTaker.executeMoosePlan, (plan, planSig, 10_000e6, 1_500_000, 0, 0)
+            );
+            vm.prank(updater);
+            bytes memory ret1 = amm.executeTaker(touched, call1);
+            (uint256 in1, uint256 out1, uint256 min1) = abi.decode(ret1, (uint256, uint256, uint256));
+            assertEq(in1, 10_000e6);
+            assertEq(min1, expectedMin1);
+            assertEq(moose.lastTradeMinAmountOut(), expectedMin1, "executeMoosePlan must embed live minAmountOut into Trade");
+            assertEq(moose.lastProtocolFee(), 5.01e18 - expectedMin1, "Moose SurplusFee must be capped at grossOut - liveMinOut");
+            assertEq(out1, expectedMin1);
+        }
+
+        // Reuse the EXACT SAME 97-byte plan signature at a different size ($4,000 USDC) with bundled fresh prices!
+        {
+            moose.setSurplusFeeConfig(0, 0, 0);
+            bytes memory freshPrices = _packPrices(1e18, 2000e18);
+            bytes memory call2 = abi.encodeCall(
+                PropAMMMooseTaker.executeMoosePlan, (plan, planSig, 4_000e6, 2_000_000, 0, 2e18)
+            );
+            vm.prank(updater);
+            (bool pOk, bool tOk, bytes memory ret2) = amm.executeTakerWithPrices(touched, call2, freshPrices, 0);
+            assertTrue(pOk && tOk);
+            (uint256 in2, uint256 out2,) = abi.decode(ret2, (uint256, uint256, uint256));
+            assertEq(in2, 4_000e6);
+            assertEq(out2, 2.004e18);
+        }
+
+        // Guard rails: wrong sig length, maxInput mismatch, amountIn > maxInput, bad exec gas, non-PropAMM caller.
+        vm.prank(attacker);
+        vm.expectRevert("taker: only propAMM");
+        mooseTaker.executeMoosePlan(plan, planSig, 1_000e6, 1_000_000, 0, 0);
+
+        bytes memory shortSig = hex"1234";
+        vm.prank(updater);
+        vm.expectRevert();
+        amm.executeTaker(
+            touched, abi.encodeCall(PropAMMMooseTaker.executeMoosePlan, (plan, shortSig, 1_000e6, 1_000_000, 0, 0))
+        );
+
+        vm.prank(updater);
+        vm.expectRevert();
+        amm.executeTaker(
+            touched, abi.encodeCall(PropAMMMooseTaker.executeMoosePlan, (plan, planSig, 50_001e6, 1_000_000, 0, 0))
+        );
+
+        vm.prank(updater);
+        vm.expectRevert();
+        amm.executeTaker(
+            touched, abi.encodeCall(PropAMMMooseTaker.executeMoosePlan, (plan, planSig, 1_000e6, 499_999, 0, 0))
+        );
+    }
+
+    function testExecuteMooseSwapCalldataPatchesMinAmountOutFor97ByteDirectPlan() public {
+        _bootstrapUsdcWeth(200_000e6, 50e18, 0, 0, 0);
+        uint256 signerPk = 0x5151;
+        moose.setPlanSigner(vm.addr(signerPk));
+
+        IMooseAggregator.DirectPlan memory plan = _dummyDirectPlan(address(usdc), address(weth), 50_000e6);
+        bytes memory planSig = _signDirectPlan(signerPk, plan);
+
+        // Offchain encoded `swapDirect` with a looser `trade.minAmountOut = 1` (e.g. before a bundled price
+        // update raised fair value); onchain `executeMooseSwapCalldata` MUST detect the 97-byte plan sig
+        // and patch `trade.minAmountOut` in-place to live `5e18` so Moose's SurplusFee is capped cleanly!
+        moose.setLiveMarket(address(usdc), address(weth), 5.01e14, 0);
+        moose.setSurplusFeeConfig(2000, 500, 4.90e18);
+
+        IMooseAggregator.Trade memory trade = IMooseAggregator.Trade({
+            tokenIn: plan.tokenIn,
+            tokenOut: plan.tokenOut,
+            amountIn: 10_000e6,
+            minAmountOut: 1,
+            quoteId: plan.quoteId,
+            deadline: plan.deadline,
+            blockNumber: plan.blockNumber,
+            blockHash: plan.blockHash,
+            executionGas: 1_500_000,
+            routes: plan.routes,
+            xStocks: plan.xStocks
+        });
+        bytes memory swapDirectData = abi.encodeCall(IMooseAggregator.swapDirect, (trade, planSig));
+        bytes memory takerCall = abi.encodeCall(PropAMMMooseTaker.executeMooseSwapCalldata, (swapDirectData, 0, 0));
+        address[] memory touched = new address[](2);
+        touched[0] = address(usdc);
+        touched[1] = address(weth);
+
+        (uint256 expectedMin,,) = mooseTaker.computeMinAmountOut(address(usdc), address(weth), 10_000e6, 0);
+        vm.prank(updater);
+        bytes memory ret = amm.executeTaker(touched, takerCall);
+        (uint256 spentIn, uint256 gotOut, uint256 minOut) = abi.decode(ret, (uint256, uint256, uint256));
+        assertEq(spentIn, 10_000e6);
+        assertEq(minOut, expectedMin);
+        assertEq(gotOut, expectedMin);
+        assertEq(moose.lastTradeMinAmountOut(), expectedMin, "97-byte plan calldata must patch trade.minAmountOut in-place");
+        assertEq(moose.lastProtocolFee(), 5.01e18 - expectedMin);
+    }
+
+    function testCrossLanguageDirectPlanAbiGoldenVectors() public {
+        vm.chainId(143);
+        address usdcAddr = address(0x7575757575757575757575757575757575757575);
+        address wmonAddr = address(0x3b3B3b3b3B3B3b3B3b3B3b3b3b3B3B3B3b3b3b3b);
+        address midAddr = address(0x9999999999999999999999999999999999999999);
+        address aggAddr = address(0xD1d1d1D1d1d1D1d1D1D1D1d1d1D1D1D1d1D1d1d1);
+
+        IMooseAggregator.Curve memory c1 = IMooseAggregator.Curve({
+            inputScale: 1_000_000,
+            outputScale: 1_000_000_000_000_000_000,
+            r0Wad: 123_568_965_587_029_467_249,
+            r1Wad: -14_419_659_196_258,
+            r2Wad: -777_123,
+            maxInput: 5_000_000_000
+        });
+        IMooseAggregator.Curve memory c2 = IMooseAggregator.Curve({
+            inputScale: 1_000_000,
+            outputScale: 1_000_000_000_000_000_000,
+            r0Wad: 123_000_000_000_000_000_000,
+            r1Wad: 0,
+            r2Wad: 0,
+            maxInput: 2_000_000_000
+        });
+
+        IMooseAggregator.DirectPlan memory plan;
+        plan.tokenIn = usdcAddr;
+        plan.tokenOut = wmonAddr;
+        plan.maxInput = 5_000_000_000;
+        plan.quoteId = bytes32(uint256(0x5555555555555555555555555555555555555555555555555555555555555555));
+        plan.deadline = 1_750_000_020;
+        plan.blockNumber = 100;
+        plan.blockHash = bytes32(uint256(0x6666666666666666666666666666666666666666666666666666666666666666));
+        plan.xStocks = new address[](1);
+        plan.xStocks[0] = address(0x4444444444444444444444444444444444444444);
+
+        plan.routes = new IMooseAggregator.Route[](2);
+        // Route 0: 1 hop, 2 pools (3-byte data + empty data)
+        plan.routes[0].curve = c1;
+        plan.routes[0].hops = new IMooseAggregator.Hop[](1);
+        plan.routes[0].hops[0].tokenIn = usdcAddr;
+        plan.routes[0].hops[0].tokenOut = wmonAddr;
+        plan.routes[0].hops[0].pools = new IMooseAggregator.Pool[](2);
+        plan.routes[0].hops[0].pools[0] = IMooseAggregator.Pool({
+            dex: address(0x1111111111111111111111111111111111111111),
+            pool: address(0x2222222222222222222222222222222222222222),
+            inputTarget: address(0x2222222222222222222222222222222222222222),
+            codeHash: bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333)),
+            data: hex"010203",
+            curve: c1
+        });
+        plan.routes[0].hops[0].pools[1] = IMooseAggregator.Pool({
+            dex: address(0x1212121212121212121212121212121212121212),
+            pool: address(0x2323232323232323232323232323232323232323),
+            inputTarget: address(0x1212121212121212121212121212121212121212),
+            codeHash: bytes32(uint256(0x3434343434343434343434343434343434343434343434343434343434343434)),
+            data: hex"",
+            curve: c2
+        });
+
+        // Route 1: 2 hops, 1 pool each (33-byte multi-word data)
+        plan.routes[1].curve = c2;
+        plan.routes[1].hops = new IMooseAggregator.Hop[](2);
+        plan.routes[1].hops[0].tokenIn = usdcAddr;
+        plan.routes[1].hops[0].tokenOut = midAddr;
+        plan.routes[1].hops[0].pools = new IMooseAggregator.Pool[](1);
+        plan.routes[1].hops[0].pools[0] = IMooseAggregator.Pool({
+            dex: address(0x1111111111111111111111111111111111111111),
+            pool: address(0x2424242424242424242424242424242424242424),
+            inputTarget: address(0x2424242424242424242424242424242424242424),
+            codeHash: bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333)),
+            data: hex"a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf01",
+            curve: c2
+        });
+        plan.routes[1].hops[1].tokenIn = midAddr;
+        plan.routes[1].hops[1].tokenOut = wmonAddr;
+        plan.routes[1].hops[1].pools = new IMooseAggregator.Pool[](1);
+        plan.routes[1].hops[1].pools[0] = IMooseAggregator.Pool({
+            dex: address(0x1111111111111111111111111111111111111111),
+            pool: address(0x2525252525252525252525252525252525252525),
+            inputTarget: address(0x2525252525252525252525252525252525252525),
+            codeHash: bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333)),
+            data: hex"0000000000000000000000000000000000000000000000000000000000000001",
+            curve: c2
+        });
+
+        bytes32 routesHash = keccak256(abi.encode(plan.routes));
+        bytes32 xStocksHash = keccak256(abi.encode(plan.xStocks));
+        bytes32 planTypehash = keccak256(
+            "MooseDirectSwapPlan(uint256 chainId,address aggregator,address tokenIn,address tokenOut,uint256 maxInput,bytes32 quoteId,uint64 deadline,uint64 blockNumber,bytes32 blockHash,bytes32 routesHash,bytes32 xStocksHash)"
+        );
+        bytes32 planHash = keccak256(
+            abi.encode(
+                planTypehash,
+                uint256(143),
+                aggAddr,
+                plan.tokenIn,
+                plan.tokenOut,
+                plan.maxInput,
+                plan.quoteId,
+                plan.deadline,
+                plan.blockNumber,
+                plan.blockHash,
+                routesHash,
+                xStocksHash
+            )
+        );
+        bytes memory sig97;
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(0x5151, MessageHashUtils.toEthSignedMessageHash(planHash));
+            sig97 = abi.encodePacked(plan.maxInput, r, s, v);
+        }
+        IMooseAggregator.Trade memory trade = IMooseAggregator.Trade({
+            tokenIn: plan.tokenIn,
+            tokenOut: plan.tokenOut,
+            amountIn: 1_000_000_000,
+            minAmountOut: 120_000_000_000_000_000_000,
+            quoteId: plan.quoteId,
+            deadline: plan.deadline,
+            blockNumber: plan.blockNumber,
+            blockHash: plan.blockHash,
+            executionGas: 1_500_000,
+            routes: plan.routes,
+            xStocks: plan.xStocks
+        });
+        bytes memory swapDirectCalldata = abi.encodeCall(IMooseAggregator.swapDirect, (trade, sig97));
+        bytes memory executePlanCalldata = abi.encodeCall(
+            PropAMMMooseTaker.executeMoosePlan,
+            (plan, sig97, 1_000_000_000, 1_500_000, 50, 120_000_000_000_000_000_000)
+        );
+
+        // Pin canonical Solidity ABI digests (mirrored byte-for-byte in carlo-core::wire tests).
+        assertEq(routesHash, bytes32(0x18adb4a8a5cc08b2a53dd6ee49d4e0ffa6f6f830c2d8a331821bd4f51a273f01));
+        assertEq(xStocksHash, bytes32(0xae1676cc51f9a5039c03d4afb074895c7f9d52e2266f9b9cafe6e76ea99134ab));
+        assertEq(planHash, bytes32(0xb9b186bd29781bfe276aadad7ad5e8e574847ed90872c09a3034d36f725b7a64));
+        assertEq(keccak256(sig97), bytes32(0xa028fcc7f07ba0c52625fbd4ab7758003a7e34ff0b1cb3ca43b3da6ddb4ffe02));
+        assertEq(keccak256(swapDirectCalldata), bytes32(0x14243be1dbfc092b84782189fa3a367809f9ec88d5dd0c5d84a0275d166546ef));
+        assertEq(keccak256(executePlanCalldata), bytes32(0xfc4a8100af15254a9df0b5db664d29e22eb3c560e39de66348a1808cdfcabdae));
+        assertEq(sig97.length, 97);
     }
 }

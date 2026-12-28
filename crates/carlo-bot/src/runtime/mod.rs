@@ -1199,7 +1199,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             {
                 warn!(
                     error = %err,
-                    "Moose /v1/config check failed at startup; gating Moose quotes until verified"
+                    "Moose /v1/config check failed at startup; depth stream supervisor will retry before publishing executable plans"
                 );
             }
             Some(client)
@@ -1266,7 +1266,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let workers = AsyncWorkers {
             cfg: Arc::clone(&cfg),
             rpc: rpc.clone(),
-            moose,
             prop_amm,
             prop_amm_bootstrap,
             wmon,
@@ -1301,15 +1300,15 @@ impl<S: Strategy> RuntimeBuilder<S> {
             });
         }
 
-        // 5b. Spawn Moose `POST /v1/depth/stream` push subscriber (up to 1,024 directed pairs on
-        //     one gzip-compressed NDJSON connection; replaces periodic `/v1/quote` depth polling).
+        // 5b. Spawn Moose `POST /v1/depth/stream` executable push subscriber (up to 1,024 directed
+        //     pairs on one gzip-compressed NDJSON connection streaming signed, size-independent
+        //     `DirectPlan` payloads directly executable on `MooseAggregator.swapDirect`).
         //     Uses a bounded latest-state `MooseDepthMailbox` so Tokio workers never block on
         //     event-queue backpressure and withdrawals supersede obsolete books immediately.
         let mut moose_depth_mailbox: Option<MooseDepthMailbox> = None;
         if cfg.taker.enabled
-            && cfg.taker.use_depth_stream
             && !synthetic_local
-            && let Some(moose_client) = workers.moose.as_ref()
+            && let Some(moose_client) = moose
         {
             let mut raw_pairs: Vec<([u8; 20], [u8; 20])> =
                 Vec::with_capacity(cfg.taker.pairs.len() + extra_moose_depth_pairs.len());
@@ -1327,7 +1326,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
             } else {
                 moose_client.wrapped_native().unwrap_or([0u8; 20])
             };
-            let mut probe_raw_by_pair: HashMap<([u8; 20], [u8; 20]), u128> = HashMap::new();
             for pair_cfg in &cfg.taker.pairs {
                 if let (Some(ti), Some(to)) = (
                     cfg.find_token_config(&pair_cfg.token_in),
@@ -1337,18 +1335,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     let norm_in = if ai == [0u8; 20] { effective_wmon } else { ai };
                     let norm_out = if ao == [0u8; 20] { effective_wmon } else { ao };
                     raw_pairs.push((norm_in, norm_out));
-                    let px_in = initial_snap
-                        .tokens
-                        .iter()
-                        .find(|t| t.address == norm_in)
-                        .and_then(|t| t.price_usd)
-                        .or(ti.fixed_price_usd)
-                        .unwrap_or(1.0);
-                    let probe_usd = pair_cfg.depth_probe_usd.unwrap_or(cfg.taker.depth_probe_usd);
-                    let probe_raw = ((probe_usd / px_in) * 10f64.powi(i32::from(ti.decimals)))
-                        .round()
-                        .clamp(1.0, u128::MAX as f64) as u128;
-                    probe_raw_by_pair.insert((norm_in, norm_out), probe_raw);
                 }
             }
             raw_pairs.extend(extra_moose_depth_pairs);
@@ -1357,15 +1343,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 let mailbox = MooseDepthMailbox::new();
                 moose_depth_mailbox = Some(mailbox.clone());
                 drop(spawn_moose_depth_stream_into_mailbox(
-                    moose_client.clone(),
+                    moose_client,
                     MooseDepthStreamConfig {
                         pairs: normalized_pairs,
                         wmon: effective_wmon,
                         exclude_pool: prop_amm,
                         token_decimals,
-                        probe_raw_by_pair,
-                        fallback_tx_gas: cfg.runtime.moose_fallback_tx_gas,
-                        fallback_exec_gas: cfg.runtime.moose_fallback_exec_gas,
                         ..MooseDepthStreamConfig::default()
                     },
                     mailbox,

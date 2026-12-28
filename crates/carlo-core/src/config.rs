@@ -114,11 +114,6 @@ pub struct RuntimeTuningConfig {
     /// Recovery freshness threshold (ms) for a stale Monte feed (default: 2000).
     #[serde(default = "default_fresh_feed_age_ms")]
     pub fresh_feed_age_ms: u64,
-    /// Fallback outer/inner gas limits used when Moose `/v1/quote` omits gas estimates.
-    #[serde(default = "default_moose_fallback_tx_gas")]
-    pub moose_fallback_tx_gas: u64,
-    #[serde(default = "default_moose_fallback_exec_gas")]
-    pub moose_fallback_exec_gas: u64,
     /// MON balance warning threshold for `gasRefiller` and `lendingManager` EOAs (default: 0.5).
     #[serde(default = "default_maintenance_low_balance_warn_mon")]
     pub maintenance_low_balance_warn_mon: f64,
@@ -177,8 +172,6 @@ impl Default for RuntimeTuningConfig {
             valuation_heartbeat_ms: default_valuation_heartbeat_ms(),
             feed_gap_hold_ms: default_feed_gap_hold_ms(),
             fresh_feed_age_ms: default_fresh_feed_age_ms(),
-            moose_fallback_tx_gas: default_moose_fallback_tx_gas(),
-            moose_fallback_exec_gas: default_moose_fallback_exec_gas(),
             maintenance_low_balance_warn_mon: default_maintenance_low_balance_warn_mon(),
             lending_max_phases_per_cycle: default_lending_max_phases_per_cycle(),
             shadow_max_probe_pairs: default_shadow_max_probe_pairs(),
@@ -208,8 +201,6 @@ fn default_taker_backoff_max_ms() -> u64 { 30_000 }
 fn default_valuation_heartbeat_ms() -> u64 { 250 }
 fn default_feed_gap_hold_ms() -> u64 { 10_000 }
 fn default_fresh_feed_age_ms() -> u64 { 2_000 }
-fn default_moose_fallback_tx_gas() -> u64 { 12_000_000 }
-fn default_moose_fallback_exec_gas() -> u64 { 10_000_000 }
 fn default_maintenance_low_balance_warn_mon() -> f64 { 0.5 }
 fn default_lending_max_phases_per_cycle() -> usize { 4 }
 fn default_shadow_max_probe_pairs() -> usize { 6 }
@@ -896,9 +887,10 @@ impl Default for EulerMaintenanceConfig {
 /// Moose-powered default taker component (`enabled = true` by default; stays idle when
 /// `pairs` is empty, or set `enabled = false` to disable taking, or plug a custom `TakerPlanner`
 /// or `Strategy` into `RuntimeBuilder`).
-/// Uses Moose strictly for adaptive onchain routing/execution calldata and liquidity depth
-/// (never for price signals), Monte for valuations + onchain market rates, and `PropAMMMooseTaker`
-/// onchain for inventory risk / minAmountOut / sizing using the exact Maker formulae.
+/// Streams signed executable `DirectPlan` depth frames from Moose's `POST /v1/depth/stream`
+/// (zero per-trade `/v1/quote` HTTP round-trips), uses Monte for valuations + onchain market
+/// rates, and executes through `PropAMMMooseTaker` -> `MooseAggregator.swapDirect` with live
+/// onchain inventory risk, caps, and `minAmountOut` enforcement using the exact Maker formulae.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TakerConfig {
     #[serde(default = "default_true")]
@@ -906,16 +898,12 @@ pub struct TakerConfig {
     /// Moose Spot Trading API base URL (default: `<https://api.moose.trade>`).
     #[serde(default = "default_moose_api_url")]
     pub moose_api_url: String,
-    /// Expected MooseAggregator proxy address verified against `/v1/config` & `/v1/quote`.
+    /// Expected MooseAggregator proxy address verified against `/v1/config`.
     #[serde(default = "default_moose_aggregator")]
     pub moose_aggregator_address: String,
-    /// Per-request HTTP timeout in ms for Moose `/v1/config` and `/v1/quote` calls (default: 2500).
+    /// Per-request HTTP timeout in ms for Moose `/v1/config` and `/v1/depth/stream` headers (default: 2500).
     #[serde(default = "default_moose_timeout_ms")]
     pub moose_timeout_ms: u64,
-    /// Wide slippage bps requested on Moose `/v1/quote` so Moose's stale-simulation floor does
-    /// not block swaps that pass our live onchain `minAmountOut` (default: 1000 = 10%, max 5000).
-    #[serde(default = "default_moose_slippage_bps")]
-    pub moose_slippage_bps: u16,
     /// Fractional volume haircut in `[0.0, 0.95]` applied to ideal volume (`buffered = ideal * (1 - buffer)`).
     /// Going over the rate causes a revert; going under still fills profitably — default 0.25 (25% buffer).
     #[serde(default = "default_taker_volume_buffer")]
@@ -953,25 +941,22 @@ pub struct TakerConfig {
     /// Bundle fresh Monte `pushPrices` atomically via `PropAMM.executeTakerWithPrices` (default: true).
     #[serde(default = "default_true")]
     pub bundle_fresh_prices: bool,
-    /// Verify & size volume onchain via `PropAMMMooseTaker.estimateIdealVolume` `eth_call` before
-    /// requesting final Moose execution calldata (default: true).
-    #[serde(default = "default_true")]
-    pub use_onchain_sizing_call: bool,
-    /// Extra gas overhead added on top of Moose's `transaction.gas` for `PropAMM` + `PropAMMMooseTaker`
-    /// wrapper frames (default: 650_000).
+    /// Extra gas overhead added on top of Moose's `swapDirect` transaction gas for `PropAMM` +
+    /// `PropAMMMooseTaker` wrapper frames (default: 650_000).
     #[serde(default = "default_taker_wrapper_gas_overhead")]
     pub wrapper_gas_overhead: u64,
-    /// Subscribe to Moose's low-latency `POST /v1/depth/stream` NDJSON push feed instead of
-    /// polling `POST /v1/quote` every `depth_refresh_secs` (default: true).
-    #[serde(default = "default_true")]
-    pub use_depth_stream: bool,
-    /// Background interval in seconds to refresh Moose route liquidity-depth profiles when
-    /// `use_depth_stream = false` (default: 30s).
-    #[serde(default = "default_taker_depth_refresh_secs")]
-    pub depth_refresh_secs: u64,
-    /// Probe USD notional used when fetching background Moose route depth profiles (default: 1000.0).
-    #[serde(default = "default_taker_depth_probe_usd")]
-    pub depth_probe_usd: f64,
+    /// Optional percentage headroom in `[0.0, 200.0]` applied to Moose's streamed `gasBands`
+    /// engine gas estimate before clamping into `[min_execution_gas, max_execution_gas]` (default: 0.0).
+    #[serde(default)]
+    pub execution_gas_headroom_pct: f64,
+    /// Lower bound on `Trade.executionGas` sent to `MooseAggregator.swapDirect` (default: 500_000,
+    /// matching `DirectSwapPolicy.MIN_EXECUTION_GAS`).
+    #[serde(default = "default_taker_min_execution_gas")]
+    pub min_execution_gas: u64,
+    /// Upper bound on `Trade.executionGas` sent to `MooseAggregator.swapDirect` (default: 20_000_000,
+    /// matching `DirectSwapPolicy.MAX_EXECUTION_GAS`).
+    #[serde(default = "default_taker_max_execution_gas")]
+    pub max_execution_gas: u64,
     /// Minimum trade notional in USD to consider firing (default: 50.0).
     #[serde(default = "default_taker_min_trade_usd")]
     pub min_trade_usd: f64,
@@ -990,9 +975,6 @@ pub struct TakerConfig {
     /// Direct NATS JSON subjects supplying onchain market rates (default: ["prop_amm.taker_rate.*"]).
     #[serde(default = "default_taker_rate_subjects")]
     pub rate_subjects: Vec<String>,
-    /// Maximum concurrent in-flight Moose `/v1/quote` requests across distinct pairs (default: 1).
-    #[serde(default = "default_taker_max_concurrent_quotes")]
-    pub max_concurrent_quotes: usize,
     /// Directed pairs eligible for taker execution.
     #[serde(default)]
     pub pairs: Vec<TakerPairConfig>,
@@ -1005,7 +987,6 @@ impl Default for TakerConfig {
             moose_api_url: default_moose_api_url(),
             moose_aggregator_address: default_moose_aggregator(),
             moose_timeout_ms: default_moose_timeout_ms(),
-            moose_slippage_bps: default_moose_slippage_bps(),
             taker_volume_buffer: default_taker_volume_buffer(),
             required_surplus_gas_multiplier: default_required_surplus_gas_multiplier(),
             min_net_surplus_usd: 0.0,
@@ -1017,18 +998,16 @@ impl Default for TakerConfig {
             max_fastlane_bid_mon: default_taker_max_fastlane_bid_mon(),
             max_pga_tip_mon: default_taker_max_pga_tip_mon(),
             bundle_fresh_prices: true,
-            use_onchain_sizing_call: true,
             wrapper_gas_overhead: default_taker_wrapper_gas_overhead(),
-            use_depth_stream: true,
-            depth_refresh_secs: default_taker_depth_refresh_secs(),
-            depth_probe_usd: default_taker_depth_probe_usd(),
+            execution_gas_headroom_pct: 0.0,
+            min_execution_gas: default_taker_min_execution_gas(),
+            max_execution_gas: default_taker_max_execution_gas(),
             min_trade_usd: default_taker_min_trade_usd(),
             max_trade_usd: default_taker_max_trade_usd(),
             cooldown_ms: default_taker_cooldown_ms(),
             stale_market_rate_ms: default_stale_valuation_ms(),
             mon_valuation_key: None,
             rate_subjects: default_taker_rate_subjects(),
-            max_concurrent_quotes: default_taker_max_concurrent_quotes(),
             pairs: Vec::new(),
         }
     }
@@ -1068,9 +1047,6 @@ pub struct TakerPairConfig {
     /// Optional per-pair override of `taker.max_trade_usd`.
     #[serde(default)]
     pub max_trade_usd: Option<f64>,
-    /// Optional per-pair override of `taker.depth_probe_usd`.
-    #[serde(default)]
-    pub depth_probe_usd: Option<f64>,
 }
 
 impl BotConfig {
@@ -1483,8 +1459,30 @@ impl BotConfig {
         if agg == [0u8; 20] {
             bail!("taker.moose_aggregator_address cannot be zero");
         }
-        if t.moose_slippage_bps > 5000 {
-            bail!("taker.moose_slippage_bps {} exceeds Moose API max 5000", t.moose_slippage_bps);
+        if !t.execution_gas_headroom_pct.is_finite()
+            || !(0.0..=200.0).contains(&t.execution_gas_headroom_pct)
+        {
+            bail!("taker.execution_gas_headroom_pct must be in [0.0, 200.0]");
+        }
+        if t.min_execution_gas < crate::taker::MOOSE_MIN_EXECUTION_GAS
+            || t.min_execution_gas > crate::taker::MOOSE_MAX_EXECUTION_GAS
+        {
+            bail!(
+                "taker.min_execution_gas {} must be in [{}, {}]",
+                t.min_execution_gas,
+                crate::taker::MOOSE_MIN_EXECUTION_GAS,
+                crate::taker::MOOSE_MAX_EXECUTION_GAS
+            );
+        }
+        if t.max_execution_gas < t.min_execution_gas
+            || t.max_execution_gas > crate::taker::MOOSE_MAX_EXECUTION_GAS
+        {
+            bail!(
+                "taker.max_execution_gas {} must be in [{}, {}]",
+                t.max_execution_gas,
+                t.min_execution_gas,
+                crate::taker::MOOSE_MAX_EXECUTION_GAS
+            );
         }
         if !t.taker_volume_buffer.is_finite() || !(0.0..=0.95).contains(&t.taker_volume_buffer) {
             bail!("taker.taker_volume_buffer must be in [0.0, 0.95]");
@@ -1515,9 +1513,6 @@ impl BotConfig {
         }
         if !t.min_trade_usd.is_finite() || t.min_trade_usd <= 0.0 || !t.max_trade_usd.is_finite() || t.max_trade_usd < t.min_trade_usd {
             bail!("taker.min_trade_usd must be > 0 and <= taker.max_trade_usd");
-        }
-        if !t.depth_probe_usd.is_finite() || t.depth_probe_usd <= 0.0 {
-            bail!("taker.depth_probe_usd must be > 0");
         }
         if t.stale_market_rate_ms == 0 {
             bail!("taker.stale_market_rate_ms must be > 0");
@@ -1841,9 +1836,6 @@ fn default_moose_aggregator() -> String {
 fn default_moose_timeout_ms() -> u64 {
     2_500
 }
-fn default_moose_slippage_bps() -> u16 {
-    1000
-}
 fn default_taker_volume_buffer() -> f64 {
     0.25
 }
@@ -1871,14 +1863,11 @@ fn default_taker_max_pga_tip_mon() -> f64 {
 fn default_taker_wrapper_gas_overhead() -> u64 {
     650_000
 }
-fn default_taker_depth_refresh_secs() -> u64 {
-    30
+fn default_taker_min_execution_gas() -> u64 {
+    crate::taker::MOOSE_MIN_EXECUTION_GAS
 }
-fn default_taker_depth_probe_usd() -> f64 {
-    1_000.0
-}
-fn default_taker_max_concurrent_quotes() -> usize {
-    1
+fn default_taker_max_execution_gas() -> u64 {
+    crate::taker::MOOSE_MAX_EXECUTION_GAS
 }
 fn default_taker_min_trade_usd() -> f64 {
     50.0
@@ -2011,7 +2000,6 @@ mod tests {
             taker_volume_buffer: Some(0.25),
             min_trade_usd: None,
             max_trade_usd: None,
-            depth_probe_usd: None,
         });
         assert!(taker_cfg.validate().is_ok());
 
@@ -2029,7 +2017,6 @@ mod tests {
             taker_volume_buffer: None,
             min_trade_usd: None,
             max_trade_usd: None,
-            depth_probe_usd: None,
         });
         assert!(single_side_taker.validate().is_ok());
 
@@ -2058,11 +2045,6 @@ mod tests {
 
         let rt = RuntimeTuningConfig::default();
         assert_eq!(cfg.runtime.max_signal_coalesce, rt.max_signal_coalesce);
-        assert_eq!(cfg.runtime.moose_fallback_tx_gas, rt.moose_fallback_tx_gas);
-        assert_eq!(
-            cfg.runtime.moose_fallback_exec_gas,
-            rt.moose_fallback_exec_gas
-        );
         assert_eq!(
             cfg.runtime.valuation_heartbeat_ms,
             rt.valuation_heartbeat_ms

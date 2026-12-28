@@ -602,16 +602,6 @@ impl Strategy for StandardStrategy {
             | Event::TimerTick => {
                 self.evaluate_trading_pass(world, out);
             }
-            Event::MooseQuoteReady(resp) => {
-                self.taker.on_moose_quote_ready(
-                    world,
-                    resp,
-                    self.risk.as_mut(),
-                    self.pricer.as_mut(),
-                    self.scheduler.as_mut(),
-                    out,
-                );
-            }
             Event::RiskPayloadReady {
                 epoch,
                 registry_generation,

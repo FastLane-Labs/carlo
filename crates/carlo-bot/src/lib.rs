@@ -50,15 +50,16 @@ pub use maker_shutdown::{
     inspect_maker_control_pair, spawn_process_shutdown_signals,
 };
 pub use moose::{
-    MooseClient, MooseDepthAnchor, MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand,
-    MooseQuoteHttpError, MooseRoute, MooseRouteHop, MooseRoutePool,
+    MooseClient, MooseDepthAnchor, MooseDepthSnapshot, MooseDepthStreamMeta, MooseExecutablePlan,
+    MooseGasBand, MooseRoute, MooseRouteHop, MooseRoutePool, compute_moose_pre_engine_buffer,
+    compute_shared_depth_trigger,
 };
 pub use moose_stream::{
     MOOSE_DEPTH_LIFETIME_MS, MOOSE_DEPTH_MAX_FUTURE_SKEW_MS, MOOSE_DEPTH_SILENCE_TIMEOUT,
     MOOSE_DEPTH_STREAM_MAX_PAIRS, MooseDepthBook, MooseDepthMailbox, MooseDepthStream,
     MooseDepthStreamConfig, MooseDepthStreamEvent, MooseDepthStreamOpenError,
-    is_anchor_fresh_unix_ms, normalize_depth_stream_pairs, parse_depth_stream_line,
-    spawn_moose_depth_stream, spawn_moose_depth_stream_into_mailbox,
+    is_anchor_fresh_unix_ms, is_depth_version_fresh_unix_ms, normalize_depth_stream_pairs,
+    parse_depth_stream_line, spawn_moose_depth_stream, spawn_moose_depth_stream_into_mailbox,
 };
 pub use protocol::{
     Action, ActionBuf, CancelSelector, Command, Event, MooseDepthAnchorUpdate, SignedTxEnvelope,

@@ -128,30 +128,7 @@ impl<S: Strategy> EngineCore<S> {
         // 3b. Optional VenueStore eth_call polling (for RpcPoll / Hybrid / NeedsRpcRefresh pools).
         self.emit_venue_poll_if_due(&head, cmds);
 
-        // 4. Legacy Moose liquidity-depth polling fallback (disabled when `use_depth_stream = true`,
-        //    which keeps `world.moose_depths` continuously updated via `POST /v1/depth/stream`).
-        if self.world.cfg.taker.enabled
-            && !self.world.cfg.taker.use_depth_stream
-            && !self.world.cfg.taker.pairs.is_empty()
-            && !self.moose_depth_in_flight
-        {
-            let depth_interval =
-                Duration::from_secs(self.world.cfg.taker.depth_refresh_secs.max(2));
-            if self
-                .last_moose_depth_refresh
-                .is_none_or(|t| now.saturating_duration_since(t) >= depth_interval)
-            {
-                self.last_moose_depth_refresh = Some(now);
-                self.moose_depth_in_flight = true;
-                cmds.push(Command::RefreshMooseDepths {
-                    epoch: self.world.chain.chain_epoch(),
-                    head: head.clone(),
-                    snap: Arc::clone(&snap),
-                });
-            }
-        }
-
-        // 5. Capital management (live mode only; supports standalone custom CapitalManager via
+        // 4. Capital management (live mode only; supports standalone custom CapitalManager via
         //    `lending.capital_manager_enabled` without requiring Neverland/Euler lending).
         if self.world.shadow_mode == ShadowMode::Off
             && (self.world.cfg.lending.enabled || self.world.cfg.lending.capital_manager_enabled)

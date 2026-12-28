@@ -32,14 +32,17 @@ interface IPropAMMTakerPricing {
 ///   and the verified `MooseAggregator` proxy (`0xd1b844a2443704bcb2f737a7434513437438b65e`
 ///   on Monad mainnet, verify via `GET https://api.moose.trade/v1/config`).
 /// - Register it on your PropAMM with `PropAMM.setTakerContract(address(mooseTaker))`.
-/// - `executeMooseSwap` / `executeMooseSwapCalldata` ONLY accept calls from `PROP_AMM`
-///   (which enforces `onlyUpdater` / `fastLaneCall` and atomically reconciles Page 0
-///   inventory when this contract returns).
+/// - `executeMoosePlan` / `executeMooseSwap` / `executeMooseSwapCalldata` ONLY accept calls
+///   from `PROP_AMM` (which enforces `onlyUpdater` / `fastLaneCall` and atomically reconciles
+///   Page 0 inventory when this contract returns).
 /// - All swap proceeds and residual dust return strictly to `PROP_AMM`.
 /// ============================================================================
 contract PropAMMMooseTaker is ReentrancyGuardTransient {
     uint256 private constant WAD = 1e18;
     uint256 private constant BPS_DENOM = 10_000;
+    uint256 private constant DIRECT_PLAN_SIG_LEN = 97;
+    uint32 private constant MIN_MOOSE_EXECUTION_GAS = 500_000;
+    uint32 private constant MAX_MOOSE_EXECUTION_GAS = 20_000_000;
     uint16 public constant MAX_VOLUME_BUFFER_BPS = 9_500;
     uint16 public constant MAX_RISK_CREDIT_BPS_LIMIT = 5_000;
 
@@ -269,9 +272,23 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
     // Live Execution Entrypoints (Invoked Exclusively via PropAMM)
     // -------------------------------------------------------------------------
 
-    /// @notice Executes verbatim signed `MooseAggregator.swapDirect(trade, signature)` calldata
-    ///         from `POST https://api.moose.trade/v1/quote` while enforcing
+    struct MooseTradeHeader {
+        address tokenIn;
+        address tokenOut;
+        uint256 amountIn;
+        uint256 minOutPos;
+        uint256 tradeMinOut;
+        bool isPlanSig;
+    }
+
+    /// @notice Executes signed `MooseAggregator.swapDirect(trade, signature)` calldata built from
+    ///         either a 97-byte size-independent `DirectPlan` (`POST /v1/depth/stream`) or a 65-byte
+    ///         fixed-size quote (`POST /v1/quote`), enforcing
     ///         `max(liveOnchainMinAmountOut, minAmountOutFloor)` and `PropAMM` inventory caps.
+    /// @dev When `mooseSwapDirectData` carries a 97-byte `DirectPlan` signature (where
+    ///      `Trade.minAmountOut` is unsigned), patches `Trade.minAmountOut` in-place to at least
+    ///      the live onchain `minAmountOut` before calling `MooseAggregator` so Moose's `SurplusFee`
+    ///      can never push net output below our live reservation floor.
     /// @param minAmountOutFloor Optional offchain planned floor (0 = live onchain reservation floor
     ///        only) preventing fills under a stale onchain mark if a bundled price update did not land.
     function executeMooseSwapCalldata(
@@ -279,13 +296,71 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
         uint256 extraSpreadUnits,
         uint256 minAmountOutFloor
     ) external onlyPropAMM nonReentrant returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
-        (address tokenIn, address tokenOut, uint256 tradeAmountIn) = _readMooseTradeHeader(mooseSwapDirectData);
-        return _executeVerifiedMooseCall(
-            tokenIn, tokenOut, tradeAmountIn, mooseSwapDirectData, extraSpreadUnits, minAmountOutFloor
-        );
+        MooseTradeHeader memory hdr = _readMooseTradeHeader(mooseSwapDirectData);
+        return _executeVerifiedMooseCall(hdr, mooseSwapDirectData, extraSpreadUnits, minAmountOutFloor);
     }
 
-    /// @notice Typed wrapper for Solidity callers / tests.
+    /// @notice Executes a signed size-independent `DirectPlan` from Moose's `POST /v1/depth/stream`
+    ///         (`planSignature = abi.encodePacked(uint256(plan.maxInput), bytes65(eip191Sig))`) at
+    ///         any caller-chosen `amountIn` (`20 <= amountIn <= plan.maxInput`) and `executionGas`.
+    /// @dev Computes `minAmountOut = max(_minAmountOut(ctx, amountIn, extraSpreadUnits),
+    ///      minAmountOutFloor)` onchain and passes it directly as `Trade.minAmountOut` into
+    ///      `MooseAggregator.swapDirect` so Moose's `SurplusFee` respects our live reservation floor.
+    function executeMoosePlan(
+        IMooseAggregator.DirectPlan calldata plan,
+        bytes calldata planSignature,
+        uint256 amountIn,
+        uint32 executionGas,
+        uint256 extraSpreadUnits,
+        uint256 minAmountOutFloor
+    ) external onlyPropAMM nonReentrant returns (uint256 amountInUsed, uint256 amountOut, uint256 minAmountOut) {
+        require(planSignature.length == DIRECT_PLAN_SIG_LEN, "taker: invalid plan sig");
+        require(uint256(bytes32(planSignature[:32])) == plan.maxInput, "taker: maxInput mismatch");
+        require(plan.tokenIn != address(0) && plan.tokenOut != address(0), "taker: use ERC20 WMON");
+        require(amountIn >= 20 && amountIn <= plan.maxInput, "taker: amount range");
+        require(
+            executionGas >= MIN_MOOSE_EXECUTION_GAS && executionGas <= MAX_MOOSE_EXECUTION_GAS,
+            "taker: invalid exec gas"
+        );
+
+        Cache.TakerPricingContext memory ctx =
+            IPropAMMTakerPricing(PROP_AMM).takerPricingContext(plan.tokenIn, plan.tokenOut);
+        int256 riskDeltaUsdWad;
+        (minAmountOut,, riskDeltaUsdWad) = _minAmountOut(ctx, amountIn, extraSpreadUnits);
+        if (minAmountOutFloor > minAmountOut) {
+            minAmountOut = minAmountOutFloor;
+        }
+
+        bytes memory callData = _encodePlanSwapCalldata(plan, planSignature, amountIn, minAmountOut, executionGas);
+        (amountInUsed, amountOut) =
+            _runVerifiedMooseSwap(ctx, plan.tokenIn, plan.tokenOut, amountIn, minAmountOut, riskDeltaUsdWad, callData);
+    }
+
+    function _encodePlanSwapCalldata(
+        IMooseAggregator.DirectPlan calldata plan,
+        bytes calldata planSignature,
+        uint256 amountIn,
+        uint256 minAmountOut,
+        uint32 executionGas
+    ) private pure returns (bytes memory) {
+        IMooseAggregator.Trade memory trade = IMooseAggregator.Trade({
+            tokenIn: plan.tokenIn,
+            tokenOut: plan.tokenOut,
+            amountIn: amountIn,
+            minAmountOut: minAmountOut,
+            quoteId: plan.quoteId,
+            deadline: plan.deadline,
+            blockNumber: plan.blockNumber,
+            blockHash: plan.blockHash,
+            executionGas: executionGas,
+            routes: plan.routes,
+            xStocks: plan.xStocks
+        });
+        return abi.encodeCall(IMooseAggregator.swapDirect, (trade, planSignature));
+    }
+
+    /// @notice Typed wrapper for Solidity callers / tests (supports both 65-byte quote signatures
+    ///         and 97-byte `DirectPlan` signatures).
     function executeMooseSwap(
         IMooseAggregator.Trade calldata trade,
         bytes calldata signature,
@@ -293,25 +368,38 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
         uint256 minAmountOutFloor
     ) external onlyPropAMM nonReentrant returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
         bytes memory callData = abi.encodeCall(IMooseAggregator.swapDirect, (trade, signature));
-        return _executeVerifiedMooseCall(
-            trade.tokenIn, trade.tokenOut, trade.amountIn, callData, extraSpreadUnits, minAmountOutFloor
-        );
+        // `abi.encodeCall(swapDirect, (trade, signature))` always places `trade` at offset 64,
+        // so `trade.minAmountOut` resides at byte offset `4 + 64 + 96 = 164`.
+        MooseTradeHeader memory hdr = MooseTradeHeader({
+            tokenIn: trade.tokenIn,
+            tokenOut: trade.tokenOut,
+            amountIn: trade.amountIn,
+            minOutPos: 4 + 64 + 96,
+            tradeMinOut: trade.minAmountOut,
+            isPlanSig: signature.length == DIRECT_PLAN_SIG_LEN
+        });
+        return _executeVerifiedMooseCall(hdr, callData, extraSpreadUnits, minAmountOutFloor);
     }
 
-    /// @dev Reads `(trade.tokenIn, trade.tokenOut, trade.amountIn)` directly from verbatim
-    ///      `swapDirect(Trade, bytes)` calldata without allocating memory for nested `Route[]`.
-    ///      `MooseAggregator` verifies the complete ABI encoding and EIP-191 signature on execution.
-    function _readMooseTradeHeader(bytes calldata data)
-        private
-        pure
-        returns (address tokenIn, address tokenOut, uint256 tradeAmountIn)
-    {
+    /// @dev Reads `(trade.tokenIn, trade.tokenOut, trade.amountIn, trade.minAmountOut)` and detects
+    ///      whether `signature.length == 97` directly from `swapDirect(Trade, bytes)` calldata without
+    ///      allocating memory for nested `Route[]`. `MooseAggregator` verifies the complete ABI
+    ///      encoding and EIP-191 signature on execution.
+    function _readMooseTradeHeader(bytes calldata data) private pure returns (MooseTradeHeader memory hdr) {
         require(data.length >= 4 + 128, "taker: short calldata");
         require(bytes4(data[:4]) == IMooseAggregator.swapDirect.selector, "taker: invalid moose selector");
-        uint256 tradeOffset = abi.decode(data[4:36], (uint256));
-        require(tradeOffset <= data.length - 4 && data.length - 4 - tradeOffset >= 96, "taker: bad trade offset");
+        (uint256 tradeOffset, uint256 sigOffset) = abi.decode(data[4:68], (uint256, uint256));
+        require(tradeOffset <= data.length - 4 && data.length - 4 - tradeOffset >= 128, "taker: bad trade offset");
         uint256 base = 4 + tradeOffset;
-        (tokenIn, tokenOut, tradeAmountIn) = abi.decode(data[base:base + 96], (address, address, uint256));
+        (hdr.tokenIn, hdr.tokenOut, hdr.amountIn, hdr.tradeMinOut) =
+            abi.decode(data[base:base + 128], (address, address, uint256, uint256));
+        hdr.minOutPos = base + 96;
+        if (sigOffset <= data.length - 4 && data.length - 4 - sigOffset >= 32) {
+            uint256 sigBase = 4 + sigOffset;
+            uint256 sigLen = abi.decode(data[sigBase:sigBase + 32], (uint256));
+            hdr.isPlanSig = sigLen == DIRECT_PLAN_SIG_LEN && data.length - sigBase >= 32 + DIRECT_PLAN_SIG_LEN
+                && (hdr.minOutPos + 32 <= sigBase || hdr.minOutPos >= sigBase + 32 + DIRECT_PLAN_SIG_LEN);
+        }
     }
 
     struct SwapExec {
@@ -327,37 +415,56 @@ contract PropAMMMooseTaker is ReentrancyGuardTransient {
     }
 
     function _executeVerifiedMooseCall(
-        address tokenIn,
-        address tokenOut,
-        uint256 tradeAmountIn,
+        MooseTradeHeader memory hdr,
         bytes memory mooseCalldata,
         uint256 extraSpreadUnits,
         uint256 minAmountOutFloor
     ) private returns (uint256 amountIn, uint256 amountOut, uint256 minAmountOut) {
-        require(tokenIn != address(0) && tokenOut != address(0), "taker: use ERC20 WMON");
-        require(tradeAmountIn > 0, "taker: zero amount");
+        require(hdr.tokenIn != address(0) && hdr.tokenOut != address(0), "taker: use ERC20 WMON");
+        require(hdr.amountIn > 0, "taker: zero amount");
 
-        Cache.TakerPricingContext memory ctx = IPropAMMTakerPricing(PROP_AMM).takerPricingContext(tokenIn, tokenOut);
+        Cache.TakerPricingContext memory ctx =
+            IPropAMMTakerPricing(PROP_AMM).takerPricingContext(hdr.tokenIn, hdr.tokenOut);
         int256 riskDeltaUsdWad;
-        (minAmountOut,, riskDeltaUsdWad) = _minAmountOut(ctx, tradeAmountIn, extraSpreadUnits);
+        (minAmountOut,, riskDeltaUsdWad) = _minAmountOut(ctx, hdr.amountIn, extraSpreadUnits);
         if (minAmountOutFloor > minAmountOut) {
             minAmountOut = minAmountOutFloor;
         }
+        if (hdr.isPlanSig && minAmountOut > hdr.tradeMinOut) {
+            uint256 pos = hdr.minOutPos;
+            // `pos + 32 <= mooseCalldata.length` is guaranteed by `_readMooseTradeHeader` / `abi.encodeCall`.
+            assembly ("memory-safe") {
+                mstore(add(add(mooseCalldata, 32), pos), minAmountOut)
+            }
+        }
 
-        uint256 netSpentIn;
-        (amountOut, netSpentIn) = _runMooseSwapAndSweep(
-            SwapExec({
-                tokenIn: tokenIn,
-                tokenOut: tokenOut,
-                inRebasing: ctx.curve.outputDust != 0,
-                outRebasing: ctx.curve.inputDust != 0,
-                tradeAmountIn: tradeAmountIn,
-                borrowAmount: tradeAmountIn + ctx.curve.outputDust,
-                availableTokenIn: ctx.availableTokenIn,
-                minAmountOut: minAmountOut,
-                mooseCalldata: mooseCalldata
-            })
+        (amountIn, amountOut) = _runVerifiedMooseSwap(
+            ctx, hdr.tokenIn, hdr.tokenOut, hdr.amountIn, minAmountOut, riskDeltaUsdWad, mooseCalldata
         );
+    }
+
+    function _runVerifiedMooseSwap(
+        Cache.TakerPricingContext memory ctx,
+        address tokenIn,
+        address tokenOut,
+        uint256 tradeAmountIn,
+        uint256 minAmountOut,
+        int256 riskDeltaUsdWad,
+        bytes memory mooseCalldata
+    ) private returns (uint256 amountIn, uint256 amountOut) {
+        SwapExec memory ex = SwapExec({
+            tokenIn: tokenIn,
+            tokenOut: tokenOut,
+            inRebasing: ctx.curve.outputDust != 0,
+            outRebasing: ctx.curve.inputDust != 0,
+            tradeAmountIn: tradeAmountIn,
+            borrowAmount: tradeAmountIn + ctx.curve.outputDust,
+            availableTokenIn: ctx.availableTokenIn,
+            minAmountOut: minAmountOut,
+            mooseCalldata: mooseCalldata
+        });
+        uint256 netSpentIn;
+        (amountOut, netSpentIn) = _runMooseSwapAndSweep(ex);
         Caps.requireSettled(ctx.settleCaps, amountOut, netSpentIn);
 
         amountIn = tradeAmountIn;

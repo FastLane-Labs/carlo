@@ -23,7 +23,7 @@ When you **make a price**, another trader decides whether to trade with your poo
 
 When you **take a price**, *your* bot decides whether to spend pool inventory on an external Monad DEX.
 
-**Moose** (`api.moose.trade` + `MooseAggregator.swapDirect`) is an adaptive onchain router. Carlo subscribes to Moose's low-latency **`POST /v1/depth/stream`** NDJSON push feed (up to 1,024 directed pairs on one gzip-compressed connection, enabled by default via `taker.use_depth_stream = true`) strictly to **discover live liquidity depth and indicative gas bands**, and calls **`POST /v1/quote`** only when executing a trade to **build signed swap calldata** — never as its fair-value oracle. Monte's fair value and your pool's risk rules always decide whether a trade is worth taking.
+**Moose** (`api.moose.trade` + `MooseAggregator.swapDirect`) is an adaptive onchain router. Carlo subscribes to Moose's low-latency **`POST /v1/depth/stream`** NDJSON push feed (up to 1,024 directed pairs on one gzip-compressed connection), which continuously streams **live liquidity depth, gas bands, and EIP-191 signed, size-independent `DirectPlan` payloads** (`97`-byte signatures) that execute directly on `MooseAggregator.swapDirect` with **zero per-trade `/v1/quote` HTTP round-trip**. Moose is never used as a fair-value oracle: Monte's fair value and your pool's risk rules always decide whether a trade is worth taking.
 
 Suppose Carlo considers spending **`100 USDC`** to buy WMON externally:
 
@@ -39,22 +39,21 @@ Suppose Carlo considers spending **`100 USDC`** to buy WMON externally:
 | `2,018` | `12` | `$0.60` | **Skip** — an exact tie still fails (`net_surplus_usd` must be `> 0`). |
 | `2,020` | `14` | `$0.70` | **Continue checking** — passes the base hurdle; still checked against priority tips/bids, caps, and freshness. |
 
-Even the third row can still be skipped if a priority tip or auction bid consumes the remaining `$0.10`, if market prices change while the quote is in flight, or if inventory caps block it. Asking Moose for a quote never changes your pool's balances.
+Even the third row can still be skipped if a priority tip or auction bid consumes the remaining `$0.10`, if market prices change, if the depth anchor expires, or if inventory caps block it. Evaluating cached depth plans locally never changes your pool's balances.
 
 ---
 
 ## 2. Step-by-Step: What Happens During a Moose Taker Trade
 
-When `[[taker.pairs]]` is configured and enabled, Carlo's built-in `MooseTakerPlanner` runs this 5-step pipeline:
+When `[[taker.pairs]]` is configured and enabled, Carlo's built-in `MooseTakerPlanner` runs this synchronous 4-step pipeline on Core's thread (zero HTTP round-trip per trade):
 
-1. **Opportunity check (sync):** Compares Monte's fair value (plus your pool's risk and spread rules) against Monte's external onchain market-rate signal for the pair.
-2. **Sizing with a safety buffer:** Estimates ideal trade size from Moose liquidity depth (and optionally onchain `PropAMMMooseTaker.estimateIdealVolume`), clamps to `min_trade_usd` / `max_trade_usd` and onchain caps, and applies `taker_volume_buffer` (default `25%` haircut). The haircut gives a margin against mid-flight liquidity movement (though neither undersizing nor oversizing guarantees a fill or revert on live markets).
-3. **Request signed calldata (async):** Sends **`POST /v1/quote`** to Moose to receive executable, EIP-191 signed `MooseAggregator.swapDirect` calldata.
-4. **Final safety & gas gate (sync on Core):** Re-verifies that the market rate was not invalidated while the quote was in flight, recalculates strict `minAmountOut`, and evaluates the strict gas hurdle (`net_surplus_usd > max(0, min_net_surplus_usd)`). Remember: **Monad bills `gas_limit`, not `gas_used`.**
-5. **Atomic onchain settlement (`PropAMM.executeTaker` or `executeTakerWithPrices`):**
-   - `PropAMM` calls your dedicated `PropAMMMooseTaker` contract.
-   - `PropAMMMooseTaker` re-checks live risk rules and caps onchain, borrows `tokenIn` from `PropAMM`, executes `MooseAggregator.swapDirect`, sweeps all `tokenOut` and leftover `tokenIn` back to `PropAMM`, and reverts unless `received >= max(liveMinAmountOut, plannedMinAmountOut)`.
-   - `PropAMM` always reconciles your pool's inventory in the same transaction so subsequent Maker quotes see the updated balances immediately. Bundling fresh Maker prices in the same tx (`executeTakerWithPrices`) is optional (`taker.bundle_fresh_prices`).
+1. **Background executable depth stream (`POST /v1/depth/stream`):** Receives gzip-compressed `depth` and `anchor` updates, verifies `routesHash` and `quoteSigner` (from `GET /v1/config`), strips Moose's spot `r0Wad` and excludes your own `PropAMM`, and pre-encodes immutable `Route[]` / `xStocks[]` ABI tails off Core's thread.
+2. **Synchronous sizing & safety validation (on Core):** On each signal, block, or depth update, verifies anchor lag, canonical `ProposalTree` blockhash non-contradiction, and plan `deadline`; estimates ideal trade size locally from external depth lanes; clamps to `min_trade_usd`, `max_trade_usd`, `maxInput`, and pool balances; applies `taker_volume_buffer` (default `25%` haircut); and subtracts Moose's modeled `SurplusFee`.
+3. **Synchronous calldata assembly & gas gate (on Core):** Selects `Trade.executionGas` from streamed `gasBands` (with `execution_gas_headroom_pct` and `sharedDepth` 12.5M gas floor), assembles `MooseAggregator.swapDirect(Trade, planSig97)` from the pre-encoded ABI tails in nanoseconds, computes the exact outer gas limit and Prague calldata floor, and evaluates the strict gas hurdle (`net_surplus_usd > max(0, min_net_surplus_usd)`). Remember: **Monad bills `gas_limit`, not `gas_used`.**
+4. **Atomic onchain settlement (`PropAMM.executeTaker` or `executeTakerWithPrices`):**
+   - `PropAMM` calls your dedicated `PropAMMMooseTaker` contract (either `executeMooseSwapCalldata` — which patches `Trade.minAmountOut` in-place for 97-byte `DirectPlan` signatures with zero `Route[]` re-encoding — or the typed `executeMoosePlan` entrypoint).
+   - `PropAMMMooseTaker` re-checks live risk rules and caps onchain, borrows `tokenIn` from `PropAMM`, executes `MooseAggregator.swapDirect` with `Trade.minAmountOut = max(plannedMinAmountOut, liveMinAmountOut)` so Moose's `SurplusFee` never pushes net output below your live reservation floor, sweeps all `tokenOut` and leftover `tokenIn` back to `PropAMM`, and reverts unless `received >= requiredOut`.
+   - `PropAMM` always reconciles your pool's inventory in the same transaction so subsequent Maker quotes see the updated balances immediately. Because `MooseTakerPlanner` emits `Action::ExecuteTaker` synchronously on the first pass, enabling `taker.bundle_fresh_prices = true` bundles fresh Maker prices (`executeTakerWithPrices`) and suppresses duplicate standalone `pushPrices` transactions immediately.
 
 > **Note on inventory risk credits:** By default, `taker.allow_risk_credit` is `false` (and `config/quickstart.toml` sets `risk.lambda = 0` and zero covariance). If you later enable Kelly inventory risk (`lambda > 0`) *and* opt into `allow_risk_credit = true`, the taker can credit risk-reducing trades toward unwinding overweight inventory. See [`RISK_MODEL.md`](./RISK_MODEL.md).
 

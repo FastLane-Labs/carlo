@@ -258,6 +258,28 @@ impl ProposalTree {
         self.active().map(|n| &n.pool)
     }
 
+    /// Returns the canonical non-zero `block_hash` at `block_number` along the currently active
+    /// lineage if that height is present in the tree's ancestor cache (`None` if pruned/unknown).
+    pub fn active_block_hash_at(&self, block_number: u64) -> Option<[u8; 32]> {
+        let mut cursor = self.active_key;
+        let mut steps = 0usize;
+        while let Some(k) = cursor {
+            if steps > self.nodes.len() {
+                break;
+            }
+            steps += 1;
+            let node = self.nodes.get(&k)?;
+            if node.head.block_number == block_number {
+                return (node.head.block_hash != [0u8; 32]).then_some(node.head.block_hash);
+            }
+            if node.head.block_number < block_number {
+                return None;
+            }
+            cursor = node.parent_key;
+        }
+        None
+    }
+
     #[inline]
     pub fn node(&self, key: ProposalKey) -> Option<&ProposalNode> {
         self.nodes.get(&key)

@@ -124,7 +124,6 @@ target_mon = 44.0
 enabled = true
 moose_api_url = "https://api.moose.trade"
 moose_aggregator_address = "0xD1B844a2443704BCB2f737A7434513437438B65e"
-moose_slippage_bps = 1000
 taker_volume_buffer = 0.25
 required_surplus_gas_multiplier = 1.20
 max_fastlane_bid_mon = 10.0

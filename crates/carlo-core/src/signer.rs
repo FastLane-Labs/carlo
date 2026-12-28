@@ -69,6 +69,22 @@ impl LocalSigner {
         format!("0x{}", hex::encode(self.address))
     }
 
+    /// Signs a 32-byte digest with Ethereum's EIP-191 personal message prefix
+    /// (`"\x19Ethereum Signed Message:\n32" || hash`), returning 65 bytes (`r || s || v`, `v` in `27..=28`).
+    pub fn sign_eip191_hash(&self, hash: &[u8; 32]) -> [u8; 65] {
+        let mut hasher = Keccak256::new();
+        hasher.update(b"\x19Ethereum Signed Message:\n32");
+        hasher.update(hash);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let (rec_id, compact) = SECP256K1
+            .sign_ecdsa_recoverable(Message::from_digest(digest), &self.secret_key)
+            .serialize_compact();
+        let mut sig = [0u8; 65];
+        sig[..64].copy_from_slice(&compact);
+        sig[64] = u8::try_from(i32::from(rec_id)).unwrap_or(0) + 27;
+        sig
+    }
+
     /// Generates a cryptographically random secp256k1 private key using the OS CSPRNG.
     /// Returns `(0x-prefixed hex private key, 20-byte EVM address)`.
     pub fn generate_random() -> Result<(String, [u8; 20])> {

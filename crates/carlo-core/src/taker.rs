@@ -14,8 +14,18 @@ use crate::snapshot::DecodedPoolSnapshot;
 
 const WAD_F64: f64 = 1e18;
 pub const MONAD_MAX_TX_GAS: u64 = 30_000_000;
+/// Moose `DirectSwapPolicy.MIN_EXECUTION_GAS` lower bound for `Trade.executionGas`.
+pub const MOOSE_MIN_EXECUTION_GAS: u64 = 500_000;
+/// Moose `DirectSwapPolicy.MAX_EXECUTION_GAS` upper bound for `Trade.executionGas`.
+pub const MOOSE_MAX_EXECUTION_GAS: u64 = 20_000_000;
+/// Moose engine gas floor used when an order can saturate both a continuous direct maker and its
+/// shared multi-hop corridor (`sharedDepthFits`).
+pub const MOOSE_SHARED_DEPTH_EXECUTION_GAS: u64 = 12_500_000;
+/// Maximum canonical anchor lag in blocks tolerated before skipping an executable depth plan
+/// (Moose `DirectSwapPolicy` enforces `<= 67` at inclusion, leaving 7 blocks margin).
+pub const MOOSE_MAX_ANCHOR_LAG_BLOCKS: u64 = 60;
 
-/// Raw Moose `SwapMath.Curve` parameters decoded from `/v1/quote` `trade.routes`.
+/// Raw Moose `SwapMath.Curve` parameters decoded from `/v1/depth/stream` `routes`.
 #[derive(Clone, Debug)]
 pub struct MooseCurveRaw {
     pub input_scale: f64,
@@ -399,8 +409,8 @@ pub fn estimate_moose_surplus_fee_human(
     uncapped_fee.min(expected_gross_out_human - trade_min_out_human).max(0.0)
 }
 
-/// Fast local mirror of `PropAMMMooseTaker.estimateIdealVolume` used to pre-filter candidate pairs
-/// before issuing `eth_call` or Moose `/v1/quote` requests.
+/// Fast local mirror of `PropAMMMooseTaker.estimateIdealVolume` used to size candidate taker
+/// trades synchronously against streamed Moose depth lanes before assembling `swapDirect` calldata.
 ///
 /// `live_prices_usd` (indexed by onchain token index) lets local sizing evaluate against fresh
 /// Monte valuations that will be bundled atomically via `executeTakerWithPrices`, falling back
@@ -977,22 +987,60 @@ pub fn moose_modeled_output_human(
     moose_modeled_output_precomputed(market_rate, pre, total_in_human)
 }
 
+/// Computes Prague/EIP-7623 calldata floor gas for an outer transaction payload (`extra_nonzero_bytes`
+/// conservatively accounts for outer `executeTakerWithPrices` / FastLane wrapper framing bytes).
+#[inline]
+pub fn prague_calldata_floor_gas(data: &[u8], extra_nonzero_bytes: u64) -> u64 {
+    let zero_bytes = data.iter().filter(|&&b| b == 0).count() as u64;
+    let nonzero_bytes = (data.len() as u64)
+        .saturating_sub(zero_bytes)
+        .saturating_add(extra_nonzero_bytes);
+    21_000u64.saturating_add(
+        zero_bytes
+            .saturating_add(nonzero_bytes.saturating_mul(4))
+            .saturating_mul(10),
+    )
+}
+
+/// Computes Moose's exact `swapDirect` standalone transaction gas limit from `execution_gas`,
+/// route-derived `pre_engine_buffer` (`900_000 + 25_000*linear + 65_000*quad + 10_000*extraPools`),
+/// and encoded `swapDirect(Trade, bytes)` calldata (mirroring `moose-backend`'s `transactionGas`).
+pub fn compute_moose_swap_direct_tx_gas(
+    execution_gas: u64,
+    pre_engine_buffer: u64,
+    swap_direct_data: &[u8],
+) -> u64 {
+    let zero_bytes = swap_direct_data.iter().filter(|&&b| b == 0).count() as u64;
+    let nonzero_bytes = (swap_direct_data.len() as u64).saturating_sub(zero_bytes);
+    let intrinsic_gas = 21_000u64
+        .saturating_add(zero_bytes.saturating_mul(4))
+        .saturating_add(nonzero_bytes.saturating_mul(16));
+    let buffer = pre_engine_buffer.max(900_000);
+    let inner = (execution_gas.saturating_mul(64) / 63).saturating_add(buffer);
+    let gas = (inner.saturating_mul(64) / 63).saturating_add(intrinsic_gas);
+    let floor_gas = prague_calldata_floor_gas(swap_direct_data, 0);
+    gas.max(floor_gas)
+}
+
 /// Computes the outer transaction gas limit required for `PropAMM.executeTaker* -> PropAMMMooseTaker
 /// -> MooseAggregator.swapDirect`, accounting for every real EVM 63/64 `CALL`/`DELEGATECALL` proxy
 /// frame, `MooseAggregator`'s hard `gasleft() >= executionGas + executionGas/63 + 300_000` guard,
-/// Moose pre-check work (`authorizeTrade`, `transferFrom`, `_quotedOutput`), and bundled `pushPrices`.
-pub fn compute_taker_outer_gas_limit(
+/// route-dependent pre-engine/settlement buffer (`authorizeTrade`, `transferFrom`, `_quotedOutput`),
+/// and bundled `pushPrices`.
+pub fn compute_taker_outer_gas_limit_with_buffer(
     moose_tx_gas: u64,
     moose_execution_gas: u64,
+    pre_engine_buffer: u64,
     wrapper_gas_overhead: u64,
     via_fastlane: bool,
     bundles_prices: bool,
 ) -> u64 {
     // Gas required at the entry of `MooseAggregator` proxy so `swapDirect` clears its hard
     // `gasleft()` guard after its own proxy DELEGATECALL + authorizeTrade + transferFrom + _quotedOutput.
+    let buffer = pre_engine_buffer.max(900_000);
     let moose_inner_floor = moose_execution_gas
         .saturating_add(moose_execution_gas / 63)
-        .saturating_add(900_000)
+        .saturating_add(buffer)
         .saturating_mul(64)
         .div_ceil(63);
     let mut needed = moose_tx_gas.max(moose_inner_floor);
@@ -1015,6 +1063,24 @@ pub fn compute_taker_outer_gas_limit(
         .saturating_add(if bundles_prices { 250_000 } else { 0 })
         .saturating_add(if via_fastlane { 150_000 } else { 0 });
     needed.saturating_add(extra).min(MONAD_MAX_TX_GAS)
+}
+
+/// Computes the outer transaction gas limit using the baseline 900k Moose pre-engine buffer.
+pub fn compute_taker_outer_gas_limit(
+    moose_tx_gas: u64,
+    moose_execution_gas: u64,
+    wrapper_gas_overhead: u64,
+    via_fastlane: bool,
+    bundles_prices: bool,
+) -> u64 {
+    compute_taker_outer_gas_limit_with_buffer(
+        moose_tx_gas,
+        moose_execution_gas,
+        900_000,
+        wrapper_gas_overhead,
+        via_fastlane,
+        bundles_prices,
+    )
 }
 
 #[derive(Clone, Debug)]
