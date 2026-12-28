@@ -80,7 +80,7 @@ With `default-features = false`, call `.with_disable_nats_market_data(true)` on 
 Every `Event` enters Core's single OS thread over a lock-free two-lane priority queue (chain/reorg/receipt events ahead of normal bursts):
 
 1. **Consistent single-owner `WorldState`:** Signals, `ProposalTree`, `SenderPool`, and `InFlightTracker` live on one thread with zero locks and zero torn reads.
-2. **Stale-plan protection:** Off-loop async results (`ResnapshotLoaded`, `MooseQuoteReady`, `RiskPayloadReady`) carry their `epoch` and are discarded synchronously if the chain head changed.
+2. **Stale-plan protection:** Off-loop async results (`ResnapshotLoaded`, `RiskPayloadReady`, `LendingExposuresLoaded`) carry their `epoch` and are discarded synchronously if the chain head changed, while executable Moose depth plans are checked against the active `ProposalTree` block hash, anchor lag, and `deadline`.
 3. **Race-free receipts & rollbacks:** `(sender, nonce)` is registered before broadcast; active-branch rejections roll back pool state, publication tracking, and reverted nonces from `ProposalTree`.
 4. **Fail-closed safety gates:** `ShadowMode::Local` never submits txs; `ShadowMode::Onchain` halts if `PropAMM.shadowMode()` turns off; uncached chain gaps suspend trading until a resnapshot lands.
 
@@ -121,9 +121,9 @@ Defined in [`crates/carlo-bot/src/strategy/scheduler.rs`](../crates/carlo-bot/sr
 
 ### `TakerPlanner`
 Defined in [`crates/carlo-bot/src/strategy/planner.rs`](../crates/carlo-bot/src/strategy/planner.rs):
-- `plan(&mut self, world, risk, pricer, scheduler, out: &mut ActionBuf)` — Emits `Action::ExecuteTaker`, `Action::ExecuteTakerBatch`, or async `Action::RequestMooseQuote`.
-- `on_moose_quote_ready(&mut self, world, resp, risk, pricer, scheduler, out: &mut ActionBuf)` — Handles completed Moose quotes.
-- Lifecycle hooks: `on_attempt_dispatched`, `on_dispatch_error`, `on_tx_confirmed`.
+- `plan(&mut self, world, risk, pricer, scheduler, out: &mut ActionBuf)` — Synchronously sizes and emits `Action::ExecuteTaker` or `Action::ExecuteTakerBatch` directly from cached executable Moose depth plans (`world.moose_depths`) or custom venues.
+- `on_depth_updated(&mut self, world, pair, risk, pricer, scheduler, out: &mut ActionBuf)` — O(1) per-pair hook triggered on `Event::MooseDepthUpdated`.
+- Lifecycle hooks: `on_attempt_dispatched`, `on_dispatch_error`, `on_tx_confirmed`, `on_action_rejected`.
 
 ---
 
@@ -164,8 +164,7 @@ See [`crates/carlo-bot/examples/custom_strategy.rs`](../crates/carlo-bot/example
 | `Event::Chain(Block)` / `ResnapshotLoaded` | Notifies `SendScheduler` & `RiskPolicy`, evaluates Taker + Maker | Full access |
 | `Event::Chain(BlockStart / BlockQc / StorageUpdated)` | Ignored | Full access |
 | `Event::LeaderScheduleUpdated` | Ignored (read via `world.leader`) | Full access |
-| `Event::SignalsUpdated` / `SignalDelta` / `MooseDepthUpdated` / `TimerTick` | Evaluates Taker + Maker | Full access |
-| `Event::MooseQuoteReady` | Handled by `TakerPlanner::on_moose_quote_ready` | Full access |
+| `Event::SignalsUpdated` / `SignalDelta` / `MooseDepthUpdated` / `TimerTick` | Evaluates Taker + Maker (`MooseDepthUpdated` runs O(1) `TakerPlanner::on_depth_updated`) | Full access |
 | `Event::RiskPayloadReady` / `RiskBuildFailed` | Emits `PushRisk` / clears in-flight flag | Full access |
 | `Event::XStockSchedulesSeeded` / `CapitalCycleDone` | Syncs xStock multipliers via `world.xstock_multipliers` / refreshes Lane 2 risk | Full access |
 | `Event::Custom(_)` | Ignored | Full access |

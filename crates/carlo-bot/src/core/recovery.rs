@@ -418,8 +418,6 @@ impl<S: Strategy> EngineCore<S> {
                             } else {
                                 cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
                                 self.invalidate_branch_scoped_in_flight();
-                                self.last_moose_depth_refresh = None;
-                                self.moose_depth_in_flight = false;
                             }
                         } else if head_changed {
                             // Replay buffered pre-proposal tracked receipts FIRST (without holding
@@ -869,8 +867,6 @@ impl<S: Strategy> EngineCore<S> {
     ) {
         cmds.push(Command::BumpEpoch(self.world.chain.chain_epoch()));
         self.invalidate_branch_scoped_in_flight();
-        self.moose_depth_in_flight = false;
-        self.last_moose_depth_refresh = None;
         self.world
             .publications
             .on_rollback(&new_tip.pool, new_tip.highest_applied_price_seq);

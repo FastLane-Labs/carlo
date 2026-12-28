@@ -64,14 +64,12 @@ pub struct EngineCore<S: Strategy> {
     resnap_failures: u32,
     capital_in_flight: bool,
     refill_in_flight: bool,
-    moose_depth_in_flight: bool,
     shadow_probe_in_flight: bool,
     venue_poll_in_flight: bool,
     pub(super) venue_mid_block_tx_logs: bool,
     last_capital_cycle: Option<Instant>,
     last_refill_cycle: Option<Instant>,
     last_shadow_probe: Option<Instant>,
-    last_moose_depth_refresh: Option<Instant>,
     last_sender_metrics_emit: Option<Instant>,
     /// Anchor timestamp for `runtime.in_flight_tick_ms` deadlines so inline clock refreshes
     /// between maintenance passes do not push the pending-tx wake deadline forward indefinitely.
@@ -123,14 +121,12 @@ impl<S: Strategy> EngineCore<S> {
             resnap_failures: 0,
             capital_in_flight: false,
             refill_in_flight: false,
-            moose_depth_in_flight: false,
             shadow_probe_in_flight: false,
             venue_poll_in_flight: false,
             venue_mid_block_tx_logs: false,
             last_capital_cycle: None,
             last_refill_cycle: None,
             last_shadow_probe: None,
-            last_moose_depth_refresh: None,
             last_sender_metrics_emit: None,
             in_flight_tick_anchor,
             maker_shutdown_active: false,
@@ -431,7 +427,7 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             Event::MooseDepthAnchorUpdated(upd) => {
-                self.apply_moose_depth_anchor_update(*upd);
+                self.apply_moose_depth_anchor_update(upd.as_ref());
                 false
             }
 
@@ -442,11 +438,6 @@ impl<S: Strategy> EngineCore<S> {
             Event::MooseDepthReset => {
                 self.world.moose_depths.clear();
                 true
-            }
-
-            Event::MooseDepthRefreshDone => {
-                self.moose_depth_in_flight = false;
-                false
             }
 
             Event::ShadowProbesDone => {
@@ -497,21 +488,6 @@ impl<S: Strategy> EngineCore<S> {
                 false
             }
 
-            Event::MooseQuoteReady(resp) => {
-                // When depth streaming is enabled, `POST /v1/depth/stream` has exclusive ownership
-                // of `world.moose_depths`: exact `/v1/quote` responses never overwrite streamed
-                // books (preserving `material_id` / `gas_bands` for `anchor` refreshes) and never
-                // resurrect directions that were withdrawn or reset on the stream.
-                if !self.world.cfg.taker.use_depth_stream
-                    && resp.epoch == self.world.chain.chain_epoch()
-                    && let Ok(q) = &resp.result
-                    && let Some(depth) = &q.depth
-                {
-                    self.update_moose_depth_cache(resp.pair_key, resp.epoch, Arc::clone(depth));
-                }
-                true
-            }
-
             Event::BeginMakerShutdown => {
                 self.maker_shutdown_active = true;
                 for tx in self.world.in_flight.values() {
@@ -532,10 +508,10 @@ impl<S: Strategy> EngineCore<S> {
 
     /// Inserts `depth` into `world.moose_depths` with a single `Arc::clone` (zero deep copy).
     ///
-    /// - Streamed depth (`depth.stream.is_some()`) is applied strictly in wire order so Core stays
-    ///   in lockstep with the stream supervisor's `materialId` even across block-height reorgs.
-    /// - Legacy `/v1/quote`-polled depth (`depth.stream.is_none()`) enforces non-decreasing
-    ///   `simulation_block` within the same epoch and never overwrites a streamed entry.
+    /// Streamed depth (`depth.stream.is_some()`) is applied strictly in wire order so Core stays
+    /// in lockstep with the stream supervisor's `materialId` even across block-height reorgs.
+    /// Synthetic non-stream snapshots (`depth.stream.is_none()`) enforce non-decreasing
+    /// `simulation_block` within the same epoch and never overwrite a streamed entry.
     fn update_moose_depth_cache(
         &mut self,
         pair: crate::world::PairKey,
@@ -571,8 +547,10 @@ impl<S: Strategy> EngineCore<S> {
     }
 
     /// Applies an in-place Moose depth-stream `anchor` refresh in wire order (`material_id` must
-    /// match the cached book; zero heap allocation when Core is the sole owner of `entry.depth`).
-    fn apply_moose_depth_anchor_update(&mut self, upd: crate::protocol::MooseDepthAnchorUpdate) {
+    /// match the cached book; updates `simulation_block`, `anchor_block_hash`, `head_time_unix_ms`,
+    /// and the signed `DirectPlan`'s `(quote_id, deadline, block_number, block_hash, plan_signature)`
+    /// while sharing the pre-encoded `routes_abi_tail` / `xstocks_abi_tail` via `Arc<[u8]>`).
+    fn apply_moose_depth_anchor_update(&mut self, upd: &crate::protocol::MooseDepthAnchorUpdate) {
         let cur_epoch = self.world.chain.chain_epoch();
         let effective_epoch = if upd.epoch == 0 { cur_epoch } else { upd.epoch };
         if effective_epoch != cur_epoch {
@@ -596,6 +574,15 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(meta) = snap_mut.stream.as_mut() {
             meta.anchor_block_hash = upd.block_hash;
             meta.anchor_head_time_unix_ms = upd.head_time_unix_ms;
+            if let Some(plan) = meta.executable_plan.as_mut() {
+                plan.refresh_anchor(
+                    upd.block_number,
+                    upd.block_hash,
+                    upd.quote_id,
+                    upd.deadline,
+                    upd.plan_signature,
+                );
+            }
         }
     }
 

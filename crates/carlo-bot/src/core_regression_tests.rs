@@ -7,8 +7,7 @@
 use crate::core::EngineCore;
 use crate::monte_nats::{StrategyStreamTracker, SubjectKind, parse_nats_payload};
 use crate::protocol::{
-    Action, ActionBuf, Command, Event, MooseQuoteData, MooseQuoteResponse, SignedTxEnvelope,
-    TxDispatch,
+    Action, ActionBuf, Command, Event, SignedTxEnvelope, TxDispatch,
 };
 use crate::replay::ReplayRunner;
 use crate::runtime::{TxBroadcaster, TxTransport, event_channel};
@@ -28,7 +27,9 @@ use carlo_core::signer::LocalSigner;
 use carlo_core::snapshot::{DecodedCategoryRecord, DecodedPoolSnapshot, DecodedTokenRecord};
 use carlo_core::taker::MooseLaneDepth;
 use carlo_core::wire::{
-    encode_moose_taker_swap_calldata, encode_price_usd, function_selector, parse_address, topics,
+    encode_moose_routes_abi_tail, encode_price_usd, function_selector, keccak256_abi_dynamic_tail,
+    parse_address, parse_int256_be, parse_uint256_be, topics, MooseAbiCurve, MooseAbiHop,
+    MooseAbiPool, MooseAbiRoute,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -203,6 +204,151 @@ fn seed_mon_val(world: &mut WorldState, mon_usd: f64, now: Instant, now_ns: u64)
     world.signals.advance_generation();
 }
 
+fn make_test_plan_sig(max_input_raw: u128, tag: u8) -> [u8; 97] {
+    let mut sig = [0u8; 97];
+    sig[16..32].copy_from_slice(&max_input_raw.to_be_bytes());
+    for (i, b) in sig[32..96].iter_mut().enumerate() {
+        *b = tag.wrapping_add(i as u8).max(1);
+    }
+    sig[96] = 27;
+    sig
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_executable_depth_snapshot(
+    token_in: [u8; 20],
+    token_out: [u8; 20],
+    max_input_raw: u128,
+    anchor_block: u64,
+    anchor_hash: [u8; 32],
+    head_time_unix_ms: u64,
+    deadline: u64,
+    mat_byte: u8,
+    lanes: Vec<MooseLaneDepth>,
+    gas_bands: Vec<crate::moose::MooseGasBand>,
+) -> Arc<crate::moose::MooseDepthSnapshot> {
+    let max_be = parse_uint256_be(&max_input_raw.to_string()).unwrap();
+    let abi_curve = MooseAbiCurve {
+        input_scale_be: parse_uint256_be("1000000").unwrap(),
+        output_scale_be: parse_uint256_be("1000000000000000000").unwrap(),
+        r0_wad_be: parse_int256_be("21000000000000000000").unwrap(),
+        r1_wad_be: parse_int256_be("0").unwrap(),
+        r2_wad_be: parse_int256_be("0").unwrap(),
+        max_input_be: max_be,
+    };
+    let abi_routes = vec![MooseAbiRoute {
+        hops: vec![MooseAbiHop {
+            token_in,
+            token_out,
+            pools: vec![MooseAbiPool {
+                dex: [0x88; 20],
+                pool: [0x99; 20],
+                input_target: [0x99; 20],
+                code_hash: [0x77; 32],
+                data: vec![0xab, 0xcd],
+                curve: abi_curve,
+            }],
+        }],
+        curve: abi_curve,
+    }];
+    let routes_hash = keccak256_abi_dynamic_tail(&encode_moose_routes_abi_tail(&abi_routes));
+    let quote_id = [mat_byte.wrapping_add(1).max(1); 32];
+    let plan_signature = make_test_plan_sig(max_input_raw, mat_byte);
+    let plan = crate::moose::MooseExecutablePlan::build_verified(
+        token_in,
+        token_out,
+        max_be,
+        quote_id,
+        deadline,
+        crate::moose::MooseDepthAnchor {
+            block_number: anchor_block,
+            block_hash: anchor_hash,
+            head_time_unix_ms,
+        },
+        plan_signature,
+        routes_hash,
+        &abi_routes,
+        &[],
+    )
+    .expect("test executable plan must verify");
+    let est_exec = gas_bands
+        .first()
+        .map(|b| b.gas_limit)
+        .unwrap_or(carlo_core::taker::MOOSE_MIN_EXECUTION_GAS);
+    let est_tx = est_exec.saturating_add(plan.pre_engine_buffer_gas);
+    Arc::new(crate::moose::MooseDepthSnapshot {
+        lanes,
+        routes: vec![],
+        simulation_block: anchor_block,
+        est_tx_gas: est_tx,
+        est_execution_gas: est_exec,
+        stream: Some(crate::moose::MooseDepthStreamMeta {
+            material_id: [mat_byte; 32],
+            routes_hash,
+            anchor_block_hash: anchor_hash,
+            anchor_head_time_unix_ms: head_time_unix_ms,
+            book_block: anchor_block,
+            max_input_raw,
+            gas_bands,
+            executable_plan: Some(plan),
+        }),
+    })
+}
+
+/// Decodes `(extra_spread_units, min_amount_out_floor, swap_direct_bytes)` from
+/// `PropAMM.executeTaker(address[],bytes)` or `PropAMM.executeTakerWithPrices(...)` calldata.
+fn decode_submitted_moose_taker_inner(calldata: &[u8]) -> (u64, u128, Vec<u8>) {
+    // Both executeTaker(address[],bytes) and executeTakerWithPrices(address[],bytes,bytes,uint256)
+    // store the offset to `bytes takerData` in arg[1] (bytes 36..68).
+    let off = u64::from_be_bytes(calldata[60..68].try_into().unwrap()) as usize;
+    let start = 4 + off;
+    let inner_len = u64::from_be_bytes(calldata[start + 24..start + 32].try_into().unwrap()) as usize;
+    let inner = &calldata[start + 32..start + 32 + inner_len];
+    // `executeMooseSwapCalldata(bytes mooseCalldata, uint256 extraSpreadUnits, uint256 minAmountOutFloor)`:
+    let extra_spread = u64::from_be_bytes(inner[60..68].try_into().unwrap());
+    let min_out_floor = u128::from_be_bytes(inner[84..100].try_into().unwrap());
+    let moose_off = u64::from_be_bytes(inner[28..36].try_into().unwrap()) as usize;
+    let m_start = 4 + moose_off;
+    let m_len = u64::from_be_bytes(inner[m_start + 24..m_start + 32].try_into().unwrap()) as usize;
+    let moose_bytes = inner[m_start + 32..m_start + 32 + m_len].to_vec();
+    (extra_spread, min_out_floor, moose_bytes)
+}
+
+/// Reads `(amount_in, min_amount_out, quote_id, deadline, block_number, block_hash, execution_gas, sig_len)`
+/// from canonical `MooseAggregator.swapDirect(Trade, bytes)` calldata.
+fn decode_swap_direct_header(
+    swap_direct: &[u8],
+) -> (u128, u128, [u8; 32], u64, u64, [u8; 32], u32, usize) {
+    assert_eq!(
+        &swap_direct[..4],
+        &carlo_core::wire::moose_swap_direct_selector()[..]
+    );
+    let trade_off = u64::from_be_bytes(swap_direct[28..36].try_into().unwrap()) as usize;
+    let sig_off = u64::from_be_bytes(swap_direct[60..68].try_into().unwrap()) as usize;
+    let t = 4 + trade_off;
+    let amount_in = u128::from_be_bytes(swap_direct[t + 64 + 16..t + 96].try_into().unwrap());
+    let min_out = u128::from_be_bytes(swap_direct[t + 96 + 16..t + 128].try_into().unwrap());
+    let mut quote_id = [0u8; 32];
+    quote_id.copy_from_slice(&swap_direct[t + 128..t + 160]);
+    let deadline = u64::from_be_bytes(swap_direct[t + 160 + 24..t + 192].try_into().unwrap());
+    let block_number = u64::from_be_bytes(swap_direct[t + 192 + 24..t + 224].try_into().unwrap());
+    let mut block_hash = [0u8; 32];
+    block_hash.copy_from_slice(&swap_direct[t + 224..t + 256]);
+    let exec_gas = u32::from_be_bytes(swap_direct[t + 256 + 28..t + 288].try_into().unwrap());
+    let s = 4 + sig_off;
+    let sig_len = u64::from_be_bytes(swap_direct[s + 24..s + 32].try_into().unwrap()) as usize;
+    (
+        amount_in,
+        min_out,
+        quote_id,
+        deadline,
+        block_number,
+        block_hash,
+        exec_gas,
+        sig_len,
+    )
+}
+
 fn setup_taker_world(
     mut cfg: BotConfig,
     pair: TakerPairConfig,
@@ -228,9 +374,11 @@ fn setup_taker_world(
     let snap = two_token_snap(100, 1);
     let usdc = snap.tokens[0].address;
     let wmon = snap.tokens[1].address;
+    let h100 = head_id(100, 0x10, 0x09, t0);
+    let head_ts = h100.timestamp.unwrap_or(1_700_000_100);
     world
         .chain
-        .seed_canonical(head_id(100, 0x10, 0x09, t0), Arc::new(snap), None, false)
+        .seed_canonical(h100, Arc::new(snap), None, false)
         .unwrap();
     seed_mon_val(&mut world, 0.05, t0, now_ns);
     world.signals.apply_delta(
@@ -242,25 +390,35 @@ fn setup_taker_world(
         },
         t0,
     );
-    // Deep, zero-impact lane with $5,000 max input so trade limits dictate requested volume!
+    // Deep, near-zero-impact executable depth plan with $5,000 max input so trade limits govern sizing.
     let depth_epoch = world.chain.chain_epoch();
+    let now_ms = (now_ns / 1_000_000).max(1_000);
+    let deadline = (now_ns / 1_000_000_000).max(head_ts) + 60;
+    let depth = make_executable_depth_snapshot(
+        usdc,
+        wmon,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        now_ms,
+        deadline,
+        0xaa,
+        vec![MooseLaneDepth {
+            max_input_raw: 5_000_000_000, // 5,000 USDC
+            start_offset_wad: 0,
+            slope_wad_per_input: 100_000, // ~1 bps per $1,000 USDC
+            quad_wad_per_input2: 0,
+        }],
+        vec![crate::moose::MooseGasBand {
+            max_input_raw: 5_000_000_000,
+            gas_limit: 600_000,
+        }],
+    );
     world.moose_depths.insert(
         (usdc, wmon),
         CachedPairDepth {
             epoch: depth_epoch,
-            depth: Arc::new(crate::moose::MooseDepthSnapshot {
-                lanes: vec![MooseLaneDepth {
-                    max_input_raw: 5_000_000_000, // 5,000 USDC
-                    start_offset_wad: 0,
-                    slope_wad_per_input: 100_000, // ~1 bps per $1,000 USDC
-                    quad_wad_per_input2: 0,
-                }],
-                routes: vec![],
-                simulation_block: 0,
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                stream: None,
-            }),
+            depth,
             updated_at: t0,
         },
     );
@@ -282,10 +440,11 @@ fn lane1_log(prop_amm: [u8; 20]) -> ChainLog {
 // =============================================================================
 
 #[test]
-fn taker_pair_max_trade_usd_and_policy_scale_bound_quote_request() {
+fn taker_pair_max_trade_usd_and_policy_scale_bound_execution() {
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
-    let cfg = base_config();
+    let mut cfg = base_config();
+    cfg.taker.bundle_fresh_prices = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -297,29 +456,26 @@ fn taker_pair_max_trade_usd_and_policy_scale_bound_quote_request() {
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
 
-    // Part A: Pair max_trade_usd = $100 must cap request (global max is $5,000!).
+    // Part A: Pair max_trade_usd = $100 must cap synchronous swapDirect amountIn (global max is $5,000!).
     let (world, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
     let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
     let cmds = core.step(Event::TimerTick, t0, now_ns);
-    let req = cmds
+    let tx = cmds
         .iter()
         .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r),
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => Some(d),
             _ => None,
         })
-        .expect("must emit FetchMooseQuote");
+        .expect("must synchronously emit TakerSwap SubmitTx from executable depth plan");
+    let (_, _, swap_direct) = decode_submitted_moose_taker_inner(&tx.calldata);
+    let (amount_in, _, _, _, _, _, _, sig_len) = decode_swap_direct_header(&swap_direct);
+    assert_eq!(sig_len, 97, "must use 97-byte DirectPlan signature");
     assert!(
-        req.amount_in_raw <= 100_000_000,
+        (25_000_000..=100_000_000).contains(&amount_in),
         "pair max_trade_usd ($100) ignored: got {} raw USDC",
-        req.amount_in_raw
-    );
-    assert!(
-        (req.max_trade_usd - 100.0).abs() < 1e-6,
-        "req.max_trade_usd should be 100.0, got {}",
-        req.max_trade_usd
+        amount_in
     );
 
     // Part B: RiskPolicy scale 0.1 shrinks effective max to $10 < pair min $25 -> must NOT fire!
@@ -341,22 +497,24 @@ fn taker_pair_max_trade_usd_and_policy_scale_bound_quote_request() {
     );
     let cmds2 = core2.step(Event::TimerTick, t0, now_ns);
     assert!(
-        !cmds2
-            .iter()
-            .any(|c| matches!(c, Command::FetchMooseQuote(_))),
-        "policy-scaled max ($10) below pair min ($25) must suppress quote instead of clamping up"
+        !cmds2.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "policy-scaled max ($10) below pair min ($25) must suppress execution instead of clamping up"
     );
 }
 
 // =============================================================================
-// 2. Market rate invalidation while quote is in flight blocks SubmitTx
+// 2. Market rate invalidation blocks synchronous TakerSwap submission
 // =============================================================================
 
 #[test]
-fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
+fn taker_execution_aborted_when_market_rate_invalidated() {
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
-    let cfg = base_config();
+    let mut cfg = base_config();
+    cfg.taker.bundle_fresh_prices = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -368,22 +526,12 @@ fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
-    let (world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+    let (world, _) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
     let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
 
-    let cmds = core.step(Event::TimerTick, t0, now_ns);
-    let req = cmds
-        .iter()
-        .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
-            _ => None,
-        })
-        .expect("must request Moose quote");
-
-    // Invalidate the required market rate while quote is outstanding!
-    let _ = core.step(
+    // Invalidate the required market rate -> must block TakerSwap submission immediately.
+    let cmds = core.step(
         Event::SignalDelta(SignalDelta::MarketRate {
             key: "usdc_wmon_rate".to_owned(),
             rate: 0.0,
@@ -393,39 +541,12 @@ fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
         t0 + Duration::from_millis(10),
         now_ns + 10_000_000,
     );
-
-    let inner_call = encode_moose_taker_swap_calldata(&[0xaa; 64], 0, 0);
-    let cmds2 = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id,
-            epoch: req.epoch,
-            pair_label: req.pair_label,
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 0,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: inner_call,
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: None,
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
-        t0 + Duration::from_millis(20),
-        now_ns + 20_000_000,
-    );
     assert!(
-        !cmds2
-            .iter()
-            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
-        "invalidated market rate must block TakerSwap submission when quote returns"
+        !cmds.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "invalidated market rate must block TakerSwap submission"
     );
 }
 
@@ -434,12 +555,11 @@ fn taker_quote_aborted_when_market_rate_invalidated_while_in_flight() {
 // =============================================================================
 
 #[test]
-fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
+fn taker_synchronous_min_amount_out_and_policy_spread_reach_encoded_calldata() {
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
     let mut cfg = base_config();
     cfg.taker.bundle_fresh_prices = false;
-    cfg.taker.use_onchain_sizing_call = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -451,7 +571,6 @@ fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
 
     struct ExtraEdgePolicy;
@@ -466,61 +585,23 @@ fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
         }
     }
 
-    let (world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+    let (world, _) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
     let mut core = EngineCore::new(
         world,
         StandardStrategy::defaults(&cfg).with_risk_policy(ExtraEdgePolicy),
     );
 
     let cmds = core.step(Event::TimerTick, t0, now_ns);
-    let req = cmds
+    let tx = cmds
         .iter()
         .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
-            _ => None,
-        })
-        .expect("must emit FetchMooseQuote");
-    assert!(
-        !req.use_onchain_sizing,
-        "use_onchain_sizing_call = false must propagate to FetchMooseQuote"
-    );
-
-    // Worker returns calldata whose initial min_amount_out is 0 and spread is 0.
-    let raw_taker_calldata = encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 0);
-    let cmds2 = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id,
-            epoch: req.epoch,
-            pair_label: req.pair_label,
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 0,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: raw_taker_calldata,
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: None,
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
-        t0 + Duration::from_millis(5),
-        now_ns + 5_000_000,
-    );
-    let tx = cmds2
-        .iter()
-        .find_map(|c| match c {
-            Command::SubmitTx(d) => Some(d.as_ref()),
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.as_ref())
+            }
             Command::SubmitBatch(b) => b.first(),
             _ => None,
         })
-        .expect("must emit TakerSwap SubmitTx");
+        .expect("must synchronously emit TakerSwap SubmitTx");
 
     // Verify bundle_fresh_prices = false used executeTaker (not executeTakerWithPrices).
     let sel_plain = function_selector("executeTaker(address[],bytes)");
@@ -530,22 +611,27 @@ fn taker_post_quote_min_amount_out_and_policy_spread_reach_encoded_calldata() {
         "bundle_fresh_prices = false must use executeTaker instead of executeTakerWithPrices"
     );
 
-    // Decode inner bytes from executeTaker(address[] tokensTouched, bytes takerData):
-    // 4 (sel) + 32 (off_tokens) + 32 (off_data) + 32 (len=2) + 64 (2 addrs) = 164 -> len at 164..196, bytes at 196..
-    let inner_len = u64::from_be_bytes(tx.calldata[188..196].try_into().unwrap()) as usize;
-    let inner = &tx.calldata[196..196 + inner_len];
-    // Inner `executeMooseSwapCalldata(bytes,uint256,uint256)`:
-    // bytes [36..68] = extra_spread_units, bytes [68..100] = min_amount_out_floor!
-    let encoded_spread = u64::from_be_bytes(inner[60..68].try_into().unwrap());
-    let encoded_min_out = u128::from_be_bytes(inner[84..100].try_into().unwrap());
+    let (encoded_spread, encoded_min_out, swap_direct) =
+        decode_submitted_moose_taker_inner(&tx.calldata);
+    let (amount_in, trade_min_out, _, _, anchor_blk, anchor_hash, exec_gas, sig_len) =
+        decode_swap_direct_header(&swap_direct);
     assert_eq!(
         encoded_spread, 1500,
-        "policy extra_edge_bps (15 bps = 1500 units) must be patched into inner calldata"
+        "policy extra_edge_bps (15 bps = 1500 units) must be encoded into inner calldata"
     );
     assert!(
         encoded_min_out > 0,
-        "post-quote computed min_amount_out floor must reach encoded inner calldata (got 0)"
+        "computed min_amount_out floor must reach encoded inner calldata (got 0)"
     );
+    assert_eq!(
+        trade_min_out, encoded_min_out,
+        "swapDirect Trade.minAmountOut must equal planned min_amount_out_floor for SurplusFee safety"
+    );
+    assert!(amount_in <= 100_000_000);
+    assert_eq!(anchor_blk, 100);
+    assert_eq!(anchor_hash, [0x10; 32]);
+    assert_eq!(exec_gas, 600_000);
+    assert_eq!(sig_len, 97);
 }
 
 // =============================================================================
@@ -591,7 +677,6 @@ fn resolve_pair_market_rate_honors_invert_rate_and_strategy_scope() {
         taker_volume_buffer: None,
         min_trade_usd: None,
         max_trade_usd: None,
-        depth_probe_usd: None,
     };
     let rate_a = world
         .resolve_pair_market_rate(&pair_a)
@@ -1078,8 +1163,7 @@ fn heads_only_feed_suspends_trading_and_requests_pinned_resnapshot() {
 fn failed_resnapshot_retries_and_recovers_on_subsequent_blocks_and_ticks() {
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
-    let mut cfg = base_config();
-    cfg.taker.use_depth_stream = false;
+    let cfg = base_config();
     let world = WorldState::new(
         Arc::new(cfg.clone()),
         ShadowMode::Local,
@@ -4808,7 +4892,6 @@ fn signal_bindings_match_scoped_lookups_and_guard_store_identity() {
         taker_volume_buffer: None,
         min_trade_usd: None,
         max_trade_usd: None,
-        depth_probe_usd: None,
     }];
 
     let mut world = WorldState::new(
@@ -4933,7 +5016,6 @@ fn signal_aliases_enforce_immutable_ownership_and_stale_copied_bindings_expire()
         taker_volume_buffer: None,
         min_trade_usd: Some(10.0),
         max_trade_usd: Some(500.0),
-        depth_probe_usd: None,
     }];
     let t0 = Instant::now();
     let now_ns = 1_700_000_000_000_000_000u64;
@@ -5049,18 +5131,17 @@ fn signal_aliases_enforce_immutable_ownership_and_stale_copied_bindings_expire()
 }
 
 // =============================================================================
-// 35. MooseDepthUpdated & MooseQuoteReady preserve routes + simulation_block
+// 35. MooseDepthUpdated preserves routes + simulation_block monotonicity
 // =============================================================================
 
 #[test]
-fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
+fn moose_depth_updated_preserves_routes_and_simulation_block_monotonicity() {
     use crate::moose::{MooseRoute, MooseRouteHop, MooseRoutePool};
     use carlo_core::taker::MooseCurveRaw;
 
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
-    let mut cfg = base_config();
-    cfg.taker.use_depth_stream = false;
+    let cfg = base_config();
     let world = WorldState::new(
         Arc::new(cfg.clone()),
         ShadowMode::Local,
@@ -5152,7 +5233,7 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
     let addrs: Vec<[u8; 20]> = cached.pool_addresses().collect();
     assert_eq!(addrs, vec![pool_a, pool_b]);
 
-    // Current-epoch MooseQuoteReady with coherent depth updates routes & simulation_block.
+    // Newer-block MooseDepthUpdated advances routes & simulation_block.
     let routes_v2 = vec![MooseRoute {
         curve: dummy_curve.clone(),
         hops: vec![MooseRouteHop {
@@ -5175,28 +5256,11 @@ fn moose_depth_and_quote_ready_preserve_routes_and_simulation_block() {
         stream: None,
     });
     let _ = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: 1,
+        Event::MooseDepthUpdated {
+            pair,
             epoch: cur_epoch,
-            pair_label: "USDC->WMON".to_owned(),
-            pair_key: pair,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: 1_000_000,
-                planned_min_amount_out_raw: 900,
-                expected_gross_out_human: 20.0,
-                expected_net_out_human: 19.9,
-                protocol_fee_usd: 0.01,
-                taker_calldata: vec![0xaa],
-                est_tx_gas: 260_000,
-                est_execution_gas: 190_000,
-                used_onchain_sizing: false,
-                depth: Some(Arc::clone(&depth_v2)),
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
+            depth: Arc::clone(&depth_v2),
+        },
         t0 + Duration::from_millis(10),
         now_ns + 10_000_000,
     );
@@ -6200,12 +6264,12 @@ fn duplicate_header_is_idempotent_and_rpc_missing_price_preserves_booked_fee() {
 }
 
 #[test]
-fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires() {
+fn collapsed_depth_blocks_execution_and_old_epoch_depth_expires() {
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
+    let now_ms = now_ns / 1_000_000;
     let mut cfg = base_config();
     cfg.taker.bundle_fresh_prices = false;
-    cfg.taker.use_onchain_sizing_call = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -6217,89 +6281,46 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
     let (world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
     let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
 
-    // Request quote while depth is from epoch 0.
-    let cmds = core.step(Event::TimerTick, t0, now_ns);
-    let req = cmds
-        .iter()
-        .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
-            _ => None,
-        })
-        .expect("must emit FetchMooseQuote");
-
     // Newer depth snapshot at block 101 arrives with collapsed capacity (1 USDC < 25 USDC min).
-    let cur_epoch = core.world.chain.chain_epoch();
-    let collapsed = Arc::new(crate::moose::MooseDepthSnapshot {
-        lanes: vec![MooseLaneDepth {
+    let collapsed = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        1_000_000,
+        101,
+        [0x11; 32],
+        now_ms + 2,
+        1_700_000_200,
+        0xbb,
+        vec![MooseLaneDepth {
             max_input_raw: 1_000_000,
             start_offset_wad: 0,
             slope_wad_per_input: 100_000,
             quad_wad_per_input2: 0,
         }],
-        routes: vec![],
-        simulation_block: 101,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: None,
-    });
-    let _ = core.step(
+        vec![crate::moose::MooseGasBand {
+            max_input_raw: 1_000_000,
+            gas_limit: 600_000,
+        }],
+    );
+    let cmds = core.step(
         Event::MooseDepthUpdated {
             pair: pair_key,
-            epoch: cur_epoch,
+            epoch: 0,
             depth: collapsed,
         },
         t0 + Duration::from_millis(2),
         now_ns + 2_000_000,
     );
-
-    // Older quote from simulation_block 100 returns with deep 5,000 USDC lane -> MUST be rejected!
-    let old_depth = Arc::new(crate::moose::MooseDepthSnapshot {
-        lanes: vec![MooseLaneDepth {
-            max_input_raw: 5_000_000_000,
-            start_offset_wad: 0,
-            slope_wad_per_input: 100_000,
-            quad_wad_per_input2: 0,
-        }],
-        routes: vec![],
-        simulation_block: 100,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: None,
-    });
-    let cmds2 = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id,
-            epoch: req.epoch,
-            pair_label: req.pair_label,
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 1_000,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: Some(old_depth),
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
-        t0 + Duration::from_millis(5),
-        now_ns + 5_000_000,
-    );
     assert!(
-        !cmds2.iter().any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
-        "stale quote from block 100 must not submit after newer depth at block 101"
+        !cmds.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "collapsed capacity below min_trade_usd must block TakerSwap submission"
     );
 
     // After epoch bump, old-epoch depth must become ineligible for fresh_moose_depth().
@@ -6312,12 +6333,12 @@ fn stale_quote_superseded_by_newer_depth_is_rejected_and_old_epoch_depth_expires
 }
 
 // =============================================================================
-// 39. Multi-pair concurrent Moose quotes, pricer tier/bid funding, wake cadence,
+// 39. Multi-pair synchronous selection, pricer tier/bid funding, wake cadence,
 //     send_wake(), and same-turn ActionBuf lifecycle hooks
 // =============================================================================
 
 #[test]
-fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
+fn multi_pair_taker_selection_lifecycle_actions_and_wake_cadence() {
     let t0 = Instant::now();
     let now_ns = 100_000_000_000u64;
 
@@ -6325,9 +6346,7 @@ fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
     let mut cfg = base_config();
     cfg.runtime.idle_tick_ms = 250;
     cfg.runtime.in_flight_tick_ms = 75;
-    cfg.taker.max_concurrent_quotes = 2;
     cfg.taker.bundle_fresh_prices = false;
-    cfg.taker.use_onchain_sizing_call = false;
 
     let (tx, mut rx) = crate::runtime::event_channel(64);
     assert!(tx.send_wake());
@@ -6463,7 +6482,8 @@ fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
         Some(core.world.now + Duration::from_millis(75))
     );
 
-    // 4. Multi-pair MooseTakerPlanner allows two concurrent quotes (one per directed pair).
+    // 4. Multi-pair MooseTakerPlanner selects highest net-surplus pair synchronously on pass 1,
+    //    then fires the second pair on pass 2 while pair 1 is in cooldown, then idles on pass 3.
     let pair_fwd = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -6475,9 +6495,11 @@ fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
     let (mut w2, fwd_key) = setup_taker_world(cfg.clone(), pair_fwd.clone(), t0, now_ns, 22.0);
+    // Give 3 senders so RiskParams + two concurrent TakerSwap legs each have a free EOA.
+    let (pool3, _) = sender_pool(3, 0, 100);
+    w2.senders = Some(pool3);
     let rev_key = (fwd_key.1, fwd_key.0);
     let mut cfg2 = (*w2.cfg).clone();
     cfg2.taker.pairs.push(TakerPairConfig {
@@ -6497,43 +6519,66 @@ fn parallel_moose_quotes_lifecycle_actions_and_wake_cadence() {
     );
     let rev_depth = crate::world::CachedPairDepth {
         epoch: w2.chain.chain_epoch(),
-        depth: Arc::new(crate::moose::MooseDepthSnapshot {
-            lanes: vec![MooseLaneDepth {
-                max_input_raw: 100_000_000_000_000_000_000_000, // 100,000 WMON (18 dec)
+        depth: make_executable_depth_snapshot(
+            rev_key.0,
+            rev_key.1,
+            100_000_000_000_000_000_000_000, // 100,000 WMON (18 dec)
+            100,
+            [0x10; 32],
+            now_ns / 1_000_000,
+            1_700_000_200,
+            0xab,
+            vec![MooseLaneDepth {
+                max_input_raw: 100_000_000_000_000_000_000_000,
                 start_offset_wad: 0,
                 slope_wad_per_input: 0,
                 quad_wad_per_input2: 0,
             }],
-            routes: vec![],
-            simulation_block: 0,
-            est_tx_gas: 250_000,
-            est_execution_gas: 180_000,
-            stream: None,
-        }),
+            vec![crate::moose::MooseGasBand {
+                max_input_raw: 100_000_000_000_000_000_000_000,
+                gas_limit: 600_000,
+            }],
+        ),
         updated_at: t0,
     };
     w2.moose_depths.insert(rev_key, rev_depth);
-    let mut core2 = EngineCore::new(
-        w2,
-        StandardStrategy::defaults(&cfg).with_taker_planner(
-            crate::strategy::MooseTakerPlanner::new(100, 1_000).with_max_concurrent_quotes(2),
-        ),
-    );
+    let mut core2 = EngineCore::new(w2, StandardStrategy::defaults(&cfg));
     let c1 = core2.step(Event::TimerTick, t0, now_ns);
-    let req1 = c1.iter().find_map(|c| match c {
-        Command::FetchMooseQuote(r) => Some(r.clone()),
-        _ => None,
-    }).expect("first pair must emit FetchMooseQuote");
-    let c2 = core2.step(Event::TimerTick, t0 + Duration::from_millis(1), now_ns + 1_000_000);
-    let req2 = c2.iter().find_map(|c| match c {
-        Command::FetchMooseQuote(r) => Some(r.clone()),
-        _ => None,
-    }).expect("second pair must emit concurrent FetchMooseQuote when max_concurrent_quotes = 2");
-    assert_ne!(req1.pair_key, req2.pair_key);
-    let c3 = core2.step(Event::TimerTick, t0 + Duration::from_millis(2), now_ns + 2_000_000);
+    let tx1 = c1
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .expect("first pass must synchronously emit TakerSwap SubmitTx");
+    let c2 = core2.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(1),
+        now_ns + 1_000_000,
+    );
+    let tx2 = c2
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .expect("second pass must synchronously emit TakerSwap SubmitTx for second pair");
+    assert_ne!(tx1.assignment.address, tx2.assignment.address);
+    let c3 = core2.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(2),
+        now_ns + 2_000_000,
+    );
     assert!(
-        !c3.iter().any(|c| matches!(c, Command::FetchMooseQuote(_))),
-        "must stop at max_concurrent_quotes = 2"
+        !c3.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "both pairs in cooldown must emit zero further TakerSwap submissions"
     );
 }
 
@@ -6909,7 +6954,6 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
                         bid_funded_by_contract: false,
                         sender_tier: SenderTier::Any,
                         taker_calldata: vec![0xaa, 0xbb],
-                        used_onchain_sizing: false,
                         target_block: 102,
                         valid_until_block: 105,
                         min_pga_tip_wei: 1_000_000_000,
@@ -6968,13 +7012,11 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
         );
     }
 
-    // 6. Parallel Moose quotes sharing an input token cannot overspend available physical balance.
+    // 6. Multi-pair synchronous Moose planning picks the best profitable leg bounded by pool balance.
     {
         let mut cfg = base_config();
         cfg.taker.enabled = true;
-        cfg.taker.max_concurrent_quotes = 2;
         cfg.taker.bundle_fresh_prices = false;
-        cfg.taker.use_onchain_sizing_call = false;
         cfg.taker.moose_timeout_ms = 750;
         // Add a 3rd token (WETH) so two pairs share USDC as token_in.
         cfg.monte.tokens.push(carlo_core::config::TokenConfig {
@@ -7005,8 +7047,7 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
             monte_strategy_id: None,
             taker_volume_buffer: Some(0.0),
             min_trade_usd: Some(25.0),
-            max_trade_usd: Some(100.0),
-            depth_probe_usd: None,
+            max_trade_usd: Some(200.0),
         };
         let pair_b = TakerPairConfig {
             token_in: "USDC".to_owned(),
@@ -7022,7 +7063,7 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
         cfg_full.taker.pairs.push(pair_b);
         w.cfg = Arc::new(cfg_full);
         w.rebind_signals();
-        // Pool holds ONLY 100 USDC (100_000_000 raw); two pairs both want 100 USDC!
+        // Pool holds ONLY 100 USDC (100_000_000 raw); max_trade_usd is $200!
         let mut snap = (**w.pool().unwrap()).clone();
         snap.tokens[0].physical_balance = 100_000_000;
         snap.tokens[0].accounted_units = 100_000_000;
@@ -7051,19 +7092,26 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
             key_a,
             crate::world::CachedPairDepth {
                 epoch: cur_epoch,
-                depth: Arc::new(crate::moose::MooseDepthSnapshot {
-                    lanes: vec![MooseLaneDepth {
-                        max_input_raw: 100_000_000,
+                depth: make_executable_depth_snapshot(
+                    key_a.0,
+                    key_a.1,
+                    200_000_000,
+                    101,
+                    [0x22; 32],
+                    now_ns / 1_000_000,
+                    1_700_000_200,
+                    0xaa,
+                    vec![MooseLaneDepth {
+                        max_input_raw: 200_000_000,
                         start_offset_wad: 0,
                         slope_wad_per_input: 0,
                         quad_wad_per_input2: 0,
                     }],
-                    routes: vec![],
-                    simulation_block: 0,
-                    est_tx_gas: 250_000,
-                    est_execution_gas: 180_000,
-                    stream: None,
-                }),
+                    vec![crate::moose::MooseGasBand {
+                        max_input_raw: 200_000_000,
+                        gas_limit: 600_000,
+                    }],
+                ),
                 updated_at: t0,
             },
         );
@@ -7071,58 +7119,53 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
             key_b,
             crate::world::CachedPairDepth {
                 epoch: cur_epoch,
-                depth: Arc::new(crate::moose::MooseDepthSnapshot {
-                    lanes: vec![MooseLaneDepth {
-                        max_input_raw: 100_000_000,
+                depth: make_executable_depth_snapshot(
+                    key_b.0,
+                    key_b.1,
+                    200_000_000,
+                    101,
+                    [0x22; 32],
+                    now_ns / 1_000_000,
+                    1_700_000_200,
+                    0xbb,
+                    vec![MooseLaneDepth {
+                        max_input_raw: 200_000_000,
                         start_offset_wad: 0,
                         slope_wad_per_input: 0,
                         quad_wad_per_input2: 0,
                     }],
-                    routes: vec![],
-                    simulation_block: 0,
-                    est_tx_gas: 250_000,
-                    est_execution_gas: 180_000,
-                    stream: None,
-                }),
+                    vec![crate::moose::MooseGasBand {
+                        max_input_raw: 200_000_000,
+                        gas_limit: 600_000,
+                    }],
+                ),
                 updated_at: t0,
             },
         );
-        let mut core = EngineCore::new(
-            w,
-            StandardStrategy::defaults(&cfg).with_taker_planner(
-                crate::strategy::MooseTakerPlanner::new(100, 1_000).with_max_concurrent_quotes(2),
-            ),
-        );
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
         let c1 = core.step(Event::TimerTick, t0, now_ns);
-        let r1 = c1
+        let tx = c1
             .iter()
             .find_map(|c| match c {
-                Command::FetchMooseQuote(r) => Some(r.clone()),
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d.clone())
+                }
                 _ => None,
             })
-            .expect("first quote must launch");
-        let c2 = core.step(
-            Event::TimerTick,
-            t0 + Duration::from_millis(1),
-            now_ns + 1_000_000,
-        );
-        let r2 = c2.iter().find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
-            _ => None,
-        });
-        let total_reserved = r1.amount_in_raw + r2.as_ref().map_or(0, |r| r.amount_in_raw);
+            .expect("best pair must emit TakerSwap SubmitTx synchronously");
+        let (_, _, swap_direct) = decode_submitted_moose_taker_inner(&tx.calldata);
+        let (amount_in, _, _, _, _, _, _, _) = decode_swap_direct_header(&swap_direct);
         assert!(
-            total_reserved <= 100_000_000,
-            "concurrent quotes sharing USDC must not reserve {total_reserved} > 100_000_000 balance"
+            amount_in <= 100_000_000,
+            "synchronous planner must cap input {amount_in} to physical pool balance 100_000_000"
         );
     }
 
-    // 7. Rejected default-planner swap MUST NOT wedge future quoting on unchanged chain_epoch.
+    // 7. Rejected default-planner swap MUST NOT wedge future execution on unchanged chain_epoch.
     {
         let mut cfg = base_config();
         cfg.taker.enabled = true;
         cfg.taker.bundle_fresh_prices = false;
-        cfg.taker.use_onchain_sizing_call = false;
         cfg.taker.cooldown_ms = 0;
         let pair = TakerPairConfig {
             token_in: "USDC".to_owned(),
@@ -7135,11 +7178,10 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
             taker_volume_buffer: Some(0.0),
             min_trade_usd: Some(25.0),
             max_trade_usd: Some(100.0),
-            depth_probe_usd: None,
         };
         // No sender pool -> Core rejects ExecuteTaker as SenderUnavailable; actual balance stays 100 USDC!
         let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
-        w.senders = None;
+        let saved_pool = w.senders.take();
         let mut snap = (**w.pool().unwrap()).clone();
         snap.tokens[0].physical_balance = 100_000_000;
         snap.tokens[0].accounted_units = 100_000_000;
@@ -7151,58 +7193,40 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
             pair_key,
             crate::world::CachedPairDepth {
                 epoch: epoch_before,
-                depth: Arc::new(crate::moose::MooseDepthSnapshot {
-                    lanes: vec![MooseLaneDepth {
+                depth: make_executable_depth_snapshot(
+                    pair_key.0,
+                    pair_key.1,
+                    100_000_000,
+                    101,
+                    [0x22; 32],
+                    now_ns / 1_000_000,
+                    1_700_000_200,
+                    0xcc,
+                    vec![MooseLaneDepth {
                         max_input_raw: 100_000_000,
                         start_offset_wad: 0,
                         slope_wad_per_input: 0,
                         quad_wad_per_input2: 0,
                     }],
-                    routes: vec![],
-                    simulation_block: 0,
-                    est_tx_gas: 250_000,
-                    est_execution_gas: 180_000,
-                    stream: None,
-                }),
+                    vec![crate::moose::MooseGasBand {
+                        max_input_raw: 100_000_000,
+                        gas_limit: 600_000,
+                    }],
+                ),
                 updated_at: t0,
             },
         );
         let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
         let c1 = core.step(Event::TimerTick, t0, now_ns);
-        let req1 = c1
-            .iter()
-            .find_map(|c| match c {
-                Command::FetchMooseQuote(r) => Some(r.clone()),
-                _ => None,
-            })
-            .expect("first quote must launch");
-        let _ = core.step(
-            Event::MooseQuoteReady(MooseQuoteResponse {
-                request_id: req1.request_id,
-                epoch: req1.epoch,
-                pair_label: req1.pair_label,
-                pair_key,
-                in_idx: 0,
-                out_idx: 1,
-                result: Ok(MooseQuoteData {
-                    amount_in_raw: 100_000_000,
-                    planned_min_amount_out_raw: 1_000,
-                    expected_gross_out_human: 2_200.0,
-                    expected_net_out_human: 2_199.0,
-                    protocol_fee_usd: 0.01,
-                    taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
-                    est_tx_gas: 250_000,
-                    est_execution_gas: 180_000,
-                    used_onchain_sizing: false,
-                    depth: None,
-                }),
-                http_status: None,
-                retry_after_ms: None,
-            }),
-            t0 + Duration::from_millis(5),
-            now_ns + 5_000_000,
+        assert!(
+            !c1.iter().any(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+            )),
+            "missing sender pool must reject ExecuteTaker cleanly"
         );
-        // Ordinary next block arrives with unchanged chain_epoch and unchanged 100 USDC balance!
+        // Restore senders and advance ordinary next block with unchanged chain_epoch!
+        core.world.senders = saved_pool;
         let mut snap2 = (**core.world.pool().unwrap()).clone();
         snap2.block_number = 102;
         let c_next = core.step(
@@ -7219,8 +7243,11 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
         );
         assert_eq!(core.world.chain.chain_epoch(), epoch_before);
         assert!(
-            c_next.iter().any(|c| matches!(c, Command::FetchMooseQuote(_))),
-            "default planner must keep quoting after a rejected swap on unchanged chain_epoch"
+            c_next.iter().any(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+            )),
+            "default planner must resume execution after a rejected swap on unchanged chain_epoch"
         );
     }
 
@@ -8057,20 +8084,20 @@ fn engine_core_dynamic_venue_actions_and_opt_in_mid_block_tx_logs() {
 
 #[test]
 fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
-    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+    use crate::moose::{MooseDepthSnapshot, MooseGasBand};
     use crate::protocol::MooseDepthAnchorUpdate;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let t0 = Instant::now();
     let now_ns = 1_750_000_000_000_000_000u64;
     let now_ms = now_ns / 1_000_000;
+    let now_secs = now_ms / 1_000;
 
-    // 1. Default `use_depth_stream = true` suppresses legacy `Command::RefreshMooseDepths`;
-    //    `use_depth_stream = false` preserves periodic polling fallback.
+    // 1. Setup streamed taker core with `cooldown_ms = 200` and `bundle_fresh_prices = false`.
     let mut cfg_stream = base_config();
     cfg_stream.taker.enabled = true;
-    cfg_stream.taker.use_depth_stream = true;
-    cfg_stream.taker.depth_refresh_secs = 2;
+    cfg_stream.taker.bundle_fresh_prices = false;
+    cfg_stream.taker.cooldown_ms = 200;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -8082,10 +8109,9 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
         taker_volume_buffer: Some(0.25),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
     let (mut world_s, pair_key) =
-        setup_taker_world(cfg_stream.clone(), pair.clone(), t0, now_ns, 22.0);
+        setup_taker_world(cfg_stream.clone(), pair, t0, now_ns, 22.0);
     world_s.moose_depths.clear();
 
     let on_event_calls = Arc::new(AtomicUsize::new(0));
@@ -8111,52 +8137,30 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
         },
     );
 
-    let tick_cmds = core.step(Event::TimerTick, t0, now_ns);
-    assert!(
-        !tick_cmds
-            .iter()
-            .any(|c| matches!(c, Command::RefreshMooseDepths { .. })),
-        "use_depth_stream=true must not schedule legacy RefreshMooseDepths polling"
-    );
-
-    let mut cfg_poll = cfg_stream.clone();
-    cfg_poll.taker.use_depth_stream = false;
-    let (world_p, _) = setup_taker_world(cfg_poll.clone(), pair, t0, now_ns, 22.0);
-    let mut core_poll = EngineCore::new(world_p, StandardStrategy::defaults(&cfg_poll));
-    let poll_cmds = core_poll.step(Event::TimerTick, t0, now_ns);
-    assert!(
-        poll_cmds
-            .iter()
-            .any(|c| matches!(c, Command::RefreshMooseDepths { .. })),
-        "use_depth_stream=false must retain legacy RefreshMooseDepths polling"
-    );
-
-    // 2. Push-stream `MooseDepthUpdated` (epoch=0) binds to current chain_epoch and wakes strategy.
+    // 2. Push-stream `MooseDepthUpdated` (epoch=0) binds to current chain_epoch, wakes strategy,
+    //    and synchronously emits `Command::SubmitTx` (TakerSwap) on the exact same turn!
     let mat_a = [0xaa; 32];
-    let stream_depth = Arc::new(MooseDepthSnapshot {
-        lanes: vec![MooseLaneDepth {
+    let dl1 = now_secs + 30;
+    let stream_depth = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        now_ms,
+        dl1,
+        0xaa,
+        vec![MooseLaneDepth {
             max_input_raw: 5_000_000_000,
             start_offset_wad: 0,
             slope_wad_per_input: 100_000,
             quad_wad_per_input2: 0,
         }],
-        routes: vec![],
-        simulation_block: 100,
-        est_tx_gas: 1_500_000,
-        est_execution_gas: 220_000,
-        stream: Some(MooseDepthStreamMeta {
-            material_id: mat_a,
-            routes_hash: [0x11; 32],
-            anchor_block_hash: [0x10; 32],
-            anchor_head_time_unix_ms: now_ms,
-            book_block: 100,
+        vec![MooseGasBand {
             max_input_raw: 5_000_000_000,
-            gas_bands: vec![MooseGasBand {
-                max_input_raw: 5_000_000_000,
-                gas_limit: 220_000,
-            }],
-        }),
-    });
+            gas_limit: 620_000,
+        }],
+    );
     let calls_before_depth = on_event_calls.load(Ordering::Relaxed);
     let cmds_depth = core.step(
         Event::MooseDepthUpdated {
@@ -8168,21 +8172,30 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
         now_ns + 50_000_000,
     );
     assert_eq!(on_event_calls.load(Ordering::Relaxed), calls_before_depth + 1);
-    let req = cmds_depth
+    let tx1 = cmds_depth
         .iter()
         .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
             _ => None,
         })
-        .expect("streamed depth update must trigger FetchMooseQuote");
+        .expect("streamed executable depth update must synchronously trigger TakerSwap SubmitTx");
+    let (_, _, sd1) = decode_submitted_moose_taker_inner(&tx1.calldata);
+    let (_, _, qid1, d1, blk1, hash1, gas1, sig_len1) = decode_swap_direct_header(&sd1);
+    assert_eq!(blk1, 100);
+    assert_eq!(hash1, [0x10; 32]);
+    assert_eq!(d1, dl1);
+    assert_eq!(gas1, 620_000);
+    assert_eq!(sig_len1, 97);
 
-    // 3. Same-block non-stream `/v1/quote` depth must NOT clobber streamed `MooseDepthStreamMeta`.
-    let quote_same_block = Arc::new(MooseDepthSnapshot {
+    // 3. Same-block non-stream depth must NOT clobber streamed `MooseDepthStreamMeta`.
+    let non_stream_same_block = Arc::new(MooseDepthSnapshot {
         lanes: stream_depth.lanes.clone(),
         routes: vec![],
         simulation_block: 100,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
+        est_tx_gas: 1_500_000,
+        est_execution_gas: 600_000,
         stream: None,
     });
     let cur_epoch = core.world.chain.chain_epoch();
@@ -8190,7 +8203,7 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
         Event::MooseDepthUpdated {
             pair: pair_key,
             epoch: cur_epoch,
-            depth: quote_same_block,
+            depth: non_stream_same_block,
         },
         t0 + Duration::from_millis(60),
         now_ns + 60_000_000,
@@ -8207,18 +8220,24 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
         mat_a
     );
 
-    // 4. `MooseDepthAnchorUpdated` refreshes simulation_block to 101 in-place, keeps book_block=100,
-    //    and does NOT spuriously invoke `Strategy::on_event`.
+    // 4. `MooseDepthAnchorUpdated` refreshes simulation_block, quote_id, deadline, block_hash, and
+    //    97-byte signature in-place, keeps book_block=100, and does NOT spuriously invoke Strategy.
+    let qid2 = [0xee; 32];
+    let dl2 = now_secs + 35;
+    let sig2 = make_test_plan_sig(5_000_000_000, 0xee);
     let calls_before_anchor = on_event_calls.load(Ordering::Relaxed);
     let _ = core.step(
-        Event::MooseDepthAnchorUpdated(MooseDepthAnchorUpdate {
+        Event::MooseDepthAnchorUpdated(Box::new(MooseDepthAnchorUpdate {
             pair: pair_key,
             epoch: 0,
             material_id: mat_a,
+            quote_id: qid2,
+            deadline: dl2,
             block_number: 101,
             block_hash: [0x11; 32],
             head_time_unix_ms: now_ms + 400,
-        }),
+            plan_signature: sig2,
+        })),
         t0 + Duration::from_millis(400),
         now_ns + 400_000_000,
     );
@@ -8230,49 +8249,36 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
     let after_anchor = core.world.fresh_moose_depth(pair_key).unwrap();
     assert_eq!(after_anchor.depth.simulation_block, 101);
     assert_eq!(after_anchor.depth.book_block(), 100);
+    let refreshed_plan = after_anchor.depth.executable_plan().unwrap();
+    assert_eq!(refreshed_plan.quote_id, qid2);
+    assert_eq!(refreshed_plan.deadline, dl2);
+    assert_eq!(refreshed_plan.anchor_block_number, 101);
+    assert_eq!(refreshed_plan.anchor_block_hash, [0x11; 32]);
+    assert_eq!(refreshed_plan.plan_signature, sig2);
 
-    // 5. In-flight `/v1/quote` simulated at block 100 MUST still be accepted after block 101 anchor
-    //    because `book_block()` remained 100!
-    let quote_depth_100 = Arc::new(MooseDepthSnapshot {
-        lanes: stream_depth.lanes.clone(),
-        routes: vec![],
-        simulation_block: 100,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: None,
-    });
-    let cmds_quote = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id,
-            epoch: req.epoch,
-            pair_label: req.pair_label,
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 1_000,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: Some(quote_depth_100),
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
+    // 5. Next synchronous execution (after 200ms cooldown) uses the refreshed anchor & quoteId!
+    let cmds_next = core.step(
+        Event::TimerTick,
         t0 + Duration::from_millis(450),
         now_ns + 450_000_000,
     );
-    assert!(
-        cmds_quote
-            .iter()
-            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
-        "anchor-only block advance on unchanged materialId must not spuriously discard valid quote"
-    );
+    let tx2 = cmds_next
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .expect("next taker pass after cooldown must use refreshed anchor");
+    let (_, _, sd2) = decode_submitted_moose_taker_inner(&tx2.calldata);
+    let (_, _, got_qid2, got_dl2, got_blk2, got_hash2, _, _) = decode_swap_direct_header(&sd2);
+    assert_ne!(got_qid2, qid1);
+    assert_eq!(got_qid2, qid2);
+    assert_eq!(got_dl2, dl2);
+    assert_eq!(got_blk2, 101);
+    assert_eq!(got_hash2, [0x11; 32]);
+    assert!(tx2.target_block >= 102, "target_block must be strictly > anchor blockNumber 101");
 
     // 6. Independent 12-second expiry & 2-second future clock-skew check on `fresh_moose_depth`.
     core.world.now = t0 + Duration::from_millis(400 + 11_999);
@@ -8290,6 +8296,14 @@ fn moose_depth_stream_lifecycle_anchor_expiry_and_planner_book_block_rules() {
     core.world.now = t0 + Duration::from_millis(400);
     core.world.now_unix_ns = (now_ms + 400 - 2_001) * 1_000_000;
     assert!(core.world.fresh_moose_depth(pair_key).is_none());
+
+    // Deadline expiry also invalidates fresh_moose_depth even if anchor_head_time is recent.
+    core.world.now = t0 + Duration::from_millis(400);
+    core.world.now_unix_ns = dl2 * 1_000_000_000;
+    assert!(
+        core.world.fresh_moose_depth(pair_key).is_none(),
+        "expired DirectPlan deadline must invalidate fresh_moose_depth"
+    );
 
     // Restore valid clock, verify `MooseDepthUnavailable` removes only target pair and
     // `MooseDepthReset` clears everything.
@@ -8837,15 +8851,15 @@ fn eth_call_at_block_hash_refuses_unverified_numeric_fallback_on_eip1898_rejecti
 // =============================================================================
 
 #[test]
-fn moose_stream_exclusive_ownership_prevents_quote_overwrite_and_resurrection() {
-    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+fn moose_stream_exclusive_ownership_prevents_non_stream_overwrite_and_resurrection() {
+    use crate::moose::{MooseDepthSnapshot, MooseGasBand};
     use crate::protocol::MooseDepthAnchorUpdate;
 
     let t0 = Instant::now();
     let now_ms = 1_750_000_000_000u64;
     let now_ns = now_ms * 1_000_000;
+    let now_secs = now_ms / 1_000;
     let mut cfg = base_config();
-    cfg.taker.use_depth_stream = true;
     cfg.taker.bundle_fresh_prices = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
@@ -8858,7 +8872,6 @@ fn moose_stream_exclusive_ownership_prevents_quote_overwrite_and_resurrection() 
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
     let (mut world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
     world.moose_depths.clear();
@@ -8871,25 +8884,21 @@ fn moose_stream_exclusive_ownership_prevents_quote_overwrite_and_resurrection() 
         slope_wad_per_input: 100_000,
         quad_wad_per_input2: 0,
     };
-    let stream_book = Arc::new(MooseDepthSnapshot {
-        lanes: vec![lane.clone()],
-        routes: vec![],
-        simulation_block: 100,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: Some(MooseDepthStreamMeta {
-            material_id: mat_a,
-            routes_hash: [0x11; 32],
-            anchor_block_hash: [0x01; 32],
-            anchor_head_time_unix_ms: now_ms,
-            book_block: 100,
+    let stream_book = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        now_ms,
+        now_secs + 30,
+        0xaa,
+        vec![lane.clone()],
+        vec![MooseGasBand {
             max_input_raw: 5_000_000_000,
-            gas_bands: vec![MooseGasBand {
-                max_input_raw: 5_000_000_000,
-                gas_limit: 180_000,
-            }],
-        }),
-    });
+            gas_limit: 600_000,
+        }],
+    );
 
     let cmds = core.step(
         Event::MooseDepthUpdated {
@@ -8900,117 +8909,73 @@ fn moose_stream_exclusive_ownership_prevents_quote_overwrite_and_resurrection() 
         t0 + Duration::from_millis(10),
         now_ns + 10_000_000,
     );
-    let req = cmds
-        .iter()
-        .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
-            _ => None,
-        })
-        .expect("streamed depth must trigger FetchMooseQuote");
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "streamed executable depth must synchronously trigger TakerSwap SubmitTx"
+    );
 
-    // 1. Exact quote returning at a HIGHER block (101) must NOT overwrite streamed book A @ 100!
-    let quote_depth_101 = Arc::new(MooseDepthSnapshot {
-        lanes: vec![lane.clone()],
+    // 1. Non-stream depth update even at a HIGHER block (101) must NOT overwrite streamed book A @ 100!
+    let cur_epoch = core.world.chain.chain_epoch();
+    let non_stream_101 = Arc::new(MooseDepthSnapshot {
+        lanes: vec![lane],
         routes: vec![],
         simulation_block: 101,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
+        est_tx_gas: 1_500_000,
+        est_execution_gas: 600_000,
         stream: None,
     });
     let _ = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id,
-            epoch: req.epoch,
-            pair_label: req.pair_label.clone(),
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 1_000,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: Some(quote_depth_101),
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
+        Event::MooseDepthUpdated {
+            pair: pair_key,
+            epoch: cur_epoch,
+            depth: non_stream_101,
+        },
         t0 + Duration::from_millis(20),
         now_ns + 20_000_000,
     );
-    let after_q = core.world.fresh_moose_depth(pair_key).unwrap();
-    assert_eq!(after_q.depth.stream.as_ref().unwrap().material_id, mat_a);
-    assert_eq!(after_q.depth.simulation_block, 100);
+    let after_non_stream = core.world.fresh_moose_depth(pair_key).unwrap();
+    assert_eq!(
+        after_non_stream.depth.stream.as_ref().unwrap().material_id,
+        mat_a
+    );
+    assert_eq!(after_non_stream.depth.simulation_block, 100);
 
     // 2. Subsequent stream anchor for mat_a @ block 102 MUST still apply cleanly!
+    let sig_102 = make_test_plan_sig(5_000_000_000, 0x12);
     let _ = core.step(
-        Event::MooseDepthAnchorUpdated(MooseDepthAnchorUpdate {
+        Event::MooseDepthAnchorUpdated(Box::new(MooseDepthAnchorUpdate {
             pair: pair_key,
             epoch: 0,
             material_id: mat_a,
+            quote_id: [0x12; 32],
+            deadline: now_secs + 35,
             block_number: 102,
             block_hash: [0x02; 32],
             head_time_unix_ms: now_ms + 300,
-        }),
+            plan_signature: sig_102,
+        })),
         t0 + Duration::from_millis(300),
         now_ns + 300_000_000,
     );
     let after_anchor = core.world.fresh_moose_depth(pair_key).unwrap();
     assert_eq!(after_anchor.depth.simulation_block, 102);
     assert_eq!(after_anchor.depth.book_block(), 100);
+    assert_eq!(
+        after_anchor.depth.executable_plan().unwrap().plan_signature,
+        sig_102
+    );
 
-    // 3. Exact quote arriving AFTER `MooseDepthUnavailable` must NEVER resurrect the withdrawn book!
+    // 3. `MooseDepthUnavailable` withdraws direction cleanly and `MooseDepthReset` clears cache.
     let _ = core.step(
         Event::MooseDepthUnavailable { pair: pair_key },
         t0 + Duration::from_millis(350),
         now_ns + 350_000_000,
     );
     assert!(!core.world.moose_depths.contains_key(&pair_key));
-    let quote_depth_103 = Arc::new(MooseDepthSnapshot {
-        lanes: vec![lane.clone()],
-        routes: vec![],
-        simulation_block: 103,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: None,
-    });
-    let _ = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id + 1,
-            epoch: req.epoch,
-            pair_label: req.pair_label.clone(),
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 1_000,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: Some(quote_depth_103),
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
-        t0 + Duration::from_millis(360),
-        now_ns + 360_000_000,
-    );
-    assert!(
-        !core.world.moose_depths.contains_key(&pair_key),
-        "exact quote arriving after MooseDepthUnavailable must never resurrect withdrawn depth"
-    );
 
-    // 4. Exact quote arriving AFTER `MooseDepthReset` must NEVER resurrect the cache!
     let _ = core.step(
         Event::MooseDepthUpdated {
             pair: pair_key,
@@ -9020,58 +8985,24 @@ fn moose_stream_exclusive_ownership_prevents_quote_overwrite_and_resurrection() 
         t0 + Duration::from_millis(400),
         now_ns + 400_000_000,
     );
+    assert!(core.world.moose_depths.contains_key(&pair_key));
     let _ = core.step(
         Event::MooseDepthReset,
         t0 + Duration::from_millis(410),
         now_ns + 410_000_000,
     );
-    let _ = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id + 2,
-            epoch: req.epoch,
-            pair_label: req.pair_label,
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Ok(MooseQuoteData {
-                amount_in_raw: req.amount_in_raw,
-                planned_min_amount_out_raw: 1_000,
-                expected_gross_out_human: 2_200.0,
-                expected_net_out_human: 2_199.0,
-                protocol_fee_usd: 0.01,
-                taker_calldata: encode_moose_taker_swap_calldata(&[0xbb; 64], 0, 1_000),
-                est_tx_gas: 250_000,
-                est_execution_gas: 180_000,
-                used_onchain_sizing: false,
-                depth: Some(Arc::new(MooseDepthSnapshot {
-                    lanes: vec![lane],
-                    routes: vec![],
-                    simulation_block: 104,
-                    est_tx_gas: 250_000,
-                    est_execution_gas: 180_000,
-                    stream: None,
-                })),
-            }),
-            http_status: None,
-            retry_after_ms: None,
-        }),
-        t0 + Duration::from_millis(420),
-        now_ns + 420_000_000,
-    );
-    assert!(
-        core.world.moose_depths.is_empty(),
-        "exact quote arriving after MooseDepthReset must never resurrect cleared depth cache"
-    );
+    assert!(core.world.moose_depths.is_empty());
 }
 
 #[test]
 fn moose_stream_applies_block_regression_in_wire_order_so_anchors_stay_in_sync() {
-    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+    use crate::moose::MooseGasBand;
     use crate::protocol::MooseDepthAnchorUpdate;
 
     let t0 = Instant::now();
     let now_ms = 1_750_000_000_000u64;
     let now_ns = now_ms * 1_000_000;
+    let now_secs = now_ms / 1_000;
     let cfg = base_config();
     let world = WorldState::new(
         Arc::new(cfg.clone()),
@@ -9098,25 +9029,21 @@ fn moose_stream_applies_block_regression_in_wire_order_so_anchors_stay_in_sync()
         quad_wad_per_input2: 0,
     };
     let make_stream_book = |mat_byte: u8, block: u64, ts_ms: u64| {
-        Arc::new(MooseDepthSnapshot {
-            lanes: vec![lane.clone()],
-            routes: vec![],
-            simulation_block: block,
-            est_tx_gas: 250_000,
-            est_execution_gas: 180_000,
-            stream: Some(MooseDepthStreamMeta {
-                material_id: [mat_byte; 32],
-                routes_hash: [0x22; 32],
-                anchor_block_hash: [block as u8; 32],
-                anchor_head_time_unix_ms: ts_ms,
-                book_block: block,
+        make_executable_depth_snapshot(
+            pair.0,
+            pair.1,
+            5_000_000_000,
+            block,
+            [block as u8; 32],
+            ts_ms,
+            now_secs + 30,
+            mat_byte,
+            vec![lane.clone()],
+            vec![MooseGasBand {
                 max_input_raw: 5_000_000_000,
-                gas_bands: vec![MooseGasBand {
-                    max_input_raw: 5_000_000_000,
-                    gas_limit: 180_000,
-                }],
-            }),
-        })
+                gas_limit: 600_000,
+            }],
+        )
     };
 
     // Material A @ block 100, followed by wire-order replacement material B @ block 99.
@@ -9144,15 +9071,19 @@ fn moose_stream_applies_block_regression_in_wire_order_so_anchors_stay_in_sync()
     assert_eq!(cur.depth.book_block(), 99);
 
     // Subsequent anchor for B @ block 101 MUST apply cleanly!
+    let sig_101 = make_test_plan_sig(5_000_000_000, 0x65);
     let _ = core.step(
-        Event::MooseDepthAnchorUpdated(MooseDepthAnchorUpdate {
+        Event::MooseDepthAnchorUpdated(Box::new(MooseDepthAnchorUpdate {
             pair,
             epoch: 0,
             material_id: [0xbb; 32],
+            quote_id: [0x65; 32],
+            deadline: now_secs + 35,
             block_number: 101,
             block_hash: [0x65; 32],
             head_time_unix_ms: now_ms + 400,
-        }),
+            plan_signature: sig_101,
+        })),
         t0 + Duration::from_millis(400),
         now_ns + 400_000_000,
     );
@@ -9160,17 +9091,19 @@ fn moose_stream_applies_block_regression_in_wire_order_so_anchors_stay_in_sync()
     assert_eq!(after.depth.stream.as_ref().unwrap().material_id, [0xbb; 32]);
     assert_eq!(after.depth.simulation_block, 101);
     assert_eq!(after.depth.book_block(), 99);
+    assert_eq!(after.depth.executable_plan().unwrap().quote_id, [0x65; 32]);
 }
 
 #[test]
 fn moose_planner_enforces_direction_max_input_below_lane_sum_and_gas_bands() {
-    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+    use crate::moose::MooseGasBand;
 
     let t0 = Instant::now();
     let now_ms = 1_750_000_000_000u64;
     let now_ns = now_ms * 1_000_000;
+    let now_secs = now_ms / 1_000;
     let mut cfg = base_config();
-    cfg.taker.use_depth_stream = true;
+    cfg.taker.bundle_fresh_prices = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -9182,7 +9115,6 @@ fn moose_planner_enforces_direction_max_input_below_lane_sum_and_gas_bands() {
         taker_volume_buffer: Some(0.25),
         min_trade_usd: Some(10.0),
         max_trade_usd: Some(500.0),
-        depth_probe_usd: None,
     };
     let (mut world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
     world.moose_depths.clear();
@@ -9190,8 +9122,16 @@ fn moose_planner_enforces_direction_max_input_below_lane_sum_and_gas_bands() {
 
     // Summed lane capacity = 100 USDC (60 + 40), but Moose direction maxInput = 40 USDC!
     let cap_raw: u128 = 40_000_000;
-    let depth = Arc::new(MooseDepthSnapshot {
-        lanes: vec![
+    let depth = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        cap_raw,
+        100,
+        [0x10; 32],
+        now_ms,
+        now_secs + 30,
+        0xaa,
+        vec![
             MooseLaneDepth {
                 max_input_raw: 60_000_000,
                 start_offset_wad: 0,
@@ -9205,33 +9145,21 @@ fn moose_planner_enforces_direction_max_input_below_lane_sum_and_gas_bands() {
                 quad_wad_per_input2: 0,
             },
         ],
-        routes: vec![],
-        simulation_block: 100,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: Some(MooseDepthStreamMeta {
-            material_id: [0xaa; 32],
-            routes_hash: [0x11; 32],
-            anchor_block_hash: [0x01; 32],
-            anchor_head_time_unix_ms: now_ms,
-            book_block: 100,
-            max_input_raw: cap_raw,
-            gas_bands: vec![
-                MooseGasBand {
-                    max_input_raw: 20_000_000,
-                    gas_limit: 160_000,
-                },
-                MooseGasBand {
-                    max_input_raw: cap_raw,
-                    gas_limit: 210_000,
-                },
-            ],
-        }),
-    });
+        vec![
+            MooseGasBand {
+                max_input_raw: 20_000_000,
+                gas_limit: 550_000,
+            },
+            MooseGasBand {
+                max_input_raw: cap_raw,
+                gas_limit: 720_000,
+            },
+        ],
+    );
 
     assert_eq!(depth.direction_max_input_raw(), Some(cap_raw));
-    assert_eq!(depth.estimate_engine_gas_for(20_000_000), Some(160_000));
-    assert_eq!(depth.estimate_engine_gas_for(cap_raw), Some(210_000));
+    assert_eq!(depth.estimate_engine_gas_for(20_000_000), Some(550_000));
+    assert_eq!(depth.estimate_engine_gas_for(cap_raw), Some(720_000));
     assert_eq!(
         depth.estimate_engine_gas_for(cap_raw + 1),
         None,
@@ -9247,33 +9175,40 @@ fn moose_planner_enforces_direction_max_input_below_lane_sum_and_gas_bands() {
         t0 + Duration::from_millis(10),
         now_ns + 10_000_000,
     );
-    let req = cmds
+    let tx = cmds
         .iter()
         .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
             _ => None,
         })
-        .expect("capped opportunity must still emit FetchMooseQuote");
+        .expect("capped opportunity must synchronously emit TakerSwap SubmitTx");
+    let (_, _, swap_direct) = decode_submitted_moose_taker_inner(&tx.calldata);
+    let (amount_in, _, _, _, _, _, exec_gas, sig_len) = decode_swap_direct_header(&swap_direct);
+    assert_eq!(sig_len, 97);
     assert!(
-        req.amount_in_raw <= cap_raw,
+        amount_in <= cap_raw,
         "planner requested {} raw input exceeding Moose direction maxInput {}",
-        req.amount_in_raw,
+        amount_in,
         cap_raw
     );
-    assert_eq!(req.direction_max_input_raw, Some(cap_raw));
+    assert_eq!(
+        exec_gas, 720_000,
+        "planner must select the covering gasBand for amount_in={amount_in}"
+    );
 }
 
 #[test]
-fn moose_exact_quote_429_retry_after_suppresses_immediate_retries_across_pairs() {
-    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+fn moose_executable_plan_enforces_anchor_reorg_lag_deadline_and_atomic_price_bundling() {
+    use crate::moose::MooseGasBand;
 
     let t0 = Instant::now();
     let now_ms = 1_750_000_000_000u64;
     let now_ns = now_ms * 1_000_000;
+    let now_secs = now_ms / 1_000;
     let mut cfg = base_config();
-    cfg.taker.use_depth_stream = true;
-    cfg.runtime.taker_backoff_base_ms = 200;
-    cfg.runtime.taker_backoff_max_ms = 5_000;
+    cfg.taker.bundle_fresh_prices = true;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -9285,135 +9220,151 @@ fn moose_exact_quote_429_retry_after_suppresses_immediate_retries_across_pairs()
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
     let (mut world, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
     world.moose_depths.clear();
     let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
 
-    let make_book = |mat_byte: u8, ts_ms: u64| {
-        Arc::new(MooseDepthSnapshot {
-            lanes: vec![MooseLaneDepth {
-                max_input_raw: 5_000_000_000,
-                start_offset_wad: 0,
-                slope_wad_per_input: 100_000,
-                quad_wad_per_input2: 0,
-            }],
-            routes: vec![],
-            simulation_block: 100,
-            est_tx_gas: 250_000,
-            est_execution_gas: 180_000,
-            stream: Some(MooseDepthStreamMeta {
-                material_id: [mat_byte; 32],
-                routes_hash: [0x11; 32],
-                anchor_block_hash: [0x01; 32],
-                anchor_head_time_unix_ms: ts_ms,
-                book_block: 100,
-                max_input_raw: 5_000_000_000,
-                gas_bands: vec![MooseGasBand {
-                    max_input_raw: 5_000_000_000,
-                    gas_limit: 180_000,
-                }],
-            }),
-        })
-    };
+    let lane = vec![MooseLaneDepth {
+        max_input_raw: 5_000_000_000,
+        start_offset_wad: 0,
+        slope_wad_per_input: 100_000,
+        quad_wad_per_input2: 0,
+    }];
+    let bands = vec![MooseGasBand {
+        max_input_raw: 5_000_000_000,
+        gas_limit: 600_000,
+    }];
 
-    let cmds1 = core.step(
+    // 1. Reorged anchor blockHash contradicting active ProposalTree at block 100 ([0x10; 32]) -> BLOCKED!
+    let reorged = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        100,
+        [0xfe; 32], // contradicts active_block_hash_at(100) == [0x10; 32]!
+        now_ms,
+        now_secs + 30,
+        0xa1,
+        lane.clone(),
+        bands.clone(),
+    );
+    let cmds_reorg = core.step(
         Event::MooseDepthUpdated {
             pair: pair_key,
             epoch: 0,
-            depth: make_book(0xaa, now_ms),
+            depth: reorged,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert!(
+        !cmds_reorg.iter().any(|c| matches!(c, Command::SubmitTx(_))),
+        "reorged anchor blockHash contradicting ProposalTree must never submit"
+    );
+
+    // 2. Stale anchor lag (> 60 blocks behind head 100 -> anchor block 30) -> BLOCKED!
+    let stale_lag = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        30,
+        [0x30; 32],
+        now_ms,
+        now_secs + 30,
+        0xa2,
+        lane.clone(),
+        bands.clone(),
+    );
+    let cmds_lag = core.step(
+        Event::MooseDepthUpdated {
+            pair: pair_key,
+            epoch: 0,
+            depth: stale_lag,
         },
         t0 + Duration::from_millis(10),
         now_ns + 10_000_000,
     );
-    let req = cmds1
-        .iter()
-        .find_map(|c| match c {
-            Command::FetchMooseQuote(r) => Some(r.clone()),
-            _ => None,
-        })
-        .expect("initial depth must trigger FetchMooseQuote");
+    assert!(
+        !cmds_lag.iter().any(|c| matches!(c, Command::SubmitTx(_))),
+        "anchor lag > 60 blocks behind active head must never submit"
+    );
 
-    // Exact quote returns HTTP 429 with Retry-After: 3s (3_000 ms).
-    let _ = core.step(
-        Event::MooseQuoteReady(MooseQuoteResponse {
-            request_id: req.request_id,
-            epoch: req.epoch,
-            pair_label: req.pair_label,
-            pair_key,
-            in_idx: 0,
-            out_idx: 1,
-            result: Err("Moose /v1/quote rate-limited (HTTP 429): busy".to_owned()),
-            http_status: Some(429),
-            retry_after_ms: Some(3_000),
-        }),
+    // 3. Valid plan on canonical block 100 + moved WMON fair price (0.05 -> 0.051):
+    //    `SignalsUpdated` synchronously emits ONE `executeTakerWithPrices` tx AND suppresses
+    //    the duplicate standalone Maker `pushPrices` tx on the exact same turn!
+    let valid_plan = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        now_ms,
+        now_secs + 30,
+        0xa3,
+        lane,
+        bands,
+    );
+    core.world.moose_depths.insert(
+        pair_key,
+        CachedPairDepth {
+            epoch: core.world.chain.chain_epoch(),
+            depth: valid_plan,
+            updated_at: t0 + Duration::from_millis(15),
+        },
+    );
+    seed_mon_val(
+        &mut core.world,
+        0.051,
         t0 + Duration::from_millis(20),
         now_ns + 20_000_000,
     );
-
-    // 1ms later, an unrelated direction AND the rate-limited direction both receive fresh books:
-    // depth ingestion must continue, while ZERO exact-quote requests fire before Retry-After!
-    let unrelated = ([0xaa; 20], [0xbb; 20]);
-    let cmds_unrel = core.step(
-        Event::MooseDepthUpdated {
-            pair: unrelated,
-            epoch: 0,
-            depth: make_book(0xcc, now_ms + 21),
+    let cmds_bundled = core.step(
+        Event::SignalsUpdated {
+            generation: 99,
+            dirty_count: 1,
         },
-        t0 + Duration::from_millis(21),
-        now_ns + 21_000_000,
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
     );
-    assert!(
-        !cmds_unrel
-            .iter()
-            .any(|c| matches!(c, Command::FetchMooseQuote(_))),
-        "unrelated depth update 1ms after 429 must not retry exact quote"
+    let submitted: Vec<&TxDispatch> = cmds_bundled
+        .iter()
+        .filter_map(|c| match c {
+            Command::SubmitTx(d) => Some(d.as_ref()),
+            _ => None,
+        })
+        .collect();
+    let price_pushes = submitted
+        .iter()
+        .filter(|d| d.kind == carlo_core::execution::TxKind::MakerPrices)
+        .count();
+    let taker_swaps: Vec<&&TxDispatch> = submitted
+        .iter()
+        .filter(|d| d.kind == carlo_core::execution::TxKind::TakerSwap)
+        .collect();
+    assert_eq!(
+        price_pushes, 0,
+        "bundled synchronous ExecuteTaker must suppress duplicate standalone Maker pushPrices in the same pass"
     );
-    assert!(
-        core.world.fresh_moose_depth(unrelated).is_some(),
-        "depth ingestion must remain active during exact-quote 429 backoff"
-    );
-
-    let cmds_early = core.step(
-        Event::MooseDepthUpdated {
-            pair: pair_key,
-            epoch: 0,
-            depth: make_book(0xdd, now_ms + 2_500),
-        },
-        t0 + Duration::from_millis(2_500),
-        now_ns + 2_500_000_000,
-    );
-    assert!(
-        !cmds_early
-            .iter()
-            .any(|c| matches!(c, Command::FetchMooseQuote(_))),
-        "must honor 3s Retry-After deadline before issuing another exact quote"
-    );
-
-    // Once the 3s Retry-After deadline elapses (at t0 + 3_025ms), quoting resumes cleanly!
-    let cmds_after = core.step(
-        Event::TimerTick,
-        t0 + Duration::from_millis(3_025),
-        now_ns + 3_025_000_000,
-    );
-    assert!(
-        cmds_after
-            .iter()
-            .any(|c| matches!(c, Command::FetchMooseQuote(_))),
-        "quoting must resume once HTTP 429 Retry-After deadline elapses"
+    assert_eq!(taker_swaps.len(), 1);
+    let sel_bundled = function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)");
+    assert_eq!(
+        &taker_swaps[0].calldata[..4],
+        &sel_bundled[..],
+        "must emit atomic executeTakerWithPrices"
     );
 }
 
 #[test]
 fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated_pairs() {
-    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseGasBand};
+    use crate::moose::MooseGasBand;
 
     let t0 = Instant::now();
     let now_ms = 1_750_000_000_000u64;
     let now_ns = now_ms * 1_000_000;
+    let now_secs = now_ms / 1_000;
     let mut cfg = base_config();
-    cfg.taker.use_depth_stream = true;
+    cfg.taker.bundle_fresh_prices = false;
     let pair = TakerPairConfig {
         token_in: "USDC".to_owned(),
         token_out: "WMON".to_owned(),
@@ -9425,7 +9376,6 @@ fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(100.0),
-        depth_probe_usd: None,
     };
 
     struct CountingRisk {
@@ -9467,7 +9417,6 @@ fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated
             taker_volume_buffer: Some(0.0),
             min_trade_usd: Some(25.0),
             max_trade_usd: Some(100.0),
-            depth_probe_usd: None,
         },
     ];
     let (pool, _) = sender_pool(2, 0, 100);
@@ -9513,30 +9462,46 @@ fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated
     });
     let mut core = EngineCore::new(world, strat);
 
-    let depth = Arc::new(MooseDepthSnapshot {
-        lanes: vec![MooseLaneDepth {
+    let depth = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        now_ms,
+        now_secs + 30,
+        0xaa,
+        vec![MooseLaneDepth {
             max_input_raw: 5_000_000_000,
             start_offset_wad: 0,
             slope_wad_per_input: 100_000,
             quad_wad_per_input2: 0,
         }],
-        routes: vec![],
-        simulation_block: 100,
-        est_tx_gas: 250_000,
-        est_execution_gas: 180_000,
-        stream: Some(MooseDepthStreamMeta {
-            material_id: [0xaa; 32],
-            routes_hash: [0x11; 32],
-            anchor_block_hash: [0x01; 32],
-            anchor_head_time_unix_ms: now_ms,
-            book_block: 100,
+        vec![MooseGasBand {
             max_input_raw: 5_000_000_000,
-            gas_bands: vec![MooseGasBand {
-                max_input_raw: 5_000_000_000,
-                gas_limit: 180_000,
-            }],
-        }),
-    });
+            gas_limit: 600_000,
+        }],
+    );
+    let rev_depth = make_executable_depth_snapshot(
+        reverse_pair_key.0,
+        reverse_pair_key.1,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        now_ms,
+        now_secs + 30,
+        0xbb,
+        vec![MooseLaneDepth {
+            max_input_raw: 5_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 100_000,
+            quad_wad_per_input2: 0,
+        }],
+        vec![MooseGasBand {
+            max_input_raw: 5_000_000_000,
+            gas_limit: 600_000,
+        }],
+    );
 
     // Seed profitable cached depth for pair_key directly (without stepping strategy) so we can
     // prove unrelated/other-pair depth updates never rescan or size pair_key.
@@ -9578,12 +9543,12 @@ fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated
     assert_eq!(core.world.moose_depths.len(), 1_001);
 
     // 2. Update configured reverse_pair_key (unprofitable): evaluates ONLY reverse_pair_key and
-    //    must NOT scan or emit a quote for already-profitable sibling pair_key!
+    //    must NOT scan or emit a swap for already-profitable sibling pair_key!
     let cmds_rev = core.step(
         Event::MooseDepthUpdated {
             pair: reverse_pair_key,
             epoch: 0,
-            depth: Arc::clone(&depth),
+            depth: rev_depth,
         },
         t0 + Duration::from_millis(12),
         now_ns + 12_000_000,
@@ -9608,13 +9573,15 @@ fn moose_depth_update_evaluates_only_affected_pair_and_skips_maker_and_unrelated
     assert_eq!(
         maker_calls.load(Ordering::Relaxed),
         0,
-        "MooseDepthUpdated must not trigger Maker pricing"
+        "MooseDepthUpdated with bundle_fresh_prices=false must not trigger Maker pricing"
     );
     assert_eq!(taker_calls.load(Ordering::Relaxed), 2);
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::FetchMooseQuote(r) if r.pair_key == pair_key)),
-        "affected configured pair must emit FetchMooseQuote immediately"
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "affected configured pair must synchronously emit TakerSwap SubmitTx"
     );
 }
 
@@ -9952,7 +9919,6 @@ fn onchain_shadow_mode_blocks_live_taker_and_planner_stops_quote_loops() {
         taker_volume_buffer: Some(0.0),
         min_trade_usd: Some(25.0),
         max_trade_usd: Some(200.0),
-        depth_probe_usd: None,
     };
 
     // 1. Onchain `snap.shadow_mode == true` disables live taker planner & rejects live ExecuteTaker
@@ -9979,13 +9945,40 @@ fn onchain_shadow_mode_blocks_live_taker_and_planner_stops_quote_loops() {
     }
 
     // 2. Underfunded sender EOAs reject ExecuteTaker with InsufficientFunds; with cooldown_ms = 5s,
-    //    6 subsequent passes MUST emit only 1 FetchMooseQuote total (not 6!).
+    //    6 subsequent passes MUST attempt only 1 ExecuteTaker total (not 6!).
     {
+        struct CountingRejectWrapper {
+            inner: StandardStrategy,
+            taker_rejects: Arc<AtomicUsize>,
+        }
+        impl Strategy for CountingRejectWrapper {
+            fn name(&self) -> &'static str {
+                "counting-reject-wrapper"
+            }
+            fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+                self.inner.on_event(world, event, out);
+            }
+            fn on_action_rejected_with_actions(
+                &mut self,
+                world: &WorldState,
+                client_tag: u64,
+                reason: ActionRejectReason,
+                out: &mut ActionBuf,
+            ) {
+                // MooseTakerPlanner tags its actions in the `1 << 62` namespace (distinct from
+                // Maker/Risk/Wrapper actions).
+                if client_tag >= (1u64 << 62) && reason == ActionRejectReason::InsufficientFunds {
+                    self.taker_rejects.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner
+                    .on_action_rejected_with_actions(world, client_tag, reason, out);
+            }
+        }
+
         let mut cfg = base_config();
         cfg.taker.cooldown_ms = 5_000;
         cfg.taker.bundle_fresh_prices = false;
-        cfg.taker.use_onchain_sizing_call = false;
-        let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+        let (mut w, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
         // Set all sender EOA balances to 0 wei -> Core rejects ExecuteTaker as InsufficientFunds!
         if let Some(sp) = w.senders.as_mut() {
             let addrs: Vec<[u8; 20]> = sp.addresses().to_vec();
@@ -9999,8 +9992,14 @@ fn onchain_shadow_mode_blocks_live_taker_and_planner_stops_quote_loops() {
                 });
             }
         }
-        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
-        let mut quote_requests = 0usize;
+        let rejects = Arc::new(AtomicUsize::new(0));
+        let mut core = EngineCore::new(
+            w,
+            CountingRejectWrapper {
+                inner: StandardStrategy::defaults(&cfg),
+                taker_rejects: Arc::clone(&rejects),
+            },
+        );
         for step_i in 0..6u64 {
             let ts = t0 + Duration::from_millis(step_i * 50);
             let ts_ns = now_ns + step_i * 50_000_000;
@@ -10012,103 +10011,92 @@ fn onchain_shadow_mode_blocks_live_taker_and_planner_stops_quote_loops() {
                 ts,
                 ts_ns,
             );
-            for c in cmds {
-                if let Command::FetchMooseQuote(req) = c {
-                    quote_requests += 1;
-                    let _ = core.step(
-                        Event::MooseQuoteReady(MooseQuoteResponse {
-                            request_id: req.request_id,
-                            epoch: req.epoch,
-                            pair_label: req.pair_label,
-                            pair_key,
-                            in_idx: 0,
-                            out_idx: 1,
-                            result: Ok(MooseQuoteData {
-                                amount_in_raw: 100_000_000,
-                                planned_min_amount_out_raw: 1_000,
-                                expected_gross_out_human: 2_200.0,
-                                expected_net_out_human: 2_199.0,
-                                protocol_fee_usd: 0.01,
-                                taker_calldata: encode_moose_taker_swap_calldata(
-                                    &[0xbb; 64],
-                                    0,
-                                    1_000,
-                                ),
-                                est_tx_gas: 250_000,
-                                est_execution_gas: 180_000,
-                                used_onchain_sizing: false,
-                                depth: None,
-                            }),
-                            http_status: None,
-                            retry_after_ms: None,
-                        }),
-                        ts + Duration::from_millis(5),
-                        ts_ns + 5_000_000,
-                    );
-                }
-            }
+            assert!(!cmds.iter().any(|c| matches!(c, Command::SubmitTx(_))));
         }
         assert_eq!(
-            quote_requests, 1,
-            "planner must arm cooldown on Core rejection instead of re-requesting quotes every pass"
+            rejects.load(Ordering::Relaxed),
+            1,
+            "planner must arm cooldown on Core rejection instead of re-attempting every pass"
         );
     }
 
-    // 3. Post-quote discard when `bundle_fresh_prices = false` and onchain mark diverges from live
-    //    must suppress repeat quote requests for `cooldown_ms`.
+    // 3. Discard when `bundle_fresh_prices = false` and onchain mark diverges from live must
+    //    suppress repeat pricing/assembly work for `cooldown_ms`.
     {
+        struct CountingPricer {
+            calls: Arc<AtomicUsize>,
+        }
+        impl ExecutionPricer for CountingPricer {
+            fn name(&self) -> &'static str {
+                "counting-pricer"
+            }
+            fn price_maker(
+                &mut self,
+                world: &WorldState,
+                route: &UpdateRoute,
+                target_block: u64,
+                valid_until_block: u64,
+                gas_limit: u64,
+                fastlane_available: Option<bool>,
+            ) -> carlo_core::execution::MakerExecutionPrice {
+                DefaultExecutionPricer.price_maker(
+                    world,
+                    route,
+                    target_block,
+                    valid_until_block,
+                    gas_limit,
+                    fastlane_available,
+                )
+            }
+            fn price_maintenance(
+                &mut self,
+                world: &WorldState,
+                kind: carlo_core::execution::MaintenanceTxKind,
+                gas_limit: u64,
+            ) -> TxFeeQuote {
+                DefaultExecutionPricer.price_maintenance(world, kind, gas_limit)
+            }
+            fn price_taker(
+                &mut self,
+                world: &WorldState,
+                pair_label: &str,
+                target_block: u64,
+                inputs: carlo_core::taker::TakerFireInputs,
+            ) -> carlo_core::taker::TakerFireDecision {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                DefaultExecutionPricer.price_taker(world, pair_label, target_block, inputs)
+            }
+        }
+
         let mut cfg = base_config();
         cfg.taker.cooldown_ms = 5_000;
         cfg.taker.bundle_fresh_prices = false;
-        cfg.taker.use_onchain_sizing_call = false;
-        let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+        let (mut w, _) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
         // Diverge live WMON mark (0.052) from onchain mark (0.05) while bundle_fresh_prices=false.
         seed_mon_val(&mut w, 0.052, t0, now_ns);
-        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
-        let mut quote_requests = 0usize;
+        let pricer_calls = Arc::new(AtomicUsize::new(0));
+        let mut core = EngineCore::new(
+            w,
+            StandardStrategy::defaults(&cfg).with_pricer(CountingPricer {
+                calls: Arc::clone(&pricer_calls),
+            }),
+        );
         for step_i in 0..4u64 {
             let ts = t0 + Duration::from_millis(step_i * 50);
             let ts_ns = now_ns + step_i * 50_000_000;
             let cmds = core.step(Event::TimerTick, ts, ts_ns);
-            for c in cmds {
-                if let Command::FetchMooseQuote(req) = c {
-                    quote_requests += 1;
-                    let _ = core.step(
-                        Event::MooseQuoteReady(MooseQuoteResponse {
-                            request_id: req.request_id,
-                            epoch: req.epoch,
-                            pair_label: req.pair_label,
-                            pair_key,
-                            in_idx: 0,
-                            out_idx: 1,
-                            result: Ok(MooseQuoteData {
-                                amount_in_raw: 100_000_000,
-                                planned_min_amount_out_raw: 1_000,
-                                expected_gross_out_human: 2_200.0,
-                                expected_net_out_human: 2_199.0,
-                                protocol_fee_usd: 0.01,
-                                taker_calldata: encode_moose_taker_swap_calldata(
-                                    &[0xbb; 64],
-                                    0,
-                                    1_000,
-                                ),
-                                est_tx_gas: 250_000,
-                                est_execution_gas: 180_000,
-                                used_onchain_sizing: false,
-                                depth: None,
-                            }),
-                            http_status: None,
-                            retry_after_ms: None,
-                        }),
-                        ts + Duration::from_millis(5),
-                        ts_ns + 5_000_000,
-                    );
-                }
-            }
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+                )),
+                "unbundled price mismatch must never submit TakerSwap"
+            );
         }
         assert_eq!(
-            quote_requests, 1,
-            "post-quote unbundled price mismatch discard must suppress repeat quotes"
+            pricer_calls.load(Ordering::Relaxed),
+            0,
+            "unbundled price mismatch discard must short-circuit before pricing and suppress repeats"
         );
     }
 

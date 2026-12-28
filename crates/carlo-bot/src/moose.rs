@@ -1,16 +1,30 @@
 //! Moose Spot Trading API client (`https://api.moose.trade`).
 //!
 //! Uses Moose strictly for:
-//! 1. Verifying the expected `MooseAggregator` proxy and chain ID via `GET /v1/config`.
-//! 2. Extracting route liquidity depth (`maxInput`, normalized `-r1/r0`, `-r2/r0`) stripped of
-//!    Moose's stale `r0Wad` spot quote and filtering out the operator's own `PropAMM`.
-//! 3. Obtaining verbatim EIP-191 signed `MooseAggregator.swapDirect(Trade, bytes)` execution
-//!    calldata for a buffered `amountIn` sized against Monte's own market rate & onchain risk.
+//! 1. Verifying the expected `MooseAggregator` proxy, chain ID, quote signer, and surplus-fee
+//!    policy via `GET /v1/config`.
+//! 2. Streaming signed, size-independent executable `DirectPlan` books over `POST /v1/depth/stream`
+//!    (`MooseExecutablePlan`), extracting depth-only liquidity curves (`maxInput`, normalized
+//!    `-r1/r0`, `-r2/r0`) stripped of Moose's stale `r0Wad` spot price while filtering out the
+//!    operator's own `PropAMM`.
+//! 3. Pre-encoding immutable `Route[]` and `xStocks[]` ABI tails off Core's thread (verified
+//!    cryptographically against `routesHash` and `quoteSigner`) so `MooseAggregator.swapDirect`
+//!    calldata assembles synchronously in nanoseconds with zero `/v1/quote` HTTP round-trips.
 
 use anyhow::{Context, Result, anyhow, bail};
-use carlo_core::taker::{MooseCurveRaw, MooseLaneDepth, extract_depth_lane_with_offset};
-use carlo_core::wire::{format_address, function_selector, parse_address};
-use serde::{Deserialize, Serialize};
+use carlo_core::taker::{
+    MOOSE_MAX_EXECUTION_GAS, MOOSE_MIN_EXECUTION_GAS, MOOSE_SHARED_DEPTH_EXECUTION_GAS,
+    MooseCurveRaw, MooseLaneDepth, compute_moose_swap_direct_tx_gas,
+    extract_depth_lane_with_offset,
+};
+use carlo_core::wire::{
+    MooseAbiCurve, MooseAbiHop, MooseAbiPool, MooseAbiRoute, compute_moose_direct_plan_hash,
+    encode_moose_routes_abi_tail, encode_moose_swap_direct_from_preencoded,
+    encode_moose_taker_plan_calldata_from_preencoded, encode_moose_xstocks_abi_tail,
+    format_address, keccak256_abi_dynamic_tail, parse_address, parse_int256_be, parse_uint256_be,
+    recover_moose_direct_plan_signer, uint256_be_to_u128,
+};
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +41,8 @@ pub struct MooseClient {
     surplus_fee_bps: Arc<AtomicU16>,
     surplus_fee_cap_bps: Arc<AtomicU16>,
     wrapped_native: Arc<Mutex<Option<[u8; 20]>>>,
+    quote_signer: Arc<Mutex<Option<[u8; 20]>>>,
+    direct_swap_policy: Arc<Mutex<Option<[u8; 20]>>>,
     config_verified: Arc<AtomicBool>,
 }
 
@@ -36,6 +52,10 @@ pub struct MooseConfigResponse {
     pub chain_id: u64,
     pub spender: String,
     pub aggregator: MooseContractRef,
+    #[serde(default)]
+    pub direct_swap_policy: Option<MooseContractRef>,
+    #[serde(default)]
+    pub quote_signer: Option<String>,
     #[serde(default)]
     pub wrapped_native: Option<MooseContractRef>,
     #[serde(default)]
@@ -50,61 +70,6 @@ pub struct MooseConfigResponse {
 #[serde(rename_all = "camelCase")]
 pub struct MooseContractRef {
     pub address: String,
-}
-
-/// Exact 4-field request body accepted by `POST /v1/quote` (unknown fields return HTTP 400).
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MooseQuoteRequest {
-    token_in: String,
-    token_out: String,
-    amount_in: String,
-    slippage_bps: u16,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMooseQuoteResponse {
-    spender: String,
-    trade: RawMooseTrade,
-    transaction: RawMooseTransaction,
-    #[serde(default)]
-    simulation_block: Option<RawSimulationBlock>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawSimulationBlock {
-    #[serde(default)]
-    block_number: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMooseTrade {
-    token_in: String,
-    token_out: String,
-    amount_in: Value,
-    #[serde(default)]
-    min_amount_out: Value,
-    #[serde(default)]
-    deadline: Value,
-    #[serde(default)]
-    execution_gas: Value,
-    #[serde(default)]
-    routes: Vec<RawMooseRoute>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMooseTransaction {
-    chain_id: u64,
-    to: String,
-    data: String,
-    #[serde(default)]
-    value: Value,
-    #[serde(default)]
-    gas: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,6 +100,10 @@ pub(crate) struct RawMoosePool {
     pub(crate) dex: Value,
     #[serde(default)]
     pub(crate) input_target: Value,
+    #[serde(default)]
+    pub(crate) code_hash: Value,
+    #[serde(default)]
+    pub(crate) data: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,9 +119,6 @@ pub(crate) struct RawMooseCurve {
 }
 
 /// Single pool entry inside a [`MooseRouteHop`].
-///
-/// `dex` and `input_target` are optional informational metadata annotations decoded from the
-/// Moose quote payload (`None` when omitted, null, or malformed); they carry no routing authority.
 #[derive(Clone, Debug)]
 pub struct MooseRoutePool {
     pub pool: [u8; 20],
@@ -162,9 +128,6 @@ pub struct MooseRoutePool {
 }
 
 /// Single hop inside a [`MooseRoute`].
-///
-/// `token_in` and `token_out` are optional informational metadata annotations decoded from the
-/// Moose quote payload (`None` when omitted, null, or malformed); they carry no routing authority.
 #[derive(Clone, Debug)]
 pub struct MooseRouteHop {
     pub token_in: Option<[u8; 20]>,
@@ -178,11 +141,10 @@ pub struct MooseRoute {
     pub hops: Vec<MooseRouteHop>,
 }
 
-/// Indicative engine gas band from Moose `POST /v1/depth/stream`.
+/// Engine gas band delivered by Moose `POST /v1/depth/stream`.
 ///
-/// Select the first band with `max_input_raw >= amount_in_raw` for an indicative engine budget.
-/// Excludes proxy, settlement, forwarding, and calldata overhead (always use `transaction.gas`
-/// from a fresh `POST /v1/quote` for signing and final gas cost checks).
+/// Select the first band with `max_input_raw >= amount_in_raw` as the starting `Trade.executionGas`
+/// budget (clamped to `[500_000, 20_000_000]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MooseGasBand {
     pub max_input_raw: u128,
@@ -195,12 +157,354 @@ pub struct MooseDepthAnchor {
     pub block_number: u64,
     pub block_hash: [u8; 32],
     /// Block timestamp in Unix milliseconds (not API response time). Direction expires at
-    /// `head_time_unix_ms + 12_000`.
+    /// `min(head_time_unix_ms + 12_000, deadline * 1000)`.
     pub head_time_unix_ms: u64,
 }
 
-/// Provenance, freshness, and indicative gas-band metadata attached to [`MooseDepthSnapshot`]s
-/// received over `POST /v1/depth/stream` (`None` for `/v1/quote`-derived depth snapshots).
+/// Pre-encoded, cryptographically verified size-independent `DirectPlan` received over Moose's
+/// `POST /v1/depth/stream`.
+///
+/// `routes_abi_tail` and `xstocks_abi_tail` are encoded ONCE per `materialId` off Core's hot
+/// thread (verified against `routesHash` and optionally against `/v1/config`'s `quoteSigner`) and
+/// shared via `Arc<[u8]>` so both `anchor` refreshes and synchronous `swapDirect` assembly perform
+/// zero nested route encoding on Core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MooseExecutablePlan {
+    pub token_in: [u8; 20],
+    pub token_out: [u8; 20],
+    /// Exact 256-bit big-endian `maxInput` matching `plan_signature[0..32]`.
+    pub max_input_be: [u8; 32],
+    /// Deterministic plan identifier bound into `plan_signature` (`Trade.quoteId`).
+    pub quote_id: [u8; 32],
+    /// Execution deadline in Unix seconds bound into `plan_signature` (`Trade.deadline`).
+    pub deadline: u64,
+    /// Canonical anchor block number (`Trade.blockNumber`).
+    pub anchor_block_number: u64,
+    /// Canonical anchor block hash (`Trade.blockHash`).
+    pub anchor_block_hash: [u8; 32],
+    /// 97-byte size-independent `DirectPlan` signature: `uint256(maxInput) || bytes65(eip191Sig)`.
+    pub plan_signature: [u8; 97],
+    /// Pre-encoded canonical ABI tail of `Trade.routes` (`Route[]`, starting at length word).
+    pub routes_abi_tail: Arc<[u8]>,
+    /// Pre-encoded canonical ABI tail of `Trade.xStocks` (`address[]`, starting at length word).
+    pub xstocks_abi_tail: Arc<[u8]>,
+    /// `keccak256(abi.encode(routes))` verified against Moose's `routesHash`.
+    pub routes_hash: [u8; 32],
+    /// `keccak256(abi.encode(xStocks))` used for fast EIP-191 signer verification.
+    pub xstocks_hash: [u8; 32],
+    /// Precomputed Moose `preEngineBuffer(routes)` covering proxy/policy/custody/`_quotedOutput`/settlement.
+    pub pre_engine_buffer_gas: u64,
+    /// Optional `(via_max_input, direct_maker_max_input)` threshold above which Moose's
+    /// `sharedDepthFits` heuristic requires the 12,500,000 engine gas floor.
+    pub shared_depth_trigger_raw: Option<(u128, u128)>,
+    /// Live Moose `surplusFeeBps` learned from `GET /v1/config` (0 if unconfigured).
+    pub surplus_fee_bps: u16,
+    /// Live Moose `surplusFeeCapBps` learned from `GET /v1/config` (0 if unconfigured).
+    pub surplus_fee_cap_bps: u16,
+}
+
+impl MooseExecutablePlan {
+    /// Builds and verifies a [`MooseExecutablePlan`] from parsed executable ABI routes, `xStocks`,
+    /// and wire commitments. Returns `Err` if `signature[0..32] != max_input_be`, `xStocks.len() > 34`,
+    /// or `keccak256(abi.encode(routes)) != expected_routes_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_verified(
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        max_input_be: [u8; 32],
+        quote_id: [u8; 32],
+        deadline: u64,
+        anchor: MooseDepthAnchor,
+        plan_signature: [u8; 97],
+        expected_routes_hash: [u8; 32],
+        abi_routes: &[MooseAbiRoute],
+        xstocks: &[[u8; 20]],
+    ) -> Result<Self> {
+        if abi_routes.is_empty() {
+            bail!("Moose executable depth plan requires at least 1 route");
+        }
+        if xstocks.len() > 34 {
+            bail!("Moose executable depth plan xStocks length {} exceeds limit 34", xstocks.len());
+        }
+        if plan_signature[..32] != max_input_be {
+            bail!("Moose depth plan signature maxInput prefix does not match maxInput");
+        }
+        if quote_id == [0u8; 32] {
+            bail!("Moose depth plan quoteId cannot be zero");
+        }
+        if deadline == 0 {
+            bail!("Moose depth plan deadline must be positive");
+        }
+        if anchor.block_hash == [0u8; 32] {
+            bail!("Moose depth plan anchor blockHash cannot be zero");
+        }
+        let routes_tail = encode_moose_routes_abi_tail(abi_routes);
+        let computed_routes_hash = keccak256_abi_dynamic_tail(&routes_tail);
+        if computed_routes_hash != expected_routes_hash {
+            bail!(
+                "Moose depth plan routesHash mismatch: computed 0x{} != wire 0x{}",
+                hex::encode(computed_routes_hash),
+                hex::encode(expected_routes_hash)
+            );
+        }
+        let xstocks_tail = encode_moose_xstocks_abi_tail(xstocks);
+        let xstocks_hash = keccak256_abi_dynamic_tail(&xstocks_tail);
+        let pre_engine_buffer_gas = compute_moose_pre_engine_buffer(abi_routes);
+        let shared_depth_trigger_raw = compute_shared_depth_trigger(abi_routes);
+        Ok(Self {
+            token_in,
+            token_out,
+            max_input_be,
+            quote_id,
+            deadline,
+            anchor_block_number: anchor.block_number,
+            anchor_block_hash: anchor.block_hash,
+            plan_signature,
+            routes_abi_tail: Arc::from(routes_tail),
+            xstocks_abi_tail: Arc::from(xstocks_tail),
+            routes_hash: computed_routes_hash,
+            xstocks_hash,
+            pre_engine_buffer_gas,
+            shared_depth_trigger_raw,
+            surplus_fee_bps: 0,
+            surplus_fee_cap_bps: 0,
+        })
+    }
+
+    /// Updates anchor block, `quote_id`, `deadline`, and 97-byte `plan_signature` in place while
+    /// preserving the shared pre-encoded `routes_abi_tail` and `xstocks_abi_tail`.
+    #[inline]
+    pub fn refresh_anchor(
+        &mut self,
+        block_number: u64,
+        block_hash: [u8; 32],
+        quote_id: [u8; 32],
+        deadline: u64,
+        plan_signature: [u8; 97],
+    ) {
+        self.anchor_block_number = block_number;
+        self.anchor_block_hash = block_hash;
+        self.quote_id = quote_id;
+        self.deadline = deadline;
+        self.plan_signature = plan_signature;
+    }
+
+    /// Verifies that `plan_signature[32..97]` recovers `expected_signer` over Moose's canonical
+    /// `DirectSwapPolicy.planHash` for `(chain_id, aggregator)`.
+    pub fn verify_signer(
+        &self,
+        chain_id: u64,
+        aggregator: [u8; 20],
+        expected_signer: [u8; 20],
+    ) -> Result<()> {
+        self.verify_anchor_signer(
+            chain_id,
+            aggregator,
+            expected_signer,
+            self.anchor_block_number,
+            &self.anchor_block_hash,
+            &self.quote_id,
+            self.deadline,
+            &self.plan_signature,
+        )
+    }
+
+    /// Zero-allocation EIP-191 signer check for an incoming `anchor` refresh against this plan's
+    /// immutable `(token_in, token_out, max_input_be, routes_hash, xstocks_hash)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_anchor_signer(
+        &self,
+        chain_id: u64,
+        aggregator: [u8; 20],
+        expected_signer: [u8; 20],
+        block_number: u64,
+        block_hash: &[u8; 32],
+        quote_id: &[u8; 32],
+        deadline: u64,
+        plan_signature: &[u8; 97],
+    ) -> Result<()> {
+        if plan_signature[..32] != self.max_input_be {
+            bail!("Moose plan signature maxInput prefix mismatch");
+        }
+        let plan_hash = compute_moose_direct_plan_hash(
+            chain_id,
+            aggregator,
+            self.token_in,
+            self.token_out,
+            &self.max_input_be,
+            quote_id,
+            deadline,
+            block_number,
+            block_hash,
+            &self.routes_hash,
+            &self.xstocks_hash,
+        );
+        let recovered = recover_moose_direct_plan_signer(&plan_hash, plan_signature)?;
+        if recovered != expected_signer {
+            bail!(
+                "Moose depth plan signer {} != expected quoteSigner {}",
+                format_address(&recovered),
+                format_address(&expected_signer)
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `amount_in_raw` satisfies Moose's `sharedDepthFits` heuristic
+    /// requiring the 12,500,000 engine gas floor.
+    #[inline]
+    pub fn requires_shared_depth_gas(&self, amount_in_raw: u128) -> bool {
+        self.shared_depth_trigger_raw
+            .is_some_and(|(via_max, maker_direct_max)| {
+                amount_in_raw > via_max && amount_in_raw - via_max >= maker_direct_max
+            })
+    }
+
+    /// Encodes canonical `MooseAggregator.swapDirect(Trade, bytes)` calldata for any caller-chosen
+    /// `(amount_in_raw, min_amount_out_raw, execution_gas)` using the pre-encoded tails.
+    #[inline]
+    pub fn encode_swap_direct(
+        &self,
+        amount_in_raw: u128,
+        min_amount_out_raw: u128,
+        execution_gas: u32,
+    ) -> Vec<u8> {
+        encode_moose_swap_direct_from_preencoded(
+            self.token_in,
+            self.token_out,
+            amount_in_raw,
+            min_amount_out_raw,
+            &self.quote_id,
+            self.deadline,
+            self.anchor_block_number,
+            &self.anchor_block_hash,
+            execution_gas,
+            &self.routes_abi_tail,
+            &self.xstocks_abi_tail,
+            &self.plan_signature,
+        )
+    }
+
+    /// Encodes `PropAMMMooseTaker.executeMoosePlan(DirectPlan,bytes,uint256,uint32,uint256,uint256)`
+    /// directly from the pre-encoded tails.
+    #[inline]
+    pub fn encode_taker_plan_calldata(
+        &self,
+        amount_in_raw: u128,
+        execution_gas: u32,
+        extra_spread_units: u64,
+        min_amount_out_floor: u128,
+    ) -> Vec<u8> {
+        encode_moose_taker_plan_calldata_from_preencoded(
+            self.token_in,
+            self.token_out,
+            &self.max_input_be,
+            &self.quote_id,
+            self.deadline,
+            self.anchor_block_number,
+            &self.anchor_block_hash,
+            &self.routes_abi_tail,
+            &self.xstocks_abi_tail,
+            &self.plan_signature,
+            amount_in_raw,
+            execution_gas,
+            extra_spread_units,
+            min_amount_out_floor,
+        )
+    }
+
+    /// Computes Moose's exact standalone `swapDirect` transaction gas for `(execution_gas, data)`.
+    #[inline]
+    pub fn estimate_moose_tx_gas(&self, execution_gas: u64, swap_direct_data: &[u8]) -> u64 {
+        compute_moose_swap_direct_tx_gas(execution_gas, self.pre_engine_buffer_gas, swap_direct_data)
+    }
+}
+
+/// Computes Moose's `preEngineBuffer(routes)` formula matching `moose-backend`:
+/// `900_000 + 25_000 * linearLanes + 65_000 * quadraticLanes + 10_000 * extraMultiHopPools`.
+pub fn compute_moose_pre_engine_buffer(routes: &[MooseAbiRoute]) -> u64 {
+    let mut linear_lanes = 0u64;
+    let mut quadratic_lanes = 0u64;
+    let mut extra_pools = 0u64;
+    for route in routes {
+        if route.hops.len() == 1 {
+            for pool in &route.hops[0].pools {
+                if pool.curve.r2_wad_be != [0u8; 32] {
+                    quadratic_lanes += 1;
+                } else {
+                    linear_lanes += 1;
+                }
+            }
+            continue;
+        }
+        if route.curve.r2_wad_be != [0u8; 32] {
+            quadratic_lanes += 1;
+        } else {
+            linear_lanes += 1;
+        }
+        let route_pools: u64 = route.hops.iter().map(|h| h.pools.len() as u64).sum();
+        if route_pools > 1 {
+            extra_pools += route_pools - 1;
+        }
+    }
+    900_000u64
+        .saturating_add(linear_lanes.saturating_mul(25_000))
+        .saturating_add(quadratic_lanes.saturating_mul(65_000))
+        .saturating_add(extra_pools.saturating_mul(10_000))
+}
+
+/// Mirrors `moose-backend`'s `sharedDepthFits(routes, amount)` trigger condition.
+/// Returns `Some((via_max_input, direct_maker_max_input))` when the two-route structure matches.
+pub fn compute_shared_depth_trigger(routes: &[MooseAbiRoute]) -> Option<(u128, u128)> {
+    if routes.len() != 2 {
+        return None;
+    }
+    let (direct, via) = if routes[1].hops.len() == 1 {
+        (&routes[1], &routes[0])
+    } else {
+        (&routes[0], &routes[1])
+    };
+    if direct.hops.len() != 1 || direct.hops[0].pools.len() < 2 || via.hops.len() < 2 {
+        return None;
+    }
+    let first = &direct.hops[0];
+    let last = via.hops.last()?;
+    if first.token_out != last.token_out || last.pools.is_empty() {
+        return None;
+    }
+    let mut total = 0u128;
+    let mut maker = &last.pools[0];
+    let mut maker_cap = uint256_be_to_u128(&maker.curve.max_input_be).unwrap_or(u128::MAX);
+    for p in &last.pools {
+        let cap = uint256_be_to_u128(&p.curve.max_input_be).unwrap_or(u128::MAX);
+        total = total.saturating_add(cap);
+        if cap > maker_cap {
+            maker = p;
+            maker_cap = cap;
+        }
+    }
+    let half_total = total >> 1;
+    let mut expected_data = [0u8; 32];
+    expected_data[31] = 1;
+    if maker_cap <= half_total || maker.data.as_slice() != expected_data.as_slice() {
+        return None;
+    }
+    let via_max = uint256_be_to_u128(&via.curve.max_input_be)?;
+    let direct_max = uint256_be_to_u128(&direct.curve.max_input_be).unwrap_or(u128::MAX);
+    let mut min_matching: Option<u128> = None;
+    for p in &first.pools {
+        if p.dex == maker.dex && p.pool == maker.pool && p.data == maker.data {
+            let p_cap = uint256_be_to_u128(&p.curve.max_input_be).unwrap_or(u128::MAX);
+            if p_cap <= direct_max {
+                min_matching = Some(min_matching.map_or(p_cap, |cur| cur.min(p_cap)));
+            }
+        }
+    }
+    Some((via_max, min_matching?))
+}
+
+/// Provenance, freshness, gas-band, and signed executable plan metadata attached to
+/// [`MooseDepthSnapshot`]s received over `POST /v1/depth/stream`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MooseDepthStreamMeta {
     pub material_id: [u8; 32],
@@ -208,36 +512,39 @@ pub struct MooseDepthStreamMeta {
     pub anchor_block_hash: [u8; 32],
     pub anchor_head_time_unix_ms: u64,
     /// Block number at which the underlying routes/curves (`material_id`) were received on a full
-    /// `depth` event. Held steady across `anchor`-only block refreshes so in-flight `/v1/quote`
-    /// responses simulated against the same unchanged book are not spuriously discarded.
+    /// `depth` event (held steady across `anchor`-only refreshes).
     pub book_block: u64,
     pub max_input_raw: u128,
     pub gas_bands: Vec<MooseGasBand>,
+    /// Pre-encoded, cryptographically verified executable `DirectPlan` ready for synchronous
+    /// `MooseAggregator.swapDirect` execution on Core (zero `/v1/quote` HTTP round-trip).
+    pub executable_plan: Option<MooseExecutablePlan>,
 }
 
-/// Immutable, shared Moose liquidity-depth snapshot constructed once on the async worker.
+/// Immutable, shared Moose liquidity-depth & executable-plan snapshot constructed once on the
+/// background depth-stream task.
 ///
-/// Bundles depth lanes, raw routes, gas estimates, and `simulation_block` into a single coherent
-/// object so `EngineCore` caches updates with one `Arc::clone` (zero nested `Vec` cloning on the
-/// hot thread).
+/// Bundles depth lanes, raw routes, gas bands, `simulation_block`, and the pre-encoded
+/// [`MooseExecutablePlan`] into a single coherent object so `EngineCore` caches updates with one
+/// `Arc::clone` (zero nested `Vec` cloning on the hot thread).
 #[derive(Clone, Debug, Default)]
 pub struct MooseDepthSnapshot {
     pub lanes: Vec<MooseLaneDepth>,
     /// Raw Moose routes (with per-hop `[u8; 20]` pool addresses and per-pool curves) preserved from
-    /// `/v1/depth/stream` or `/v1/quote`. May contain duplicate addresses across routes and pools
-    /// excluded from sizing (such as the operator's own `PropAMM`).
+    /// `/v1/depth/stream`. May contain duplicate addresses across routes and pools excluded from
+    /// sizing (such as the operator's own `PropAMM`).
     pub routes: Vec<MooseRoute>,
-    /// Block number at which Moose simulated or anchored this snapshot (`0` if omitted by the API).
+    /// Canonical anchor block number (`0` if synthetic/unset).
     pub simulation_block: u64,
     pub est_tx_gas: u64,
     pub est_execution_gas: u64,
-    /// Optional stream metadata when populated from `POST /v1/depth/stream` (`None` for `/v1/quote`).
+    /// Stream metadata & signed executable `DirectPlan` populated from `POST /v1/depth/stream`.
     pub stream: Option<MooseDepthStreamMeta>,
 }
 
 impl MooseDepthSnapshot {
     /// Zero-allocation iterator over every `[u8; 20]` pool address appearing across all raw routes
-    /// and hops in this quote (may yield duplicates and includes pools excluded from sizing).
+    /// and hops in this snapshot (may yield duplicates and includes pools excluded from sizing).
     #[inline]
     pub fn pool_addresses(&self) -> impl Iterator<Item = [u8; 20]> + '_ {
         self.routes
@@ -247,8 +554,8 @@ impl MooseDepthSnapshot {
             .map(|p| p.pool)
     }
 
-    /// Block number at which the underlying routes/curves last changed (`stream.book_block` for
-    /// depth-stream updates, or `simulation_block` for `/v1/quote`-derived snapshots).
+    /// Block number at which the underlying routes/curves last changed (`stream.book_block`, or
+    /// `simulation_block` for synthetic snapshots).
     #[inline]
     pub fn book_block(&self) -> u64 {
         self.stream
@@ -256,7 +563,7 @@ impl MooseDepthSnapshot {
             .map_or(self.simulation_block, |s| s.book_block)
     }
 
-    /// Returns the streamed anchor block timestamp in Unix milliseconds (`None` if not streamed).
+    /// Returns the streamed anchor block timestamp in Unix milliseconds (`None` if unset).
     #[inline]
     pub fn anchor_head_time_unix_ms(&self) -> Option<u64> {
         self.stream
@@ -265,8 +572,21 @@ impl MooseDepthSnapshot {
             .filter(|&ts| ts > 0)
     }
 
-    /// Returns Moose's advertised direction-wide raw input capacity (`maxInput`) when this
-    /// snapshot came from `POST /v1/depth/stream` (`None` for `/v1/quote` or unset capacity).
+    /// Returns the pre-encoded signed executable `DirectPlan` when available.
+    #[inline]
+    pub fn executable_plan(&self) -> Option<&MooseExecutablePlan> {
+        self.stream
+            .as_ref()
+            .and_then(|s| s.executable_plan.as_ref())
+    }
+
+    /// Returns the signed execution deadline in Unix seconds when available.
+    #[inline]
+    pub fn deadline(&self) -> Option<u64> {
+        self.executable_plan().map(|p| p.deadline).filter(|&d| d > 0)
+    }
+
+    /// Returns Moose's advertised direction-wide raw input capacity (`maxInput`) when set.
     #[inline]
     pub fn direction_max_input_raw(&self) -> Option<u128> {
         self.stream
@@ -275,9 +595,9 @@ impl MooseDepthSnapshot {
             .filter(|&m| m > 0)
     }
 
-    /// Selects the indicative engine gas limit for `amount_in_raw` from streamed `gasBands`
-    /// (first band covering `amount_in_raw`). Returns `None` if `amount_in_raw` exceeds the
-    /// direction's advertised `max_input_raw` or exceeds every available gas band.
+    /// Selects the raw engine gas limit for `amount_in_raw` from streamed `gasBands` (first band
+    /// covering `amount_in_raw`). Returns `None` if `amount_in_raw` exceeds `max_input_raw` or
+    /// exceeds every available gas band.
     #[inline]
     pub fn estimate_engine_gas_for(&self, amount_in_raw: u128) -> Option<u64> {
         let meta = self.stream.as_ref()?;
@@ -289,52 +609,46 @@ impl MooseDepthSnapshot {
             .find(|b| b.max_input_raw >= amount_in_raw)
             .map(|b| b.gas_limit)
     }
-}
 
-/// Structured HTTP error returned by [`MooseClient::fetch_quote`] when `POST /v1/quote` responds
-/// with a non-2xx status code (preserving `status` and parsed `Retry-After` deadline).
-#[derive(Clone, Debug)]
-pub struct MooseQuoteHttpError {
-    pub status: u16,
-    pub retry_after: Option<Duration>,
-    pub body: String,
-}
-
-impl std::fmt::Display for MooseQuoteHttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.status == 429 {
-            write!(
-                f,
-                "Moose /v1/quote rate-limited (HTTP 429): {}",
-                self.body
-            )
+    /// Selects the final `Trade.executionGas` for `amount_in_raw` from streamed `gasBands`,
+    /// applying optional percentage headroom, Moose's `sharedDepthFits` 12,500,000 engine gas
+    /// floor, and strict `[min_gas, max_gas]` clamping within `[500_000, 20_000_000]`.
+    #[inline]
+    pub fn select_execution_gas_for(
+        &self,
+        amount_in_raw: u128,
+        headroom_pct: f64,
+        min_gas: u64,
+        max_gas: u64,
+    ) -> Option<u32> {
+        let base_gas = self.estimate_engine_gas_for(amount_in_raw)?;
+        let scaled = if headroom_pct.is_finite() && headroom_pct > 0.0 {
+            ((base_gas as f64) * (1.0 + headroom_pct / 100.0))
+                .ceil()
+                .clamp(0.0, MOOSE_MAX_EXECUTION_GAS as f64) as u64
         } else {
-            write!(
-                f,
-                "Moose /v1/quote returned HTTP {}: {}",
-                self.status, self.body
-            )
-        }
+            base_gas
+        };
+        let with_shared_floor = if self
+            .executable_plan()
+            .is_some_and(|p| p.requires_shared_depth_gas(amount_in_raw))
+        {
+            scaled.max(MOOSE_SHARED_DEPTH_EXECUTION_GAS)
+        } else {
+            scaled
+        };
+        let lo = min_gas.clamp(MOOSE_MIN_EXECUTION_GAS, MOOSE_MAX_EXECUTION_GAS);
+        let hi = max_gas.clamp(lo, MOOSE_MAX_EXECUTION_GAS);
+        Some(with_shared_floor.clamp(lo, hi) as u32)
     }
 }
 
-impl std::error::Error for MooseQuoteHttpError {}
-
-/// Verified Moose `/v1/quote` execution payload & depth routes (intentionally omitting Moose's
-/// stale `quote.amountOut` so callers can never accidentally treat Moose as a price oracle).
-#[derive(Clone, Debug)]
-pub struct MooseQuoteData {
-    pub tx_data: Vec<u8>,
-    pub tx_gas: u64,
-    pub execution_gas: u64,
-    pub deadline: u64,
-    pub simulation_block: u64,
-    pub min_amount_out_raw: u128,
-    pub routes: Vec<MooseRoute>,
-}
-
 impl MooseClient {
-    pub fn new(base_url: String, expected_aggregator: [u8; 20], expected_chain_id: u64) -> Result<Self> {
+    pub fn new(
+        base_url: String,
+        expected_aggregator: [u8; 20],
+        expected_chain_id: u64,
+    ) -> Result<Self> {
         Self::with_timeout(
             base_url,
             expected_aggregator,
@@ -375,6 +689,8 @@ impl MooseClient {
             surplus_fee_bps: Arc::new(AtomicU16::new(0)),
             surplus_fee_cap_bps: Arc::new(AtomicU16::new(0)),
             wrapped_native: Arc::new(Mutex::new(None)),
+            quote_signer: Arc::new(Mutex::new(None)),
+            direct_swap_policy: Arc::new(Mutex::new(None)),
             config_verified: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -382,6 +698,16 @@ impl MooseClient {
     #[inline]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    #[inline]
+    pub fn expected_aggregator(&self) -> [u8; 20] {
+        self.expected_aggregator
+    }
+
+    #[inline]
+    pub fn expected_chain_id(&self) -> u64 {
+        self.expected_chain_id
     }
 
     #[inline]
@@ -402,6 +728,19 @@ impl MooseClient {
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Returns the authorized `quoteSigner` address learned from `GET /v1/config`, if available.
+    pub fn quote_signer(&self) -> Option<[u8; 20]> {
+        *self.quote_signer.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Returns the `DirectSwapPolicy` address learned from `GET /v1/config`, if available.
+    pub fn direct_swap_policy(&self) -> Option<[u8; 20]> {
+        *self
+            .direct_swap_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Returns live `(surplus_fee_bps, surplus_fee_cap_bps)` populated from `GET /v1/config`.
     pub fn surplus_fee_params(&self) -> (u16, u16) {
         (
@@ -414,14 +753,26 @@ impl MooseClient {
         self.config_verified.load(Ordering::Relaxed)
     }
 
+    /// Clears `config_verified` so the next depth-stream reconnect re-fetches `GET /v1/config`
+    /// (for example after a `quoteSigner` rotation).
+    pub fn invalidate_config_verification(&self) {
+        self.config_verified.store(false, Ordering::Relaxed);
+    }
+
     pub fn set_surplus_fee_params(&self, fee_bps: u16, cap_bps: u16) {
         self.surplus_fee_bps.store(fee_bps, Ordering::Relaxed);
         self.surplus_fee_cap_bps.store(cap_bps, Ordering::Relaxed);
         self.config_verified.store(true, Ordering::Relaxed);
     }
 
+    /// Sets the expected `quoteSigner` explicitly (primarily for deterministic integration tests).
+    pub fn set_quote_signer(&self, signer: Option<[u8; 20]>) {
+        *self.quote_signer.lock().unwrap_or_else(|p| p.into_inner()) = signer;
+    }
+
     /// Calls `GET /v1/config` and verifies that the live Moose API matches our configured
-    /// `chain_id` and `moose_aggregator_address`.
+    /// `chain_id` and `moose_aggregator_address`, caching `wrappedNative`, `quoteSigner`,
+    /// `directSwapPolicy`, and `surplusFee*` parameters.
     pub async fn verify_config(&self) -> Result<MooseConfigResponse> {
         let url = format!("{}/v1/config", self.base_url);
         let resp = self
@@ -435,7 +786,10 @@ impl MooseClient {
             let body = resp.text().await.unwrap_or_default();
             bail!("Moose GET {url} returned HTTP {status}: {body}");
         }
-        let cfg: MooseConfigResponse = resp.json().await.context("failed to parse Moose /v1/config")?;
+        let cfg: MooseConfigResponse = resp
+            .json()
+            .await
+            .context("failed to parse Moose /v1/config")?;
         if cfg.chain_id != self.expected_chain_id {
             bail!(
                 "Moose /v1/config chainId {} != configured chain_id {}",
@@ -468,172 +822,113 @@ impl MooseClient {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(addr);
         }
+        if let Some(qs) = cfg.quote_signer.as_deref() {
+            let addr = parse_address(qs).context("invalid quoteSigner in Moose /v1/config")?;
+            if addr == [0u8; 20] {
+                bail!("Moose /v1/config returned zero quoteSigner");
+            }
+            *self.quote_signer.lock().unwrap_or_else(|p| p.into_inner()) = Some(addr);
+        }
+        if let Some(dsp) = cfg.direct_swap_policy.as_ref()
+            && let Ok(addr) = parse_address(&dsp.address)
+            && addr != [0u8; 20]
+        {
+            *self
+                .direct_swap_policy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(addr);
+        }
         self.config_verified.store(true, Ordering::Relaxed);
         Ok(cfg)
     }
-
-    /// Calls `POST /v1/quote` with exact 4-field JSON and validates the returned signed `swapDirect`
-    /// transaction against expected aggregator, chain ID, token addresses, and `amountIn`.
-    pub async fn fetch_quote(
-        &self,
-        token_in: [u8; 20],
-        token_out: [u8; 20],
-        amount_in: u128,
-        slippage_bps: u16,
-    ) -> Result<MooseQuoteData> {
-        if amount_in < 20 {
-            bail!("Moose /v1/quote requires amountIn >= 20 (got {amount_in})");
-        }
-        if slippage_bps > 5000 {
-            bail!("Moose /v1/quote requires slippageBps <= 5000 (got {slippage_bps})");
-        }
-        let url = format!("{}/v1/quote", self.base_url);
-        let req_body = MooseQuoteRequest {
-            token_in: format_address(&token_in),
-            token_out: format_address(&token_out),
-            amount_in: amount_in.to_string(),
-            slippage_bps,
-        };
-        let resp = self
-            .http
-            .post(&url)
-            .json(&req_body)
-            .send()
-            .await
-            .with_context(|| format!("Moose POST {url} transport error"))?;
-        let status = resp.status();
-        let retry_after = crate::moose_stream::parse_retry_after_header(resp.headers());
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow::Error::new(MooseQuoteHttpError {
-                status: status.as_u16(),
-                retry_after,
-                body,
-            }));
-        }
-        parse_and_verify_quote_json(
-            &body,
-            self.expected_chain_id,
-            self.expected_aggregator,
-            token_in,
-            token_out,
-            amount_in,
-        )
-    }
 }
 
-pub fn parse_and_verify_quote_json(
-    raw_json: &str,
-    expected_chain_id: u64,
-    expected_aggregator: [u8; 20],
-    expected_token_in: [u8; 20],
-    expected_token_out: [u8; 20],
-    expected_amount_in: u128,
-) -> Result<MooseQuoteData> {
-    let parsed: RawMooseQuoteResponse =
-        serde_json::from_str(raw_json).context("failed to decode Moose /v1/quote JSON")?;
-
-    if parsed.transaction.chain_id != expected_chain_id {
-        bail!(
-            "Moose quote chainId {} != expected {}",
-            parsed.transaction.chain_id,
-            expected_chain_id
-        );
+/// Strictly parses executable Moose routes from `POST /v1/depth/stream` into BOTH:
+/// - `Vec<MooseRoute>` for fast depth-lane extraction and baseline fee modeling, and
+/// - `Vec<MooseAbiRoute>` preserving exact 256-bit curve words, `dex`, `inputTarget`, `codeHash`,
+///   and `data` for canonical ABI encoding and `routesHash` cryptographic verification.
+///
+/// Fails closed (`Err`) on any missing or malformed field so corrupted/partial routes can never
+/// slip through or bypass `exclude_pool` filtering.
+pub(crate) fn parse_executable_routes(
+    raw_routes: Vec<RawMooseRoute>,
+) -> Result<(Vec<MooseRoute>, Vec<MooseAbiRoute>)> {
+    if raw_routes.is_empty() {
+        bail!("Moose executable depth routes cannot be empty");
     }
-    let tx_to = parse_address(&parsed.transaction.to)?;
-    let spender = parse_address(&parsed.spender)?;
-    if tx_to != expected_aggregator || spender != expected_aggregator {
-        bail!(
-            "Moose quote target mismatch: to={}, spender={}, expected={}",
-            parsed.transaction.to,
-            parsed.spender,
-            format_address(&expected_aggregator)
-        );
-    }
-
-    let trade_in = parse_address(&parsed.trade.token_in)?;
-    let trade_out = parse_address(&parsed.trade.token_out)?;
-    let trade_amt = parse_u128_value(&parsed.trade.amount_in)?;
-    if trade_in != expected_token_in || trade_out != expected_token_out || trade_amt != expected_amount_in {
-        bail!(
-            "Moose quote trade mismatch: ({}, {}, {}) != expected ({}, {}, {})",
-            parsed.trade.token_in,
-            parsed.trade.token_out,
-            trade_amt,
-            format_address(&expected_token_in),
-            format_address(&expected_token_out),
-            expected_amount_in
-        );
-    }
-
-    let tx_val = parse_u128_value(&parsed.transaction.value).unwrap_or(0);
-    if tx_val != 0 {
-        bail!("Moose quote unexpected non-zero tx.value={tx_val}; use ERC-20 WMON");
-    }
-
-    let tx_data = parse_hex_bytes(&parsed.transaction.data)?;
-    let expected_sel = swap_direct_selector();
-    if tx_data.len() < 4 + 128 || tx_data[0..4] != expected_sel {
-        bail!("Moose quote tx.data missing swapDirect selector");
-    }
-
-    let tx_gas = parse_u64_value(&parsed.transaction.gas).unwrap_or(0);
-    let execution_gas = parse_u64_value(&parsed.trade.execution_gas).unwrap_or(0);
-    let deadline = parse_u64_value(&parsed.trade.deadline).unwrap_or(0);
-    let min_amount_out_raw = parse_u128_value(&parsed.trade.min_amount_out).unwrap_or(0);
-    let simulation_block = parsed
-        .simulation_block
-        .map(|b| b.block_number)
-        .unwrap_or(0);
-
-    let routes = parse_raw_routes(parsed.trade.routes)?;
-
-    Ok(MooseQuoteData {
-        tx_data,
-        tx_gas,
-        execution_gas,
-        deadline,
-        simulation_block,
-        min_amount_out_raw,
-        routes,
-    })
-}
-
-pub(crate) fn parse_raw_routes(raw_routes: Vec<RawMooseRoute>) -> Result<Vec<MooseRoute>> {
     let mut routes = Vec::with_capacity(raw_routes.len());
-    'route_loop: for r in raw_routes {
-        let r_curve = parse_curve(&r.curve)?;
+    let mut abi_routes = Vec::with_capacity(raw_routes.len());
+    for (r_idx, r) in raw_routes.into_iter().enumerate() {
+        let (r_curve, r_abi_curve) =
+            parse_executable_curve(&r.curve).with_context(|| format!("route[{r_idx}] curve"))?;
+        if r.hops.is_empty() {
+            bail!("route[{r_idx}] has no hops");
+        }
         let mut hops = Vec::with_capacity(r.hops.len());
-        for h in r.hops {
-            let hop_token_in = parse_optional_address(&h.token_in);
-            let hop_token_out = parse_optional_address(&h.token_out);
+        let mut abi_hops = Vec::with_capacity(r.hops.len());
+        for (h_idx, h) in r.hops.into_iter().enumerate() {
+            let hop_token_in = parse_required_address(&h.token_in)
+                .with_context(|| format!("route[{r_idx}].hops[{h_idx}].tokenIn"))?;
+            let hop_token_out = parse_required_address(&h.token_out)
+                .with_context(|| format!("route[{r_idx}].hops[{h_idx}].tokenOut"))?;
+            if h.pools.is_empty() {
+                bail!("route[{r_idx}].hops[{h_idx}] has no pools");
+            }
             let mut pools = Vec::with_capacity(h.pools.len());
-            for p in h.pools {
-                // Skip the entire route if any hop pool fails address/curve decoding so an
-                // undecodable pool (such as the operator's own PropAMM) can never be silently
-                // dropped and cause a multi-hop route to masquerade as external liquidity.
-                let (Ok(addr), Ok(c)) = (parse_address(&p.pool), parse_curve(&p.curve)) else {
-                    continue 'route_loop;
-                };
+            let mut abi_pools = Vec::with_capacity(h.pools.len());
+            for (p_idx, p) in h.pools.into_iter().enumerate() {
+                let pool_addr = parse_address(&p.pool)
+                    .with_context(|| format!("route[{r_idx}].hops[{h_idx}].pools[{p_idx}].pool"))?;
+                let dex_addr = parse_required_address(&p.dex)
+                    .with_context(|| format!("route[{r_idx}].hops[{h_idx}].pools[{p_idx}].dex"))?;
+                let input_target = parse_required_address(&p.input_target).with_context(|| {
+                    format!("route[{r_idx}].hops[{h_idx}].pools[{p_idx}].inputTarget")
+                })?;
+                let code_hash = parse_required_hash32(&p.code_hash).with_context(|| {
+                    format!("route[{r_idx}].hops[{h_idx}].pools[{p_idx}].codeHash")
+                })?;
+                let data = parse_required_hex_bytes(&p.data).with_context(|| {
+                    format!("route[{r_idx}].hops[{h_idx}].pools[{p_idx}].data")
+                })?;
+                let (c, abi_c) = parse_executable_curve(&p.curve).with_context(|| {
+                    format!("route[{r_idx}].hops[{h_idx}].pools[{p_idx}].curve")
+                })?;
                 pools.push(MooseRoutePool {
-                    pool: addr,
+                    pool: pool_addr,
                     curve: c,
-                    dex: parse_optional_address(&p.dex),
-                    input_target: parse_optional_address(&p.input_target),
+                    dex: Some(dex_addr),
+                    input_target: Some(input_target),
+                });
+                abi_pools.push(MooseAbiPool {
+                    dex: dex_addr,
+                    pool: pool_addr,
+                    input_target,
+                    code_hash,
+                    data,
+                    curve: abi_c,
                 });
             }
             hops.push(MooseRouteHop {
+                token_in: Some(hop_token_in),
+                token_out: Some(hop_token_out),
+                pools,
+            });
+            abi_hops.push(MooseAbiHop {
                 token_in: hop_token_in,
                 token_out: hop_token_out,
-                pools,
+                pools: abi_pools,
             });
         }
         routes.push(MooseRoute {
             curve: r_curve,
             hops,
         });
+        abi_routes.push(MooseAbiRoute {
+            hops: abi_hops,
+            curve: r_abi_curve,
+        });
     }
-    Ok(routes)
+    Ok((routes, abi_routes))
 }
 
 /// Extracts depth-only `MooseLaneDepth` profiles from Moose routes, stripping stale absolute `r0Wad`
@@ -727,7 +1022,10 @@ pub fn estimate_signed_baseline_human(
                     curves.push(c);
                 }
             }
-        } else if route.curve.max_input_raw > 0 && route.curve.input_scale > 0.0 && route.curve.r0_wad > 0.0 {
+        } else if route.curve.max_input_raw > 0
+            && route.curve.input_scale > 0.0
+            && route.curve.r0_wad > 0.0
+        {
             curves.push(route.curve.clone());
         }
     }
@@ -820,35 +1118,86 @@ pub fn estimate_signed_baseline_human(
     Some(total_out_human)
 }
 
-fn swap_direct_selector() -> [u8; 4] {
-    // Exact canonical signature of `IMooseAggregator.swapDirect(Trade,bytes)` (verified via `forge inspect`):
-    // = 0x6bfef1b7
-    static SEL: std::sync::LazyLock<[u8; 4]> = std::sync::LazyLock::new(|| {
-        function_selector(
-            "swapDirect((address,address,uint256,uint256,bytes32,uint64,uint64,bytes32,uint32,((address,address,(address,address,address,bytes32,bytes,(uint256,uint256,int256,int256,int256,uint256))[])[],(uint256,uint256,int256,int256,int256,uint256))[],address[]),bytes)",
-        )
-    });
-    *SEL
+fn parse_required_address(v: &Value) -> Result<[u8; 20]> {
+    let s = v.as_str().ok_or_else(|| anyhow!("expected address string"))?;
+    parse_address(s)
 }
 
-fn parse_optional_address(v: &Value) -> Option<[u8; 20]> {
-    v.as_str().and_then(|s| parse_address(s).ok())
+fn parse_required_hash32(v: &Value) -> Result<[u8; 32]> {
+    let s = v.as_str().ok_or_else(|| anyhow!("expected bytes32 hex string"))?;
+    let clean = s
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| s.trim().strip_prefix("0X"))
+        .unwrap_or(s.trim());
+    if clean.len() != 64 {
+        bail!("invalid bytes32 hex length: {}", clean.len());
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(clean, &mut out)?;
+    Ok(out)
 }
 
-fn parse_curve(raw: &RawMooseCurve) -> Result<MooseCurveRaw> {
-    let output_scale = raw
+fn parse_required_hex_bytes(v: &Value) -> Result<Vec<u8>> {
+    let s = v.as_str().ok_or_else(|| anyhow!("expected hex bytes string"))?;
+    let trimmed = s.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .ok_or_else(|| anyhow!("hex bytes must be 0x-prefixed"))?;
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(hex::decode(clean)?)
+}
+
+fn value_as_numeric_str(v: &Value) -> Result<std::borrow::Cow<'_, str>> {
+    match v {
+        Value::String(s) => Ok(std::borrow::Cow::Borrowed(s.as_str())),
+        Value::Number(n) => Ok(std::borrow::Cow::Owned(n.to_string())),
+        _ => bail!("expected decimal/hex numeric string or JSON integer"),
+    }
+}
+
+fn parse_uint256_value(v: &Value) -> Result<[u8; 32]> {
+    let s = value_as_numeric_str(v)?;
+    parse_uint256_be(&s)
+}
+
+fn parse_int256_value(v: &Value) -> Result<[u8; 32]> {
+    let s = value_as_numeric_str(v)?;
+    parse_int256_be(&s)
+}
+
+fn parse_executable_curve(raw: &RawMooseCurve) -> Result<(MooseCurveRaw, MooseAbiCurve)> {
+    let input_scale_be = parse_uint256_value(&raw.input_scale)?;
+    let output_scale_val = raw
         .output_scale
         .as_ref()
-        .and_then(|v| parse_f64_value(v).ok())
-        .filter(|s| s.is_finite() && *s > 0.0);
-    Ok(MooseCurveRaw {
+        .ok_or_else(|| anyhow!("missing outputScale in executable Moose curve"))?;
+    let output_scale_be = parse_uint256_value(output_scale_val)?;
+    let r0_wad_be = parse_int256_value(&raw.r0_wad)?;
+    let r1_wad_be = parse_int256_value(&raw.r1_wad)?;
+    let r2_wad_be = parse_int256_value(&raw.r2_wad)?;
+    let max_input_be = parse_uint256_value(&raw.max_input)?;
+
+    let curve_raw = MooseCurveRaw {
         input_scale: parse_f64_value(&raw.input_scale)?,
-        output_scale,
+        output_scale: Some(parse_f64_value(output_scale_val)?).filter(|s| s.is_finite() && *s > 0.0),
         r0_wad: parse_f64_value(&raw.r0_wad)?,
         r1_wad: parse_f64_value(&raw.r1_wad)?,
         r2_wad: parse_f64_value(&raw.r2_wad)?,
-        max_input_raw: parse_u128_value(&raw.max_input)?,
-    })
+        max_input_raw: uint256_be_to_u128(&max_input_be).unwrap_or(u128::MAX),
+    };
+    let abi_curve = MooseAbiCurve {
+        input_scale_be,
+        output_scale_be,
+        r0_wad_be,
+        r1_wad_be,
+        r2_wad_be,
+        max_input_be,
+    };
+    Ok((curve_raw, abi_curve))
 }
 
 fn parse_f64_value(v: &Value) -> Result<f64> {
@@ -893,101 +1242,9 @@ pub(crate) fn parse_u64_value(v: &Value) -> Result<u64> {
     Ok(u64::try_from(parse_u128_value(v)?)?)
 }
 
-fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
-    let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
-    Ok(hex::decode(clean)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn swap_direct_selector_matches_live_moose_api() {
-        assert_eq!(hex::encode(swap_direct_selector()), "6bfef1b7");
-    }
-
-    #[test]
-    fn parses_real_moose_quote_shape_and_excludes_self_pool() {
-        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
-        let raw = format!(
-            r#"{{
-                "spender": "0xd1b844a2443704bcb2f737a7434513437438b65e",
-                "simulationBlock": {{ "blockNumber": 131709425 }},
-                "trade": {{
-                    "tokenIn": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
-                    "tokenOut": "0x3bd359c1119da7da1d913d1c4d2b7c461115433a",
-                    "amountIn": "1000000000",
-                    "deadline": 1797548743,
-                    "executionGas": 9808197,
-                    "routes": [
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123593537699060843312","r1Wad":"0","r2Wad":"-2122907807","maxInput":"83517562068"}},
-                            "hops": [{{
-                                "pools": [
-                                    {{
-                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
-                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
-                                    }},
-                                    {{
-                                        "pool": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"50000000000"}}
-                                    }}
-                                ]
-                            }}]
-                        }},
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123554555043554726851","r1Wad":"-22287328764975","r2Wad":"0","maxInput":"1594367349"}},
-                            "hops": [
-                                {{"pools": [{{"pool": "0x942644106b073e30d72c2c5d7529d5c296ea91ab", "curve": {{"inputScale":"1000000","r0Wad":"1000000000000000000","r1Wad":"-100","r2Wad":"0","maxInput":"25000000000"}}}}]}},
-                                {{"pools": [{{"pool": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "curve": {{"inputScale":"1000000","r0Wad":"123500000000000000000","r1Wad":"-100","r2Wad":"0","maxInput":"6000000000"}}}}]}}
-                            ]
-                        }},
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
-                            "hops": [
-                                {{"pools": [{{"pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44", "curve": {{"inputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}}}]}},
-                                {{"pools": [{{"pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210", "curve": {{"inputScale":"1000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}}}]}}
-                            ]
-                        }}
-                    ]
-                }},
-                "transaction": {{
-                    "chainId": 143,
-                    "to": "0xd1b844a2443704bcb2f737a7434513437438b65e",
-                    "data": "{fake_data}",
-                    "value": "0x0",
-                    "gas": "0xaee50e"
-                }}
-            }}"#
-        );
-
-        let agg = parse_address("0xd1b844a2443704bcb2f737a7434513437438b65e").unwrap();
-        let usdc = parse_address("0x754704bc059f8c67012fed69bc8a327a5aafb603").unwrap();
-        let wmon = parse_address("0x3bd359c1119da7da1d913d1c4d2b7c461115433a").unwrap();
-        let self_amm = parse_address("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-
-        let quote = parse_and_verify_quote_json(&raw, 143, agg, usdc, wmon, 1_000_000_000).unwrap();
-        assert_eq!(quote.tx_gas, 0xaee50e);
-        assert_eq!(quote.execution_gas, 9_808_197);
-        assert_eq!(quote.simulation_block, 131_709_425);
-
-        let lanes = extract_depth_lanes(&quote.routes, 6, self_amm);
-        // Must include: 1-hop pool 0x80c7... AND 2-hop Route 2; MUST exclude self_amm in Route 0 and Route 1!
-        assert_eq!(lanes.len(), 2);
-        // Best r0 is 1-hop pool 0x80c7 (123.56896e18) -> offset 0, sorted first; Route 2 (123.55720e18) has ~0.95 bps offset!
-        assert_eq!(lanes[0].max_input_raw, 3_471_683_793);
-        assert_eq!(lanes[0].start_offset_wad, 0);
-        assert_eq!(lanes[1].max_input_raw, 1_883_234_648);
-        assert!(lanes[1].start_offset_wad > 0 && lanes[1].start_offset_wad < 200_000_000_000_000);
-        assert!(lanes[0].slope_wad_per_input > 0);
-        assert!(lanes[1].slope_wad_per_input > 0);
-
-        // Wrong aggregator rejected
-        assert!(parse_and_verify_quote_json(&raw, 143, [0x99; 20], usdc, wmon, 1_000_000_000).is_err());
-        // Wrong amountIn rejected
-        assert!(parse_and_verify_quote_json(&raw, 143, agg, usdc, wmon, 999).is_err());
-    }
 
     #[test]
     fn shared_one_hop_route_capacity_is_never_multiplied_across_sibling_pools() {
@@ -995,7 +1252,7 @@ mod tests {
             curve: MooseCurveRaw {
                 input_scale: 1e18,
                 output_scale: Some(1e6),
-                max_input_raw: 15_000_000_000_000_000_000_000, // 15,000 WMON aggregate route ceiling
+                max_input_raw: 15_000_000_000_000_000_000_000,
                 r0_wad: 0.05 * 1e18,
                 r1_wad: 0.0,
                 r2_wad: 0.0,
@@ -1043,330 +1300,171 @@ mod tests {
     }
 
     #[test]
-    fn signed_baseline_and_min_amount_out_match_moose_surplus_fee() {
-        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
-        let raw = format!(
-            r#"{{
-                "spender": "0xd1b844a2443704bcb2f737a7434513437438b65e",
-                "trade": {{
-                    "tokenIn": "0x0202020202020202020202020202020202020202",
-                    "tokenOut": "0x0101010101010101010101010101010101010101",
-                    "amountIn": "5000000000000000000",
-                    "minAmountOut": "9000000000",
-                    "executionGas": 10000000,
-                    "routes": [{{
-                        "curve": {{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}},
-                        "hops": [{{"pools": [{{"pool":"0x2222222222222222222222222222222222222222","curve":{{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}}}}]}}]
-                    }}]
-                }},
-                "transaction": {{
-                    "chainId": 143,
-                    "to": "0xd1b844a2443704bcb2f737a7434513437438b65e",
-                    "data": "{fake_data}",
-                    "value": "0x0",
-                    "gas": "0xb00000"
-                }}
-            }}"#
-        );
-        let agg = parse_address("0xd1b844a2443704bcb2f737a7434513437438b65e").unwrap();
-        let q = parse_and_verify_quote_json(&raw, 143, agg, [0x02; 20], [0x01; 20], 5_000_000_000_000_000_000).unwrap();
-        assert_eq!(q.min_amount_out_raw, 9_000_000_000);
-        let baseline = estimate_signed_baseline_human(&q.routes, 6, 5_000_000_000_000_000_000).unwrap();
-        assert!((baseline - 9_970.0).abs() < 1e-6, "got {baseline}");
-    }
-
-    #[test]
-    fn skipped_pool_curve_drops_entire_route_instead_of_bypassing_own_pool_exclusion() {
-        let fake_data = format!("0x6bfef1b7{}", "00".repeat(160));
-        let own_pool = "0x1111111111111111111111111111111111111111";
-        let raw = format!(
-            r#"{{
-                "spender": "0xd1b844a2443704bcb2f737a7434513437438b65e",
-                "trade": {{
-                    "tokenIn": "0x0202020202020202020202020202020202020202",
-                    "tokenOut": "0x0101010101010101010101010101010101010101",
-                    "amountIn": "5000000000000000000",
-                    "minAmountOut": "9000000000",
-                    "executionGas": 10000000,
-                    "routes": [{{
-                        "curve": {{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}},
-                        "hops": [
-                            {{"pools": [{{"pool":"0x2222222222222222222222222222222222222222","curve":{{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"50000000000000000000"}}}}]}},
-                            {{"pools": [{{"pool":"{own_pool}","curve":{{"inputScale":"1000000000000000000","outputScale":"1000000","r0Wad":"1994000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"99999999999999999999999999999999999999999999"}}}}]}}
+    fn signed_baseline_matches_moose_surplus_fee_and_excludes_self_pool_in_depth_lanes() {
+        let usdc = [0x75; 20];
+        let wmon = [0x3b; 20];
+        let mid = [0x44; 20];
+        let self_amm = [0xaa; 20];
+        let raw_routes: Vec<RawMooseRoute> = serde_json::from_str(&format!(
+            r#"[
+                {{
+                    "curve": {{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"123593537699060843312","r1Wad":"0","r2Wad":"-2122907807","maxInput":"83517562068"}},
+                    "hops": [{{
+                        "tokenIn": "{usdc_s}",
+                        "tokenOut": "{wmon_s}",
+                        "pools": [
+                            {{
+                                "dex": "0x1111111111111111111111111111111111111111",
+                                "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                "inputTarget": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                "codeHash": "0x{ch}",
+                                "data": "0x01",
+                                "curve": {{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
+                            }},
+                            {{
+                                "dex": "0x1111111111111111111111111111111111111111",
+                                "pool": "{self_s}",
+                                "inputTarget": "{self_s}",
+                                "codeHash": "0x{ch}",
+                                "data": "0x01",
+                                "curve": {{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"123568965587029467249","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"50000000000"}}
+                            }}
                         ]
                     }}]
                 }},
-                "transaction": {{
-                    "chainId": 143,
-                    "to": "0xd1b844a2443704bcb2f737a7434513437438b65e",
-                    "data": "{fake_data}",
-                    "value": "0x0",
-                    "gas": "0xb00000"
+                {{
+                    "curve": {{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
+                    "hops": [
+                        {{
+                            "tokenIn": "{usdc_s}",
+                            "tokenOut": "{mid_s}",
+                            "pools": [{{
+                                "dex": "0x1111111111111111111111111111111111111111",
+                                "pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44",
+                                "inputTarget": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44",
+                                "codeHash": "0x{ch}",
+                                "data": "0x",
+                                "curve": {{"inputScale":"1000000","outputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}
+                            }}]
+                        }},
+                        {{
+                            "tokenIn": "{mid_s}",
+                            "tokenOut": "{wmon_s}",
+                            "pools": [{{
+                                "dex": "0x1111111111111111111111111111111111111111",
+                                "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                "inputTarget": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
+                                "codeHash": "0x{ch}",
+                                "data": "0x",
+                                "curve": {{"inputScale":"1000000","outputScale":"1000000000000000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}
+                            }}]
+                        }}
+                    ]
                 }}
-            }}"#
-        );
-        let agg = parse_address("0xd1b844a2443704bcb2f737a7434513437438b65e").unwrap();
-        let q = parse_and_verify_quote_json(
-            &raw,
-            143,
-            agg,
-            [0x02; 20],
-            [0x01; 20],
-            5_000_000_000_000_000_000,
-        )
+            ]"#,
+            usdc_s = format_address(&usdc),
+            wmon_s = format_address(&wmon),
+            mid_s = format_address(&mid),
+            self_s = format_address(&self_amm),
+            ch = hex::encode([0x33u8; 32]),
+        ))
         .unwrap();
-        assert!(
-            q.routes.is_empty(),
-            "route with an undecodable hop pool must be dropped completely"
-        );
-        assert!(extract_depth_lanes(&q.routes, 18, [0x11; 20]).is_empty());
+
+        let (routes, abi_routes) = parse_executable_routes(raw_routes).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(abi_routes.len(), 2);
+
+        // Buffer: 900k + 2 linear direct pools (50k) + 1 linear multi-hop route (25k) + 1 extra pool (10k) = 985_000
+        assert_eq!(compute_moose_pre_engine_buffer(&abi_routes), 985_000);
+
+        let lanes = extract_depth_lanes(&routes, 6, self_amm);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].max_input_raw, 3_471_683_793);
+        assert_eq!(lanes[0].start_offset_wad, 0);
+        assert_eq!(lanes[1].max_input_raw, 1_883_234_648);
+        assert!(lanes[1].start_offset_wad > 0);
+
+        let baseline = estimate_signed_baseline_human(&routes, 18, 1_000_000_000).unwrap();
+        assert!(baseline > 120_000.0 && baseline < 125_000.0, "got {baseline}");
     }
 
     #[test]
-    fn optional_route_addresses_decode_cleanly_tolerate_malformed_and_preserve_routing_outputs() {
-        let fake_data = format!("0x6bfef1b7{}", "ab".repeat(160));
-        let agg_str = "0xd1b844a2443704bcb2f737a7434513437438b65e";
-        let usdc_str = "0x754704bc059f8c67012fed69bc8a327a5aafb603";
-        let mid_str = "0x4444444444444444444444444444444444444444";
-        let wmon_str = "0x3bd359c1119da7da1d913d1c4d2b7c461115433a";
-        let dex_a = "0x5555555555555555555555555555555555555555";
-        let target_a = "0x6666666666666666666666666666666666666666";
-        let dex_b = "0x7777777777777777777777777777777777777777";
-        let target_b = "0x8888888888888888888888888888888888888888";
+    fn shared_depth_trigger_matches_moose_backend_heuristic() {
+        let usdc = [0x75; 20];
+        let mid = [0x44; 20];
+        let wmon = [0x3b; 20];
+        let maker_dex = [0x11; 20];
+        let maker_pool = [0x22; 20];
+        let other_pool = [0x33; 20];
+        let mut maker_data = vec![0u8; 32];
+        maker_data[31] = 1;
 
-        let annotated = format!(
-            r#"{{
-                "spender": "{agg_str}",
-                "simulationBlock": {{ "blockNumber": 131709425 }},
-                "trade": {{
-                    "tokenIn": "{usdc_str}",
-                    "tokenOut": "{wmon_str}",
-                    "amountIn": "1000000000",
-                    "minAmountOut": "120000000000000000000000",
-                    "deadline": 1797548743,
-                    "executionGas": 9808197,
-                    "routes": [
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123593537699060843312","r1Wad":"-1000000","r2Wad":"0","maxInput":"83517562068"}},
-                            "hops": [{{
-                                "tokenIn": "{usdc_str}",
-                                "tokenOut": "{wmon_str}",
-                                "pools": [
-                                    {{
-                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
-                                        "dex": "{dex_a}",
-                                        "inputTarget": "{target_a}",
-                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
-                                    }},
-                                    {{
-                                        "pool": "0x942644106b073e30d72c2c5d7529d5c296ea91ab",
-                                        "dex": "not-an-address",
-                                        "inputTarget": 12345,
-                                        "curve": {{"inputScale":"1000000","r0Wad":"123500000000000000000","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"5000000000"}}
-                                    }}
-                                ]
-                            }}]
-                        }},
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
-                            "hops": [
-                                {{
-                                    "tokenIn": ["wrong-type"],
-                                    "tokenOut": "{mid_str}",
-                                    "pools": [{{
-                                        "pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44",
-                                        "dex": null,
-                                        "inputTarget": {{"nested": true}},
-                                        "curve": {{"inputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}
-                                    }}]
-                                }},
-                                {{
-                                    "tokenIn": "{mid_str}",
-                                    "tokenOut": "{wmon_str}",
-                                    "pools": [{{
-                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
-                                        "dex": "{dex_b}",
-                                        "inputTarget": "{target_b}",
-                                        "curve": {{"inputScale":"1000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}
-                                    }}]
-                                }}
-                            ]
-                        }},
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"100000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"1000000000"}},
-                            "hops": [{{
-                                "tokenIn": "{usdc_str}",
-                                "tokenOut": "{wmon_str}",
-                                "pools": [{{
-                                    "pool": "bad-required-pool-addr",
-                                    "dex": "{dex_a}",
-                                    "inputTarget": "{target_a}",
-                                    "curve": {{"inputScale":"1000000","r0Wad":"100000000000000000000","r1Wad":"0","r2Wad":"0","maxInput":"1000000000"}}
-                                }}]
-                            }}]
-                        }}
-                    ]
-                }},
-                "transaction": {{
-                    "chainId": 143,
-                    "to": "{agg_str}",
-                    "data": "{fake_data}",
-                    "value": "0x0",
-                    "gas": "0xaee50e"
-                }}
-            }}"#
-        );
+        let mk_curve = |max_in: u128| MooseAbiCurve {
+            input_scale_be: parse_uint256_be("1000000").unwrap(),
+            output_scale_be: parse_uint256_be("1000000000000000000").unwrap(),
+            r0_wad_be: parse_int256_be("1000000000000000000").unwrap(),
+            r1_wad_be: [0u8; 32],
+            r2_wad_be: [0u8; 32],
+            max_input_be: parse_uint256_be(&max_in.to_string()).unwrap(),
+        };
+        let routes = vec![
+            MooseAbiRoute {
+                curve: mk_curve(10_000),
+                hops: vec![MooseAbiHop {
+                    token_in: usdc,
+                    token_out: wmon,
+                    pools: vec![
+                        MooseAbiPool {
+                            dex: maker_dex,
+                            pool: maker_pool,
+                            input_target: maker_pool,
+                            code_hash: [0xaa; 32],
+                            data: maker_data.clone(),
+                            curve: mk_curve(4_000),
+                        },
+                        MooseAbiPool {
+                            dex: [0x99; 20],
+                            pool: other_pool,
+                            input_target: other_pool,
+                            code_hash: [0xbb; 32],
+                            data: vec![],
+                            curve: mk_curve(6_000),
+                        },
+                    ],
+                }],
+            },
+            MooseAbiRoute {
+                curve: mk_curve(3_000),
+                hops: vec![
+                    MooseAbiHop {
+                        token_in: usdc,
+                        token_out: mid,
+                        pools: vec![MooseAbiPool {
+                            dex: [0x88; 20],
+                            pool: [0x77; 20],
+                            input_target: [0x77; 20],
+                            code_hash: [0xcc; 32],
+                            data: vec![],
+                            curve: mk_curve(3_000),
+                        }],
+                    },
+                    MooseAbiHop {
+                        token_in: mid,
+                        token_out: wmon,
+                        pools: vec![MooseAbiPool {
+                            dex: maker_dex,
+                            pool: maker_pool,
+                            input_target: maker_pool,
+                            code_hash: [0xaa; 32],
+                            data: maker_data,
+                            curve: mk_curve(8_000),
+                        }],
+                    },
+                ],
+            },
+        ];
 
-        // Identical legacy response without any optional hop/pool annotations (and without the malformed third route).
-        let unannotated = format!(
-            r#"{{
-                "spender": "{agg_str}",
-                "simulationBlock": {{ "blockNumber": 131709425 }},
-                "trade": {{
-                    "tokenIn": "{usdc_str}",
-                    "tokenOut": "{wmon_str}",
-                    "amountIn": "1000000000",
-                    "minAmountOut": "120000000000000000000000",
-                    "deadline": 1797548743,
-                    "executionGas": 9808197,
-                    "routes": [
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123593537699060843312","r1Wad":"-1000000","r2Wad":"0","maxInput":"83517562068"}},
-                            "hops": [{{
-                                "pools": [
-                                    {{
-                                        "pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210",
-                                        "curve": {{"inputScale":"1000000","r0Wad":"123568965587029467249","r1Wad":"-14419659196258","r2Wad":"0","maxInput":"3471683793"}}
-                                    }},
-                                    {{
-                                        "pool": "0x942644106b073e30d72c2c5d7529d5c296ea91ab",
-                                        "curve": {{"inputScale":"1000000","r0Wad":"123500000000000000000","r1Wad":"-1000000000000","r2Wad":"0","maxInput":"5000000000"}}
-                                    }}
-                                ]
-                            }}]
-                        }},
-                        {{
-                            "curve": {{"inputScale":"1000000","r0Wad":"123557203396925382936","r1Wad":"-20296391573884","r2Wad":"0","maxInput":"1883234648"}},
-                            "hops": [
-                                {{"pools": [{{"pool": "0xe153201e40f50ebc9da7be3aa9c419f185c97f44", "curve": {{"inputScale":"1000000","r0Wad":"931925716226240215","r1Wad":"-11807406689","r2Wad":"0","maxInput":"20822286604"}}}}]}},
-                                {{"pools": [{{"pool": "0x80c74517bcc2d67ffe02d3ed886796272f647210", "curve": {{"inputScale":"1000000","r0Wad":"132582675332271763207","r1Wad":"-21569722016551","r2Wad":"0","maxInput":"6509266391"}}}}]}}
-                            ]
-                        }}
-                    ]
-                }},
-                "transaction": {{
-                    "chainId": 143,
-                    "to": "{agg_str}",
-                    "data": "{fake_data}",
-                    "value": "0x0",
-                    "gas": "0xaee50e"
-                }}
-            }}"#
-        );
-
-        let agg = parse_address(agg_str).unwrap();
-        let usdc = parse_address(usdc_str).unwrap();
-        let mid = parse_address(mid_str).unwrap();
-        let wmon = parse_address(wmon_str).unwrap();
-
-        let q_ann = parse_and_verify_quote_json(&annotated, 143, agg, usdc, wmon, 1_000_000_000).unwrap();
-        let q_leg = parse_and_verify_quote_json(&unannotated, 143, agg, usdc, wmon, 1_000_000_000).unwrap();
-
-        // Malformed required pool address still drops route 2; valid routes 0 and 1 survive.
-        assert_eq!(q_ann.routes.len(), 2);
-        assert_eq!(q_leg.routes.len(), 2);
-
-        // Route 0 hop 0 annotations
-        let r0h0 = &q_ann.routes[0].hops[0];
-        assert_eq!(r0h0.token_in, Some(usdc));
-        assert_eq!(r0h0.token_out, Some(wmon));
-        assert_eq!(r0h0.pools[0].dex, Some(parse_address(dex_a).unwrap()));
-        assert_eq!(r0h0.pools[0].input_target, Some(parse_address(target_a).unwrap()));
-        // Invalid optional string & wrong JSON type yield None while sibling pool survives.
-        assert_eq!(r0h0.pools[1].dex, None);
-        assert_eq!(r0h0.pools[1].input_target, None);
-
-        // Route 1 hop 0 & hop 1 annotations (array/null/object yield None; valid siblings survive).
-        let r1h0 = &q_ann.routes[1].hops[0];
-        assert_eq!(r1h0.token_in, None);
-        assert_eq!(r1h0.token_out, Some(mid));
-        assert_eq!(r1h0.pools[0].dex, None);
-        assert_eq!(r1h0.pools[0].input_target, None);
-        let r1h1 = &q_ann.routes[1].hops[1];
-        assert_eq!(r1h1.token_in, Some(mid));
-        assert_eq!(r1h1.token_out, Some(wmon));
-        assert_eq!(r1h1.pools[0].dex, Some(parse_address(dex_b).unwrap()));
-        assert_eq!(r1h1.pools[0].input_target, Some(parse_address(target_b).unwrap()));
-
-        // Legacy unannotated response yields None everywhere.
-        for r in &q_leg.routes {
-            for h in &r.hops {
-                assert_eq!(h.token_in, None);
-                assert_eq!(h.token_out, None);
-                for p in &h.pools {
-                    assert_eq!(p.dex, None);
-                    assert_eq!(p.input_target, None);
-                }
-            }
-        }
-
-        // Exact invariance of lanes, gas, simulation_block, min_amount_out, baseline, and tx_data.
-        let self_amm = [0xaa; 20];
-        assert_eq!(
-            extract_depth_lanes(&q_ann.routes, 6, self_amm),
-            extract_depth_lanes(&q_leg.routes, 6, self_amm)
-        );
-        assert_eq!(
-            estimate_signed_baseline_human(&q_ann.routes, 18, 1_000_000_000),
-            estimate_signed_baseline_human(&q_leg.routes, 18, 1_000_000_000)
-        );
-        assert_eq!(q_ann.tx_gas, q_leg.tx_gas);
-        assert_eq!(q_ann.execution_gas, q_leg.execution_gas);
-        assert_eq!(q_ann.simulation_block, q_leg.simulation_block);
-        assert_eq!(q_ann.min_amount_out_raw, q_leg.min_amount_out_raw);
-        assert_eq!(q_ann.tx_data, q_leg.tx_data);
-    }
-
-    #[test]
-    fn fetch_quote_preserves_structured_http_429_status_and_retry_after() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let body = r#"{"error":{"code":"busy","message":"rate limited"}}"#;
-                let resp = format!(
-                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-
-            let client = MooseClient::with_timeout(
-                format!("http://{addr}"),
-                [0xd1; 20],
-                143,
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            let err = client
-                .fetch_quote([0x75; 20], [0x3b; 20], 1_000_000, 50)
-                .await
-                .expect_err("HTTP 429 must return Err");
-            let http_err = err
-                .downcast_ref::<MooseQuoteHttpError>()
-                .expect("HTTP 429 error must downcast to MooseQuoteHttpError");
-            assert_eq!(http_err.status, 429);
-            assert_eq!(http_err.retry_after, Some(Duration::from_secs(3)));
-            let _ = srv.await;
-        });
+        let trigger = compute_shared_depth_trigger(&routes).expect("shared depth must trigger");
+        assert_eq!(trigger, (3_000, 4_000));
     }
 }

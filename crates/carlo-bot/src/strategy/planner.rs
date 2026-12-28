@@ -1,34 +1,42 @@
 //! Pure synchronous [`TakerPlanner`] sub-trait and built-in [`MooseTakerPlanner`].
 //!
-//! Zero `.await` inside planning:
+//! Zero `.await` and zero HTTP round-trips inside planning:
 //! - Direct DEX/CLOB planners compute calldata synchronously from `&WorldState` and emit
 //!   `Action::ExecuteTaker` / `Action::ExecuteTakerBatch` in microseconds.
-//! - HTTP aggregator planners like [`MooseTakerPlanner`] run pure synchronous pre-scoring on
-//!   cached depth profiles, emit `Action::RequestMooseQuote`, and when `Event::MooseQuoteReady`
-//!   arrives, re-validate synchronously against the *current* `&WorldState` (eliminating every
-//!   stale-state / fork-during-await concurrency race by construction!).
+//! - [`MooseTakerPlanner`] consumes Moose's signed, size-independent executable `DirectPlan`
+//!   snapshots streamed via `POST /v1/depth/stream` (`world.moose_depths`), sizes the optimal
+//!   input locally, validates anchor/deadline/reorg safety and `SurplusFee` economics, assembles
+//!   `PropAMMMooseTaker.executeMooseSwapCalldata(MooseAggregator.swapDirect(trade, planSig97), ...)`
+//!   from pre-encoded `Route[]`/`xStocks[]` ABI tails in nanoseconds, and emits
+//!   `Action::ExecuteTaker` synchronously on the very same `EngineCore::step` turn — allowing
+//!   atomic `executeTakerWithPrices` bundling to suppress duplicate standalone `pushPrices`
+//!   transactions immediately.
 
 use super::pricer::ExecutionPricer;
-use super::risk::{RiskPolicy, TakerPolicyOverlay};
+use super::risk::{RiskPolicy, TakerPolicyOverlay, apply_xstock_holds_to_plan};
 use super::scheduler::SendScheduler;
-use crate::protocol::{
-    Action, ActionBuf, MooseQuoteRequest, MooseQuoteResponse, TakerAction,
-};
+use crate::moose::estimate_signed_baseline_human;
+use crate::planning::PricePlan;
+use crate::protocol::{Action, ActionBuf, TakerAction};
 use crate::world::WorldState;
 use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::{BotConfig, ShadowMode};
-use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::execution::{ActionRejectReason, compute_priority_fee};
+use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::{
-    TakerFireInputs, TakerSizingParams, compute_taker_outer_gas_limit,
-    evaluate_taker_required_out, moose_modeled_output_human, quantize_xstock_representable_amount,
-    size_taker_swap_local,
+    MONAD_MAX_TX_GAS, MOOSE_MAX_ANCHOR_LAG_BLOCKS, TakerFireDecision, TakerFireInputs,
+    TakerSizingParams, compute_taker_outer_gas_limit_with_buffer, estimate_moose_surplus_fee_human,
+    evaluate_taker_required_out, moose_modeled_output_human, prague_calldata_floor_gas,
+    quantize_xstock_representable_amount, size_taker_swap_local,
 };
-use carlo_core::wire::{parse_address, patch_moose_taker_swap_calldata};
+use carlo_core::wire::{encode_moose_taker_swap_calldata, parse_address};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::debug;
+
+/// Hard maximum anchor lag enforced by Moose's `DirectSwapPolicy.authorizeTrade`
+/// (`block.number - trade.blockNumber <= 67`).
+const MOOSE_POLICY_MAX_ANCHOR_AGE_BLOCKS: u64 = 67;
 
 /// Pluggable synchronous Taker opportunity planner used by [`super::StandardStrategy`].
 pub trait TakerPlanner: 'static {
@@ -47,7 +55,7 @@ pub trait TakerPlanner: 'static {
         out: &mut ActionBuf,
     );
 
-    /// Evaluates a single direction whose Moose depth profile just updated.
+    /// Evaluates a single direction whose Moose executable depth plan just updated.
     ///
     /// Defaults to [`TakerPlanner::plan`] for backwards compatibility with custom planners;
     /// [`MooseTakerPlanner`] overrides this to perform an O(1) direction-specific check without
@@ -62,18 +70,6 @@ pub trait TakerPlanner: 'static {
         out: &mut ActionBuf,
     ) {
         self.plan(world, risk, pricer, scheduler, out);
-    }
-
-    /// Handles an asynchronous Moose quote response (default: no-op for non-Moose planners).
-    fn on_moose_quote_ready(
-        &mut self,
-        _world: &WorldState,
-        _resp: &MooseQuoteResponse,
-        _risk: &mut dyn RiskPolicy,
-        _pricer: &mut dyn ExecutionPricer,
-        _scheduler: &mut dyn SendScheduler,
-        _out: &mut ActionBuf,
-    ) {
     }
 
     fn on_attempt_dispatched(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
@@ -131,19 +127,32 @@ struct ResolvedTakerPair {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PendingQuoteMeta {
-    request_id: u64,
-    epoch: u64,
-    registry_generation: u32,
+struct PendingActionMeta {
     pair_key: ([u8; 20], [u8; 20]),
-    amount_in_raw: u128,
     fingerprint: OpportunityFingerprint,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingActionMeta {
+struct PlannedCandidate {
+    pair_label: String,
     pair_key: ([u8; 20], [u8; 20]),
-    fingerprint: Option<OpportunityFingerprint>,
+    fingerprint: OpportunityFingerprint,
+    amount_in_raw: u128,
+    min_amount_out_raw: u128,
+    expected_gross_out_human: f64,
+    expected_net_out_human: f64,
+    protocol_fee_usd: f64,
+    expected_surplus_usd: f64,
+    taker_calldata: Vec<u8>,
+    moose_tx_gas: u64,
+    execution_gas: u32,
+    pre_engine_buffer_gas: u64,
+    anchor_block_number: u64,
+    default_target: u64,
+    min_pga_tip_wei: u128,
+    outer_gas_limit: u64,
+    decision: TakerFireDecision,
+    bundled_price_plan: Option<PricePlan>,
+    requires_bundled_prices: bool,
 }
 
 /// Namespace bit tagging `TakerAction::client_tag` values emitted by [`MooseTakerPlanner`] so
@@ -151,15 +160,13 @@ struct PendingActionMeta {
 /// Maker client tags.
 const MOOSE_TAKER_TAG_BASE: u64 = 1u64 << 62;
 
-/// Built-in Moose taker planner: zero-lock local scoring + async quote fetch + synchronous
-/// post-quote re-validation & optional atomic `executeTakerWithPrices` bundling.
+/// Built-in synchronous Moose taker planner: zero-lock local sizing + direct assembly of signed
+/// executable `DirectPlan`s streamed via `POST /v1/depth/stream` + optional atomic
+/// `executeTakerWithPrices` bundling.
 #[derive(Default)]
 pub struct MooseTakerPlanner {
-    next_request_id: u64,
     next_action_tag: u64,
-    in_flight_quotes: HashMap<([u8; 20], [u8; 20]), PendingQuoteMeta>,
     pending_action_tags: HashMap<u64, PendingActionMeta>,
-    max_concurrent_quotes: Option<usize>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
     suppressed_opportunities: HashMap<([u8; 20], [u8; 20]), (OpportunityFingerprint, Instant)>,
     consecutive_failures: u32,
@@ -175,11 +182,8 @@ pub struct MooseTakerPlanner {
 impl MooseTakerPlanner {
     pub fn new(backoff_base_ms: u64, backoff_max_ms: u64) -> Self {
         Self {
-            next_request_id: 1,
             next_action_tag: MOOSE_TAKER_TAG_BASE,
-            in_flight_quotes: HashMap::new(),
             pending_action_tags: HashMap::new(),
-            max_concurrent_quotes: None,
             last_fire: HashMap::new(),
             suppressed_opportunities: HashMap::new(),
             consecutive_failures: 0,
@@ -207,13 +211,11 @@ impl MooseTakerPlanner {
     fn suppress_opportunity(
         &mut self,
         pair_key: ([u8; 20], [u8; 20]),
-        removed_meta: Option<PendingQuoteMeta>,
+        fingerprint: OpportunityFingerprint,
         now: Instant,
     ) {
-        if let Some(meta) = removed_meta {
-            self.suppressed_opportunities
-                .insert(pair_key, (meta.fingerprint, now));
-        }
+        self.suppressed_opportunities
+            .insert(pair_key, (fingerprint, now));
     }
 
     fn ensure_pairs_resolved(&mut self, cfg: &Arc<BotConfig>) {
@@ -255,23 +257,6 @@ impl MooseTakerPlanner {
     }
 
     #[inline]
-    fn reserved_input_raw(&self, token_in: [u8; 20], cur_epoch: u64) -> u128 {
-        let mut total = 0u128;
-        for meta in self.in_flight_quotes.values() {
-            if meta.epoch == cur_epoch && meta.pair_key.0 == token_in {
-                total = total.saturating_add(meta.amount_in_raw);
-            }
-        }
-        total
-    }
-
-    /// Overrides `taker.max_concurrent_quotes` for parallel multi-pair Moose quote fetches.
-    pub fn with_max_concurrent_quotes(mut self, max: usize) -> Self {
-        self.max_concurrent_quotes = Some(max.max(1));
-        self
-    }
-
-    #[inline]
     fn is_backed_off(&self, now: Instant) -> bool {
         self.backoff_until.is_some_and(|u| now < u)
     }
@@ -293,6 +278,30 @@ impl MooseTakerPlanner {
         self.backoff_until = Some(self.backoff_until.map_or(deadline, |cur| cur.max(deadline)));
     }
 
+    #[inline]
+    fn outer_gas_for(
+        moose_tx_gas: u64,
+        execution_gas: u32,
+        pre_engine_buffer_gas: u64,
+        wrapper_overhead: u64,
+        taker_calldata: &[u8],
+        via_fastlane: bool,
+        bundles_prices: bool,
+    ) -> u64 {
+        let base = compute_taker_outer_gas_limit_with_buffer(
+            moose_tx_gas,
+            u64::from(execution_gas),
+            pre_engine_buffer_gas,
+            wrapper_overhead,
+            via_fastlane,
+            bundles_prices,
+        );
+        let extra_outer_bytes =
+            if bundles_prices { 2_048 } else { 512 } + if via_fastlane { 512 } else { 0 };
+        base.max(prague_calldata_floor_gas(taker_calldata, extra_outer_bytes))
+            .min(MONAD_MAX_TX_GAS)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evaluate_pair_slot(
         &mut self,
@@ -303,9 +312,13 @@ impl MooseTakerPlanner {
         overlay: &TakerPolicyOverlay,
         compromised: &[bool],
         live_prices: &[Option<f64>],
-        cur_epoch: u64,
+        mon_usd: f64,
         cooldown: Duration,
-    ) -> Option<(f64, MooseQuoteRequest, OpportunityFingerprint)> {
+        risk: &mut dyn RiskPolicy,
+        pricer: &mut dyn ExecutionPricer,
+        scheduler: &mut dyn SendScheduler,
+        cached_bundled_plan: &mut Option<Option<PricePlan>>,
+    ) -> Option<PlannedCandidate> {
         let (pair_idx, pair_key, cached_in, cached_out) = {
             let entry = &self.resolved_pairs[slot];
             (
@@ -315,9 +328,7 @@ impl MooseTakerPlanner {
                 entry.cached_out_idx,
             )
         };
-        if self.in_flight_quotes.contains_key(&pair_key)
-            || self.is_in_cooldown(pair_key, world.now, cooldown)
-        {
+        if self.is_in_cooldown(pair_key, world.now, cooldown) {
             return None;
         }
         let in_idx = cached_in
@@ -347,7 +358,7 @@ impl MooseTakerPlanner {
         if !overlay.taker_sides_allowed(world, snap, in_idx, out_idx) {
             return None;
         }
-        let (Some(price_in), Some(_price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
+        let (Some(price_in), Some(price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
             return None;
         };
         let pair_cfg = &world.cfg.taker.pairs[pair_idx];
@@ -359,15 +370,37 @@ impl MooseTakerPlanner {
         if depth.depth.lanes.is_empty() {
             return None;
         }
+        let plan = depth.depth.executable_plan()?;
+        if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
+            return None;
+        }
 
-        let reserved_in = self.reserved_input_raw(pair_key.0, cur_epoch);
-        let avail_in_raw = snap.tokens[in_idx]
-            .physical_balance
-            .saturating_sub(reserved_in);
+        // Enforce Moose DirectSwapPolicy anchor block age, canonical blockhash non-contradiction,
+        // and execution deadline before spending any CPU on sizing or calldata assembly.
+        if head.block_number.saturating_sub(plan.anchor_block_number) > MOOSE_MAX_ANCHOR_LAG_BLOCKS
+            || plan.anchor_block_number > head.block_number.saturating_add(2)
+        {
+            return None;
+        }
+        if world
+            .chain
+            .active_block_hash_at(plan.anchor_block_number)
+            .is_some_and(|h| h != plan.anchor_block_hash)
+        {
+            return None;
+        }
+        if plan.deadline == 0
+            || head.timestamp.is_some_and(|ts| ts >= plan.deadline)
+            || (world.now_unix_ns > 0 && (world.now_unix_ns / 1_000_000_000) >= plan.deadline)
+        {
+            return None;
+        }
+
+        let avail_in_raw = snap.tokens[in_idx].physical_balance;
         let direction_max_in_raw = depth.depth.direction_max_input_raw();
         let effective_avail_in_raw =
             direction_max_in_raw.map_or(avail_in_raw, |cap| avail_in_raw.min(cap));
-        if effective_avail_in_raw == 0 {
+        if effective_avail_in_raw < 20 {
             return None;
         }
         let in_scale = 10f64.powi(i32::from(snap.tokens[in_idx].decimals));
@@ -416,7 +449,8 @@ impl MooseTakerPlanner {
         if amount_in_raw < 20 || direction_max_in_raw.is_some_and(|cap| amount_in_raw > cap) {
             return None;
         }
-        let notional_usd = ((amount_in_raw as f64) / in_scale) * price_in;
+        let in_human = (amount_in_raw as f64) / in_scale;
+        let notional_usd = in_human * price_in;
         if notional_usd < pair_min_trade_usd
             || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
             || sized.expected_surplus_usd <= 0.0
@@ -437,54 +471,310 @@ impl MooseTakerPlanner {
             return None;
         }
 
-        let label = self.resolved_pairs[slot].label.clone();
-        let use_onchain_sizing = world.cfg.taker.use_onchain_sizing_call
-            && world.shadow_mode != ShadowMode::Local
-            && snap.taker_contract != [0u8; 20];
-        let req = MooseQuoteRequest {
-            request_id: self.next_request_id.max(1),
-            epoch: cur_epoch,
-            registry_generation: snap.registry_generation,
-            pair_label: label,
-            pair_key,
+        // Re-evaluate Maker-consistent reservation floor at the exact quantized `amount_in_raw`
+        // and subtract Moose's SurplusFee protocol fee drag.
+        let Some(req) = evaluate_taker_required_out(
+            snap,
+            live_prices,
             in_idx,
             out_idx,
             amount_in_raw,
-            direction_max_input_raw: direction_max_in_raw,
-            market_rate,
-            extra_edge_bps: overlay.extra_edge_bps,
-            allow_risk_credit: overlay.allow_risk_credit,
-            max_risk_credit_bps: overlay.max_risk_credit_bps,
-            taker_volume_buffer: pair_volume_buffer,
-            min_trade_usd: pair_min_trade_usd,
-            max_trade_usd: pair_max_trade_usd,
-            head: head.clone(),
-            snap: Arc::clone(snap),
-            live_prices: live_prices.to_vec(),
-            use_onchain_sizing,
+            overlay.extra_edge_bps,
+            overlay.allow_risk_credit,
+            overlay.max_risk_credit_bps,
+        ) else {
+            self.suppress_opportunity(pair_key, fingerprint, world.now);
+            return None;
         };
-        Some((sized.expected_surplus_usd, req, fingerprint))
-    }
+        if req.min_amount_out_raw == 0 {
+            self.suppress_opportunity(pair_key, fingerprint, world.now);
+            return None;
+        }
 
-    fn launch_quote_request(
-        &mut self,
-        req: MooseQuoteRequest,
-        fingerprint: OpportunityFingerprint,
-        out: &mut ActionBuf,
-    ) {
-        self.in_flight_quotes.insert(
-            req.pair_key,
-            PendingQuoteMeta {
-                request_id: req.request_id,
-                epoch: req.epoch,
-                registry_generation: req.registry_generation,
-                pair_key: req.pair_key,
-                amount_in_raw: req.amount_in_raw,
-                fingerprint,
+        let out_scale = 10f64.powi(i32::from(snap.tokens[out_idx].decimals));
+        let expected_gross_out_human =
+            moose_modeled_output_human(in_scale, market_rate, &depth.depth.lanes, in_human);
+        let baseline_human = estimate_signed_baseline_human(
+            &depth.depth.routes,
+            snap.tokens[out_idx].decimals,
+            amount_in_raw,
+        )
+        .unwrap_or(expected_gross_out_human);
+        let trade_min_out_human = (req.min_amount_out_raw as f64) / out_scale;
+        let surplus_fee_human = estimate_moose_surplus_fee_human(
+            expected_gross_out_human,
+            baseline_human,
+            trade_min_out_human,
+            plan.surplus_fee_bps,
+            plan.surplus_fee_cap_bps,
+        );
+        let expected_net_out_human = (expected_gross_out_human - surplus_fee_human).max(0.0);
+        let protocol_fee_usd = surplus_fee_human * price_out;
+        let expected_surplus_usd = expected_net_out_human * price_out - req.required_out_usd;
+        if !expected_surplus_usd.is_finite() || expected_surplus_usd <= 0.0 {
+            self.suppress_opportunity(pair_key, fingerprint, world.now);
+            return None;
+        }
+
+        // Check whether onchain marks diverged from live Monte marks -> require atomic price bundling.
+        let prices_match = snap.tokens[in_idx]
+            .price_usd
+            .is_some_and(|p| ((p - price_in).abs() / price_in) < 5e-5)
+            && snap.tokens[out_idx]
+                .price_usd
+                .is_some_and(|p| ((p - price_out).abs() / price_out) < 5e-5);
+        let requires_bundled_prices = !prices_match;
+        if requires_bundled_prices && !world.cfg.taker.bundle_fresh_prices {
+            self.suppress_opportunity(pair_key, fingerprint, world.now);
+            return None;
+        }
+        let bundled_price_plan = if world.shadow_mode == ShadowMode::Off
+            && world.cfg.taker.bundle_fresh_prices
+        {
+            cached_bundled_plan
+                .get_or_insert_with(|| {
+                    risk.evaluate_maker_prices(world).ok().map(|mut p| {
+                        apply_xstock_holds_to_plan(world, snap, &mut p);
+                        p
+                    })
+                })
+                .clone()
+        } else {
+            None
+        };
+        if requires_bundled_prices
+            && world.shadow_mode == ShadowMode::Off
+            && bundled_price_plan.is_none()
+        {
+            self.suppress_opportunity(pair_key, fingerprint, world.now);
+            return None;
+        }
+
+        // Select engine gas budget from streamed gasBands (with headroom + sharedDepth floor)
+        // and assemble `executeMooseSwapCalldata(swapDirect(trade, planSig97), ...)` synchronously.
+        let Some(execution_gas) = depth.depth.select_execution_gas_for(
+            amount_in_raw,
+            world.cfg.taker.execution_gas_headroom_pct,
+            world.cfg.taker.min_execution_gas,
+            world.cfg.taker.max_execution_gas,
+        ) else {
+            self.suppress_opportunity(pair_key, fingerprint, world.now);
+            return None;
+        };
+
+        let lookahead = world.cfg.cadence.fastlane.lookahead_blocks.max(1);
+        let min_target = plan.anchor_block_number.saturating_add(1);
+        let default_target = head.block_number.saturating_add(lookahead).max(min_target);
+        if default_target.saturating_sub(plan.anchor_block_number)
+            > MOOSE_POLICY_MAX_ANCHOR_AGE_BLOCKS
+        {
+            return None;
+        }
+
+        let extra_spread_units = (overlay.extra_edge_bps * 100.0)
+            .round()
+            .clamp(0.0, u64::MAX as f64) as u64;
+        let swap_direct_data =
+            plan.encode_swap_direct(amount_in_raw, req.min_amount_out_raw, execution_gas);
+        let taker_calldata = encode_moose_taker_swap_calldata(
+            &swap_direct_data,
+            extra_spread_units,
+            req.min_amount_out_raw,
+        );
+        let moose_tx_gas = plan.estimate_moose_tx_gas(u64::from(execution_gas), &swap_direct_data);
+        let pre_engine_buffer_gas = plan.pre_engine_buffer_gas;
+        let anchor_block_number = plan.anchor_block_number;
+
+        let min_pga_tip_wei = compute_priority_fee(
+            head.base_fee_wei,
+            world.cfg.gas.priority_fee_pct_of_base_fee,
+            world.cfg.gas.min_priority_fee_gwei,
+        );
+        let bundles = bundled_price_plan.is_some();
+        let default_fl = world.cfg.cadence.fastlane.enabled
+            && scheduler
+                .is_fastlane_enabled(world, default_target)
+                .or_else(|| world.is_fastlane_enabled(default_target))
+                == Some(true);
+        let outer_gas_limit = Self::outer_gas_for(
+            moose_tx_gas,
+            execution_gas,
+            pre_engine_buffer_gas,
+            world.cfg.taker.wrapper_gas_overhead,
+            &taker_calldata,
+            default_fl,
+            bundles,
+        );
+        let pair_label = self.resolved_pairs[slot].label.clone();
+        let decision = pricer.price_taker(
+            world,
+            &pair_label,
+            default_target,
+            TakerFireInputs {
+                expected_surplus_usd,
+                outer_gas_limit,
+                base_fee_wei: head.base_fee_wei,
+                mon_usd,
+                required_surplus_gas_multiplier: world.cfg.taker.required_surplus_gas_multiplier,
+                min_net_surplus_usd: world.cfg.taker.min_net_surplus_usd,
+                fastlane_available: default_fl,
+                fastlane_bid_pct: world.cfg.taker.fastlane_bid_pct,
+                pga_tip_pct: world.cfg.taker.pga_tip_pct,
+                max_fastlane_bid_mon: world.cfg.taker.max_fastlane_bid_mon,
+                max_pga_tip_mon: world.cfg.taker.max_pga_tip_mon,
+                min_pga_priority_fee_wei: min_pga_tip_wei,
             },
         );
-        self.next_request_id = req.request_id.saturating_add(1);
-        out.push(Action::RequestMooseQuote(req));
+
+        Some(PlannedCandidate {
+            pair_label,
+            pair_key,
+            fingerprint,
+            amount_in_raw,
+            min_amount_out_raw: req.min_amount_out_raw,
+            expected_gross_out_human,
+            expected_net_out_human,
+            protocol_fee_usd,
+            expected_surplus_usd,
+            taker_calldata,
+            moose_tx_gas,
+            execution_gas,
+            pre_engine_buffer_gas,
+            anchor_block_number,
+            default_target,
+            min_pga_tip_wei,
+            outer_gas_limit,
+            decision,
+            bundled_price_plan,
+            requires_bundled_prices,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_and_emit(
+        &mut self,
+        cand: PlannedCandidate,
+        world: &WorldState,
+        head: &ChainBlockHead,
+        mon_usd: f64,
+        cooldown: Duration,
+        pricer: &mut dyn ExecutionPricer,
+        scheduler: &mut dyn SendScheduler,
+        out: &mut ActionBuf,
+    ) -> bool {
+        let in_cooldown = self.is_in_cooldown(cand.pair_key, world.now, cooldown);
+        let sched = scheduler.decide_taker(
+            world,
+            &cand.pair_label,
+            cand.expected_surplus_usd,
+            cand.decision.net_surplus_usd,
+            in_cooldown,
+            self.is_backed_off(world.now),
+        );
+        if !sched.allow_send {
+            self.suppress_opportunity(cand.pair_key, cand.fingerprint, world.now);
+            return false;
+        }
+
+        let min_target = cand.anchor_block_number.saturating_add(1);
+        let target_block = sched.target_block.max(min_target);
+        let valid_until_block = sched.valid_until_block.max(target_block);
+        if target_block.saturating_sub(cand.anchor_block_number)
+            > MOOSE_POLICY_MAX_ANCHOR_AGE_BLOCKS
+        {
+            self.suppress_opportunity(cand.pair_key, cand.fingerprint, world.now);
+            return false;
+        }
+
+        let mut outer_gas_limit = cand.outer_gas_limit;
+        let mut decision = cand.decision;
+        if target_block != cand.default_target {
+            let re_fl = world.cfg.cadence.fastlane.enabled
+                && scheduler
+                    .is_fastlane_enabled(world, target_block)
+                    .or_else(|| world.is_fastlane_enabled(target_block))
+                    == Some(true);
+            outer_gas_limit = Self::outer_gas_for(
+                cand.moose_tx_gas,
+                cand.execution_gas,
+                cand.pre_engine_buffer_gas,
+                world.cfg.taker.wrapper_gas_overhead,
+                &cand.taker_calldata,
+                re_fl,
+                cand.bundled_price_plan.is_some(),
+            );
+            decision = pricer.price_taker(
+                world,
+                &cand.pair_label,
+                target_block,
+                TakerFireInputs {
+                    expected_surplus_usd: cand.expected_surplus_usd,
+                    outer_gas_limit,
+                    base_fee_wei: head.base_fee_wei,
+                    mon_usd,
+                    required_surplus_gas_multiplier: world
+                        .cfg
+                        .taker
+                        .required_surplus_gas_multiplier,
+                    min_net_surplus_usd: world.cfg.taker.min_net_surplus_usd,
+                    fastlane_available: re_fl,
+                    fastlane_bid_pct: world.cfg.taker.fastlane_bid_pct,
+                    pga_tip_pct: world.cfg.taker.pga_tip_pct,
+                    max_fastlane_bid_mon: world.cfg.taker.max_fastlane_bid_mon,
+                    max_pga_tip_mon: world.cfg.taker.max_pga_tip_mon,
+                    min_pga_priority_fee_wei: cand.min_pga_tip_wei,
+                },
+            );
+        }
+        if !decision.should_fire {
+            self.suppress_opportunity(cand.pair_key, cand.fingerprint, world.now);
+            return false;
+        }
+
+        self.suppressed_opportunities.remove(&cand.pair_key);
+        self.consecutive_failures = 0;
+
+        let sender_tier = pricer.taker_sender_tier(world, &cand.pair_label, &decision);
+        let bid_funded_by_contract =
+            pricer.taker_bid_funded_by_contract(world, &cand.pair_label, &decision);
+        let client_tag = self.alloc_action_tag();
+        if self.pending_action_tags.len() >= 64 {
+            self.pending_action_tags.clear();
+        }
+        self.pending_action_tags.insert(
+            client_tag,
+            PendingActionMeta {
+                pair_key: cand.pair_key,
+                fingerprint: cand.fingerprint,
+            },
+        );
+
+        out.push(Action::ExecuteTaker(Box::new(TakerAction {
+            client_tag,
+            pair_label: cand.pair_label,
+            pair_key: cand.pair_key,
+            tokens_touched: vec![cand.pair_key.0, cand.pair_key.1],
+            amount_in_raw: cand.amount_in_raw,
+            planned_min_amount_out_raw: cand.min_amount_out_raw,
+            expected_gross_out_human: cand.expected_gross_out_human,
+            expected_net_out_human: cand.expected_net_out_human,
+            protocol_fee_usd: cand.protocol_fee_usd,
+            expected_surplus_usd: cand.expected_surplus_usd,
+            decision,
+            outer_gas_limit,
+            taker_gas_limit: 0,
+            access_list: Vec::new(),
+            send_at: sched.send_at,
+            bid_funded_by_contract,
+            sender_tier,
+            taker_calldata: cand.taker_calldata,
+            target_block,
+            valid_until_block,
+            min_pga_tip_wei: cand.min_pga_tip_wei,
+            bundled_price_plan: cand.bundled_price_plan,
+            requires_bundled_prices: cand.requires_bundled_prices,
+        })));
+        true
     }
 }
 
@@ -505,8 +795,8 @@ impl TakerPlanner for MooseTakerPlanner {
         world: &WorldState,
         pair: ([u8; 20], [u8; 20]),
         risk: &mut dyn RiskPolicy,
-        _pricer: &mut dyn ExecutionPricer,
-        _scheduler: &mut dyn SendScheduler,
+        pricer: &mut dyn ExecutionPricer,
+        scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
         if !self.is_enabled(world) || self.is_backed_off(world.now) {
@@ -516,20 +806,8 @@ impl TakerPlanner for MooseTakerPlanner {
         let Some(&slot) = self.pair_index.get(&pair) else {
             return;
         };
-        let cur_epoch = world.chain.chain_epoch();
-        self.in_flight_quotes
-            .retain(|_, meta| meta.epoch == cur_epoch);
-        let max_quotes = self
-            .max_concurrent_quotes
-            .unwrap_or(world.cfg.taker.max_concurrent_quotes)
-            .max(1);
-        if self.in_flight_quotes.len() >= max_quotes {
-            return;
-        }
         let cooldown = Duration::from_millis(world.cfg.taker.cooldown_ms);
-        if self.in_flight_quotes.contains_key(&pair)
-            || self.is_in_cooldown(pair, world.now, cooldown)
-        {
+        if self.is_in_cooldown(pair, world.now, cooldown) {
             return;
         }
         let Some(head) = world.head() else {
@@ -564,8 +842,12 @@ impl TakerPlanner for MooseTakerPlanner {
                 }
             }
         }
+        let Some(mon_usd) = world.resolve_taker_mon_usd(snap, &live_prices) else {
+            return;
+        };
 
-        if let Some((_score, req, fingerprint)) = self.evaluate_pair_slot(
+        let mut cached_bundled_plan = None;
+        if let Some(cand) = self.evaluate_pair_slot(
             slot,
             world,
             head,
@@ -573,10 +855,16 @@ impl TakerPlanner for MooseTakerPlanner {
             &overlay,
             &compromised,
             &live_prices,
-            cur_epoch,
+            mon_usd,
             cooldown,
+            risk,
+            pricer,
+            scheduler,
+            &mut cached_bundled_plan,
         ) {
-            self.launch_quote_request(req, fingerprint, out);
+            self.finalize_and_emit(
+                cand, world, head, mon_usd, cooldown, pricer, scheduler, out,
+            );
         }
     }
 
@@ -584,20 +872,10 @@ impl TakerPlanner for MooseTakerPlanner {
         &mut self,
         world: &WorldState,
         risk: &mut dyn RiskPolicy,
-        _pricer: &mut dyn ExecutionPricer,
-        _scheduler: &mut dyn SendScheduler,
+        pricer: &mut dyn ExecutionPricer,
+        scheduler: &mut dyn SendScheduler,
         out: &mut ActionBuf,
     ) {
-        let cur_epoch = world.chain.chain_epoch();
-        self.in_flight_quotes
-            .retain(|_, meta| meta.epoch == cur_epoch);
-        let max_quotes = self
-            .max_concurrent_quotes
-            .unwrap_or(world.cfg.taker.max_concurrent_quotes)
-            .max(1);
-        if self.in_flight_quotes.len() >= max_quotes {
-            return;
-        }
         if !self.is_enabled(world) || self.is_backed_off(world.now) {
             return;
         }
@@ -632,9 +910,13 @@ impl TakerPlanner for MooseTakerPlanner {
                 }
             }
         }
+        let Some(mon_usd) = world.resolve_taker_mon_usd(snap, &live_prices) else {
+            return;
+        };
         let cooldown = Duration::from_millis(world.cfg.taker.cooldown_ms);
 
-        let mut best_req: Option<(f64, MooseQuoteRequest, OpportunityFingerprint)> = None;
+        let mut cached_bundled_plan = None;
+        let mut candidates: Vec<PlannedCandidate> = Vec::new();
         let pair_count = self.resolved_pairs.len();
         for slot in 0..pair_count {
             if let Some(cand) = self.evaluate_pair_slot(
@@ -645,403 +927,38 @@ impl TakerPlanner for MooseTakerPlanner {
                 &overlay,
                 &compromised,
                 &live_prices,
-                cur_epoch,
+                mon_usd,
                 cooldown,
-            ) && best_req
-                .as_ref()
-                .is_none_or(|(best_s, _, _)| cand.0 > *best_s)
-            {
-                best_req = Some(cand);
+                risk,
+                pricer,
+                scheduler,
+                &mut cached_bundled_plan,
+            ) {
+                candidates.push(cand);
             }
         }
-
-        if let Some((_score, req, fingerprint)) = best_req {
-            self.launch_quote_request(req, fingerprint, out);
+        if candidates.is_empty() {
+            return;
         }
-    }
-
-    fn on_moose_quote_ready(
-        &mut self,
-        world: &WorldState,
-        resp: &MooseQuoteResponse,
-        risk: &mut dyn RiskPolicy,
-        pricer: &mut dyn ExecutionPricer,
-        scheduler: &mut dyn SendScheduler,
-        out: &mut ActionBuf,
-    ) {
-        let mut removed_meta: Option<PendingQuoteMeta> = None;
-        if let Some(meta) = self.in_flight_quotes.get(&resp.pair_key).copied() {
-            if meta.request_id == resp.request_id {
-                self.in_flight_quotes.remove(&resp.pair_key);
-                removed_meta = Some(meta);
-                if meta.pair_key != resp.pair_key
-                    || world
-                        .pool()
-                        .is_some_and(|s| s.registry_generation != meta.registry_generation)
-                {
-                    return;
-                }
-            } else {
-                // Ignore unsolicited or older quote while a newer request is in flight for this pair.
+        if candidates.len() > 1 {
+            candidates.sort_by(|a, b| {
+                b.decision
+                    .should_fire
+                    .cmp(&a.decision.should_fire)
+                    .then_with(|| {
+                        b.decision
+                            .net_surplus_usd
+                            .total_cmp(&a.decision.net_surplus_usd)
+                    })
+            });
+        }
+        for cand in candidates {
+            if self.finalize_and_emit(
+                cand, world, head, mon_usd, cooldown, pricer, scheduler, out,
+            ) {
                 return;
             }
         }
-        // Honor Moose endpoint-wide rate-limit / overload responses (HTTP 429 / 503 or explicit
-        // Retry-After) across all pairs while leaving depth ingestion running uninterrupted.
-        if resp.result.is_err()
-            && (matches!(resp.http_status, Some(429 | 503)) || resp.retry_after_ms.is_some())
-        {
-            self.record_failure(world.now);
-            if let Some(ms) = resp.retry_after_ms.filter(|&ms| ms > 0) {
-                let deadline = world.now + Duration::from_millis(ms);
-                self.backoff_until =
-                    Some(self.backoff_until.map_or(deadline, |cur| cur.max(deadline)));
-            }
-            return;
-        }
-        // Reject stale quotes from superseded epochs/forks immediately!
-        if resp.epoch != world.chain.chain_epoch() {
-            debug!(
-                pair = %resp.pair_label,
-                req_epoch = resp.epoch,
-                cur_epoch = world.chain.chain_epoch(),
-                "discarding Moose quote from superseded chain epoch"
-            );
-            return;
-        }
-        let Ok(quote) = &resp.result else {
-            if let Some(meta) = removed_meta {
-                self.suppressed_opportunities
-                    .insert(resp.pair_key, (meta.fingerprint, world.now));
-            }
-            return;
-        };
-        // Reject quotes whose simulation block has been superseded by a newer same-epoch route
-        // book change (e.g. external liquidity collapsed between quote request and response).
-        // Comparing against `book_block()` preserves valid in-flight quotes when the depth stream
-        // only refreshed the block anchor (`kind: "anchor"`) on an unchanged `materialId`.
-        if let Some(q_depth) = quote.depth.as_deref()
-            && let Some(cached) = world.fresh_moose_depth(resp.pair_key)
-            && cached.depth.book_block() > 0
-            && (q_depth.simulation_block == 0
-                || q_depth.simulation_block < cached.depth.book_block())
-        {
-            debug!(
-                pair = %resp.pair_label,
-                quote_block = q_depth.simulation_block,
-                cached_book_block = cached.depth.book_block(),
-                "discarding Moose quote superseded by newer cached depth book block"
-            );
-            return;
-        }
-        let Some(head) = world.head() else {
-            return;
-        };
-        let Some(snap) = world.pool() else {
-            return;
-        };
-        if snap.paused || !snap.enabled || self.is_backed_off(world.now) {
-            return;
-        }
-
-        let overlay = risk.evaluate_taker_policy(world);
-        if overlay.halt_all_taking {
-            return;
-        }
-        let compromised = risk.compute_compromised_categories(world);
-        let in_idx = resp.in_idx;
-        let out_idx = resp.out_idx;
-        if in_idx >= snap.token_count || out_idx >= snap.token_count {
-            return;
-        }
-        // Guard against registry compaction / token slot reassignment during HTTP flight!
-        if snap.tokens[in_idx].address != resp.pair_key.0
-            || snap.tokens[out_idx].address != resp.pair_key.1
-        {
-            return;
-        }
-        let in_cat = usize::from(snap.tokens[in_idx].category);
-        let out_cat = usize::from(snap.tokens[out_idx].category);
-        if compromised.get(in_cat).copied().unwrap_or(false)
-            || compromised.get(out_cat).copied().unwrap_or(false)
-            || overlay.is_category_blocked(in_cat)
-            || overlay.is_category_blocked(out_cat)
-            || !overlay.taker_sides_allowed(world, snap, in_idx, out_idx)
-        {
-            return;
-        }
-
-        // Resolve matching configured pair in O(1) via pre-resolved index and re-check LIVE
-        // market rate & effective limits!
-        self.ensure_pairs_resolved(&world.cfg);
-        let Some(&slot) = self.pair_index.get(&resp.pair_key) else {
-            return;
-        };
-        let pair_idx = self.resolved_pairs[slot].pair_idx;
-        let pair_cfg = &world.cfg.taker.pairs[pair_idx];
-        let Some(live_market_rate) = world.resolve_pair_market_rate_idx(pair_idx) else {
-            debug!(
-                pair = %resp.pair_label,
-                "discarding Moose quote: live market rate invalidated while quote was in flight"
-            );
-            return;
-        };
-
-        let mut live_prices = world.live_token_prices_usd(snap);
-        if let Some(overrides) = &overlay.valuation_overrides_usd {
-            for (dst, ov) in live_prices.iter_mut().zip(overrides.iter()) {
-                if ov.is_some() {
-                    *dst = *ov;
-                }
-            }
-        }
-        let (Some(price_in), Some(price_out)) = (live_prices[in_idx], live_prices[out_idx]) else {
-            return;
-        };
-        let pair_min_trade_usd = pair_cfg
-            .min_trade_usd
-            .unwrap_or(world.cfg.taker.min_trade_usd);
-        let pair_max_trade_usd = pair_cfg
-            .max_trade_usd
-            .unwrap_or(world.cfg.taker.max_trade_usd)
-            * overlay.max_trade_notional_scale;
-        let in_scale = 10f64.powi(i32::from(snap.tokens[in_idx].decimals));
-        let in_human = (quote.amount_in_raw as f64) / in_scale;
-        let notional_usd = in_human * price_in;
-        if !pair_max_trade_usd.is_finite()
-            || pair_max_trade_usd < pair_min_trade_usd
-            || notional_usd < pair_min_trade_usd
-            || notional_usd > pair_max_trade_usd * (1.0 + 1e-6)
-        {
-            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
-            return;
-        }
-
-        // Resolve MON USD price via pre-resolved `taker.mon_valuation_key` slot, else WMON token.
-        let Some(mon_usd) = world.resolve_taker_mon_usd(snap, &live_prices) else {
-            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
-            return;
-        };
-
-        // Re-evaluate Maker-consistent reservation floor against CURRENT post-HTTP WorldState!
-        let Some(req) = evaluate_taker_required_out(
-            snap,
-            &live_prices,
-            in_idx,
-            out_idx,
-            quote.amount_in_raw,
-            overlay.extra_edge_bps,
-            overlay.allow_risk_credit,
-            overlay.max_risk_credit_bps,
-        ) else {
-            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
-            return;
-        };
-
-        // Reprice expected output against the CURRENT live market rate & latest lanes!
-        let active_lanes = quote
-            .depth
-            .as_deref()
-            .map(|d| d.lanes.as_slice())
-            .filter(|l| !l.is_empty())
-            .or_else(|| {
-                world
-                    .fresh_moose_depth(resp.pair_key)
-                    .map(|d| d.depth.lanes.as_slice())
-            });
-        let (expected_gross_out_human, expected_net_out_human) = match active_lanes {
-            Some(lanes) if !lanes.is_empty() => {
-                let gross = moose_modeled_output_human(in_scale, live_market_rate, lanes, in_human);
-                let fee_human = (quote.protocol_fee_usd / price_out).max(0.0);
-                (gross, (gross - fee_human).max(0.0))
-            }
-            _ => (quote.expected_gross_out_human, quote.expected_net_out_human),
-        };
-        let expected_surplus_usd = expected_net_out_human * price_out - req.required_out_usd;
-        if !expected_surplus_usd.is_finite() || expected_surplus_usd <= 0.0 {
-            if let Some(meta) = removed_meta {
-                self.suppressed_opportunities
-                    .insert(resp.pair_key, (meta.fingerprint, world.now));
-            }
-            return;
-        }
-
-        // Check if onchain marks diverged from live Monte marks -> require atomic price bundling.
-        let prices_match = snap.tokens[in_idx]
-            .price_usd
-            .is_some_and(|p| ((p - price_in).abs() / price_in) < 5e-5)
-            && snap.tokens[out_idx]
-                .price_usd
-                .is_some_and(|p| ((p - price_out).abs() / price_out) < 5e-5);
-        let requires_bundled_prices = !prices_match;
-        if requires_bundled_prices && !world.cfg.taker.bundle_fresh_prices {
-            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
-            return;
-        }
-        let bundled_price_plan =
-            if world.shadow_mode == ShadowMode::Off && world.cfg.taker.bundle_fresh_prices {
-                risk.evaluate_maker_prices(world).ok()
-            } else {
-                None
-            };
-        if requires_bundled_prices
-            && world.shadow_mode == ShadowMode::Off
-            && bundled_price_plan.is_none()
-        {
-            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
-            return;
-        }
-
-        let lookahead = world.cfg.cadence.fastlane.lookahead_blocks.max(1);
-        let default_target = head.block_number.saturating_add(lookahead);
-        let min_pga_tip_wei = compute_priority_fee(
-            head.base_fee_wei,
-            world.cfg.gas.priority_fee_pct_of_base_fee,
-            world.cfg.gas.min_priority_fee_gwei,
-        );
-        let wrapper_overhead = world.cfg.taker.wrapper_gas_overhead;
-        let bundles = bundled_price_plan.is_some();
-        let gas_for = |fl: bool| {
-            compute_taker_outer_gas_limit(
-                quote.est_tx_gas,
-                quote.est_execution_gas,
-                wrapper_overhead,
-                fl,
-                bundles,
-            )
-        };
-        let default_fl = world.cfg.cadence.fastlane.enabled
-            && scheduler
-                .is_fastlane_enabled(world, default_target)
-                .or_else(|| world.is_fastlane_enabled(default_target))
-                == Some(true);
-        let mut outer_gas_limit = gas_for(default_fl);
-        let mut decision = pricer.price_taker(
-            world,
-            &resp.pair_label,
-            default_target,
-            TakerFireInputs {
-                expected_surplus_usd,
-                outer_gas_limit,
-                base_fee_wei: head.base_fee_wei,
-                mon_usd,
-                required_surplus_gas_multiplier: world.cfg.taker.required_surplus_gas_multiplier,
-                min_net_surplus_usd: world.cfg.taker.min_net_surplus_usd,
-                fastlane_available: default_fl,
-                fastlane_bid_pct: world.cfg.taker.fastlane_bid_pct,
-                pga_tip_pct: world.cfg.taker.pga_tip_pct,
-                max_fastlane_bid_mon: world.cfg.taker.max_fastlane_bid_mon,
-                max_pga_tip_mon: world.cfg.taker.max_pga_tip_mon,
-                min_pga_priority_fee_wei: min_pga_tip_wei,
-            },
-        );
-        let cooldown = Duration::from_millis(world.cfg.taker.cooldown_ms);
-        let in_cooldown = self.is_in_cooldown(resp.pair_key, world.now, cooldown);
-        let sched = scheduler.decide_taker(
-            world,
-            &resp.pair_label,
-            expected_surplus_usd,
-            decision.net_surplus_usd,
-            in_cooldown,
-            self.is_backed_off(world.now),
-        );
-        if !sched.allow_send {
-            self.suppress_opportunity(resp.pair_key, removed_meta, world.now);
-            return;
-        }
-        if sched.target_block != default_target {
-            let re_fl = world.cfg.cadence.fastlane.enabled
-                && scheduler
-                    .is_fastlane_enabled(world, sched.target_block)
-                    .or_else(|| world.is_fastlane_enabled(sched.target_block))
-                    == Some(true);
-            outer_gas_limit = gas_for(re_fl);
-            decision = pricer.price_taker(
-                world,
-                &resp.pair_label,
-                sched.target_block,
-                TakerFireInputs {
-                    expected_surplus_usd,
-                    outer_gas_limit,
-                    base_fee_wei: head.base_fee_wei,
-                    mon_usd,
-                    required_surplus_gas_multiplier: world
-                        .cfg
-                        .taker
-                        .required_surplus_gas_multiplier,
-                    min_net_surplus_usd: world.cfg.taker.min_net_surplus_usd,
-                    fastlane_available: re_fl,
-                    fastlane_bid_pct: world.cfg.taker.fastlane_bid_pct,
-                    pga_tip_pct: world.cfg.taker.pga_tip_pct,
-                    max_fastlane_bid_mon: world.cfg.taker.max_fastlane_bid_mon,
-                    max_pga_tip_mon: world.cfg.taker.max_pga_tip_mon,
-                    min_pga_priority_fee_wei: min_pga_tip_wei,
-                },
-            );
-        }
-        if !decision.should_fire {
-            if let Some(meta) = removed_meta {
-                self.suppressed_opportunities
-                    .insert(resp.pair_key, (meta.fingerprint, world.now));
-            }
-            return;
-        }
-        self.suppressed_opportunities.remove(&resp.pair_key);
-        self.consecutive_failures = 0;
-
-        // Embed the final post-quote floor & policy extra spread directly into `taker_calldata`!
-        let final_min_out = req.min_amount_out_raw.max(quote.planned_min_amount_out_raw);
-        let extra_spread_units = (overlay.extra_edge_bps * 100.0)
-            .round()
-            .clamp(0.0, u64::MAX as f64) as u64;
-        let final_taker_calldata = patch_moose_taker_swap_calldata(
-            &quote.taker_calldata,
-            extra_spread_units,
-            final_min_out,
-        );
-
-        let sender_tier = pricer.taker_sender_tier(world, &resp.pair_label, &decision);
-        let bid_funded_by_contract =
-            pricer.taker_bid_funded_by_contract(world, &resp.pair_label, &decision);
-
-        let client_tag = self.alloc_action_tag();
-        if self.pending_action_tags.len() >= 64 {
-            self.pending_action_tags.clear();
-        }
-        self.pending_action_tags.insert(
-            client_tag,
-            PendingActionMeta {
-                pair_key: resp.pair_key,
-                fingerprint: removed_meta.map(|m| m.fingerprint),
-            },
-        );
-
-        out.push(Action::ExecuteTaker(Box::new(TakerAction {
-            client_tag,
-            pair_label: resp.pair_label.clone(),
-            pair_key: resp.pair_key,
-            tokens_touched: vec![resp.pair_key.0, resp.pair_key.1],
-            amount_in_raw: quote.amount_in_raw,
-            planned_min_amount_out_raw: final_min_out,
-            expected_gross_out_human,
-            expected_net_out_human,
-            protocol_fee_usd: quote.protocol_fee_usd,
-            expected_surplus_usd,
-            decision,
-            outer_gas_limit,
-            taker_gas_limit: 0,
-            access_list: Vec::new(),
-            send_at: sched.send_at,
-            bid_funded_by_contract,
-            sender_tier,
-            taker_calldata: final_taker_calldata,
-            used_onchain_sizing: quote.used_onchain_sizing,
-            target_block: sched.target_block,
-            valid_until_block: sched.valid_until_block,
-            min_pga_tip_wei,
-            bundled_price_plan,
-            requires_bundled_prices,
-        })));
     }
 
     fn on_attempt_dispatched(&mut self, pair_key: ([u8; 20], [u8; 20]), now: Instant) {
@@ -1073,15 +990,14 @@ impl TakerPlanner for MooseTakerPlanner {
     ) {
         let Some(PendingActionMeta {
             pair_key,
-            fingerprint: fp,
+            fingerprint,
         }) = self.pending_action_tags.remove(&client_tag)
         else {
             return;
         };
         self.last_fire.insert(pair_key, now);
-        if let Some(fp) = fp {
-            self.suppressed_opportunities.insert(pair_key, (fp, now));
-        }
+        self.suppressed_opportunities
+            .insert(pair_key, (fingerprint, now));
         if matches!(
             reason,
             ActionRejectReason::InsufficientFunds

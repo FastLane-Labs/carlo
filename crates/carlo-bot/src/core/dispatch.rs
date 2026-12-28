@@ -46,7 +46,6 @@ impl<S: Strategy> EngineCore<S> {
                 Action::PushRisk(_)
                 | Action::PushWrappers(_)
                 | Action::SyncXStocks { .. }
-                | Action::RequestMooseQuote(_)
                 | Action::RequestLendingRiskBuild { .. }
                 | Action::RefreshLendingExposures
                 | Action::RegisterAndHydrateVenuePool { .. }
@@ -71,7 +70,6 @@ impl<S: Strategy> EngineCore<S> {
                 self.handle_exclusive_pair(*primary, *fallback, cmds)
             }
             Action::CancelDispatch(id_or_tag) => self.handle_cancel_dispatch(id_or_tag),
-            Action::RequestMooseQuote(req) => cmds.push(Command::FetchMooseQuote(req)),
             Action::RequestLendingRiskBuild {
                 risk_sequence,
                 shorts_rev,

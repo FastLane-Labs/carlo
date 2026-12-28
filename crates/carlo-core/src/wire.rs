@@ -327,6 +327,21 @@ static SEL_EXECUTE_TAKER_WITH_PRICES: LazyLock<[u8; 4]> =
     LazyLock::new(|| function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)"));
 static SEL_EXECUTE_MOOSE_SWAP: LazyLock<[u8; 4]> =
     LazyLock::new(|| function_selector("executeMooseSwapCalldata(bytes,uint256,uint256)"));
+static SEL_MOOSE_SWAP_DIRECT: LazyLock<[u8; 4]> = LazyLock::new(|| {
+    function_selector(
+        "swapDirect((address,address,uint256,uint256,bytes32,uint64,uint64,bytes32,uint32,((address,address,(address,address,address,bytes32,bytes,(uint256,uint256,int256,int256,int256,uint256))[])[],(uint256,uint256,int256,int256,int256,uint256))[],address[]),bytes)",
+    )
+});
+static SEL_EXECUTE_MOOSE_PLAN: LazyLock<[u8; 4]> = LazyLock::new(|| {
+    function_selector(
+        "executeMoosePlan((address,address,uint256,bytes32,uint64,uint64,bytes32,((address,address,(address,address,address,bytes32,bytes,(uint256,uint256,int256,int256,int256,uint256))[])[],(uint256,uint256,int256,int256,int256,uint256))[],address[]),bytes,uint256,uint32,uint256,uint256)",
+    )
+});
+static MOOSE_DIRECT_PLAN_TYPEHASH: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    event_topic(
+        "MooseDirectSwapPlan(uint256 chainId,address aggregator,address tokenIn,address tokenOut,uint256 maxInput,bytes32 quoteId,uint64 deadline,uint64 blockNumber,bytes32 blockHash,bytes32 routesHash,bytes32 xStocksHash)",
+    )
+});
 static SEL_ESTIMATE_IDEAL_VOLUME: LazyLock<[u8; 4]> = LazyLock::new(|| {
     function_selector(
         "estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)",
@@ -1357,6 +1372,446 @@ pub fn encode_execute_taker_with_prices_call(
     out
 }
 
+/// Exact 4-byte selector for `MooseAggregator.swapDirect(Trade,bytes)` (`0x6bfef1b7`).
+#[inline]
+pub fn moose_swap_direct_selector() -> [u8; 4] {
+    *SEL_MOOSE_SWAP_DIRECT
+}
+
+/// Exact 4-byte selector for `PropAMMMooseTaker.executeMoosePlan(...)` (`0x80d48052`).
+#[inline]
+pub fn execute_moose_plan_selector() -> [u8; 4] {
+    *SEL_EXECUTE_MOOSE_PLAN
+}
+
+/// Exact 256-bit unsigned big-endian integer parser accepting decimal or `0x`-prefixed hex strings.
+pub fn parse_uint256_be(s: &str) -> Result<[u8; 32]> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        bail!("empty uint256 string");
+    }
+    if let Some(hex_part) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex_part.is_empty() || hex_part.len() > 64 {
+            bail!("invalid uint256 hex length: {}", hex_part.len());
+        }
+        let mut padded = [b'0'; 64];
+        padded[64 - hex_part.len()..].copy_from_slice(hex_part.as_bytes());
+        let mut out = [0u8; 32];
+        hex::decode_to_slice(padded, &mut out)
+            .map_err(|e| anyhow::anyhow!("invalid uint256 hex: {e}"))?;
+        return Ok(out);
+    }
+    let mut limbs = [0u64; 4]; // little-endian 64-bit limbs
+    for &b in trimmed.as_bytes() {
+        if !b.is_ascii_digit() {
+            bail!("invalid uint256 decimal character in {trimmed:?}");
+        }
+        let mut carry = u128::from(b - b'0');
+        for limb in &mut limbs {
+            let v = u128::from(*limb) * 10 + carry;
+            *limb = v as u64;
+            carry = v >> 64;
+        }
+        if carry != 0 {
+            bail!("uint256 decimal overflow: {trimmed}");
+        }
+    }
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&limbs[3].to_be_bytes());
+    out[8..16].copy_from_slice(&limbs[2].to_be_bytes());
+    out[16..24].copy_from_slice(&limbs[1].to_be_bytes());
+    out[24..32].copy_from_slice(&limbs[0].to_be_bytes());
+    Ok(out)
+}
+
+/// Exact 256-bit signed two's-complement big-endian integer parser accepting signed decimal strings
+/// in `[-2^255, 2^255 - 1]` (or nonnegative `0x`-prefixed hex strings `<= 2^255 - 1`).
+pub fn parse_int256_be(s: &str) -> Result<[u8; 32]> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        bail!("empty int256 string");
+    }
+    if let Some(neg_mag) = trimmed.strip_prefix('-') {
+        let mag = parse_uint256_be(neg_mag)?;
+        if mag == [0u8; 32] {
+            return Ok([0u8; 32]);
+        }
+        if (mag[0] & 0x80) != 0 && (mag[0] != 0x80 || mag[1..].iter().any(|&b| b != 0)) {
+            bail!("int256 negative overflow: {trimmed}");
+        }
+        let mut out = [0u8; 32];
+        let mut carry = 1u16;
+        for i in (0..32).rev() {
+            let sum = u16::from(!mag[i]) + carry;
+            out[i] = sum as u8;
+            carry = sum >> 8;
+        }
+        return Ok(out);
+    }
+    let pos_mag = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let mag = parse_uint256_be(pos_mag)?;
+    if (mag[0] & 0x80) != 0 {
+        bail!("int256 positive overflow: {trimmed}");
+    }
+    Ok(mag)
+}
+
+/// Converts a big-endian 256-bit unsigned ABI word to `u128` (or `None` if `> u128::MAX`).
+#[inline]
+pub fn uint256_be_to_u128(word: &[u8; 32]) -> Option<u128> {
+    if word[..16].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut lo = [0u8; 16];
+    lo.copy_from_slice(&word[16..32]);
+    Some(u128::from_be_bytes(lo))
+}
+
+/// Exact 256-bit ABI representation of Moose's `SwapMath.Curve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MooseAbiCurve {
+    pub input_scale_be: [u8; 32],
+    pub output_scale_be: [u8; 32],
+    pub r0_wad_be: [u8; 32],
+    pub r1_wad_be: [u8; 32],
+    pub r2_wad_be: [u8; 32],
+    pub max_input_be: [u8; 32],
+}
+
+/// Exact ABI representation of Moose's `AdaptiveSwapEngine.Pool`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MooseAbiPool {
+    pub dex: [u8; 20],
+    pub pool: [u8; 20],
+    pub input_target: [u8; 20],
+    pub code_hash: [u8; 32],
+    pub data: Vec<u8>,
+    pub curve: MooseAbiCurve,
+}
+
+/// Exact ABI representation of Moose's `AdaptiveSwapEngine.Hop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MooseAbiHop {
+    pub token_in: [u8; 20],
+    pub token_out: [u8; 20],
+    pub pools: Vec<MooseAbiPool>,
+}
+
+/// Exact ABI representation of Moose's `AdaptiveSwapEngine.Route`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MooseAbiRoute {
+    pub hops: Vec<MooseAbiHop>,
+    pub curve: MooseAbiCurve,
+}
+
+#[inline]
+fn push_abi_addr(out: &mut Vec<u8>, addr: &[u8; 20]) {
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(addr);
+}
+
+#[inline]
+fn push_abi_curve(out: &mut Vec<u8>, c: &MooseAbiCurve) {
+    out.extend_from_slice(&c.input_scale_be);
+    out.extend_from_slice(&c.output_scale_be);
+    out.extend_from_slice(&c.r0_wad_be);
+    out.extend_from_slice(&c.r1_wad_be);
+    out.extend_from_slice(&c.r2_wad_be);
+    out.extend_from_slice(&c.max_input_be);
+}
+
+fn encode_moose_pool(pool: &MooseAbiPool) -> Vec<u8> {
+    let padded_data = pool.data.len().div_ceil(32) * 32;
+    // Head = 11 words (dex, pool, inputTarget, codeHash, offset(data)=352, curve[6 words])
+    let mut out = Vec::with_capacity(12 * 32 + padded_data);
+    push_abi_addr(&mut out, &pool.dex);
+    push_abi_addr(&mut out, &pool.pool);
+    push_abi_addr(&mut out, &pool.input_target);
+    out.extend_from_slice(&pool.code_hash);
+    out.extend_from_slice(&Word::from_u64(11 * 32).0);
+    push_abi_curve(&mut out, &pool.curve);
+    out.extend_from_slice(&Word::from_u64(pool.data.len() as u64).0);
+    out.extend_from_slice(&pool.data);
+    out.resize(out.len() + padded_data - pool.data.len(), 0);
+    out
+}
+
+fn encode_moose_hop(hop: &MooseAbiHop) -> Vec<u8> {
+    let enc_pools: Vec<Vec<u8>> = hop.pools.iter().map(encode_moose_pool).collect();
+    let pools_head_bytes = enc_pools.len() * 32;
+    let pools_body_bytes: usize = enc_pools.iter().map(Vec::len).sum();
+    // Head = 3 words (tokenIn, tokenOut, offset(pools)=96)
+    let mut out = Vec::with_capacity(4 * 32 + pools_head_bytes + pools_body_bytes);
+    push_abi_addr(&mut out, &hop.token_in);
+    push_abi_addr(&mut out, &hop.token_out);
+    out.extend_from_slice(&Word::from_u64(3 * 32).0);
+    out.extend_from_slice(&Word::from_u64(enc_pools.len() as u64).0);
+    let mut rel_offset = pools_head_bytes as u64;
+    for ep in &enc_pools {
+        out.extend_from_slice(&Word::from_u64(rel_offset).0);
+        rel_offset += ep.len() as u64;
+    }
+    for ep in &enc_pools {
+        out.extend_from_slice(ep);
+    }
+    out
+}
+
+fn encode_moose_route(route: &MooseAbiRoute) -> Vec<u8> {
+    let enc_hops: Vec<Vec<u8>> = route.hops.iter().map(encode_moose_hop).collect();
+    let hops_head_bytes = enc_hops.len() * 32;
+    let hops_body_bytes: usize = enc_hops.iter().map(Vec::len).sum();
+    // Head = 7 words (offset(hops)=224, curve[6 words])
+    let mut out = Vec::with_capacity(8 * 32 + hops_head_bytes + hops_body_bytes);
+    out.extend_from_slice(&Word::from_u64(7 * 32).0);
+    push_abi_curve(&mut out, &route.curve);
+    out.extend_from_slice(&Word::from_u64(enc_hops.len() as u64).0);
+    let mut rel_offset = hops_head_bytes as u64;
+    for eh in &enc_hops {
+        out.extend_from_slice(&Word::from_u64(rel_offset).0);
+        rel_offset += eh.len() as u64;
+    }
+    for eh in &enc_hops {
+        out.extend_from_slice(eh);
+    }
+    out
+}
+
+/// Encodes the canonical ABI tail of `AdaptiveSwapEngine.Route[]` (starting from the length word).
+///
+/// Pre-encoding this once per `materialId` off Core's thread lets both `routesHash` verification
+/// (`keccak256_abi_dynamic_tail(&tail)`) and `MooseAggregator.swapDirect` assembly execute with a
+/// single flat `memcpy` and zero nested route encoding on the hot path.
+pub fn encode_moose_routes_abi_tail(routes: &[MooseAbiRoute]) -> Vec<u8> {
+    let enc_routes: Vec<Vec<u8>> = routes.iter().map(encode_moose_route).collect();
+    let head_bytes = enc_routes.len() * 32;
+    let body_bytes: usize = enc_routes.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(32 + head_bytes + body_bytes);
+    out.extend_from_slice(&Word::from_u64(enc_routes.len() as u64).0);
+    let mut rel_offset = head_bytes as u64;
+    for er in &enc_routes {
+        out.extend_from_slice(&Word::from_u64(rel_offset).0);
+        rel_offset += er.len() as u64;
+    }
+    for er in &enc_routes {
+        out.extend_from_slice(er);
+    }
+    out
+}
+
+/// Encodes the canonical ABI tail of `address[]` (`Trade.xStocks`, starting from the length word).
+pub fn encode_moose_xstocks_abi_tail(xstocks: &[[u8; 20]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + xstocks.len() * 32);
+    out.extend_from_slice(&Word::from_u64(xstocks.len() as u64).0);
+    for addr in xstocks {
+        push_abi_addr(&mut out, addr);
+    }
+    out
+}
+
+/// Computes `keccak256(abi.encode(dynamicArray))` directly from its pre-encoded ABI tail by
+/// prepending the canonical single-argument 32-byte head offset (`0x20`).
+pub fn keccak256_abi_dynamic_tail(tail: &[u8]) -> [u8; 32] {
+    let mut head = [0u8; 32];
+    head[31] = 32;
+    let mut hasher = Keccak256::new();
+    hasher.update(head);
+    hasher.update(tail);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Computes Moose `DirectSwapPolicy.planHash(aggregator, plan)` verbatim from canonical commitments.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_moose_direct_plan_hash(
+    chain_id: u64,
+    aggregator: [u8; 20],
+    token_in: [u8; 20],
+    token_out: [u8; 20],
+    max_input_be: &[u8; 32],
+    quote_id: &[u8; 32],
+    deadline: u64,
+    block_number: u64,
+    block_hash: &[u8; 32],
+    routes_hash: &[u8; 32],
+    xstocks_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Keccak256::new();
+    hasher.update(*MOOSE_DIRECT_PLAN_TYPEHASH);
+    hasher.update(Word::from_u64(chain_id).0);
+    hasher.update([0u8; 12]);
+    hasher.update(aggregator);
+    hasher.update([0u8; 12]);
+    hasher.update(token_in);
+    hasher.update([0u8; 12]);
+    hasher.update(token_out);
+    hasher.update(max_input_be);
+    hasher.update(quote_id);
+    hasher.update(Word::from_u64(deadline).0);
+    hasher.update(Word::from_u64(block_number).0);
+    hasher.update(block_hash);
+    hasher.update(routes_hash);
+    hasher.update(xstocks_hash);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Recovers the EIP-191 signer address from a 97-byte Moose `DirectPlan` signature
+/// (`uint256(maxInput) || bytes65(r, s, v)`) over `plan_hash`, enforcing OpenZeppelin low-`s`
+/// malleability checks identically to `DirectSwapPolicy.authorizeTrade`.
+pub fn recover_moose_direct_plan_signer(
+    plan_hash: &[u8; 32],
+    plan_sig_97: &[u8; 97],
+) -> Result<[u8; 20]> {
+    use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+    use secp256k1::{Message, SECP256K1};
+
+    // secp256k1n / 2 (OpenZeppelin ECDSA low-s ceiling)
+    const HALF_N: [u8; 32] = [
+        0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D, 0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B,
+        0x20, 0xA0,
+    ];
+    let compact = &plan_sig_97[32..96];
+    let s_bytes = &compact[32..64];
+    if s_bytes == [0u8; 32] || s_bytes > HALF_N.as_slice() {
+        bail!("invalid ECDSA signature s value");
+    }
+    let rec_id = match plan_sig_97[96] {
+        27 | 0 => RecoveryId::Zero,
+        28 | 1 => RecoveryId::One,
+        v => bail!("invalid ECDSA signature recovery id v={v}"),
+    };
+    let rec_sig = RecoverableSignature::from_compact(compact, rec_id)
+        .map_err(|e| anyhow::anyhow!("invalid compact signature: {e}"))?;
+
+    let mut eth_hasher = Keccak256::new();
+    eth_hasher.update(b"\x19Ethereum Signed Message:\n32");
+    eth_hasher.update(plan_hash);
+    let eth_digest: [u8; 32] = eth_hasher.finalize().into();
+
+    let msg = Message::from_digest(eth_digest);
+    let pubkey = SECP256K1
+        .recover_ecdsa(msg, &rec_sig)
+        .map_err(|e| anyhow::anyhow!("ECDSA recovery failed: {e}"))?
+        .serialize_uncompressed();
+    let addr_digest = Keccak256::digest(&pubkey[1..]);
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&addr_digest[12..32]);
+    Ok(addr)
+}
+
+/// Encodes canonical `MooseAggregator.swapDirect(Trade, bytes)` calldata directly from pre-encoded
+/// `routes_abi_tail` and `xstocks_abi_tail` buffers with a 97-byte `DirectPlan` signature (single
+/// allocation + flat copies; zero nested route encoding on the hot thread).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moose_swap_direct_from_preencoded(
+    token_in: [u8; 20],
+    token_out: [u8; 20],
+    amount_in_raw: u128,
+    min_amount_out_raw: u128,
+    quote_id: &[u8; 32],
+    deadline: u64,
+    block_number: u64,
+    block_hash: &[u8; 32],
+    execution_gas: u32,
+    routes_abi_tail: &[u8],
+    xstocks_abi_tail: &[u8],
+    plan_sig_97: &[u8; 97],
+) -> Vec<u8> {
+    const TRADE_HEAD_BYTES: usize = 11 * 32;
+    const SIG_ENCODED_BYTES: usize = 5 * 32; // length word (97) + 128 padded bytes
+    let trade_bytes_len = TRADE_HEAD_BYTES + routes_abi_tail.len() + xstocks_abi_tail.len();
+    let mut out = Vec::with_capacity(4 + 64 + trade_bytes_len + SIG_ENCODED_BYTES);
+    out.extend_from_slice(&*SEL_MOOSE_SWAP_DIRECT);
+    out.extend_from_slice(&Word::from_u64(64).0); // offset(trade)
+    out.extend_from_slice(&Word::from_u64((64 + trade_bytes_len) as u64).0); // offset(signature)
+
+    // Trade head (11 words)
+    push_abi_addr(&mut out, &token_in);
+    push_abi_addr(&mut out, &token_out);
+    out.extend_from_slice(&Word::from_u128(amount_in_raw).0);
+    out.extend_from_slice(&Word::from_u128(min_amount_out_raw).0);
+    out.extend_from_slice(quote_id);
+    out.extend_from_slice(&Word::from_u64(deadline).0);
+    out.extend_from_slice(&Word::from_u64(block_number).0);
+    out.extend_from_slice(block_hash);
+    out.extend_from_slice(&Word::from_u64(u64::from(execution_gas)).0);
+    out.extend_from_slice(&Word::from_u64(TRADE_HEAD_BYTES as u64).0); // offset(routes)
+    out.extend_from_slice(&Word::from_u64((TRADE_HEAD_BYTES + routes_abi_tail.len()) as u64).0); // offset(xStocks)
+
+    // Trade tail (pre-encoded static bytes)
+    out.extend_from_slice(routes_abi_tail);
+    out.extend_from_slice(xstocks_abi_tail);
+
+    // 97-byte PlanSignature
+    out.extend_from_slice(&Word::from_u64(97).0);
+    out.extend_from_slice(plan_sig_97);
+    out.extend_from_slice(&[0u8; 31]);
+    out
+}
+
+/// ABI-encodes `PropAMMMooseTaker.executeMoosePlan(DirectPlan,bytes,uint256,uint32,uint256,uint256)`
+/// directly from pre-encoded `routes_abi_tail` and `xstocks_abi_tail` buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moose_taker_plan_calldata_from_preencoded(
+    token_in: [u8; 20],
+    token_out: [u8; 20],
+    max_input_be: &[u8; 32],
+    quote_id: &[u8; 32],
+    deadline: u64,
+    block_number: u64,
+    block_hash: &[u8; 32],
+    routes_abi_tail: &[u8],
+    xstocks_abi_tail: &[u8],
+    plan_sig_97: &[u8; 97],
+    amount_in_raw: u128,
+    execution_gas: u32,
+    extra_spread_units: u64,
+    min_amount_out_floor: u128,
+) -> Vec<u8> {
+    const ARGS_HEAD_BYTES: usize = 6 * 32;
+    const PLAN_HEAD_BYTES: usize = 9 * 32;
+    const SIG_ENCODED_BYTES: usize = 5 * 32;
+    let plan_bytes_len = PLAN_HEAD_BYTES + routes_abi_tail.len() + xstocks_abi_tail.len();
+    let mut out = Vec::with_capacity(4 + ARGS_HEAD_BYTES + plan_bytes_len + SIG_ENCODED_BYTES);
+    out.extend_from_slice(&*SEL_EXECUTE_MOOSE_PLAN);
+    out.extend_from_slice(&Word::from_u64(ARGS_HEAD_BYTES as u64).0); // offset(plan)
+    out.extend_from_slice(&Word::from_u64((ARGS_HEAD_BYTES + plan_bytes_len) as u64).0); // offset(planSignature)
+    out.extend_from_slice(&Word::from_u128(amount_in_raw).0);
+    out.extend_from_slice(&Word::from_u64(u64::from(execution_gas)).0);
+    out.extend_from_slice(&Word::from_u64(extra_spread_units).0);
+    out.extend_from_slice(&Word::from_u128(min_amount_out_floor).0);
+
+    // DirectPlan head (9 words)
+    push_abi_addr(&mut out, &token_in);
+    push_abi_addr(&mut out, &token_out);
+    out.extend_from_slice(max_input_be);
+    out.extend_from_slice(quote_id);
+    out.extend_from_slice(&Word::from_u64(deadline).0);
+    out.extend_from_slice(&Word::from_u64(block_number).0);
+    out.extend_from_slice(block_hash);
+    out.extend_from_slice(&Word::from_u64(PLAN_HEAD_BYTES as u64).0); // offset(routes)
+    out.extend_from_slice(&Word::from_u64((PLAN_HEAD_BYTES + routes_abi_tail.len()) as u64).0); // offset(xStocks)
+
+    // DirectPlan tail
+    out.extend_from_slice(routes_abi_tail);
+    out.extend_from_slice(xstocks_abi_tail);
+
+    // 97-byte PlanSignature
+    out.extend_from_slice(&Word::from_u64(97).0);
+    out.extend_from_slice(plan_sig_97);
+    out.extend_from_slice(&[0u8; 31]);
+    out
+}
+
 /// ABI-encode `PropAMMMooseTaker.executeMooseSwapCalldata(bytes,uint256,uint256)`.
 pub fn encode_moose_taker_swap_calldata(
     moose_swap_direct_data: &[u8],
@@ -2283,5 +2738,353 @@ mod tests {
             vec![2.5e-6, 5e-6, 1e-5],
         ];
         assert!(encode_psd_covariance(&pd).is_ok());
+    }
+
+    #[test]
+    fn parses_exact_256bit_uint_and_signed_int_words() {
+        // 67-bit unsigned decimal (exceeds f64 53-bit mantissa)
+        let w = parse_uint256_be("123593537699060843312").unwrap();
+        assert_eq!(uint256_be_to_u128(&w), Some(123_593_537_699_060_843_312u128));
+
+        // 2^256 - 1
+        let max_u256 =
+            parse_uint256_be("115792089237316195423570985008687907853269984665640564039457584007913129639935")
+                .unwrap();
+        assert_eq!(max_u256, [0xffu8; 32]);
+        assert_eq!(uint256_be_to_u128(&max_u256), None);
+        assert!(parse_uint256_be(
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+        )
+        .is_err());
+
+        // Signed int256 values: 0, -0, -1, negative r1Wad, int256::MIN, int256::MAX
+        assert_eq!(parse_int256_be("0").unwrap(), [0u8; 32]);
+        assert_eq!(parse_int256_be("-0").unwrap(), [0u8; 32]);
+        assert_eq!(parse_int256_be("-1").unwrap(), [0xffu8; 32]);
+        let neg_r1 = parse_int256_be("-14419659196258").unwrap();
+        assert_eq!(neg_r1[..16], [0xffu8; 16]);
+        let neg_lo = i128::from_be_bytes(neg_r1[16..32].try_into().unwrap());
+        assert_eq!(neg_lo, -14_419_659_196_258i128);
+
+        let min_i256 =
+            parse_int256_be("-57896044618658097711785492504343953926634992332820282019728792003956564819968")
+                .unwrap();
+        let mut expected_min = [0u8; 32];
+        expected_min[0] = 0x80;
+        assert_eq!(min_i256, expected_min);
+        assert!(parse_int256_be(
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819969"
+        )
+        .is_err());
+        assert!(parse_int256_be(
+            "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn moose_direct_plan_selectors_abi_and_signer_recovery_match_solidity() {
+        use secp256k1::{Message, SECP256K1, SecretKey};
+
+        assert_eq!(hex::encode(moose_swap_direct_selector()), "6bfef1b7");
+        assert_eq!(hex::encode(execute_moose_plan_selector()), "80d48052");
+
+        let usdc = [0x75u8; 20];
+        let wmon = [0x3bu8; 20];
+        let agg = [0xd1u8; 20];
+        let curve = MooseAbiCurve {
+            input_scale_be: parse_uint256_be("1000000").unwrap(),
+            output_scale_be: parse_uint256_be("1000000000000000000").unwrap(),
+            r0_wad_be: parse_int256_be("123568965587029467249").unwrap(),
+            r1_wad_be: parse_int256_be("-14419659196258").unwrap(),
+            r2_wad_be: parse_int256_be("0").unwrap(),
+            max_input_be: parse_uint256_be("5000000000").unwrap(),
+        };
+        let routes = vec![MooseAbiRoute {
+            hops: vec![MooseAbiHop {
+                token_in: usdc,
+                token_out: wmon,
+                pools: vec![MooseAbiPool {
+                    dex: [0x11u8; 20],
+                    pool: [0x22u8; 20],
+                    input_target: [0x22u8; 20],
+                    code_hash: [0x33u8; 32],
+                    data: vec![0x01, 0x02, 0x03],
+                    curve,
+                }],
+            }],
+            curve,
+        }];
+        let routes_tail = encode_moose_routes_abi_tail(&routes);
+        let xstocks_tail = encode_moose_xstocks_abi_tail(&[[0x44u8; 20]]);
+        let routes_hash = keccak256_abi_dynamic_tail(&routes_tail);
+        let xstocks_hash = keccak256_abi_dynamic_tail(&xstocks_tail);
+
+        let max_input_be = parse_uint256_be("5000000000").unwrap();
+        let quote_id = [0x55u8; 32];
+        let block_hash = [0x66u8; 32];
+        let plan_hash = compute_moose_direct_plan_hash(
+            143,
+            agg,
+            usdc,
+            wmon,
+            &max_input_be,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            &routes_hash,
+            &xstocks_hash,
+        );
+
+        // Sign EIP-191 digest with secp256k1 and verify recovery matches exact signer address.
+        let mut sk_bytes = [0u8; 32];
+        sk_bytes[31] = 0x51;
+        sk_bytes[30] = 0x51;
+        let sk = SecretKey::from_byte_array(sk_bytes).unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(SECP256K1, &sk).serialize_uncompressed();
+        let expected_signer: [u8; 20] = Keccak256::digest(&pk[1..])[12..32].try_into().unwrap();
+
+        let mut eth_hasher = Keccak256::new();
+        eth_hasher.update(b"\x19Ethereum Signed Message:\n32");
+        eth_hasher.update(plan_hash);
+        let eth_digest: [u8; 32] = eth_hasher.finalize().into();
+        let (rec_id, compact) = SECP256K1
+            .sign_ecdsa_recoverable(Message::from_digest(eth_digest), &sk)
+            .serialize_compact();
+
+        let mut sig97 = [0u8; 97];
+        sig97[..32].copy_from_slice(&max_input_be);
+        sig97[32..96].copy_from_slice(&compact);
+        sig97[96] = u8::try_from(i32::from(rec_id)).unwrap() + 27;
+
+        let recovered = recover_moose_direct_plan_signer(&plan_hash, &sig97).unwrap();
+        assert_eq!(recovered, expected_signer);
+
+        // Verify swapDirect and executeMoosePlan calldata structure & offsets.
+        let swap_data = encode_moose_swap_direct_from_preencoded(
+            usdc,
+            wmon,
+            1_000_000_000,
+            120_000_000_000_000_000_000,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            1_500_000,
+            &routes_tail,
+            &xstocks_tail,
+            &sig97,
+        );
+        assert_eq!(&swap_data[..4], &moose_swap_direct_selector());
+        assert_eq!(&swap_data[4..36], &Word::from_u64(64).0);
+        let expected_sig_offset = 64 + 11 * 32 + routes_tail.len() + xstocks_tail.len();
+        assert_eq!(&swap_data[36..68], &Word::from_u64(expected_sig_offset as u64).0);
+        assert_eq!(
+            &swap_data[4 + expected_sig_offset..4 + expected_sig_offset + 32],
+            &Word::from_u64(97).0
+        );
+        assert_eq!(
+            &swap_data[4 + expected_sig_offset + 32..4 + expected_sig_offset + 129],
+            &sig97
+        );
+
+        let plan_call = encode_moose_taker_plan_calldata_from_preencoded(
+            usdc,
+            wmon,
+            &max_input_be,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            &routes_tail,
+            &xstocks_tail,
+            &sig97,
+            1_000_000_000,
+            1_500_000,
+            50,
+            120_000_000_000_000_000_000,
+        );
+        assert_eq!(&plan_call[..4], &execute_moose_plan_selector());
+        assert_eq!(&plan_call[4..36], &Word::from_u64(6 * 32).0);
+    }
+
+    #[test]
+    fn moose_direct_plan_multi_route_multi_hop_matches_solidity_abi_byte_for_byte() {
+        // Exact mirror of `PropAMMMooseTakerTest::testCrossLanguageDirectPlanAbiGoldenVectors`.
+        let usdc = [0x75u8; 20];
+        let wmon = [0x3bu8; 20];
+        let mid = [0x99u8; 20];
+        let agg = [0xd1u8; 20];
+
+        let c1 = MooseAbiCurve {
+            input_scale_be: parse_uint256_be("1000000").unwrap(),
+            output_scale_be: parse_uint256_be("1000000000000000000").unwrap(),
+            r0_wad_be: parse_int256_be("123568965587029467249").unwrap(),
+            r1_wad_be: parse_int256_be("-14419659196258").unwrap(),
+            r2_wad_be: parse_int256_be("-777123").unwrap(),
+            max_input_be: parse_uint256_be("5000000000").unwrap(),
+        };
+        let c2 = MooseAbiCurve {
+            input_scale_be: parse_uint256_be("1000000").unwrap(),
+            output_scale_be: parse_uint256_be("1000000000000000000").unwrap(),
+            r0_wad_be: parse_int256_be("123000000000000000000").unwrap(),
+            r1_wad_be: parse_int256_be("0").unwrap(),
+            r2_wad_be: parse_int256_be("0").unwrap(),
+            max_input_be: parse_uint256_be("2000000000").unwrap(),
+        };
+        let routes = vec![
+            MooseAbiRoute {
+                hops: vec![MooseAbiHop {
+                    token_in: usdc,
+                    token_out: wmon,
+                    pools: vec![
+                        MooseAbiPool {
+                            dex: [0x11u8; 20],
+                            pool: [0x22u8; 20],
+                            input_target: [0x22u8; 20],
+                            code_hash: [0x33u8; 32],
+                            data: vec![0x01, 0x02, 0x03],
+                            curve: c1,
+                        },
+                        MooseAbiPool {
+                            dex: [0x12u8; 20],
+                            pool: [0x23u8; 20],
+                            input_target: [0x12u8; 20],
+                            code_hash: [0x34u8; 32],
+                            data: vec![],
+                            curve: c2,
+                        },
+                    ],
+                }],
+                curve: c1,
+            },
+            MooseAbiRoute {
+                hops: vec![
+                    MooseAbiHop {
+                        token_in: usdc,
+                        token_out: mid,
+                        pools: vec![MooseAbiPool {
+                            dex: [0x11u8; 20],
+                            pool: [0x24u8; 20],
+                            input_target: [0x24u8; 20],
+                            code_hash: [0x33u8; 32],
+                            data: hex::decode(
+                                "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf01",
+                            )
+                            .unwrap(),
+                            curve: c2,
+                        }],
+                    },
+                    MooseAbiHop {
+                        token_in: mid,
+                        token_out: wmon,
+                        pools: vec![MooseAbiPool {
+                            dex: [0x11u8; 20],
+                            pool: [0x25u8; 20],
+                            input_target: [0x25u8; 20],
+                            code_hash: [0x33u8; 32],
+                            data: hex::decode(
+                                "0000000000000000000000000000000000000000000000000000000000000001",
+                            )
+                            .unwrap(),
+                            curve: c2,
+                        }],
+                    },
+                ],
+                curve: c2,
+            },
+        ];
+
+        let routes_tail = encode_moose_routes_abi_tail(&routes);
+        let xstocks_tail = encode_moose_xstocks_abi_tail(&[[0x44u8; 20]]);
+        let routes_hash = keccak256_abi_dynamic_tail(&routes_tail);
+        let xstocks_hash = keccak256_abi_dynamic_tail(&xstocks_tail);
+        let max_input_be = parse_uint256_be("5000000000").unwrap();
+        let quote_id = [0x55u8; 32];
+        let block_hash = [0x66u8; 32];
+        let plan_hash = compute_moose_direct_plan_hash(
+            143,
+            agg,
+            usdc,
+            wmon,
+            &max_input_be,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            &routes_hash,
+            &xstocks_hash,
+        );
+
+        let signer = crate::signer::LocalSigner::from_hex(
+            "0x0000000000000000000000000000000000000000000000000000000000005151",
+        )
+        .unwrap();
+        let sig65 = signer.sign_eip191_hash(&plan_hash);
+        let mut sig97 = [0u8; 97];
+        sig97[..32].copy_from_slice(&max_input_be);
+        sig97[32..97].copy_from_slice(&sig65);
+
+        let swap_direct = encode_moose_swap_direct_from_preencoded(
+            usdc,
+            wmon,
+            1_000_000_000,
+            120_000_000_000_000_000_000,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            1_500_000,
+            &routes_tail,
+            &xstocks_tail,
+            &sig97,
+        );
+        let exec_plan = encode_moose_taker_plan_calldata_from_preencoded(
+            usdc,
+            wmon,
+            &max_input_be,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            &routes_tail,
+            &xstocks_tail,
+            &sig97,
+            1_000_000_000,
+            1_500_000,
+            50,
+            120_000_000_000_000_000_000,
+        );
+
+        // Every single digest MUST match Solc 0.8.28's `abi.encode` / `abi.encodeCall` bit-for-bit!
+        assert_eq!(
+            hex::encode(routes_hash),
+            "18adb4a8a5cc08b2a53dd6ee49d4e0ffa6f6f830c2d8a331821bd4f51a273f01"
+        );
+        assert_eq!(
+            hex::encode(xstocks_hash),
+            "ae1676cc51f9a5039c03d4afb074895c7f9d52e2266f9b9cafe6e76ea99134ab"
+        );
+        assert_eq!(
+            hex::encode(plan_hash),
+            "b9b186bd29781bfe276aadad7ad5e8e574847ed90872c09a3034d36f725b7a64"
+        );
+        assert_eq!(
+            hex::encode(Keccak256::digest(sig97)),
+            "a028fcc7f07ba0c52625fbd4ab7758003a7e34ff0b1cb3ca43b3da6ddb4ffe02"
+        );
+        assert_eq!(
+            hex::encode(Keccak256::digest(&swap_direct)),
+            "14243be1dbfc092b84782189fa3a367809f9ec88d5dd0c5d84a0275d166546ef"
+        );
+        assert_eq!(
+            hex::encode(Keccak256::digest(&exec_plan)),
+            "fc4a8100af15254a9df0b5db664d29e22eb3c560e39de66348a1808cdfcabdae"
+        );
+        assert_eq!(
+            recover_moose_direct_plan_signer(&plan_hash, &sig97).unwrap(),
+            signer.address()
+        );
     }
 }
