@@ -10438,3 +10438,893 @@ fn pre_broadcast_timeout_quarantines_sender_preserves_late_broadcast_and_respect
         assert!(cancel_flag.load(Ordering::Acquire));
     }
 }
+
+#[test]
+fn taker_lost_race_and_non_funding_rejects_never_freeze_other_pairs_and_zero_disables_backoff() {
+    use crate::strategy::TakerPlanner;
+    use carlo_core::execution::ActionRejectReason;
+
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let pair_fwd = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+    };
+
+    let build_two_pair_world = |base_ms: u64, max_ms: u64| {
+        let mut cfg = base_config();
+        cfg.taker.cooldown_ms = 500;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.runtime.taker_backoff_base_ms = base_ms;
+        cfg.runtime.taker_backoff_max_ms = max_ms;
+        let (mut w, fwd_key) = setup_taker_world(cfg.clone(), pair_fwd.clone(), t0, now_ns, 22.0);
+        let (pool3, _) = sender_pool(3, 0, 100);
+        w.senders = Some(pool3);
+        let rev_key = (fwd_key.1, fwd_key.0);
+        let mut cfg2 = (*w.cfg).clone();
+        cfg2.taker.pairs.push(TakerPairConfig {
+            token_in: "WMON".to_owned(),
+            token_out: "USDC".to_owned(),
+            monte_market_rate_key: Some("wmon_usdc_rate".to_owned()),
+            ..pair_fwd.clone()
+        });
+        w.cfg = Arc::new(cfg2.clone());
+        w.rebind_signals();
+        w.signals
+            .set_market_rate("wmon_usdc_rate", 0.055, true, t0, Some(now_ns));
+        w.moose_depths.insert(
+            rev_key,
+            CachedPairDepth {
+                epoch: w.chain.chain_epoch(),
+                depth: make_executable_depth_snapshot(
+                    rev_key.0,
+                    rev_key.1,
+                    100_000_000_000_000_000_000_000,
+                    100,
+                    [0x10; 32],
+                    now_ns / 1_000_000,
+                    (now_ns / 1_000_000_000) + 120,
+                    0xab,
+                    vec![MooseLaneDepth {
+                        max_input_raw: 100_000_000_000_000_000_000_000,
+                        start_offset_wad: 0,
+                        slope_wad_per_input: 0,
+                        quad_wad_per_input2: 0,
+                    }],
+                    vec![crate::moose::MooseGasBand {
+                        max_input_raw: 100_000_000_000_000_000_000_000,
+                        gas_limit: 600_000,
+                    }],
+                ),
+                updated_at: t0,
+            },
+        );
+        (w, cfg2, fwd_key, rev_key)
+    };
+
+    // Part A: Pair A lands onchain WITHOUT TakerExecutionCompleted (lost arb race / RelayBidFailed).
+    // Even with taker_backoff_base_ms = 5_000, Pair B MUST still fire immediately right afterwards!
+    {
+        let (mut w, cfg, _, rev_key) = build_two_pair_world(5_000, 30_000);
+        // Hold back Pair B's depth until after Pair A's lost-race inclusion reconciles so Pair B
+        // does not fire prematurely on the `Block 101` step before Pair A's receipt arrives.
+        let rev_depth = w.moose_depths.remove(&rev_key).unwrap();
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let tx1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .expect("first pair must emit TakerSwap");
+        let tx1_hash = [0x41; 32];
+        let _ = core.step(
+            Event::TxBroadcast {
+                dispatch_id: tx1.dispatch_id,
+                client_tag: tx1.client_tag,
+                sender: tx1.assignment.address,
+                nonce: tx1.assignment.nonce,
+                tx_hash: tx1_hash,
+                sent_at: t0 + Duration::from_millis(1),
+                returned_at: t0 + Duration::from_millis(1),
+                effective_fee_cap: tx1.assignment.effective_fee_cap,
+                effective_tip_cap: tx1.assignment.effective_tip_cap,
+            },
+            t0 + Duration::from_millis(1),
+            now_ns + 1_000_000,
+        );
+        // Confirm tx1 with status = true and mainnet-style AuctionHandler `RelayBidFailed` log
+        // (no TakerExecutionCompleted -> filled = false).
+        let fastlane_auction = parse_address(&cfg.contract.fastlane_auction_address).unwrap();
+        let relay_bid_failed_log = ChainLog {
+            address: fastlane_auction,
+            topics: vec![[0xbe; 32]],
+            data: vec![],
+        };
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(9)),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(9),
+            now_ns + 9_000_000,
+        );
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::TxIncluded(ChainTxInclusion {
+                    tx_hash: tx1_hash,
+                    sender: tx1.assignment.address,
+                    nonce: tx1.assignment.nonce,
+                    block_number: 101,
+                    proposal_id: Some([0x11; 32]),
+                    tx_index: Some(0),
+                    status: true,
+                    gas_used: tx1.gas_limit,
+                    gas_limit: Some(tx1.gas_limit),
+                    effective_gas_price: 100_000_000_000,
+                    logs: vec![relay_bid_failed_log],
+                    metadata: None,
+                }),
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(10),
+            now_ns + 10_000_000,
+        );
+        assert!(
+            core.world.in_flight.get_by_id(tx1.dispatch_id).is_none(),
+            "lost taker race tx1 must reconcile immediately"
+        );
+        let c2 = core.step(
+            Event::MooseDepthUpdated {
+                pair: rev_key,
+                epoch: core.world.chain.chain_epoch(),
+                depth: rev_depth.depth,
+            },
+            t0 + Duration::from_millis(11),
+            now_ns + 11_000_000,
+        );
+        assert!(
+            c2.iter().any(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+            )),
+            "lost taker race on pair A must NOT pause pair B via global backoff"
+        );
+    }
+
+    // Part B: `taker_backoff_base_ms = 0` genuinely disables global backoff even on dispatch errors.
+    {
+        let (w, cfg, _, _) = build_two_pair_world(0, 30_000);
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let tx1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .expect("first pair must emit TakerSwap");
+        let _ = core.step(
+            Event::TxBroadcastFailed {
+                dispatch_id: tx1.dispatch_id,
+                client_tag: tx1.client_tag,
+                sender: tx1.assignment.address,
+                nonce: tx1.assignment.nonce,
+                aborted_by_epoch: false,
+                error: "transport error".to_owned(),
+                fee_cap: tx1.assignment.effective_fee_cap,
+                tip_cap: tx1.assignment.effective_tip_cap,
+                tx_hash: None,
+                sent_at: None,
+                returned_at: None,
+            },
+            t0 + Duration::from_millis(2),
+            now_ns + 2_000_000,
+        );
+        let c2 = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(3),
+            now_ns + 3_000_000,
+        );
+        assert!(
+            c2.iter().any(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+            )),
+            "taker_backoff_base_ms = 0 must disable global backoff rather than clamping to 100ms"
+        );
+    }
+
+    // Part C: Non-funding rejections (`TipCapExceeded`, `PoolPaused`, `ShadowModeBlocked`,
+    // `NoTakerContract`) do NOT trigger global backoff, while `InsufficientFunds` / dispatch errors
+    // double consecutively until an onchain confirmation resets them.
+    {
+        let (w, cfg, fwd_key, _) = build_two_pair_world(1_000, 30_000);
+        let mut planner = crate::strategy::MooseTakerPlanner::new(
+            cfg.runtime.taker_backoff_base_ms,
+            cfg.runtime.taker_backoff_max_ms,
+        );
+        let mut risk = crate::strategy::DefaultRiskPolicy::new();
+        let mut pricer = crate::strategy::DefaultExecutionPricer::new();
+        let mut sched = crate::strategy::DefaultSendScheduler::new();
+
+        for &reason in &[
+            ActionRejectReason::TipCapExceeded,
+            ActionRejectReason::PoolPaused,
+            ActionRejectReason::ShadowModeBlocked,
+            ActionRejectReason::NoTakerContract,
+        ] {
+            let mut p = crate::strategy::MooseTakerPlanner::new(1_000, 30_000);
+            let mut out = ActionBuf::with_capacity(4);
+            p.plan(&w, &mut risk, &mut pricer, &mut sched, &mut out);
+            let tag = match out.as_slice().first() {
+                Some(Action::ExecuteTaker(t)) => t.client_tag,
+                _ => panic!("expected ExecuteTaker"),
+            };
+            p.on_action_rejected(tag, reason, t0);
+            // The OTHER pair MUST still be emitted on the very next pass (no global backoff!).
+            let mut out2 = ActionBuf::with_capacity(4);
+            p.plan(&w, &mut risk, &mut pricer, &mut sched, &mut out2);
+            assert_eq!(
+                out2.len(),
+                1,
+                "reject reason {reason:?} must not globally freeze unrelated taker pairs"
+            );
+        }
+
+        // Consecutive dispatch errors double: 1s after fail 1, 2s after fail 2 (even after emitting
+        // between fail 1 and fail 2!).
+        planner.on_dispatch_error(fwd_key, t0);
+        let mut w_t = w;
+        w_t.now = t0 + Duration::from_millis(900);
+        let mut out = ActionBuf::with_capacity(4);
+        planner.plan(&w_t, &mut risk, &mut pricer, &mut sched, &mut out);
+        assert!(out.is_empty(), "must be backed off for 1000ms after fail 1");
+
+        // After 1000ms elapses, emit attempt #2; do NOT reset consecutive_failures on emit!
+        w_t.now = t0 + Duration::from_millis(1_000);
+        planner.plan(&w_t, &mut risk, &mut pricer, &mut sched, &mut out);
+        assert_eq!(out.len(), 1);
+        // Attempt #2 also fails -> backoff MUST double to 2000ms (still blocked at +1500ms!).
+        planner.on_dispatch_error(fwd_key, w_t.now);
+        w_t.now = t0 + Duration::from_millis(2_500);
+        out.clear();
+        planner.plan(&w_t, &mut risk, &mut pricer, &mut sched, &mut out);
+        assert!(
+            out.is_empty(),
+            "consecutive dispatch errors must double backoff to 2000ms rather than resetting on emit"
+        );
+        // Onchain confirmation resets consecutive failures cleanly.
+        planner.on_tx_confirmed_at_block(fwd_key, false, Some(101), w_t.now);
+        out.clear();
+        planner.plan(&w_t, &mut risk, &mut pricer, &mut sched, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "onchain tx confirmation must clear transport/funding backoff immediately"
+        );
+    }
+}
+
+#[test]
+fn maker_price_backoff_ignores_late_and_fastlane_outcomes_and_allows_urgent_bypass() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let mut cfg = base_config();
+    cfg.runtime.price_backoff_base_ms = 5_000;
+    cfg.runtime.price_backoff_max_ms = 30_000;
+    cfg.cadence.regular.max_blocks = Some(8);
+    cfg.cadence.regular.price_move_bps = Some(100.0);
+    cfg.cadence.regular.spread_move_pct = Some(1000.0);
+    cfg.cadence.fastlane.enabled = true;
+    cfg.cadence.fastlane.triggers.price_move_bps = Some(200.0);
+    cfg.cadence.fastlane.triggers.spread_move_pct = Some(1000.0);
+
+    let (pool, addrs) = sender_pool(2, 0, 100);
+    let mut w = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let snap = two_token_snap(100, 1);
+    w.chain
+        .seed_canonical(head_id(100, 0x10, 0x09, t0), Arc::new(snap), None, false)
+        .unwrap();
+    seed_mon_val(&mut w, 0.05, t0, now_ns);
+    let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+
+    let advance_block = |core: &mut EngineCore<StandardStrategy>,
+                         num: u64,
+                         id_b: u8,
+                         parent_b: u8,
+                         ms: u64| {
+        let ts = t0 + Duration::from_millis(ms);
+        core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(num, id_b, parent_b, ts),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+            ts,
+            now_ns + ms * 1_000_000,
+        )
+    };
+
+    let insert_price_inflight = |core: &mut EngineCore<StandardStrategy>,
+                                 dispatch_id: u64,
+                                 nonce: u64,
+                                 tx_hash: [u8; 32],
+                                 seq: u16,
+                                 target_block: u64,
+                                 valid_until_block: u64,
+                                 is_fastlane: bool,
+                                 now: Instant| {
+        core.world.in_flight.insert(crate::world::InFlightTx {
+            dispatch_id,
+            client_tag: dispatch_id,
+            kind: carlo_core::execution::TxKind::MakerPrices,
+            sender: addrs[0],
+            nonce,
+            tx_hash: Some(tx_hash),
+            created_at: now,
+            broadcast_at: Some(now),
+            target_block,
+            effective_fee_cap: 200_000_000_000,
+            effective_tip_cap: 1_000_000_000,
+            is_fastlane,
+            publication_lane: Some(crate::tracker::LANE_PRICES),
+            publication_seq: Some(seq),
+            publication_lane_seq: None,
+            publication_registry_generation: Some(1),
+            publication_valid_until_block: Some(valid_until_block),
+            publication_sides_mask: Some(0x0f),
+            risk_meta: None,
+            taker_pair: None,
+            receipt_poll_in_flight: false,
+            early_booking: None,
+            cancel: None,
+        });
+        core.world
+            .publications
+            .pending_prices
+            .push(crate::tracker::PendingPriceTx {
+                dispatch_id,
+                tx_hash: Some(tx_hash),
+                sender: addrs[0],
+                nonce,
+                sequence: seq,
+                registry_generation: 1,
+                valid_until_block,
+                submitted_block: target_block.saturating_sub(1),
+                sides_mask: 0x0f,
+                prices_usd: vec![1.0, 0.05],
+            });
+    };
+
+    // Advance blocks 101..102 so proposal [0x12; 32] is active in ProposalTree.
+    let _ = advance_block(&mut core, 101, 0x11, 0x10, 5);
+    let _ = advance_block(&mut core, 102, 0x12, 0x11, 8);
+
+    // 1. Late FastLane landing (`inc.block_number > target_block`, status = false) -> NO backoff!
+    insert_price_inflight(&mut core, 1, 0, [0x51; 32], 2, 101, 105, true, t0);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x51; 32],
+                sender: addrs[0],
+                nonce: 0,
+                block_number: 102,
+                proposal_id: Some([0x12; 32]),
+                tx_index: Some(0),
+                status: false,
+                gas_used: 150_000,
+                gas_limit: Some(150_000),
+                effective_gas_price: 100_000_000_000,
+                logs: vec![],
+                metadata: None,
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert!(
+        core.world.in_flight.get_by_id(1).is_none(),
+        "late FastLane inclusion must reconcile immediately on active proposal 102"
+    );
+    assert!(
+        !core
+            .world
+            .publications
+            .is_backed_off(crate::tracker::LANE_PRICES, t0 + Duration::from_millis(10)),
+        "late FastLane price push must not trigger LANE_PRICES backoff"
+    );
+
+    // Advance blocks 103..104 so proposal [0x14; 32] is active in ProposalTree.
+    let _ = advance_block(&mut core, 103, 0x13, 0x12, 15);
+    let _ = advance_block(&mut core, 104, 0x14, 0x13, 18);
+
+    // 2. Expired direct landing (`inc.block_number > valid_until_block`, status = false) -> NO backoff!
+    insert_price_inflight(&mut core, 2, 1, [0x52; 32], 3, 102, 103, false, t0);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x52; 32],
+                sender: addrs[0],
+                nonce: 1,
+                block_number: 104,
+                proposal_id: Some([0x14; 32]),
+                tx_index: Some(0),
+                status: false,
+                gas_used: 150_000,
+                gas_limit: Some(150_000),
+                effective_gas_price: 100_000_000_000,
+                logs: vec![],
+                metadata: None,
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+    assert!(
+        core.world.in_flight.get_by_id(2).is_none(),
+        "expired direct inclusion must reconcile immediately on active proposal 104"
+    );
+    assert!(
+        !core
+            .world
+            .publications
+            .is_backed_off(crate::tracker::LANE_PRICES, t0 + Duration::from_millis(20)),
+        "expired direct pushPrices must not trigger LANE_PRICES backoff"
+    );
+
+    // Advance block 105 so proposal [0x15; 32] is active in ProposalTree.
+    let _ = advance_block(&mut core, 105, 0x15, 0x14, 25);
+
+    // 3. Mainnet FastLane `RelayBidFailed` (outer status = true, AuctionHandler log present,
+    //    no MakerPageUpdated from PropAMM) -> NO backoff!
+    let fastlane_auction = parse_address(&cfg.contract.fastlane_auction_address).unwrap();
+    insert_price_inflight(&mut core, 3, 2, [0x53; 32], 4, 105, 108, true, t0);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x53; 32],
+                sender: addrs[0],
+                nonce: 2,
+                block_number: 105,
+                proposal_id: Some([0x15; 32]),
+                tx_index: Some(0),
+                status: true,
+                gas_used: 150_000,
+                gas_limit: Some(150_000),
+                effective_gas_price: 100_000_000_000,
+                logs: vec![ChainLog {
+                    address: fastlane_auction,
+                    topics: vec![[0xbe; 32]],
+                    data: vec![],
+                }],
+                metadata: None,
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(30),
+        now_ns + 30_000_000,
+    );
+    assert!(
+        core.world.in_flight.get_by_id(3).is_none(),
+        "mainnet RelayBidFailed inclusion must reconcile immediately on active proposal 105"
+    );
+    assert!(
+        !core
+            .world
+            .publications
+            .is_backed_off(crate::tracker::LANE_PRICES, t0 + Duration::from_millis(30)),
+        "mainnet outer-success FastLane callback non-apply must not trigger LANE_PRICES backoff"
+    );
+
+    // 4. On-time direct revert (`inc.block_number <= valid_until_block`, status = false) DOES back
+    //    off `RegularDirect` heartbeats, while an urgent price move MUST bypass backoff!
+    insert_price_inflight(&mut core, 4, 3, [0x54; 32], 5, 105, 110, false, t0);
+    let t_rev = t0 + Duration::from_millis(40);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x54; 32],
+                sender: addrs[0],
+                nonce: 3,
+                block_number: 105,
+                proposal_id: Some([0x15; 32]),
+                tx_index: Some(0),
+                status: false,
+                gas_used: 150_000,
+                gas_limit: Some(150_000),
+                effective_gas_price: 100_000_000_000,
+                logs: vec![],
+                metadata: None,
+            }),
+            from_fallback: false,
+        },
+        t_rev,
+        now_ns + 40_000_000,
+    );
+    assert!(
+        core.world.in_flight.get_by_id(4).is_none(),
+        "on-time revert inclusion must reconcile immediately on active proposal 105"
+    );
+    assert!(
+        core.world
+            .publications
+            .is_backed_off(crate::tracker::LANE_PRICES, t_rev),
+        "on-time direct pushPrices revert must activate LANE_PRICES backoff"
+    );
+
+    // Advance to block 108 (elapsed = 8 >= regular.max_blocks = 8) with unchanged price ->
+    // `RegularDirect` heartbeat MUST be suppressed by active LANE_PRICES backoff.
+    let _ = advance_block(&mut core, 106, 0x16, 0x15, 45);
+    let _ = advance_block(&mut core, 107, 0x17, 0x16, 48);
+    let c_hb = advance_block(&mut core, 108, 0x18, 0x17, 50);
+    assert!(
+        !c_hb.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices
+        )),
+        "routine RegularDirect heartbeat must respect active LANE_PRICES backoff"
+    );
+
+    // Sharp +5% WMON price move (500 bps > fastlane.price_move_bps = 200) while backoff is STILL
+    // active -> `UrgentFastLane` / `UrgentPgaFallback` MUST bypass LANE_PRICES backoff immediately!
+    let t_urg = t0 + Duration::from_millis(60);
+    seed_mon_val(&mut core.world, 0.0525, t_urg, now_ns + 60_000_000);
+    let c_urg = core.step(
+        Event::SignalsUpdated {
+            generation: 10,
+            dirty_count: 1,
+        },
+        t_urg,
+        now_ns + 60_000_000,
+    );
+    assert!(
+        c_urg.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::MakerPrices
+        )),
+        "urgent price move must bypass LANE_PRICES failure backoff immediately"
+    );
+}
+
+#[test]
+fn fastlane_taker_folds_contingent_bid_into_min_amount_out_while_pga_does_not() {
+    use carlo_core::execution::TxRouteIntent;
+
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(500.0),
+    };
+
+    let run_case = |fl_enabled: bool| {
+        let mut cfg = base_config();
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.fastlane_bid_pct = 0.25;
+        cfg.taker.max_fastlane_bid_mon = 50.0;
+        cfg.cadence.fastlane.enabled = true;
+        let (mut w, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+        w.leader.update(
+            &[crate::leader::LeaderBlockInfo {
+                block_number: 101,
+                round: Some(101),
+                epoch: Some(1),
+                leader_id: Some(1),
+                leader_secp_pubkey: None,
+                leader_coinbase: None,
+                fastlane_enabled: fl_enabled,
+            }],
+            t0,
+        );
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+        let cmds = core.step(Event::TimerTick, t0, now_ns);
+        cmds.into_iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d)
+                }
+                _ => None,
+            })
+            .expect("taker swap must be emitted")
+    };
+
+    let pga_tx = run_case(false);
+    assert!(matches!(pga_tx.route, TxRouteIntent::DirectPga));
+    let (_, pga_floor, pga_swap_direct) = decode_submitted_moose_taker_inner(&pga_tx.calldata);
+    let (pga_amount_in, pga_trade_min_out, _, _, _, _, _, _) =
+        decode_swap_direct_header(&pga_swap_direct);
+    assert_eq!(pga_floor, pga_trade_min_out);
+
+    let fl_tx = run_case(true);
+    let bid_wei = match fl_tx.route {
+        TxRouteIntent::FastLaneBid { bid_wei, .. } => bid_wei,
+        other => panic!("expected FastLaneBid route, got {other:?}"),
+    };
+    assert!(bid_wei > 0, "FastLane taker bid must be positive");
+    let (_, fl_floor, fl_swap_direct) = decode_submitted_moose_taker_inner(&fl_tx.calldata);
+    let (fl_amount_in, fl_trade_min_out, _, _, _, _, _, _) =
+        decode_swap_direct_header(&fl_swap_direct);
+    assert_eq!(fl_amount_in, pga_amount_in);
+
+    // Since tokenOut is WMON ($0.05, 18 dec) and mon_usd = $0.05, `bid_usd / price_out * 1e18` == `bid_wei`.
+    let expected_bid_out_raw = (((bid_wei as f64 / 1e18) * 0.05 / 0.05) * 1e18)
+        .ceil()
+        .clamp(0.0, u128::MAX as f64) as u128;
+    assert_eq!(
+        fl_floor,
+        pga_floor + expected_bid_out_raw,
+        "FastLane taker minAmountOutFloor must add contingent bid in output units"
+    );
+    assert_eq!(
+        fl_trade_min_out, fl_floor,
+        "FastLane Trade.minAmountOut must match bid-adjusted minAmountOutFloor"
+    );
+}
+
+#[test]
+fn taker_post_fill_uses_anchor_block_guard_instead_of_restarting_cooldown() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+    };
+
+    let mut cfg = base_config();
+    cfg.taker.cooldown_ms = 300;
+    cfg.taker.bundle_fresh_prices = false;
+    let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+    let (pool3, _) = sender_pool(3, 0, 100);
+    w.senders = Some(pool3);
+    let prop_amm = w.prop_amm;
+    let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+
+    // 1. Dispatch taker tx #1 at t = 0 against depth anchored at block 100.
+    let c1 = core.step(Event::TimerTick, t0, now_ns);
+    let tx1 = c1
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .expect("initial taker swap must emit at t=0");
+    let tx1_hash = [0x77; 32];
+    let _ = core.step(
+        Event::TxBroadcast {
+            dispatch_id: tx1.dispatch_id,
+            client_tag: tx1.client_tag,
+            sender: tx1.assignment.address,
+            nonce: tx1.assignment.nonce,
+            tx_hash: tx1_hash,
+            sent_at: t0 + Duration::from_millis(5),
+            returned_at: t0 + Duration::from_millis(5),
+            effective_fee_cap: tx1.assignment.effective_fee_cap,
+            effective_tip_cap: tx1.assignment.effective_tip_cap,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+
+    // 2. At t = 150ms, speculative block 101 arrives (child of block 100) and tx1 confirms FILLED
+    //    (`TakerExecutionCompleted`).
+    let t_fill = t0 + Duration::from_millis(150);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t_fill),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t_fill,
+        now_ns + 150_000_000,
+    );
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: tx1_hash,
+                sender: tx1.assignment.address,
+                nonce: tx1.assignment.nonce,
+                block_number: 101,
+                proposal_id: Some([0x11; 32]),
+                tx_index: Some(0),
+                status: true,
+                gas_used: tx1.gas_limit,
+                gas_limit: Some(tx1.gas_limit),
+                effective_gas_price: 100_000_000_000,
+                logs: vec![ChainLog {
+                    address: prop_amm,
+                    topics: vec![*topics::TAKER_EXECUTION_COMPLETED],
+                    data: vec![],
+                }],
+                metadata: None,
+            }),
+            from_fallback: false,
+        },
+        t_fill,
+        now_ns + 150_000_000,
+    );
+
+    // 3. At t = 300ms (dispatch cooldown of 300ms has elapsed, even though only 150ms passed since
+    //    confirmation!): pre-fill depth anchored at block 100 MUST still be blocked by the
+    //    anchor-block guard!
+    let t_pre = t0 + Duration::from_millis(300);
+    let c_pre = core.step(Event::TimerTick, t_pre, now_ns + 300_000_000);
+    assert!(
+        !c_pre.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "pre-fill depth anchored at block 100 must not fire after confirmed fill in block 101"
+    );
+
+    // 4. At t = 301ms (< 150ms + 300ms = 450ms!), fresh Moose depth anchored at block 101 arrives ->
+    //    MUST fire immediately because cooldown was NOT restarted at fill confirmation!
+    let t_post = t0 + Duration::from_millis(301);
+    let post_ns = now_ns + 301_000_000;
+    let fresh_depth = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        101,
+        [0x11; 32],
+        post_ns / 1_000_000,
+        (post_ns / 1_000_000_000) + 120,
+        0xbb,
+        vec![MooseLaneDepth {
+            max_input_raw: 5_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 100_000,
+            quad_wad_per_input2: 0,
+        }],
+        vec![crate::moose::MooseGasBand {
+            max_input_raw: 5_000_000_000,
+            gas_limit: 600_000,
+        }],
+    );
+    let c_post = core.step(
+        Event::MooseDepthUpdated {
+            pair: pair_key,
+            epoch: core.world.chain.chain_epoch(),
+            depth: fresh_depth,
+        },
+        t_post,
+        post_ns,
+    );
+    let tx2 = c_post
+        .iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .expect(
+            "post-fill depth anchored at block 101 must fire immediately once dispatch cooldown elapses",
+        );
+
+    // 5. Reorg/rollback clearing: reject proposal 101 back to block 100 -> chain_epoch bumps,
+    //    cancels tx2 via epoch abort, and clears `last_fill_block`, so depth anchored at block 100
+    //    can trade again after cooldown.
+    let t_reorg = t0 + Duration::from_millis(650);
+    let reorg_ns = now_ns + 650_000_000;
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::ProposalRejected {
+                block_number: 101,
+                block_hash: [0x11; 32],
+                proposal_id: Some([0x11; 32]),
+                reason: "test_reorg".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t_reorg,
+        reorg_ns,
+    );
+    let _ = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: tx2.dispatch_id,
+            client_tag: tx2.client_tag,
+            sender: tx2.assignment.address,
+            nonce: tx2.assignment.nonce,
+            aborted_by_epoch: true,
+            error: "epoch bumped".to_owned(),
+            fee_cap: tx2.assignment.effective_fee_cap,
+            tip_cap: tx2.assignment.effective_tip_cap,
+            tx_hash: None,
+            sent_at: None,
+            returned_at: None,
+        },
+        t_reorg,
+        reorg_ns,
+    );
+    assert!(core.world.is_chain_ready());
+    assert_eq!(core.world.head().unwrap().block_number, 100);
+    let d100 = make_executable_depth_snapshot(
+        pair_key.0,
+        pair_key.1,
+        5_000_000_000,
+        100,
+        [0x10; 32],
+        reorg_ns / 1_000_000,
+        (reorg_ns / 1_000_000_000) + 120,
+        0xcc,
+        vec![MooseLaneDepth {
+            max_input_raw: 5_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 100_000,
+            quad_wad_per_input2: 0,
+        }],
+        vec![crate::moose::MooseGasBand {
+            max_input_raw: 5_000_000_000,
+            gas_limit: 600_000,
+        }],
+    );
+    let c_reorg = core.step(
+        Event::MooseDepthUpdated {
+            pair: pair_key,
+            epoch: core.world.chain.chain_epoch(),
+            depth: d100,
+        },
+        t_reorg + Duration::from_millis(1),
+        reorg_ns + 1_000_000,
+    );
+    assert!(
+        c_reorg.iter().any(|c| matches!(
+            c,
+            Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+        )),
+        "rollback to block 100 must clear last_fill_block so block-100 depth is tradeable again"
+    );
+}

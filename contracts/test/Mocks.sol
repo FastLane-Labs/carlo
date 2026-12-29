@@ -130,18 +130,63 @@ contract MockFeeFundHolder is IFeeFundHolder {
 }
 
 contract MockFastLaneAuction {
+    /// @notice Emitted when the relayed `fastLaneCall` sub-frame reverts or returns `false`
+    /// (matching FastLane `AuctionHandler.bidWrapper`'s revert-on-false behavior, which discards
+    /// any logs emitted inside the callback such as `FastLaneCallFailed`).
+    event RelayBidFailed(address indexed searcher, bytes reason);
+
+    error SubframeFailed(bytes reason);
+
     receive() external payable {}
+
+    /// @dev Executes `target.fastLaneCall` inside a reverting sub-frame when the callback returns
+    /// `false` or fails to pay `bidAmount`, matching FastLane `AuctionHandler.bidWrapper`.
+    function _relayInner(address target, address sender, uint256 bidAmount, bytes calldata data)
+        external
+        payable
+        returns (bytes memory retData)
+    {
+        require(msg.sender == address(this), "only self");
+        uint256 balBefore = address(this).balance - msg.value;
+        (bool ok, bytes memory ret) = target.call{value: msg.value}(
+            abi.encodeWithSignature("fastLaneCall(address,uint256,bytes)", sender, bidAmount, data)
+        );
+        if (!ok) {
+            revert SubframeFailed(ret);
+        }
+        (bool success, bytes memory innerRet) = abi.decode(ret, (bool, bytes));
+        if (!success) {
+            revert SubframeFailed(innerRet);
+        }
+        if (address(this).balance < balBefore + bidAmount) {
+            revert SubframeFailed(bytes("insufficient bid payment"));
+        }
+        return innerRet;
+    }
 
     function relay(address target, address sender, uint256 bidAmount, bytes calldata data)
         external
         payable
         returns (bool, bytes memory)
     {
-        (bool ok, bytes memory ret) = target.call{value: msg.value}(
-            abi.encodeWithSignature("fastLaneCall(address,uint256,bytes)", sender, bidAmount, data)
-        );
-        require(ok, "relay failed");
-        return abi.decode(ret, (bool, bytes));
+        try this._relayInner{value: msg.value}(target, sender, bidAmount, data) returns (bytes memory innerRet) {
+            return (true, innerRet);
+        } catch (bytes memory err) {
+            bytes memory reason = err;
+            if (err.length >= 4 && bytes4(err) == SubframeFailed.selector) {
+                bytes memory payload = new bytes(err.length - 4);
+                for (uint256 i = 0; i < payload.length; i++) {
+                    payload[i] = err[i + 4];
+                }
+                reason = abi.decode(payload, (bytes));
+            }
+            if (msg.value > 0) {
+                (bool refunded,) = payable(msg.sender).call{value: msg.value}("");
+                require(refunded, "refund failed");
+            }
+            emit RelayBidFailed(target, reason);
+            return (false, reason);
+        }
     }
 
     /// @dev Helper that warms this contract address and then calls `target` in the same tx.

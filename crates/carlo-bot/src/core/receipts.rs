@@ -179,8 +179,12 @@ impl<S: Strategy> EngineCore<S> {
                 self.pre_broadcast_timed_out.remove(&meta.dispatch_id);
                 self.world.publications.remove_dispatch(meta.dispatch_id);
                 if let Some((pair_key, _)) = meta.taker_pair {
-                    self.strategy
-                        .on_taker_confirmed(pair_key, false, self.world.now);
+                    self.strategy.on_taker_confirmed_at_block(
+                        pair_key,
+                        false,
+                        None,
+                        self.world.now,
+                    );
                 }
                 if let Some(head) = self.world.head() {
                     cmds.push(Command::PollSenders {
@@ -556,6 +560,10 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(lane) = meta.publication_lane
             && let Some(snap) = self.world.pool().cloned()
         {
+            let landed_late = (meta.is_fastlane && inc.block_number > meta.target_block)
+                || meta
+                    .publication_valid_until_block
+                    .is_some_and(|v| inc.block_number > v);
             let (applied, risk_meta, confirmed_seq) = self.world.publications.on_lane_inclusion(
                 lane,
                 meta.dispatch_id,
@@ -563,6 +571,7 @@ impl<S: Strategy> EngineCore<S> {
                 &self.world.prop_amm,
                 &snap,
                 inc,
+                landed_late,
                 self.world.now,
             );
             self.world.telemetry.on_maker_tx_outcome(
@@ -597,8 +606,12 @@ impl<S: Strategy> EngineCore<S> {
             let filled = inc.status
                 && !inc.has_fastlane_call_failed(&self.world.prop_amm)
                 && inc.has_taker_execution_completed(&self.world.prop_amm);
-            self.strategy
-                .on_taker_confirmed(pair_key, filled, self.world.now);
+            self.strategy.on_taker_confirmed_at_block(
+                pair_key,
+                filled,
+                Some(inc.block_number),
+                self.world.now,
+            );
             self.world.telemetry.on_taker_outcome(
                 &pair_label,
                 filled,

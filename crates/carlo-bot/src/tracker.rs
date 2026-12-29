@@ -58,6 +58,9 @@ impl LaneBackoff {
     }
 
     pub fn record_failure(&mut self, now: Instant, base_ms: u64, max_ms: u64) {
+        if base_ms == 0 || max_ms == 0 {
+            return;
+        }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
         let delay_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
@@ -435,10 +438,10 @@ impl PublicationTracker {
         prop_amm: &[u8; 20],
         snap: &DecodedPoolSnapshot,
         inc: &ChainTxInclusion,
+        landed_late: bool,
         now: Instant,
     ) -> (bool, Option<ConfirmedRiskMeta>, Option<u32>) {
         let applied = inc.status && inc.has_maker_page_updated(prop_amm, lane);
-        let fastlane_failed = inc.has_fastlane_call_failed(prop_amm);
 
         match lane {
             LANE_PRICES => {
@@ -460,7 +463,11 @@ impl PublicationTracker {
                     let was_side_pull = removed
                         .as_ref()
                         .is_some_and(|r| (snap.sides_mask & !r.sides_mask) != 0);
-                    if !benign_supersede && !was_side_pull && (fastlane_failed || !inc.status) {
+                    // Only on-time direct reverts count as Lane 1 failures. Late landings
+                    // (past `target_block` for FastLane or past `valid_until_block`), superseded
+                    // sequences, and FastLane outer-success `RelayBidFailed` outcomes reflect
+                    // normal block/auction competition rather than a broken price lane.
+                    if !benign_supersede && !was_side_pull && !landed_late && !inc.status {
                         self.record_failure(LANE_PRICES, now);
                     }
                 }

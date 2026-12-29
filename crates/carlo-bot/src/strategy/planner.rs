@@ -15,7 +15,7 @@
 use super::pricer::ExecutionPricer;
 use super::risk::{RiskPolicy, TakerPolicyOverlay, apply_xstock_holds_to_plan};
 use super::scheduler::SendScheduler;
-use crate::moose::estimate_signed_baseline_human;
+use crate::moose::{MooseDepthSnapshot, estimate_signed_baseline_human};
 use crate::planning::PricePlan;
 use crate::protocol::{Action, ActionBuf, TakerAction};
 use crate::world::WorldState;
@@ -25,9 +25,9 @@ use carlo_core::execution::{ActionRejectReason, compute_priority_fee};
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::taker::{
     MONAD_MAX_TX_GAS, MOOSE_MAX_ANCHOR_LAG_BLOCKS, TakerFireDecision, TakerFireInputs,
-    TakerSizingParams, compute_taker_outer_gas_limit_with_buffer, estimate_moose_surplus_fee_human,
-    evaluate_taker_required_out, moose_modeled_output_human, prague_calldata_floor_gas,
-    quantize_xstock_representable_amount, size_taker_swap_local,
+    TakerPayment, TakerSizingParams, compute_taker_outer_gas_limit_with_buffer,
+    estimate_moose_surplus_fee_human, evaluate_taker_required_out, moose_modeled_output_human,
+    prague_calldata_floor_gas, quantize_xstock_representable_amount, size_taker_swap_local,
 };
 use carlo_core::wire::{encode_moose_taker_swap_calldata, parse_address};
 use std::collections::HashMap;
@@ -75,6 +75,19 @@ pub trait TakerPlanner: 'static {
     fn on_attempt_dispatched(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_dispatch_error(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_tx_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), _succeeded: bool, _now: Instant) {
+    }
+    /// Block-aware confirmation callback invoked when a taker transaction is confirmed onchain
+    /// (`block_number = Some(blk)`) or times out awaiting a receipt (`block_number = None`).
+    ///
+    /// Defaults to [`Self::on_tx_confirmed`] for backwards compatibility with custom planners.
+    fn on_tx_confirmed_at_block(
+        &mut self,
+        pair_key: ([u8; 20], [u8; 20]),
+        succeeded: bool,
+        _block_number: Option<u64>,
+        now: Instant,
+    ) {
+        self.on_tx_confirmed(pair_key, succeeded, now);
     }
     /// Invoked synchronously when Core rejects an emitted taker action before broadcast (e.g.
     /// insufficient sender balance, EOA exhaustion, pool pause/shadow mode, expired block).
@@ -136,8 +149,12 @@ struct PlannedCandidate {
     pair_label: String,
     pair_key: ([u8; 20], [u8; 20]),
     fingerprint: OpportunityFingerprint,
+    depth: Arc<MooseDepthSnapshot>,
     amount_in_raw: u128,
     min_amount_out_raw: u128,
+    extra_spread_units: u64,
+    price_out: f64,
+    out_scale: f64,
     expected_gross_out_human: f64,
     expected_net_out_human: f64,
     protocol_fee_usd: f64,
@@ -163,11 +180,12 @@ const MOOSE_TAKER_TAG_BASE: u64 = 1u64 << 62;
 /// Built-in synchronous Moose taker planner: zero-lock local sizing + direct assembly of signed
 /// executable `DirectPlan`s streamed via `POST /v1/depth/stream` + optional atomic
 /// `executeTakerWithPrices` bundling.
-#[derive(Default)]
 pub struct MooseTakerPlanner {
     next_action_tag: u64,
     pending_action_tags: HashMap<u64, PendingActionMeta>,
     last_fire: HashMap<([u8; 20], [u8; 20]), Instant>,
+    last_fill_block: HashMap<([u8; 20], [u8; 20]), u64>,
+    last_seen_epoch: Option<u64>,
     suppressed_opportunities: HashMap<([u8; 20], [u8; 20]), (OpportunityFingerprint, Instant)>,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
@@ -179,22 +197,44 @@ pub struct MooseTakerPlanner {
     pair_index: HashMap<([u8; 20], [u8; 20]), usize>,
 }
 
+impl Default for MooseTakerPlanner {
+    fn default() -> Self {
+        Self::new(1_000, 30_000)
+    }
+}
+
 impl MooseTakerPlanner {
+    /// Creates a [`MooseTakerPlanner`] with exponential backoff parameters for global dispatch
+    /// errors and insufficient-funds rejections. Setting either `backoff_base_ms` or
+    /// `backoff_max_ms` to `0` disables global backoff cleanly.
     pub fn new(backoff_base_ms: u64, backoff_max_ms: u64) -> Self {
         Self {
             next_action_tag: MOOSE_TAKER_TAG_BASE,
             pending_action_tags: HashMap::new(),
             last_fire: HashMap::new(),
+            last_fill_block: HashMap::new(),
+            last_seen_epoch: None,
             suppressed_opportunities: HashMap::new(),
             consecutive_failures: 0,
             backoff_until: None,
-            backoff_base_ms: backoff_base_ms.max(100),
-            backoff_max_ms: backoff_max_ms.max(1_000),
+            backoff_base_ms,
+            backoff_max_ms,
             resolved_cfg_ptr: 0,
             resolved_cfg_len: 0,
             resolved_pairs: Vec::new(),
             pair_index: HashMap::new(),
         }
+    }
+
+    #[inline]
+    fn sync_chain_epoch(&mut self, world: &WorldState) {
+        let cur_epoch = world.chain.chain_epoch();
+        if let Some(prev) = self.last_seen_epoch
+            && prev != cur_epoch
+        {
+            self.last_fill_block.clear();
+        }
+        self.last_seen_epoch = Some(cur_epoch);
     }
 
     #[inline]
@@ -269,10 +309,13 @@ impl MooseTakerPlanner {
     }
 
     fn record_failure(&mut self, now: Instant) {
+        if self.backoff_base_ms == 0 || self.backoff_max_ms == 0 {
+            return;
+        }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1).min(8);
         let shift = self.consecutive_failures.saturating_sub(1).min(5);
-        let base_ms = self.backoff_base_ms.max(100);
-        let max_ms = self.backoff_max_ms.max(1_000).max(base_ms);
+        let base_ms = self.backoff_base_ms;
+        let max_ms = self.backoff_max_ms.max(base_ms);
         let delay_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
         let deadline = now + Duration::from_millis(delay_ms);
         self.backoff_until = Some(self.backoff_until.map_or(deadline, |cur| cur.max(deadline)));
@@ -373,6 +416,15 @@ impl MooseTakerPlanner {
         let plan = depth.depth.executable_plan()?;
         if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
             return None;
+        }
+        // After a confirmed fill in block B, wait for Moose depth anchored at block >= B so the
+        // planner does not immediately re-fire against the pre-fill liquidity state we just consumed.
+        if let Some(&fill_block) = self.last_fill_block.get(&pair_key) {
+            if head.block_number < fill_block {
+                self.last_fill_block.remove(&pair_key);
+            } else if plan.anchor_block_number < fill_block {
+                return None;
+            }
         }
 
         // Enforce Moose DirectSwapPolicy anchor block age, canonical blockhash non-contradiction,
@@ -630,8 +682,12 @@ impl MooseTakerPlanner {
             pair_label,
             pair_key,
             fingerprint,
+            depth: Arc::clone(&depth.depth),
             amount_in_raw,
             min_amount_out_raw: req.min_amount_out_raw,
+            extra_spread_units,
+            price_out,
+            out_scale,
             expected_gross_out_human,
             expected_net_out_human,
             protocol_fee_usd,
@@ -731,8 +787,52 @@ impl MooseTakerPlanner {
             return false;
         }
 
+        // FastLane bids are paid ONLY when the swap succeeds (unlike sunk PGA priority fees), so
+        // fold the contingent bid into both `Trade.minAmountOut` and `minAmountOutFloor`. If
+        // realized output after competition cannot cover reservation + bid, reverting pays 0 bid
+        // instead of executing at a net loss.
+        let mut final_min_out = cand.min_amount_out_raw;
+        let mut taker_calldata = cand.taker_calldata;
+        if let TakerPayment::FastLane { bid_wei } = decision.payment
+            && bid_wei > 0
+            && mon_usd.is_finite()
+            && mon_usd > 0.0
+            && cand.price_out.is_finite()
+            && cand.price_out > 0.0
+        {
+            let bid_usd = (bid_wei as f64 / 1e18) * mon_usd;
+            let bid_out_raw = ((bid_usd / cand.price_out) * cand.out_scale)
+                .ceil()
+                .clamp(0.0, u128::MAX as f64) as u128;
+            if bid_out_raw > 0 {
+                final_min_out = cand.min_amount_out_raw.saturating_add(bid_out_raw);
+                if let Some(plan) = cand.depth.executable_plan() {
+                    let swap_direct_data = plan.encode_swap_direct(
+                        cand.amount_in_raw,
+                        final_min_out,
+                        cand.execution_gas,
+                    );
+                    taker_calldata = encode_moose_taker_swap_calldata(
+                        &swap_direct_data,
+                        cand.extra_spread_units,
+                        final_min_out,
+                    );
+                    let moose_tx_gas =
+                        plan.estimate_moose_tx_gas(u64::from(cand.execution_gas), &swap_direct_data);
+                    outer_gas_limit = outer_gas_limit.max(Self::outer_gas_for(
+                        moose_tx_gas,
+                        cand.execution_gas,
+                        cand.pre_engine_buffer_gas,
+                        world.cfg.taker.wrapper_gas_overhead,
+                        &taker_calldata,
+                        true,
+                        cand.bundled_price_plan.is_some(),
+                    ));
+                }
+            }
+        }
+
         self.suppressed_opportunities.remove(&cand.pair_key);
-        self.consecutive_failures = 0;
 
         let sender_tier = pricer.taker_sender_tier(world, &cand.pair_label, &decision);
         let bid_funded_by_contract =
@@ -755,7 +855,7 @@ impl MooseTakerPlanner {
             pair_key: cand.pair_key,
             tokens_touched: vec![cand.pair_key.0, cand.pair_key.1],
             amount_in_raw: cand.amount_in_raw,
-            planned_min_amount_out_raw: cand.min_amount_out_raw,
+            planned_min_amount_out_raw: final_min_out,
             expected_gross_out_human: cand.expected_gross_out_human,
             expected_net_out_human: cand.expected_net_out_human,
             protocol_fee_usd: cand.protocol_fee_usd,
@@ -767,7 +867,7 @@ impl MooseTakerPlanner {
             send_at: sched.send_at,
             bid_funded_by_contract,
             sender_tier,
-            taker_calldata: cand.taker_calldata,
+            taker_calldata,
             target_block,
             valid_until_block,
             min_pga_tip_wei: cand.min_pga_tip_wei,
@@ -802,6 +902,7 @@ impl TakerPlanner for MooseTakerPlanner {
         if !self.is_enabled(world) || self.is_backed_off(world.now) {
             return;
         }
+        self.sync_chain_epoch(world);
         self.ensure_pairs_resolved(&world.cfg);
         let Some(&slot) = self.pair_index.get(&pair) else {
             return;
@@ -879,6 +980,7 @@ impl TakerPlanner for MooseTakerPlanner {
         if !self.is_enabled(world) || self.is_backed_off(world.now) {
             return;
         }
+        self.sync_chain_epoch(world);
         let Some(head) = world.head() else {
             return;
         };
@@ -972,13 +1074,29 @@ impl TakerPlanner for MooseTakerPlanner {
         self.record_failure(now);
     }
 
-    fn on_tx_confirmed(&mut self, pair_key: ([u8; 20], [u8; 20]), succeeded: bool, now: Instant) {
+    fn on_tx_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), succeeded: bool, _now: Instant) {
         if succeeded {
             self.consecutive_failures = 0;
             self.backoff_until = None;
-            self.last_fire.insert(pair_key, now);
-        } else {
-            self.record_failure(now);
+        }
+    }
+
+    fn on_tx_confirmed_at_block(
+        &mut self,
+        pair_key: ([u8; 20], [u8; 20]),
+        succeeded: bool,
+        block_number: Option<u64>,
+        _now: Instant,
+    ) {
+        if succeeded || block_number.is_some() {
+            self.consecutive_failures = 0;
+            self.backoff_until = None;
+        }
+        if succeeded && let Some(blk) = block_number {
+            self.last_fill_block
+                .entry(pair_key)
+                .and_modify(|prev| *prev = (*prev).max(blk))
+                .or_insert(blk);
         }
     }
 
@@ -998,14 +1116,7 @@ impl TakerPlanner for MooseTakerPlanner {
         self.last_fire.insert(pair_key, now);
         self.suppressed_opportunities
             .insert(pair_key, (fingerprint, now));
-        if matches!(
-            reason,
-            ActionRejectReason::InsufficientFunds
-                | ActionRejectReason::NoTakerContract
-                | ActionRejectReason::PoolPaused
-                | ActionRejectReason::ShadowModeBlocked
-                | ActionRejectReason::TipCapExceeded
-        ) {
+        if matches!(reason, ActionRejectReason::InsufficientFunds) {
             self.record_failure(now);
         }
     }

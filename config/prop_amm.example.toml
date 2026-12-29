@@ -1104,22 +1104,23 @@ min_pga_priority_fee_gwei = 0.0
 #   transactions to sit unmined ("max fee per gas less than block base fee") until replaced!
 base_fee_headroom_blocks = 3
 
-# auto_gas_headroom_pct — Safety percentage added on top of `GasScaler`'s live `eth_estimateGas`
-#   observation (or deterministic token/category-count formula before first calibration):
-#     `gas_limit = ceil(observed_gas * (1 + auto_gas_headroom_pct / 100))`
-#   Because `GasScaler` both raises AND tightens against live `eth_estimateGas` per
-#   `registry_generation`, this directly sets your safety margin vs. Monad gas-limit billing!
-#   Depends on: live `eth_estimateGas` stability across state transitions (e.g. first non-zero
-#   word write vs. warm rewrite, xStock proxy calls).
+# auto_gas_headroom_pct — Safety percentage added on top of `GasScaler`'s deterministic
+#   token/category-count gas model (or any `eth_estimateGas` observation fed via `GasScaler::observe_*`
+#   by a custom host; built-in bots do not run background `eth_estimateGas` probes):
+#     `gas_limit = ceil(modeled_or_observed_gas * (1 + auto_gas_headroom_pct / 100))`
+#   Because Monad bills the full `gas_limit` on every tx, this directly sets your safety margin
+#   against out-of-gas reverts vs. per-tx MON gas spend.
+#   Depends on: execution path variance across state transitions (e.g. first non-zero word write
+#   vs. warm rewrite, xStock proxy calls).
 #   Depended on by: `gas_limit` of `pushPrices`, `pushRiskParams`, `pushWrapperParams`, and
 #   `syncMultipliers` — and therefore directly controls MON spent per tx on Monad!
-#   Default: 25.0 (safe margin over RPC estimates without excessive Monad gas-limit waste).
+#   Default: 25.0 (safe margin over modeled/estimated gas without excessive Monad gas-limit waste).
 #   Range: min 5.0% | max 200.0% (hard runtime clamp `.clamp(5.0, 200.0)` in `GasScaler::new`).
 #   Practical: 15.0-35.0%.
 #   Increase (e.g. 80.0%): practically eliminates OOG reverts on unexpected storage transitions,
 #   BUT directly increases MON gas bills on EVERY update because Monad bills the full `gas_limit`!
 #   Decrease (e.g. 10.0%): saves ~12% on MON gas bills, BUT risks OOG reverts when a tx hits a
-#   slightly costlier path than the calibrated estimate (wasting the reverted gas AND stalling quotes).
+#   slightly costlier path than the modeled gas (wasting the reverted gas AND stalling quotes).
 auto_gas_headroom_pct = 25.0
 
 # use_access_list — Attach an EIP-2930 access list containing ONE MIP-8 Page 0 storage key on
@@ -1866,8 +1867,9 @@ receipt_rpc_defer_ms = 1500
 #   flagging the EOA for nonce reconciliation (default: 6 s).
 receipt_timeout_secs = 6
 
-# Exponential backoff parameters (ms) for Lane 1 (`pushPrices`), Lane 2/4 (`pushRiskParams` /
-# `pushWrapperParams`), and Taker dispatch errors.
+# Exponential backoff parameters (ms) for routine Lane 1 (`pushPrices`, bypassed by urgent moves
+# and side pulls), Lane 2/4 (`pushRiskParams` / `pushWrapperParams`), and global Taker transport /
+# insufficient-funds errors (lost taker races never trigger global backoff; set `0` to disable).
 price_backoff_base_ms = 500
 price_backoff_max_ms = 10000
 lane_backoff_base_ms = 1000
