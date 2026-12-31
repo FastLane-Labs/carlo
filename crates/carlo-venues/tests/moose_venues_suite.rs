@@ -1094,6 +1094,16 @@ fn balancer_v3_weighted_stable_gyro_eclp_and_erc4626_boosted() {
     .with_balances(vec![1_000_000 * WAD_U128, 1_000_000 * WAD_U128], 10)
     .unwrap();
 
+    boosted = boosted.with_gas_model(123_456, 7_890);
+    let ctx = QuoteContext::direct();
+    let q = boosted
+        .quote(&QuoteRequest::new(TOK_A, TOK_B, 1_000_000_000, ctx))
+        .unwrap();
+    assert_eq!(q.gas_estimate, 123_456 + 2 * 7_890);
+    assert_eq!(
+        boosted.curve(TOK_A, TOK_B, &ctx).unwrap().gas_base,
+        q.gas_estimate
+    );
     // Verify boosted chain-rule (r0, r1, r2) matches quote() on underlying TOK_A (6 dec) -> TOK_B (18 dec)!
     assert_curve_matches_quote(
         &boosted,
@@ -2996,4 +3006,69 @@ fn crystal_native_lst_and_lfj_capacity_and_partial_fill_precision() {
     assert_eq!((lfj_q.consumed_in_raw, lfj_q.amount_out_raw), (1, 250));
     let lfj_cap = lfj.capacity(TOK_A, TOK_B, &QuoteContext::direct()).unwrap();
     assert_eq!((lfj_cap.max_input_raw, lfj_cap.max_output_raw), (1, 250));
+}
+
+#[test]
+fn pendle_capacity_is_executable_at_non_integer_indices() {
+    for decimals in [6u8, 8, 18] {
+        let unit = 10_u128.pow(u32::from(decimals));
+        for idx in 1..=100 {
+            let market = [0x70; 20];
+            let sy = [0x71; 20];
+            let router = [0x72; 20];
+            let pt = TokenInfo::new(TOK_C, decimals);
+            let underlying = TokenInfo::new(TOK_A, decimals);
+            let now = 1_700_000_000u64;
+            let expiry = now + 180 * 86_400; // ~0.493 years to expiry
+
+            let pool = PendleMarketPool::new(
+                market,
+                sy,
+                router,
+                "pendle-pt",
+                pt,
+                underlying,
+                UpdateMode::default(),
+            )
+            .unwrap()
+            .with_state(
+                PendleMarketState {
+                    total_pt: 1_000_000 * unit,
+                    total_sy: 1_000_000 * unit,
+                    total_lp: 1_000_000 * unit,
+                    scalar_root_wad: 50 * WAD_U128,
+                    initial_anchor_wad: 1_050_000_000_000_000_000,
+                    ln_fee_rate_root_wad: 2_000_000_000_000_000, // ~20 bps/yr
+                    last_ln_implied_rate_wad: 100_000_000_000_000_000, // 10% APY
+                    expiry,
+                    sy_index_wad: WAD_U128 + idx * 1_000_000_000_000_000,
+                    expired: false,
+                },
+                now,
+                10,
+            );
+
+            let ctx = QuoteContext::direct();
+
+            for (a, b) in [(TOK_C, TOK_A), (TOK_A, TOK_C)] {
+                let cap = pool
+                    .capacity(a, b, &ctx)
+                    .unwrap_or_else(|e| panic!("i={idx} selling={} capacity {e}", a == TOK_C));
+                if a == TOK_A {
+                    assert!(
+                        pool.quote(&QuoteRequest::new(a, b, cap.max_input_raw + 1, ctx))
+                            .is_err()
+                    );
+                }
+                let q = pool.quote(&QuoteRequest::new(a, b, cap.max_input_raw, ctx));
+                assert!(
+                    q.is_ok(),
+                    "i={idx} selling={} raw_in={} error={:?}",
+                    a == TOK_C,
+                    cap.max_input_raw,
+                    q.err()
+                );
+            }
+        }
+    }
 }

@@ -279,11 +279,24 @@ pub struct BalancerV3Pool {
     swap_fee: f64,
     kind: BalancerV3Kind,
     base_gas: u64,
+    gas_per_wrap: u64,
     ready: bool,
     last_block: u64,
 }
 
 impl BalancerV3Pool {
+    pub fn with_gas_model(mut self, base_gas: u64, gas_per_wrap: u64) -> Self {
+        self.base_gas = base_gas;
+        self.gas_per_wrap = gas_per_wrap;
+        self
+    }
+
+    fn swap_gas(&self, wrap_in: bool, wrap_out: bool) -> u64 {
+        self.base_gas.saturating_add(
+            self.gas_per_wrap
+                .saturating_mul(u64::from(wrap_in) + u64::from(wrap_out)),
+        )
+    }
     pub fn with_base_gas(mut self, base_gas: u64) -> Self {
         self.base_gas = base_gas;
         self
@@ -412,6 +425,7 @@ impl BalancerV3Pool {
             swap_fee: swap_fee.clamp(0.0, 0.999_999),
             kind,
             base_gas: 320_000,
+            gas_per_wrap: 45_000,
             ready: false,
             last_block: 0,
         })
@@ -794,9 +808,7 @@ impl VenuePool for BalancerV3Pool {
             },
             marginal_rate: marginal_rate.max(0.0),
             fee_bps: self.swap_fee * 10_000.0,
-            gas_estimate: self.base_gas
-                + if wrap_in { 45_000 } else { 0 }
-                + if wrap_out { 45_000 } else { 0 },
+            gas_estimate: self.swap_gas(wrap_in, wrap_out),
             steps_crossed: 0,
             partial_fill: partial,
         })
@@ -840,9 +852,7 @@ impl VenuePool for BalancerV3Pool {
             max_output_raw: (max_out_h * out_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
             input_decimals: in_dec,
             output_decimals: out_dec,
-            gas_base: self.base_gas
-                + if wrap_in { 45_000 } else { 0 }
-                + if wrap_out { 45_000 } else { 0 },
+            gas_base: self.swap_gas(wrap_in, wrap_out),
             gas_per_step: 0,
         })
     }

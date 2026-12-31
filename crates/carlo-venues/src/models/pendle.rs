@@ -314,6 +314,24 @@ impl PendleMarketPool {
 
     // Solve the same after-fee par boundary for sizing and quoting. Work
     // in token units so the last feasible amount is rounded down.
+    fn largest_input(mut hi: u128, fits: impl Fn(u128) -> bool) -> u128 {
+        let mut lo = 0;
+        while hi > lo {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
+    fn asset_input(&self, token_in_h: f64, sy_index: f64) -> f64 {
+        token_in_h * self.token_to_sy_rate * sy_index
+    }
+
+    #[inline]
     fn max_pt_buy(&self, price: impl Fn(f64) -> Option<f64>) -> (f64, f64) {
         let scale = pow10_f64(self.pt.decimals);
         let mut lo = 0u128;
@@ -335,7 +353,7 @@ impl PendleMarketPool {
         let (rate_scalar, rate_anchor, fee_rate, total_pt_h, total_asset_h) =
             self.pre_expiry_params_at(timestamp)?;
         let sy_index = (self.state.sy_index_wad as f64) / WAD_F64;
-        let asset_in_h = token_in_h * self.token_to_sy_rate * sy_index;
+        let asset_in_h = self.asset_input(token_in_h, sy_index);
         let fee_bps = (1.0 - 1.0 / fee_rate) * 10_000.0;
 
         let mut lo = 0.0f64;
@@ -603,6 +621,22 @@ impl VenuePool for PendleMarketPool {
                 .ok_or_else(|| anyhow::anyhow!("Pendle reserve sum overflow"))?;
             let max_in_raw = carlo_core::wire::mul_div_u128(total_raw, MAX_MARKET_PERCENT, 100)
                 .saturating_sub(self.state.total_pt);
+            // The integer market bound can round above the floating point model's boundary.
+            let fits = |raw| {
+                Self::trade_exchange_rate(
+                    -(raw as f64 / pt_scale),
+                    total_pt_h,
+                    total_asset_h,
+                    rate_scalar,
+                    rate_anchor,
+                )
+                .is_some()
+            };
+            let max_in_raw = if fits(max_in_raw) {
+                max_in_raw
+            } else {
+                Self::largest_input(max_in_raw, fits)
+            };
             let max_pt_h = max_in_raw as f64 / pt_scale;
             let spot_rate = (1.0 / (spot_base * fee_rate)) / sy_index * self.sy_to_token_rate;
             let max_out_h = self.sell_pt_human(max_pt_h, eval_ts)?.0;
@@ -627,10 +661,17 @@ impl VenuePool for PendleMarketPool {
                 (rate >= 1.0).then_some(x / rate)
             });
             let spot_rate = spot_base / fee_rate * self.token_to_sy_rate * sy_index;
-            let max_in_h =
-                (max_asset / (self.token_to_sy_rate * sy_index) * und_scale).floor() / und_scale;
+            // Search raw units using exactly the conversion and comparison used by buy_pt_human.
+            let max_in_raw = if max_pt_out > 0.0 {
+                Self::largest_input(u128::MAX, |raw| {
+                    self.asset_input(raw as f64 / und_scale, sy_index) <= max_asset
+                })
+            } else {
+                0
+            };
+            let max_in_h = max_in_raw as f64 / und_scale;
             Ok(PoolCapacity {
-                max_input_raw: (max_in_h * und_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
+                max_input_raw: max_in_raw,
                 max_input_human: max_in_h,
                 max_output_raw: (max_pt_out * pt_scale).floor().clamp(0.0, u128::MAX as f64) as u128,
                 max_output_human: max_pt_out,
