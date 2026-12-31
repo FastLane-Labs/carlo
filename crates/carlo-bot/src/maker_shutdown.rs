@@ -1097,27 +1097,27 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_rotates_after_an_unfunded_updater_and_reports_exhaustion() {
-        struct TestTransport(MockTransport, std::sync::atomic::AtomicUsize);
+        struct TestTransport {
+            inner: MockTransport,
+            attempts: std::sync::atomic::AtomicUsize,
+            stale_attempts: usize,
+        }
         impl TxTransport for TestTransport {
             fn name(&self) -> &'static str {
                 "mock-two-updaters"
             }
             fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
                 if self
-                    .1
-                    .fetch_update(
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                        |n| n.checked_sub(1),
-                    )
-                    .is_ok()
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    < self.stale_attempts
                 {
                     return Box::pin(async { anyhow::bail!("execution reverted: stale sequence") });
                 }
                 if env.sender == test_signer().address() {
                     Box::pin(async { anyhow::bail!("insufficient funds for gas * price + value") })
                 } else {
-                    self.0.send_raw_tx(env)
+                    self.inner.send_raw_tx(env)
                 }
             }
         }
@@ -1161,13 +1161,14 @@ mod tests {
             st.record_block(head);
             let state = Arc::new(StdMutex::new(st));
             let (url, server) = spawn_mock_rpc(Arc::clone(&state)).await;
-            let transport = Arc::new(TestTransport(
-                MockTransport {
+            let transport = Arc::new(TestTransport {
+                inner: MockTransport {
                     state,
                     sent: Arc::new(StdMutex::new(Vec::new())),
                 },
-                stale.into(),
-            ));
+                attempts: 0.into(),
+                stale_attempts: stale,
+            });
             let other = LocalSigner::from_hex(&format!("0x{:064x}", 2)).unwrap();
             let ctrl = MakerShutdownController::new(
                 RpcClient::new(vec![url]).unwrap(),
