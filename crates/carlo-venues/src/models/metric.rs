@@ -9,10 +9,8 @@
 //!   `bin_step_bps`, per-bin token reserves & fees) **and** optional `SampledCurveLadder` overrides
 //!   for pools with custom V2 extensions.
 
-use crate::math::{
-    U256, fn_selector, pow10_f64, read_abi_address, read_abi_i32, read_abi_u256,
-};
-use crate::models::sampled::{SampledCurveLadder, fit_orderbook_curve};
+use crate::math::{U256, fn_selector, pow10_f64, read_abi_address, read_abi_i32, read_abi_u256};
+use crate::models::sampled::{SampledCurveLadder, fit_sampled_curve};
 use crate::types::{
     BlockContext, PoolCapacity, PoolCurve, PoolKey, PoolMetadata, QuoteContext, QuoteRequest,
     RpcCallSpec, TokenInfo, UpdateMode, VenueKind, VenuePool, VenueQuote,
@@ -96,6 +94,7 @@ pub struct MetricPool {
     /// Optional sampled quote ladders (for pools with custom V2 hooks/extensions).
     ladder_0_to_1: SampledCurveLadder,
     ladder_1_to_0: SampledCurveLadder,
+    cliff_ratio: Option<f64>,
     base_gas: u64,
     gas_per_bin: u64,
     ready: bool,
@@ -103,6 +102,18 @@ pub struct MetricPool {
 }
 
 impl MetricPool {
+    pub fn with_gas_model(mut self, base_gas: u64, gas_per_bin: u64) -> Self {
+        self.base_gas = base_gas;
+        self.gas_per_bin = gas_per_bin;
+        self
+    }
+    /// Select the incremental rate floor as a share of spot for curve fitting.
+    /// None uses the entire sampled ladder.
+    pub fn with_cliff_ratio(mut self, ratio: Option<f64>) -> Self {
+        self.cliff_ratio = ratio;
+        self
+    }
+
     pub fn new_legacy(
         pool_address: [u8; 20],
         label: impl Into<String>,
@@ -174,6 +185,7 @@ impl MetricPool {
             bins: BTreeMap::new(),
             ladder_0_to_1: SampledCurveLadder::default(),
             ladder_1_to_0: SampledCurveLadder::default(),
+            cliff_ratio: None,
             base_gas: 235_000,
             gas_per_bin: 14_000,
             ready: false,
@@ -283,6 +295,7 @@ impl VenuePool for MetricPool {
             bins: BTreeMap::new(),
             ladder_0_to_1: SampledCurveLadder::default(),
             ladder_1_to_0: SampledCurveLadder::default(),
+            cliff_ratio: self.cliff_ratio,
             base_gas: self.base_gas,
             gas_per_bin: self.gas_per_bin,
             ready: false,
@@ -424,7 +437,7 @@ impl VenuePool for MetricPool {
             return Ok(ladder.curve(in_dec, out_dec, self.base_gas, self.gas_per_bin));
         }
         let cap = self.capacity(token_in, token_out, ctx)?;
-        Ok(fit_orderbook_curve(
+        Ok(fit_sampled_curve(
             self,
             token_in,
             token_out,
@@ -435,6 +448,7 @@ impl VenuePool for MetricPool {
             1,
             self.base_gas,
             self.gas_per_bin,
+            self.cliff_ratio,
         ))
     }
 

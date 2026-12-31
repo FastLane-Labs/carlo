@@ -151,7 +151,7 @@ fn u256_and_tick_math_exactness() {
 }
 
 #[test]
-fn v2_exact_quote_analytical_derivatives_sync_and_rpc() {
+fn v2_exact_quote_monotone_fit_sync_and_rpc() {
     let addr = [0x11; 20];
     let mut pool = ConstantProductV2Pool::new(
         addr,
@@ -172,19 +172,18 @@ fn v2_exact_quote_analytical_derivatives_sync_and_rpc() {
     let out_human = (q.amount_out_raw as f64) / 1e18;
     assert!((out_human - 19_920.139_661).abs() < 1e-2, "out_human={out_human}");
 
-    assert_curve_matches_quote(&pool, TOK_USDC, TOK_WMON, 6, 18, 500_000_000, ctx, 1e-5, 1e-3, 5e-2);
-    assert_curve_matches_quote(
-        &pool,
-        TOK_WMON,
-        TOK_USDC,
-        18,
-        6,
-        10_000u128 * WAD_U128,
-        ctx,
-        1e-5,
-        1e-3,
-        5e-2,
-    );
+    for (input, output, scale) in [(TOK_USDC, TOK_WMON, 1e18), (TOK_WMON, TOK_USDC, 1e6)] {
+        let c = pool.curve(input, output, &ctx).unwrap();
+        let end = pool
+            .quote(&QuoteRequest::new(input, output, c.max_input_raw, ctx))
+            .unwrap();
+        let x = c.max_input_human;
+        assert!(c.r1 <= 0. && c.r1 + c.r2 * x <= 0.);
+        let integral = x * (c.r0 + x * (c.r1 / 2. + c.r2 * x / 6.));
+        assert!((integral - end.amount_out_raw as f64 / scale).abs() <= 1. / scale + 1e-8);
+        let rate = c.r0 + x * (c.r1 + c.r2 * x / 2.);
+        assert!((rate - end.marginal_rate).abs() < 1e-10);
+    }
 
     // Bridge to MooseCurveRaw / MooseLaneDepth and verify modeled output aligns with exact quote.
     let curve = pool.curve(TOK_USDC, TOK_WMON, &ctx).unwrap();
@@ -2236,7 +2235,7 @@ fn fit_orderbook_curve_fails_closed_when_first_rung_fails_and_hanji_bounds_decod
 #[test]
 fn concentrated_swap_stops_at_loaded_tick_bound_and_invalidates_capacity_cache() {
     let addr = [0x86; 20];
-    let mut pool = ConcentratedLiquidityPool::new_v3(
+    let pool = ConcentratedLiquidityPool::new_v3(
         addr,
         "v3-bound",
         TokenInfo::new(TOK_USDC, 6),
@@ -2245,10 +2244,28 @@ fn concentrated_swap_stops_at_loaded_tick_bound_and_invalidates_capacity_cache()
         60,
         UpdateMode::EventsOnly,
     )
-    .with_state(U256::Q96, 0, 1_000_000_000, 100)
-    .with_ticks([(-60, 1_000_000_000), (60, -1_000_000_000)]);
-
-    let cap = pool.capacity(TOK_USDC, TOK_USDT, &QuoteContext::direct()).unwrap();
+    .with_state(U256::Q96, 0, 1_000_000_000, 100);
+    let ctx = QuoteContext::direct();
+    assert!(!pool.uses_virtual_depth());
+    assert_eq!(
+        pool.capacity(TOK_USDC, TOK_USDT, &ctx)
+            .unwrap()
+            .max_input_raw,
+        0
+    );
+    let pool = pool.with_virtual_depth(true);
+    assert!(pool.uses_virtual_depth());
+    assert!(
+        pool.capacity(TOK_USDC, TOK_USDT, &ctx)
+            .unwrap()
+            .max_input_raw
+            > 0
+    );
+    let mut pool = pool.with_ticks([(-60, 1_000_000_000), (60, -1_000_000_000)]);
+    assert!(!pool.uses_virtual_depth());
+    let cap = pool
+        .capacity(TOK_USDC, TOK_USDT, &QuoteContext::direct())
+        .unwrap();
     assert!(cap.max_input_raw > 0);
     let huge = cap.max_input_raw.saturating_mul(100);
     let q = pool

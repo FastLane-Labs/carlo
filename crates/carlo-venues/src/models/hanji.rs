@@ -11,7 +11,7 @@
 use crate::math::{
     U256, encode_address_word, fn_selector, pow10_f64, read_abi_address, read_abi_u256,
 };
-use crate::models::sampled::fit_orderbook_curve;
+use crate::models::sampled::fit_sampled_curve;
 use crate::types::{
     BlockContext, PoolCapacity, PoolCurve, PoolKey, PoolMetadata, QuoteContext, QuoteRequest,
     RpcCallSpec, TokenInfo, UpdateMode, VenueKind, VenuePool, VenueQuote,
@@ -59,6 +59,7 @@ pub struct HanjiPool {
     /// Asks sorted strictly ascending by `price` (filtered to `price <= HANJI_MAX_BUY_PRICE`).
     asks: Vec<HanjiLevel>,
     asks_truncated: bool,
+    cliff_ratio: Option<f64>,
     base_gas: u64,
     gas_per_level: u64,
     ready: bool,
@@ -66,6 +67,13 @@ pub struct HanjiPool {
 }
 
 impl HanjiPool {
+    /// Select the incremental rate floor as a share of spot for curve fitting.
+    /// None uses the entire sampled ladder.
+    pub fn with_cliff_ratio(mut self, ratio: Option<f64>) -> Self {
+        self.cliff_ratio = ratio;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         market: [u8; 20],
@@ -102,6 +110,7 @@ impl HanjiPool {
             bids: Vec::new(),
             asks: Vec::new(),
             asks_truncated: false,
+            cliff_ratio: Some(crate::models::sampled::ORDERBOOK_CLIFF_FLOOR_RATIO),
             base_gas: 235_000,
             gas_per_level: 15_000,
             ready: false,
@@ -111,7 +120,7 @@ impl HanjiPool {
 
     pub fn with_fast_quoter_helper(mut self, helper: [u8; 20], depth_limit: u32) -> Self {
         self.fast_quoter_helper = Some(helper);
-        self.depth_limit = depth_limit.clamp(1, 256);
+        self.depth_limit = depth_limit;
         self
     }
 
@@ -264,6 +273,7 @@ impl VenuePool for HanjiPool {
             bids: Vec::new(),
             asks: Vec::new(),
             asks_truncated: false,
+            cliff_ratio: self.cliff_ratio,
             base_gas: self.base_gas,
             gas_per_level: self.gas_per_level,
             ready: false,
@@ -464,7 +474,7 @@ impl VenuePool for HanjiPool {
         } else {
             (self.token_y.decimals, self.token_x.decimals, self.lot_y)
         };
-        Ok(fit_orderbook_curve(
+        Ok(fit_sampled_curve(
             self,
             token_in,
             token_out,
@@ -475,6 +485,7 @@ impl VenuePool for HanjiPool {
             quantum,
             self.base_gas,
             self.gas_per_level,
+            self.cliff_ratio,
         ))
     }
 

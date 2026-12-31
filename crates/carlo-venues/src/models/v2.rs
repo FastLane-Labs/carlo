@@ -2,7 +2,7 @@
 //!
 //! Supports arbitrary fee schedules (ppm, e.g. `3000` = 30 bps, `2500` = 25 bps), incremental
 //! `Sync(uint112,uint112)` log updates, `getReserves()` RPC polling, exact integer `getAmountOut`,
-//! and closed-form analytical `(r0, r1, r2)` volume-rate derivatives.
+//! and a monotone marginal fit matching spot and the full-reserve endpoint.
 
 use crate::math::{U256, event_topic, fn_selector, pow10_f64, read_abi_u256};
 use crate::types::{
@@ -246,17 +246,15 @@ impl VenuePool for ConstantProductV2Pool {
         let r_out_h = (r_out as f64) / out_scale;
         let gamma = 1.0 - f64::from(self.fee_ppm) / 1_000_000.0;
 
-        // Exact analytical derivatives of y(x) = gamma * r_out * x / (r_in + gamma * x):
-        //   m(x)   = y'(x)   = gamma * r_out * r_in / (r_in + gamma * x)^2
-        //   r0     = m(0)    = gamma * r_out / r_in
-        //   r1     = m'(0)   = -2 * r0 * (gamma / r_in)
-        //   r2     = m''(0)  = +6 * r0 * (gamma / r_in)^2
+        // Fit the marginal on t=x/reserve in [0,1]. Match spot, exact
+        // integrated output at t=1 and the exact marginal there. For gamma
+        // in [0,1], even the largest slope (at t=1) is nonpositive.
         let r0 = gamma * r_out_h / r_in_h;
-        let beta = gamma / r_in_h;
-        let r1 = -2.0 * r0 * beta;
-        let r2 = 6.0 * r0 * beta * beta;
+        let end = r0 / (1.0 + gamma).powi(2);
+        let quadratic = 3.0 * gamma * gamma * end;
+        let r1 = (end - r0 - quadratic) / r_in_h;
+        let r2 = 2.0 * quadratic / r_in_h.powi(2);
 
-        // Conservative fillable capacity: 50% of input reserve (keeps local expansion meaningful).
         let max_input_raw = r_in;
         Ok(PoolCurve {
             r0,

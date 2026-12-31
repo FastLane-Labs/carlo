@@ -284,6 +284,11 @@ pub struct BalancerV3Pool {
 }
 
 impl BalancerV3Pool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+
     /// Creates a Balancer V3 Weighted pool.
     #[allow(clippy::too_many_arguments)]
     pub fn new_weighted(

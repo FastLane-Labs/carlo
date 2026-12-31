@@ -1364,6 +1364,17 @@ fn pendle_pre_expiry_logit_amm_swap_log_and_post_expiry_redemption() {
         10,
     );
 
+    let ctx = QuoteContext::direct();
+    let sell_cap = pool.capacity(TOK_C, TOK_A, &ctx).unwrap();
+    assert_eq!(sell_cap.max_input_raw, 920_000 * WAD_U128);
+    let buy_cap = pool.capacity(TOK_A, TOK_C, &ctx).unwrap();
+    for (input, output, cap) in [(TOK_C, TOK_A, sell_cap), (TOK_A, TOK_C, buy_cap)] {
+        let edge = pool
+            .quote(&QuoteRequest::new(input, output, cap.max_input_raw, ctx))
+            .unwrap();
+        assert!(edge.amount_out_raw > 0);
+        assert!((edge.amount_out_raw as f64 / cap.max_output_raw as f64 - 1.).abs() < 1e-10);
+    }
     // Pre-expiry: selling PT yields < 1.0 underlying (discount to par), buying PT yields > 1.0 PT!
     let q_sell = pool
         .quote(&QuoteRequest::new(TOK_C, TOK_A, 1_000 * WAD_U128, QuoteContext::direct()))

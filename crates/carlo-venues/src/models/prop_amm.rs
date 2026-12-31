@@ -45,6 +45,11 @@ pub struct PropAmmVenuePool {
 }
 
 impl PropAmmVenuePool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+
     /// Creates an uninitialized `PropAmmVenuePool` with explicit known token metadata so pair
     /// indices are registered immediately prior to the first `getPoolData(0, 20)` RPC poll.
     pub fn new(
@@ -351,7 +356,7 @@ impl PropAmmVenuePool {
                 }
                 units = units.saturating_sub(u64::from(snap.defense.same_block_subtract_units));
             }
-            ((units as f64) / 1_000_000.0).min(0.99)
+            (units as f64) / 1_000_000.0
         } else {
             0.0
         };

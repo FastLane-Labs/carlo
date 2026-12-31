@@ -94,6 +94,11 @@ pub struct StableSwapPool {
 }
 
 impl StableSwapPool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+
     pub fn new(
         address: [u8; 20],
         label: impl Into<String>,
@@ -104,6 +109,9 @@ impl StableSwapPool {
     ) -> Result<Self> {
         if tokens.len() < 2 || tokens.len() > 8 {
             bail!("StableSwapPool supports 2..=8 tokens");
+        }
+        if fee_1e10 > 5_000_000_000 {
+            bail!("StableSwap fee exceeds 50%");
         }
         let n = tokens.len();
         let meta = PoolMetadata::new(
@@ -119,7 +127,7 @@ impl StableSwapPool {
             tokens,
             balances: vec![0; n],
             amp: amp.max(1),
-            fee_1e10: fee_1e10.min(5_000_000_000),
+            fee_1e10,
             admin_fee_1e10: 0,
             base_gas: 140_000,
             ready: false,
@@ -132,9 +140,12 @@ impl StableSwapPool {
         Ok(self)
     }
 
-    pub fn with_admin_fee_1e10(mut self, admin_fee_1e10: u64) -> Self {
-        self.admin_fee_1e10 = admin_fee_1e10.min(10_000_000_000);
-        self
+    pub fn with_admin_fee_1e10(mut self, admin_fee_1e10: u64) -> Result<Self> {
+        if admin_fee_1e10 > 10_000_000_000 {
+            bail!("StableSwap admin fee exceeds 100%");
+        }
+        self.admin_fee_1e10 = admin_fee_1e10;
+        Ok(self)
     }
 
     pub fn set_balances(&mut self, balances: Vec<u128>, block_number: u64) -> Result<()> {

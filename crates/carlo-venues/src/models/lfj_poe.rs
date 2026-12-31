@@ -10,7 +10,7 @@
 //!    polling across configurable sample ladders, rejecting partial fills (`amountInUsed != amountIn`).
 
 use crate::math::{U256, WAD_F64, fn_selector, pow10_f64, read_abi_u256};
-use crate::models::sampled::{SampledCurveLadder, fit_orderbook_curve};
+use crate::models::sampled::{SampledCurveLadder, fit_sampled_curve};
 use crate::types::{
     BlockContext, PoolCapacity, PoolCurve, PoolKey, PoolMetadata, QuoteContext, QuoteRequest,
     RpcCallSpec, TokenInfo, UpdateMode, VenueKind, VenuePool, VenueQuote,
@@ -55,12 +55,24 @@ pub struct LfjPoePool {
     ladder_y_to_x: SampledCurveLadder,
     /// Rejects partial fills at inventory boundaries (default `true`, matching `LFJPOEAdapter`).
     reject_partial_fills: bool,
+    cliff_ratio: Option<f64>,
     base_gas: u64,
     ready: bool,
     last_block: u64,
 }
 
 impl LfjPoePool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+    /// Select the incremental rate floor as a share of spot for curve fitting.
+    /// None uses the entire sampled ladder.
+    pub fn with_cliff_ratio(mut self, ratio: Option<f64>) -> Self {
+        self.cliff_ratio = ratio;
+        self
+    }
+
     pub fn new(
         pool_address: [u8; 20],
         label: impl Into<String>,
@@ -92,6 +104,7 @@ impl LfjPoePool {
             ladder_x_to_y: SampledCurveLadder::default(),
             ladder_y_to_x: SampledCurveLadder::default(),
             reject_partial_fills: true,
+            cliff_ratio: None,
             base_gas: 235_000,
             ready: false,
             last_block: 0,
@@ -188,6 +201,7 @@ impl VenuePool for LfjPoePool {
             ladder_x_to_y: SampledCurveLadder::default(),
             ladder_y_to_x: SampledCurveLadder::default(),
             reject_partial_fills: self.reject_partial_fills,
+            cliff_ratio: self.cliff_ratio,
             base_gas: self.base_gas,
             ready: false,
             last_block: 0,
@@ -337,7 +351,7 @@ impl VenuePool for LfjPoePool {
             return Ok(ladder.curve(in_dec, out_dec, self.base_gas, 0));
         }
         let cap = self.capacity(token_in, token_out, ctx)?;
-        Ok(fit_orderbook_curve(
+        Ok(fit_sampled_curve(
             self,
             token_in,
             token_out,
@@ -348,6 +362,7 @@ impl VenuePool for LfjPoePool {
             1,
             self.base_gas,
             0,
+            self.cliff_ratio,
         ))
     }
 
