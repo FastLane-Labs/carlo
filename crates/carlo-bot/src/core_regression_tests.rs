@@ -4536,6 +4536,59 @@ fn restore_in_flight_preserves_delayed_sync_fee_floor_pub_seq_and_validates_inpu
     );
 }
 
+#[test]
+fn restored_prices_follow_chain_sequence_order_across_wraparound() {
+    let t0 = Instant::now();
+    let cfg = base_config();
+    let price = |id: u8, sequence| crate::world::InFlightTx {
+        dispatch_id: u64::from(id),
+        client_tag: 0,
+        kind: carlo_core::execution::TxKind::MakerPrices,
+        sender: [id; 20],
+        nonce: 7,
+        tx_hash: Some([id; 32]),
+        created_at: t0,
+        broadcast_at: Some(t0),
+        target_block: 101,
+        effective_fee_cap: 50_000_000_000,
+        effective_tip_cap: 1_000_000_000,
+        is_fastlane: false,
+        publication_lane: Some(crate::tracker::LANE_PRICES),
+        publication_seq: Some(sequence),
+        publication_lane_seq: None,
+        publication_registry_generation: Some(1),
+        publication_valid_until_block: Some(105),
+        publication_sides_mask: Some(0x3),
+        risk_meta: None,
+        taker_pair: None,
+        receipt_poll_in_flight: false,
+        early_booking: None,
+        cancel: None,
+    };
+    for (base, first, second, next) in [(42, 43, 44, 45), (u16::MAX - 1, u16::MAX, 1, 2)] {
+        let snap = Arc::new(two_token_snap(100, base));
+        let world = WorldState::new(
+            Arc::new(cfg.clone()),
+            ShadowMode::Off,
+            None,
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            100_000_000_000,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+        core.restore_in_flight(vec![price(1, second), price(2, first)])
+            .unwrap();
+        core.seed_initial_state(head_id(100, 0x10, 0x09, t0), Arc::clone(&snap))
+            .unwrap();
+        let tracker = &mut core.world.publications;
+        assert_eq!(tracker.next_price_sequence_for(&snap), Some(next));
+        tracker.remove_dispatch(1);
+        assert_eq!(tracker.next_price_sequence_for(&snap), Some(second));
+    }
+}
+
 // =============================================================================
 // 38. Nonce consumption cancels held replacements & unhashed pending work
 // =============================================================================

@@ -151,8 +151,20 @@ impl<S: Strategy> EngineCore<S> {
             }
             self.world.in_flight.insert(tx);
         }
+        if let Some(pool) = self.world.pool() {
+            self.order_restored_prices(pool.price_sequence);
+        }
         self.sync_issued_price_seq_atomic();
         Ok(())
+    }
+
+    // Persistence order is arbitrary. Restore the dispatch order expected by the tracker's
+    // reverse lookup, including reservations that cross the u16 wrap.
+    fn order_restored_prices(&mut self, canonical: u16) {
+        self.world
+            .publications
+            .pending_prices
+            .sort_unstable_by_key(|p| p.sequence.wrapping_sub(canonical));
     }
 
     /// Unified canonical startup initializer: seeds `ProposalTree`, reconciles `PublicationTracker`
@@ -173,6 +185,7 @@ impl<S: Strategy> EngineCore<S> {
         }
         self.world.xstock_multipliers.seed_from_snapshot(&snap);
         self.on_canonical_head_accepted(&head, &snap, false);
+        self.order_restored_prices(snap.price_sequence);
         Ok(())
     }
 
