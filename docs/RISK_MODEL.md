@@ -16,7 +16,7 @@ Every time a trader swaps `tokenIn` → `tokenOut` against your `PropAMM`, the c
 3. **Inventory skew (Kelly risk):** Charge extra when a swap increases your net exposure (counting onchain balances, target holdings, lending borrows, and offchain CEX shorts). Never subsidize below fair value (`penalty >= 0`).
 4. **Size & wrapper fees:** Charge a smooth quadratic fee on large swaps (`volume_rate_bps_per_1000_usd`), plus optional wrapper fees/rebates if you list multiple variants of the same asset (e.g., `aUSD` alongside `USDC`).
 5. **Execution defenses (swaps only):** Add extra friction on high-tip / FastLane-auction searchers without worsening displayed retail quotes.
-6. **Hard physical caps:** Reject any trade that would push gross pool holdings above `TOKEN_CAP` or `CATEGORY_CAP` (90% on quotes, 100% on settlement).
+6. **Hard physical caps:** Reject any trade that would push gross pool holdings above `TOKEN_CAP` or `CATEGORY_CAP` (same cap on quotes and settlement).
 
 ---
 
@@ -41,7 +41,8 @@ For an exact-input swap of `amountIn` of `tokenIn` (category $c_{\text{in}}$) fo
 1. **Eligibility & Freshness:** Reverts if paused, not `ENABLED`/`RISK_READY`/`WRAPPER_READY`, either token/pair/side is disabled, `block.number - postedBlock > maxAge`, or either price is zero.
 2. **Conservative Rounding & xStock Dust:**
    - `priceIn` uses the packed lower bound; `priceOut` adds `+1` mantissa ULP (always rounding in the AMM's favor).
-   - Rebasing xStocks subtract `transferDust = max(2, ceil(multiplier / 1e18))` from `amountIn` before pricing and from `amountOut` after defenses. Non-rebasing tokens have `0` dust.
+   - For xStocks, `transferDust = max(2, ceil(multiplier / 1e18))` raw token units. This covers the value of one share rounded up. Ordinary tokens have zero dust.
+   - The maker prices the input after subtracting input dust and deducts output dust from the advertised amount. Settlement adds the output dust back to the recipient's transfer to cover rounding on both exact-input and exact-output orders.
    - $\text{notionalUsd} = (\text{amountIn} - \text{inputDust}) \cdot \text{priceIn} / 10^{\text{decIn}}$.
 3. **Linear Spread + Block-Age Widening** (`0.01 bp` units; `100` = `1 bp`, hard cap `< 100%`):
    $$\text{spread} = \text{bidSpread}_{\text{in}} + \text{askSpread}_{\text{out}} + \text{catSpread}_{c_{\text{in}}} + \text{catSpread}_{c_{\text{out}}} + (\text{block.number} - \text{postedBlock}) \cdot \text{widenPerBlock} + \text{pairSpread}(\text{in}, \text{out})$$
@@ -57,7 +58,7 @@ For an exact-input swap of `amountIn` of `tokenIn` (category $c_{\text{in}}$) fo
    $\text{budget} = \text{available}_3 - \text{entryCost}(\text{notionalUsd})$; `outputForBudget(budget)` solves `outputUsd`, then $\text{amountOut} = \lfloor \text{outputUsd} \cdot 10^{\text{decOut}} / \text{priceOut} \rfloor$.
 7. **Onchain Execution Defenses** *(swaps only; NOT applied to `makerQuoteExactInput`)*:
    $$\text{amountOut}_{\text{final}} = \text{amountOut} \cdot (1 - \text{executionFriction}) - \text{outputDust}$$
-8. **Gross Inventory Caps:** Enforced at **90%** on quotes and **100%** on settlement (Section 6).
+8. **Gross Inventory Caps:** Enforced at **100%** on quotes and **100%** on settlement (Section 6).
 
 ---
 
@@ -106,7 +107,7 @@ $$\Delta \text{Var} = V^2 \left(\Sigma_{\text{in},\text{in}} + \Sigma_{\text{out
 
 - **Floored at zero:** Risk-reducing trades pay `$0` penalty (never quote through fair value).
 - **PSD & short-horizon scaling:** $\Sigma_{ij}$ encodes as `int16` ticks of $10^{-9}$ (max encodable variance $3.2767 \times 10^{-5}$, i.e., $\sigma \approx 57.2\text{ bps}$ per time unit). Express $\Sigma$ over a **short window** (1s–10s returns, **not** daily variance!) and fold your hedging horizon $H$ and bankroll $W$ into $\lambda = \frac{\gamma (H / \Delta t)}{2W}$ (`uint32` scaled by $10^6$).
-- **Fail-closed dependencies:** Missing/stale valuations disable the affected token (and any category/covariance-linked categories with nonzero exposure or offset). Stale offchain hedges (`age > stale_position_ms`) or lending RPC failures abort `pushRiskParams` and halt affected categories immediately.
+- **Missing inputs.** The reference maker policy closes the affected token and its category when inventory or an active offset depends on the mark. Missing hedge inputs affect their own categories. The taker policy sets its category restrictions independently.
 
 ---
 
@@ -124,18 +125,24 @@ Tune related parameters together so you don't accidentally over-defend (zero fil
 ## 6. Inventory Caps & Rebasing xStocks
 
 - **Gross physical ceilings:** `TOKEN_CAP` (raw token units) and `CATEGORY_CAP` (USD WAD) count **physical holdings inside `PropAMM`** — they never subtract hedges or target holdings.
-- **90% quote / 100% settle:** Quotes cap at 90% of the limit to prevent reverts from minor drift before settlement.
+- Quoting and settlement use the same packed caps. Settlement can still fail if inventory changes after the quote.
 - **Native MON + WMON:** Native MON counts toward WMON's `CATEGORY_CAP` and Kelly exposure, not WMON's ERC-20 `TOKEN_CAP`.
 - **Always fund with `depositToken` (or call `syncInventory`):** Non-endpoint category members read Page 0's `INVENTORY` ledger; raw transfers without `syncInventory` are invisible to shared-category caps and Kelly math.
-- **Rebasing xStocks (`is_rebasing = true`):** Tracked in immutable shares (`S.INVENTORY`) × `S.MULTIPLIER` in MIP-8 Page 0. Swaps, quotes, and `takerPricingContext` verify the live `getCurrentMultiplier()` for any traded xStock (cached once per token per transaction in EIP-1153 transient storage; non-traded xStocks trust Page 0 storage with zero external calls) and fail closed with `"xstock: multiplier stale"` if the issuer rebased. `carlo-bot` tracks issuer multipliers strictly via events — execution-events storage writes (`0x106`/`0x10b`/`0x10c`) and `MultiplierScheduled`/`MultiplierUpdated` logs (or an RPC `eth_newFilter` log filter, seeded once at boot/resync with zero periodic polling) — pulling sides proactively ahead of activation and submitting `syncMultipliers(tokens, expectedMultipliers)` (or atomic `syncMultipliersAndPushPrices`), which is restricted to `onlyUpdater`, verifies `expectedMultiplier == getCurrentMultiplier()` onchain (reverting on mismatch so the token stays disabled), clears changed tokens' bid/ask side bits, proportionally rescales stored `S.PRICE` by `oldMultiplier / newMultiplier` (keeping taker reservation floors, shared-category caps, and Kelly covariance consistent), and jumps `CONTROL.sequence` by `+16` so already-pending pre-rebase `pushPrices` txs cannot reopen stale quotes. `carlo-bot` also invalidates cached pre-rebase valuations on multiplier changes so a fresh post-rebase valuation is required before reopening sides. Share settlement records exact physical `sharesOf` deltas with `±shareDust(m)` rounding tolerance and pads outgoing transfers by `transferDust(m) = ceil((shareDust(m) + 1) * m / 1e18)` so delivered output always satisfies `minAmountOut` and ERC-7815 exact-output guarantees.
+- **Rebasing xStocks** (`is_rebasing = true`) store immutable shares in `S.INVENTORY` and their multiplier in `S.MULTIPLIER` on MIP-8 Page 0. Swaps, quotes and `takerPricingContext` verify each traded xStock's live `getCurrentMultiplier()` against the stored value. A mismatch reverts with `"xstock: multiplier stale"`. EIP-1153 transient storage caches successful checks within the transaction. Valuing other xStocks uses Page 0 without external calls.
+- **Multiplier updates** reach `carlo-bot` through execution-event storage writes (`0x106`, `0x10b`, `0x10c`) and `MultiplierScheduled` or `MultiplierUpdated` logs. The RPC path seeds the state at boot or resync and follows logs via `eth_newFilter`. Incomplete updates and active mismatches pull the affected sides. A multiplier change invalidates pre-rebase valuations.
+- **Multiplier sync** requires updater access and verifies each expected multiplier against the issuer. When a multiplier changes, `syncMultipliers` clears the token's side bits and rescales its stored price by `oldMultiplier / newMultiplier`. The atomic `syncMultipliersAndPushPrices` publishes fresh prices and sides. Both paths advance the sequence by 16 on a change, skipping zero, to invalidate pending pre-rebase price updates.
+- **xStock settlement** checks each maker transfer separately. A nominal transfer of `amount` moves exactly `floor(amount × 1e18 / multiplier)` shares. The displayed token balance can change by less than `amount`. The measured `sharesOf` change must match the expected direction and share count. The maker records the physical change and checks the resulting inventory against the caps.
+- **Moose funding** uses the same nominal dust allowance in Rust and Solidity. The taker trims excess input shares before the exact debit when necessary and sweeps residual shares back to `PropAMM` after the swap.
 
 ---
 
 ## 7. Onchain Execution Defenses (`DEFENSE_CONFIG`, Slot 3)
 
-Configured by `admin` via `PropAMM.setDefenseConfig(...)` and applied **only on swap settlement** (never on `makerQuoteExactInput` quotes):
+New pools start with execution friction disabled and all fields zero. Existing pools retain their settings. The admin calls `PropAMM.setDefenseConfig(...)` with the complete configuration. To charge friction, set `enabled` and enable the desired checks. Set FastLane friction in 0.01 bp units. For priority fees, supply three nondecreasing ratio thresholds in bps, the friction for each tier and the zero-base-fee amount. A same-block discount requires a positive divisor and an amount to subtract after division, which can be zero.
 
-| Field | Default | Effect |
+These example values are opt-in. They affect swap settlement only. Displayed quotes exclude execution friction.
+
+| Field | Example | Effect |
 | --- | --- | --- |
 | `enabled` | `true` | Master toggle |
 | `fastlaneEnabled` / `fastlaneFrictionUnits` | `true` / `1200` (`12 bp`) | Charges `12 bp` when a gas-bounded `STATICCALL` probe to `FastLaneAuctionHandler.flashExecutionBid` reverts with `RelayUnapprovedReentrancy()` (confirming FastLane is active on the current call stack without cross-pool warm-address false positives) |
@@ -150,7 +157,7 @@ Configured by `admin` via `PropAMM.setDefenseConfig(...)` and applied **only on 
 Disabled by default (`lending.enabled = false`). When enabled, the least-privilege `lendingManager` EOA runs up to 5 strictly ordered phases per `check_interval_secs`, re-reading canonical onchain state between phases:
 
 1. **Emergency liquidation defense:** Below `critical`, repays debt or posts idle collateral (bypassing `min_idle_collateral_usd`).
-2. **Target debt repays:** Repays debt above `target_borrows_usd` by `>= min_debt_delta_usd`.
+2. **Target debt repayments.** Repay debt above `target_borrows_usd` by at least `min_debt_delta_usd`. Omitting a target leaves routine repayment unmanaged. An explicit zero requests full repayment. Protective maintenance runs separately.
 3. **Warning & pre-borrow collateral top-ups:** Tops up collateral from idle balances (or cross-venue surplus if enabled).
 4. **Target borrows:** Blocked below `hard_stop`; otherwise borrows strictly within confirmed onchain headroom.
 5. **Excess collateral withdrawal:** Pulls surplus collateral back to `PropAMM` for quoting when above `excess_withdraw`.

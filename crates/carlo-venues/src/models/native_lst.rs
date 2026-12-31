@@ -78,6 +78,11 @@ pub struct NativeLstMintPool {
 }
 
 impl NativeLstMintPool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+
     pub fn new(
         lst_address: [u8; 20],
         label: impl Into<String>,

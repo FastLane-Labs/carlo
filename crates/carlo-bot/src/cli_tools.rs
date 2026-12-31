@@ -17,7 +17,7 @@ use crate::rpc::{FactoryPoolStatus, RpcClient};
 use crate::runtime::{RpcTxTransport, event_channel};
 use crate::signals::SignalState;
 use anyhow::{Context, Result, bail};
-use carlo_core::config::{BorrowsMode, BotConfig, TakerPairConfig, TokenConfig};
+use carlo_core::config::{BorrowsMode, BotConfig, TokenConfig};
 use carlo_core::gas_scaler::GasScaler;
 use carlo_core::signer::LocalSigner;
 use carlo_core::snapshot::DecodedPoolSnapshot;
@@ -79,45 +79,6 @@ fn symbol_for_addr(cfg: &BotConfig, addr: [u8; 20]) -> String {
         .unwrap_or_else(|| "<UNCONFIGURED>".to_owned())
 }
 
-fn resolve_pair_market_rate_from_state(
-    cfg: &BotConfig,
-    pair: &TakerPairConfig,
-    signals: &SignalState,
-    now: Instant,
-    max_age: Duration,
-) -> Option<f64> {
-    if let Some(direct_key) = pair
-        .monte_market_rate_key
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return signals
-            .get_market_rate(direct_key, now, max_age)
-            .filter(|r| r.is_finite() && *r > 0.0);
-    }
-    let px_in = match pair
-        .monte_onchain_price_in_key
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(k) => signals.get_market_rate(k, now, max_age)?,
-        None => cfg.find_token_config(&pair.token_in)?.fixed_price_usd?,
-    };
-    let px_out = match pair
-        .monte_onchain_price_out_key
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(k) => signals.get_market_rate(k, now, max_age)?,
-        None => cfg.find_token_config(&pair.token_out)?.fixed_price_usd?,
-    };
-    if !px_in.is_finite() || !px_out.is_finite() || px_in <= 0.0 || px_out <= 0.0 {
-        return None;
-    }
-    let rate = px_in / px_out;
-    (rate.is_finite() && rate > 0.0).then_some(rate)
-}
-
 // -----------------------------------------------------------------------------
 // 1. Enriched `inspect`
 // -----------------------------------------------------------------------------
@@ -130,26 +91,33 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
     let head = rpc.latest_block_head().await?;
     let tag = head.block_tag();
 
-    let (snap, reserve_res, roles_res) = tokio::join!(
+    let (snap, reserve, refiller, manager) = tokio::join!(
         rpc.read_prop_amm_state_at(prop_amm, &tag),
         rpc.read_native_reserve_config_at(prop_amm, &tag),
-        rpc.read_prop_amm_roles_at(prop_amm, &tag),
+        rpc.read_role_at(prop_amm, "gasRefiller()", &tag),
+        rpc.read_role_at(prop_amm, "lendingManager()", &tag),
     );
     let snap = snap?;
-    let (native_floor_wei, native_target_wei) = reserve_res?;
-    let (gas_refiller, lending_manager) = roles_res.unwrap_or(([0u8; 20], [0u8; 20]));
+    let unavailable = |err: anyhow::Error| format!("unavailable ({err})");
+    let reserve = reserve
+        .map(|(floor, target)| {
+            format!(
+                "floor={:.4}, target={:.4}",
+                floor as f64 / 1e18,
+                target as f64 / 1e18
+            )
+        })
+        .unwrap_or_else(unavailable);
 
     let scaler = GasScaler::new(cfg.gas.auto_gas_headroom_pct, cfg.cadence.fastlane.gas_overhead);
     let scaled = scaler.compute(snap.registry_generation, snap.token_count, snap.category_count);
 
     println!("=== Onchain PropAMM State ({}) ===", format_address(&prop_amm));
     println!(
-        "Block: {}  BaseFee: {:.2} gwei  NativeBalance: {:.4} MON (floor={:.4}, target={:.4})",
+        "Block: {}  BaseFee: {:.2} gwei  NativeBalance: {:.4} MON ({reserve})",
         snap.block_number,
         (snap.base_fee_per_gas as f64) / 1e9,
         (snap.native_balance_wei as f64) / 1e18,
-        (native_floor_wei as f64) / 1e18,
-        (native_target_wei as f64) / 1e18,
     );
     println!(
         "Layout v{}  Schema v{}  Gen={}  Tokens={}/20  Categories={}  PriceSeq={}  RiskSeq={}  WrapSeq={}  LendSeq={}",
@@ -181,21 +149,31 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
     );
     println!("Roles:");
     println!("  Admin:          {}", format_address(&snap.admin));
-    println!("  GasRefiller:    {}", format_address(&gas_refiller));
-    println!("  LendingManager: {}", format_address(&lending_manager));
+    println!(
+        "  GasRefiller:    {}",
+        refiller
+            .map(|a| format_address(&a))
+            .unwrap_or_else(unavailable)
+    );
+    println!(
+        "  LendingManager: {}",
+        manager
+            .map(|a| format_address(&a))
+            .unwrap_or_else(unavailable)
+    );
     println!("  TakerContract:  {}", format_address(&snap.taker_contract));
 
-    if snap.taker_contract != [0u8; 20]
-        && let Ok((allow_rc, max_rc_bps, default_extra)) = rpc
+    if snap.taker_contract != [0; 20] {
+        match rpc
             .read_moose_taker_risk_policy_at(snap.taker_contract, &tag)
             .await
-    {
-        println!(
-            "  MooseTaker:     allowRiskCredit={} maxRiskCreditBps={} defaultExtraSpread={:.2}bp",
-            allow_rc,
-            max_rc_bps,
-            (default_extra as f64) / 100.0
-        );
+        {
+            Ok((allow_rc, max_rc_bps, default_extra)) => println!(
+                "  MooseTaker:     allowRiskCredit={allow_rc} maxRiskCreditBps={max_rc_bps} defaultExtraSpread={:.2}bp",
+                default_extra as f64 / 100.0
+            ),
+            Err(err) => println!("  MooseTaker:     {}", unavailable(err)),
+        }
     }
 
     if let Some(factory_str) = cfg.contract.factory_address.as_deref()
@@ -319,20 +297,17 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
             env_updaters.len()
         );
         for addr in env_updaters {
-            let approved = rpc
-                .read_is_approved_updater_at(prop_amm, addr, &tag)
-                .await
-                .unwrap_or(false);
-            let bal_mon = rpc
-                .get_balance_at(addr, &tag)
-                .await
-                .map(|w| (w as f64) / 1e18)
-                .unwrap_or(0.0);
+            let (approved, balance) = tokio::join!(
+                rpc.read_is_approved_updater_at(prop_amm, addr, &tag),
+                rpc.get_balance_at(addr, &tag)
+            );
             println!(
-                "  {}  approved={}  balance={:.4} MON",
+                "  {}  approved={}  balance={}",
                 format_address(&addr),
-                approved,
-                bal_mon
+                approved.map(|a| a.to_string()).unwrap_or_else(unavailable),
+                balance
+                    .map(|b| format!("{:.4} MON", b as f64 / 1e18))
+                    .unwrap_or_else(unavailable)
             );
         }
     }
@@ -597,25 +572,24 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                                 format_address(addr)
                             ));
                         }
-                        let approved = rpc
-                            .read_is_approved_updater_at(prop_amm, *addr, &tag)
-                            .await
-                            .unwrap_or(false);
-                        let bal = rpc
-                            .get_balance_at(*addr, &tag)
-                            .await
-                            .map(|w| (w as f64) / 1e18)
-                            .unwrap_or(0.0);
+                        let approved = rpc.read_is_approved_updater_at(prop_amm, *addr, &tag).await;
+                        let balance = rpc.get_balance_at(*addr, &tag).await;
+                        let (approved, bal) = match (approved, balance) {
+                            (Ok(a), Ok(b)) => (a, b as f64 / 1e18),
+                            (a, b) => {
+                                rep.warn(format!(
+                                    "Updater {} state unavailable (approval {:?}, balance {:?})",
+                                    format_address(addr),
+                                    a.err(),
+                                    b.err()
+                                ));
+                                continue;
+                            }
+                        };
                         if !approved {
-                            rep.fail(format!(
-                                "Updater {} is NOT approved onchain (balance={bal:.3} MON); call `setUpdaters`",
-                                format_address(addr)
-                            ));
-                        } else if bal < 1.0 {
-                            rep.fail(format!(
-                                "Approved updater {} has low balance ({bal:.4} MON < 1 MON); fund with MON",
-                                format_address(addr)
-                            ));
+                            rep.fail(format!("Updater {} is not approved", format_address(addr)));
+                        } else if bal < cfg.runtime.maintenance_low_balance_warn_mon {
+                            rep.warn(format!("Updater {} has {bal:.4} MON", format_address(addr)));
                         } else {
                             rep.pass(format!(
                                 "Updater {} approved & funded ({bal:.3} MON)",
@@ -640,15 +614,16 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                                     format_address(&onchain_refiller)
                                 ));
                             } else {
-                                let bal = rpc
-                                    .get_balance_at(local_ref, &tag)
-                                    .await
-                                    .map(|w| (w as f64) / 1e18)
-                                    .unwrap_or(0.0);
-                                rep.pass(format!(
-                                    "gasRefiller {} matches onchain (balance={bal:.3} MON)",
-                                    format_address(&local_ref)
-                                ));
+                                match rpc.get_balance_at(local_ref, &tag).await {
+                                    Ok(raw) => rep.pass(format!(
+                                        "gasRefiller {} matches onchain (balance={:.3} MON)",
+                                        format_address(&local_ref),
+                                        raw as f64 / 1e18
+                                    )),
+                                    Err(err) => {
+                                        rep.warn(format!("gasRefiller balance unavailable: {err}"))
+                                    }
+                                }
                             }
                         } else {
                             rep.warn(format!(
@@ -680,6 +655,8 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                             ));
                         }
                     }
+                } else if cfg.senders.refill.enabled || cfg.lending.enabled {
+                    rep.warn("Unable to verify maintenance roles at the requested block");
                 }
 
                 snap_opt = Some(snap);
@@ -694,9 +671,12 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
         match leader.refresh().await {
             Ok(slots) => {
-                let fl_status = head
-                    .as_ref()
-                    .and_then(|h| leader.is_fastlane_enabled(h.block_number + 1, Duration::from_secs(10)));
+                let fl_status = head.as_ref().and_then(|h| {
+                    leader.is_fastlane_enabled(
+                        h.block_number + 1,
+                        Duration::from_millis(cfg.runtime.leader_max_age_ms),
+                    )
+                });
                 rep.pass(format!(
                     "FastLane leader API reachable ({}, {} leader slots cached, next_block_fastlane={fl_status:?})",
                     cfg.cadence.fastlane.leader_api_url, slots
@@ -714,10 +694,17 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         );
     } else if cfg.taker.enabled {
         let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
-        let moose = MooseClient::new(cfg.taker.moose_api_url.clone(), agg, cfg.chain.chain_id)?;
+        let moose = MooseClient::with_timeout(
+            cfg.taker.moose_api_url.clone(),
+            agg,
+            cfg.chain.chain_id,
+            Duration::from_millis(cfg.taker.moose_timeout_ms),
+        )?;
         match moose.verify_config().await {
             Ok(mcfg) => {
-                let (sf, sfc) = moose.surplus_fee_params();
+                let (sf, sfc) = moose
+                    .surplus_fee_params()
+                    .context("missing verified Moose fees")?;
                 let signer_label = moose
                     .quote_signer()
                     .map(|a| format_address(&a))
@@ -739,12 +726,10 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                         stream_pairs.push((ai, ao));
                     }
                 }
-                let wmon_addr = moose.wrapped_native().unwrap_or_else(|| {
-                    cfg.find_token_config(&cfg.contract.wmon_address)
-                        .and_then(|t| parse_address(&t.address).ok())
-                        .or_else(|| parse_address(&cfg.contract.wmon_address).ok())
-                        .unwrap_or([0u8; 20])
-                });
+                let wmon_addr = match moose.wrapped_native() {
+                    Some(addr) => addr,
+                    None => parse_address(&cfg.contract.wmon_address)?,
+                };
                 if !stream_pairs.is_empty() {
                     match moose.open_depth_stream(&stream_pairs, wmon_addr).await {
                         Ok(mut stream) => {
@@ -764,69 +749,60 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                             let mut unavail_count = 0usize;
                             let mut total_lanes = 0usize;
                             let expected_signer = moose.quote_signer();
-                            let snap_res = tokio::time::timeout(
-                                Duration::from_secs(10),
-                                async {
-                                    while let Some(ev) = stream.next_event().await? {
-                                        match ev {
-                                            MooseDepthStreamEvent::Depth {
-                                                pair, book, ..
-                                            } => {
-                                                match pair_to_idx.get(&pair) {
-                                                    Some(&idx) if !seen[idx] => {
-                                                        seen[idx] = true;
-                                                        seen_count += 1;
-                                                    }
-                                                    _ => duplicate_or_unsolicited = true,
+                            let snap_res = tokio::time::timeout(Duration::from_secs(10), async {
+                                while let Some(ev) = stream.next_event().await? {
+                                    match ev {
+                                        MooseDepthStreamEvent::Depth { pair, book, .. } => {
+                                            match pair_to_idx.get(&pair) {
+                                                Some(&idx) if !seen[idx] => {
+                                                    seen[idx] = true;
+                                                    seen_count += 1;
                                                 }
-                                                depth_count += 1;
-                                                if let Some(signer) = expected_signer {
-                                                    book.executable_plan.verify_signer(
-                                                        moose.expected_chain_id(),
-                                                        moose.expected_aggregator(),
-                                                        signer,
-                                                    )?;
-                                                    verified_plan_count += 1;
-                                                }
-                                                let dec = dec_by_addr
-                                                    .get(&pair.0)
-                                                    .copied()
-                                                    .unwrap_or(18);
-                                                total_lanes += extract_depth_lanes(
-                                                    &book.routes,
-                                                    dec,
-                                                    prop_amm,
-                                                )
-                                                .len();
+                                                _ => duplicate_or_unsolicited = true,
                                             }
-                                            MooseDepthStreamEvent::Unavailable { pair } => {
-                                                match pair_to_idx.get(&pair) {
-                                                    Some(&idx) if !seen[idx] => {
-                                                        seen[idx] = true;
-                                                        seen_count += 1;
-                                                    }
-                                                    _ => duplicate_or_unsolicited = true,
-                                                }
-                                                unavail_count += 1;
+                                            depth_count += 1;
+                                            if let Some(signer) = expected_signer {
+                                                book.executable_plan.verify_signer(
+                                                    moose.expected_chain_id(),
+                                                    moose.expected_aggregator(),
+                                                    signer,
+                                                )?;
+                                                verified_plan_count += 1;
                                             }
-                                            MooseDepthStreamEvent::Reset => {
-                                                seen.fill(false);
-                                                seen_count = 0;
-                                                duplicate_or_unsolicited = false;
-                                                depth_count = 0;
-                                                verified_plan_count = 0;
-                                                unavail_count = 0;
-                                                total_lanes = 0;
-                                            }
-                                            MooseDepthStreamEvent::SnapshotReady => {
-                                                return Ok::<bool, anyhow::Error>(true);
-                                            }
-                                            _ => {}
+                                            let dec = dec_by_addr.get(&pair.0).copied().context(
+                                                "missing token decimals for depth stream pair",
+                                            )?;
+                                            total_lanes +=
+                                                extract_depth_lanes(&book.routes, dec, prop_amm)
+                                                    .len();
                                         }
+                                        MooseDepthStreamEvent::Unavailable { pair } => {
+                                            match pair_to_idx.get(&pair) {
+                                                Some(&idx) if !seen[idx] => {
+                                                    seen[idx] = true;
+                                                    seen_count += 1;
+                                                }
+                                                _ => duplicate_or_unsolicited = true,
+                                            }
+                                            unavail_count += 1;
+                                        }
+                                        MooseDepthStreamEvent::Reset => {
+                                            seen.fill(false);
+                                            seen_count = 0;
+                                            duplicate_or_unsolicited = false;
+                                            depth_count = 0;
+                                            verified_plan_count = 0;
+                                            unavail_count = 0;
+                                            total_lanes = 0;
+                                        }
+                                        MooseDepthStreamEvent::SnapshotReady => {
+                                            return Ok::<bool, anyhow::Error>(true);
+                                        }
+                                        _ => {}
                                     }
-                                    Ok(false)
-                                },
-                            )
+                                }
+                                Ok(false)
+                            })
                             .await;
                             match snap_res {
                                 Ok(Ok(true))
@@ -872,10 +848,24 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                     .read_moose_taker_risk_policy_at(snap.taker_contract, &head.block_tag())
                     .await
                 {
-                    Ok((allow_rc, max_rc_bps, _)) => {
-                        if allow_rc == cfg.taker.allow_risk_credit && max_rc_bps == cfg.taker.max_risk_credit_bps {
+                    Ok((allow_rc, max_rc_bps, default_extra)) => {
+                        let encoded = (cfg.taker.extra_edge_bps * 100.).round() as u64;
+                        let effective = if encoded == 0 { default_extra } else { encoded };
+                        rep.pass(format!(
+                            "Taker spread: effective {:.2} bp ({}), onchain default {:.2} bp",
+                            effective as f64 / 100.,
+                            if encoded == 0 {
+                                "inherited"
+                            } else {
+                                "explicit"
+                            },
+                            default_extra as f64 / 100.
+                        ));
+                        if allow_rc == cfg.taker.allow_risk_credit
+                            && max_rc_bps == cfg.taker.max_risk_credit_bps
+                        {
                             rep.pass(format!(
-                                "PropAMMMooseTaker ({}) policy matches [taker] config",
+                                "PropAMMMooseTaker ({}) risk credit settings match [taker]",
                                 format_address(&snap.taker_contract)
                             ));
                         } else {
@@ -911,38 +901,47 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
             valuation_subjects: cfg.monte.valuation_subjects.clone(),
             offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
             side_control_subjects: cfg.monte.side_control_subjects.clone(),
-            taker_rate_subjects: if cfg.taker.enabled {
-                cfg.taker.rate_subjects.clone()
-            } else {
-                Vec::new()
-            },
+            taker_rate_subjects: cfg.taker.rate_subjects(),
             allowed_strategy_ids: cfg.monte.allowed_strategy_ids.clone(),
             known_valuation_keys: cfg
                 .monte
                 .tokens
                 .iter()
                 .filter_map(|t| t.monte_valuation_key.clone())
+                .chain(cfg.taker.mon_valuation_key.iter().cloned())
                 .collect(),
             accept_valuations: true,
         },
         ev_tx,
         sd_rx,
     );
-    tokio::time::sleep(Duration::from_secs(listen_secs.max(1))).await;
+    let mut signals = SignalState::new();
+    signals.configure_freshness(&cfg.runtime);
+    let bindings = crate::world::SignalBindings::build(&cfg, &mut signals);
+    let deadline = Instant::now() + Duration::from_secs(listen_secs);
+    let mut signals = tokio::task::spawn_blocking(move || {
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(ev) = ev_rx.recv_timeout(rem) else {
+                break;
+            };
+            if let Event::SignalDelta(delta) = ev {
+                signals.apply_delta(delta, Instant::now());
+            }
+        }
+        signals
+    })
+    .await?;
     let _ = sd_tx.send(true);
     handle.abort();
-
-    let mut signals = SignalState::new();
     let now = Instant::now();
-    while let Ok(ev) = ev_rx.try_recv() {
-        if let Event::SignalDelta(delta) = ev {
-            signals.apply_delta(delta, now);
-        }
-    }
-
-    let val_age = Duration::from_millis(cfg.risk.stale_valuation_ms.max(listen_secs * 1000 + 2000));
-    let pos_age = Duration::from_millis(cfg.risk.stale_position_ms.max(listen_secs * 1000 + 2000));
-    let rate_age = Duration::from_millis(cfg.taker.stale_market_rate_ms.max(listen_secs * 1000 + 2000));
+    signals.set_clock_unix_ns(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos() as u64,
+    );
+    let val_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+    let pos_age = Duration::from_millis(cfg.risk.stale_position_ms);
+    let rate_age = Duration::from_millis(cfg.taker.stale_market_rate_ms);
     let inproc_hint = if cfg.monte.monte_strategy_json.is_some() {
         " (note: monte_strategy_json is set — if using in-process Monte signals rather than NATS strategy status, run `carlo-inprocess --doctor` instead!)"
     } else {
@@ -980,8 +979,42 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
     }
 
     if cfg.taker.enabled {
-        for pair in &cfg.taker.pairs {
-            if let Some(rate) = resolve_pair_market_rate_from_state(&cfg, pair, &signals, now, rate_age) {
+        if !cfg.taker.pairs.is_empty() {
+            let source = cfg
+                .taker
+                .mon_valuation_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .map(|k| format!("valuation key '{k}'"))
+                .unwrap_or_else(|| format!("WMON {}", cfg.contract.wmon_address));
+            let price = bindings.native_fee_mark(&cfg, &signals, now, || {
+                let wmon = parse_address(&cfg.contract.wmon_address).ok()?;
+                if snap_opt
+                    .as_ref()
+                    .is_some_and(|s| !s.tokens.iter().any(|t| t.address == wmon))
+                {
+                    return None;
+                }
+                bindings.resolve_token_binding(
+                    bindings.token_binding(&wmon)?,
+                    &signals,
+                    now,
+                    val_age,
+                )
+            });
+            if let Some(px) = price {
+                rep.pass(format!("Taker MON fee valuation via {source}: ${px:.6}"));
+            } else {
+                rep.warn(format!(
+                    "Taker MON fee valuation unavailable via {source}{inproc_hint}"
+                ));
+            }
+        }
+        for (idx, pair) in cfg.taker.pairs.iter().enumerate() {
+            if let Some(rate) = bindings
+                .pair_binding(idx)
+                .and_then(|b| bindings.resolve_pair_binding(b, &signals, now, rate_age))
+            {
                 rep.pass(format!(
                     "Taker pair {}->{} live Monte market rate: {:.6} {}/{}",
                     pair.token_in, pair.token_out, rate, pair.token_out, pair.token_in
@@ -1193,6 +1226,8 @@ pub fn cmd_init_keys(
 #[derive(Clone, Debug)]
 pub struct SetupPlanOptions {
     pub enable_shadow_first: bool,
+    pub enable_tokens: Vec<String>,
+    pub enable_pairs: Vec<String>,
     pub token_cap_usd: f64,
     pub category_cap_usd: f64,
     pub taker_address: Option<String>,
@@ -1202,6 +1237,39 @@ pub struct SetupPlanOptions {
     pub offline: bool,
 }
 
+// Work with the supplied decimal values. Rounding to whole tokens first can
+// exceed a requested cap by orders of magnitude for high-value tokens.
+fn setup_cap_raw(usd: f64, price: f64, decimals: u8) -> Option<u128> {
+    fn ratio(v: f64) -> Option<(u128, i32)> {
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        let s = v.to_string();
+        let precision = s.split_once('.').map_or(0, |(_, f)| f.len());
+        let digits = s.replace('.', "");
+        let significant = digits.trim_end_matches('0');
+        let zeros = digits.len() - significant.len();
+        Some((significant.parse().ok()?, precision as i32 - zeros as i32))
+    }
+    let (amount, a) = ratio(usd)?;
+    let (price, p) = ratio(price)?;
+    let scale = i32::from(decimals) + p - a;
+    let mut raw = amount / price;
+    if scale < 0 {
+        raw /= 10u128.checked_pow(scale.unsigned_abs())?;
+    } else {
+        // Append one decimal digit of the quotient at a time. The
+        // remainder is smaller than the price significand, even when
+        // the unreduced power of ten would overflow.
+        let mut remainder = amount % price;
+        for _ in 0..scale {
+            remainder *= 10;
+            raw = raw.checked_mul(10)?.checked_add(remainder / price)?;
+            remainder %= price;
+        }
+    }
+    (raw > 0).then_some(raw)
+}
 pub async fn cmd_plan_setup(config: &Path, opts: SetupPlanOptions) -> Result<()> {
     let (cfg, ignored) = BotConfig::load_with_diagnostics(config, opts.allow_template)?;
     crate::warn_ignored_config_keys(config, &ignored);
@@ -1402,7 +1470,22 @@ pub fn render_setup_plan(
         writeln!(out, "# 3. Register configured tokens (pre-encoded uint64 packed prices, covariance & pair spreads)")?;
         for tok in &missing_tokens {
             let addr = parse_address(&tok.address)?;
-            let init_px = resolve_ref_price(tok, addr).unwrap_or(1.0);
+            let Some(init_px) = resolve_ref_price(tok, addr) else {
+                writeln!(
+                    out,
+                    "# Skipped {}. Supply --price {}=USD for registration.",
+                    tok.symbol, tok.symbol
+                )?;
+                continue;
+            };
+            if tok.category > sim_cat_count {
+                writeln!(
+                    out,
+                    "# Skipped {} pending registration of category {}.",
+                    tok.symbol, sim_cat_count
+                )?;
+                continue;
+            }
             let packed_price = encode_price_usd(init_px)?;
             let bid_u = bps_to_u16_units(tok.bid_spread_bps)?;
             let ask_u = bps_to_u16_units(tok.ask_spread_bps)?;
@@ -1453,7 +1536,11 @@ pub fn render_setup_plan(
                 cov_row_str,
                 ps_str
             );
-            writeln!(out, "#   Add {} (category={}, rebasing={}, placeholder_px=${:.2})", tok.symbol, tok.category, tok.is_rebasing, init_px)?;
+            writeln!(
+                out,
+                "#   Add {} (category={}, rebasing={}, reference_px=${:.2})",
+                tok.symbol, tok.category, tok.is_rebasing, init_px
+            )?;
             if tok.is_rebasing {
                 writeln!(
                     out,
@@ -1480,20 +1567,30 @@ pub fn render_setup_plan(
     let mut cap_headroom_warnings: Vec<String> = Vec::new();
     for tok in &cfg.monte.tokens {
         let addr = parse_address(&tok.address)?;
+        if !sim_tokens.iter().any(|(_, a, _)| *a == addr) {
+            continue;
+        }
         let onchain_tok = snap.and_then(|s| s.tokens.iter().find(|t| t.address == addr));
         let needs_cap = onchain_tok
             .and_then(|t| snap.map(|s| s.token_cap_raw(usize::from(t.index)) == 0))
             .unwrap_or(true);
         if needs_cap {
             if let Some(ref_px) = resolve_ref_price(tok, addr) {
-                let whole_units = (opts.token_cap_usd / ref_px).round().clamp(1.0, u64::MAX as f64) as u128;
-                let raw_limit = whole_units.saturating_mul(10u128.pow(u32::from(tok.decimals)));
+                let Some(raw_limit) = setup_cap_raw(opts.token_cap_usd, ref_px, tok.decimals)
+                else {
+                    writeln!(
+                        out,
+                        "# Skipped unrepresentable token cap for {}",
+                        tok.symbol
+                    )?;
+                    continue;
+                };
                 if let Some(ot) = onchain_tok {
                     let bal_usd =
                         (ot.physical_balance as f64) / 10f64.powi(i32::from(tok.decimals)) * ref_px;
-                    if bal_usd >= opts.token_cap_usd * 0.90 {
+                    if ot.physical_balance >= raw_limit {
                         cap_headroom_warnings.push(format!(
-                            "{} holds ~${:.0} (>= 90% of proposed ${:.0} tokenCap; quotes enforce 90% and swaps 100%, so raise --token-cap-usd above funded inventory + buy headroom!)",
+                            "{} holds ~${:.2}, at or above the proposed ${} token cap",
                             tok.symbol, bal_usd, opts.token_cap_usd
                         ));
                     }
@@ -1507,14 +1604,20 @@ pub fn render_setup_plan(
     }
     let mut seen_cats = BTreeSet::new();
     for tok in &cfg.monte.tokens {
-        if seen_cats.insert(tok.category) {
+        if tok.category < sim_cat_count && seen_cats.insert(tok.category) {
             let needs_cat_cap = match snap {
                 Some(s) => s.category_cap_usd_wad(usize::from(tok.category)) == 0,
                 None => true,
             };
             if needs_cat_cap {
-                let whole_usd = opts.category_cap_usd.round().clamp(1.0, u64::MAX as f64) as u128;
-                let wad = whole_usd.saturating_mul(1_000_000_000_000_000_000u128);
+                let Some(wad) = setup_cap_raw(opts.category_cap_usd, 1.0, 18) else {
+                    writeln!(
+                        out,
+                        "# Skipped unrepresentable cap for category {}",
+                        tok.category
+                    )?;
+                    continue;
+                };
                 cap_cat_ids.push(tok.category.to_string());
                 cap_cat_limits.push(wad.to_string());
             }
@@ -1523,7 +1626,7 @@ pub fn render_setup_plan(
     if !cap_tok_addrs.is_empty() || !cap_cat_ids.is_empty() || !unpriced_cap_tokens.is_empty() {
         writeln!(
             out,
-            "# 4. Set non-zero inventory caps (tokenCap≈${:.0}, categoryCap=${:.0}; caps default to 0 on listing!)",
+            "# 4. Set non-zero inventory caps (tokenCap≈${}, categoryCap=${}; caps default to 0 on listing!)",
             opts.token_cap_usd, opts.category_cap_usd
         )?;
         if !unpriced_cap_tokens.is_empty() {
@@ -1637,8 +1740,17 @@ pub fn render_setup_plan(
 
     // 9. Enable tokens & pairs (default OFF on listing!)
     let mut tokens_to_enable = Vec::new();
-    for tok in &cfg.monte.tokens {
-        let addr = parse_address(&tok.address)?;
+    let registered = |name: &str| {
+        sim_tokens
+            .iter()
+            .find(|(sym, _, _)| sym.eq_ignore_ascii_case(name))
+            .map(|(_, a, _)| *a)
+    };
+    for name in &opts.enable_tokens {
+        let Some(addr) = registered(name) else {
+            writeln!(out, "# Skipped enable for unregistered {name}")?;
+            continue;
+        };
         let already_en = snap
             .and_then(|s| s.tokens.iter().find(|t| t.address == addr))
             .is_some_and(|t| t.enabled);
@@ -1656,62 +1768,31 @@ pub fn render_setup_plan(
         )?;
     }
 
-    let mut pair_as = Vec::new();
-    let mut pair_bs = Vec::new();
-    let mut preserved_one_way: Vec<String> = Vec::new();
-    for i in 0..cfg.monte.tokens.len() {
-        for j in (i + 1)..cfg.monte.tokens.len() {
-            let a = parse_address(&cfg.monte.tokens[i].address)?;
-            let b = parse_address(&cfg.monte.tokens[j].address)?;
-            let pair_state = snap.and_then(|s| {
-                let ia = s.tokens.iter().position(|t| t.address == a)?;
-                let ib = s.tokens.iter().position(|t| t.address == b)?;
-                Some((
-                    s.is_directed_pair_enabled(ia, ib),
-                    s.is_directed_pair_enabled(ib, ia),
-                ))
-            });
-            match pair_state {
-                Some((true, true)) => {}
-                Some((true, false)) => {
-                    preserved_one_way.push(format!(
-                        "{}->{} enabled, {}->{} intentionally disabled",
-                        cfg.monte.tokens[i].symbol,
-                        cfg.monte.tokens[j].symbol,
-                        cfg.monte.tokens[j].symbol,
-                        cfg.monte.tokens[i].symbol,
-                    ));
-                }
-                Some((false, true)) => {
-                    preserved_one_way.push(format!(
-                        "{}->{} enabled, {}->{} intentionally disabled",
-                        cfg.monte.tokens[j].symbol,
-                        cfg.monte.tokens[i].symbol,
-                        cfg.monte.tokens[i].symbol,
-                        cfg.monte.tokens[j].symbol,
-                    ));
-                }
-                Some((false, false)) | None => {
-                    pair_as.push(format_address(&a));
-                    pair_bs.push(format_address(&b));
-                }
-            }
+    for pair in &opts.enable_pairs {
+        let (input, output) = pair
+            .split_once('/')
+            .context("--enable-pair expects IN/OUT")?;
+        let (Some(a), Some(b)) = (registered(input), registered(output)) else {
+            writeln!(out, "# Skipped {pair} pending token registration")?;
+            continue;
+        };
+        if a == b {
+            anyhow::bail!("--enable-pair requires two distinct tokens");
         }
-    }
-    if !preserved_one_way.is_empty() {
-        writeln!(out, "# 9b. Preserving existing one-way pair restrictions:")?;
-        for note in &preserved_one_way {
-            writeln!(out, "#   {note}")?;
+        if snap.is_some_and(|s| {
+            s.tokens
+                .iter()
+                .position(|t| t.address == a)
+                .zip(s.tokens.iter().position(|t| t.address == b))
+                .is_some_and(|(i, j)| s.is_directed_pair_enabled(i, j))
+        }) {
+            continue;
         }
-    }
-    if !pair_as.is_empty() {
-        let trues = vec!["true"; pair_as.len()].join(",");
-        writeln!(out, "# 9b. Enable symmetric trading pairs (pairs default to OFF)")?;
         writeln!(
             out,
-            "cast send \"$PROP_AMM\" \"setPairsEnabled(address[],address[],bool[])\" \"[{}]\" \"[{}]\" \"[{trues}]\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"\n",
-            pair_as.join(","),
-            pair_bs.join(",")
+            "cast send \"$PROP_AMM\" \"setDirectedPairEnabled(address,address,bool)\" {} {} true --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"",
+            format_address(&a),
+            format_address(&b)
         )?;
     }
 
@@ -1930,6 +2011,8 @@ mod tests {
             None,
             None,
             &SetupPlanOptions {
+                enable_tokens: vec!["USDC".into()],
+                enable_pairs: vec!["USDC/WMON".into()],
                 enable_shadow_first: true,
                 token_cap_usd: 100_000.0,
                 category_cap_usd: 100_000.0,
@@ -1950,15 +2033,89 @@ mod tests {
         assert!(script.contains("addNewToken("));
         assert!(script.contains("setInventoryCaps("));
         assert!(script.contains("setUpdaters("));
-        assert!(script.contains("setGasRefiller("));
+        assert!(!script.contains("setGasRefiller("));
         assert!(script.contains("setTokensEnabled("));
-        assert!(script.contains("setPairsEnabled("));
+        assert_eq!(script.matches("setDirectedPairEnabled(").count(), 1);
+        assert!(!script.contains("setPairsEnabled("));
         assert!(script.contains("setShadowMode(bool)\" false"));
         // Verify bit-packed uint64 price for $1.0 USDC is present (`encode_price_usd(1.0)`)
         let packed_one = encode_price_usd(1.0).unwrap().to_string();
         assert!(script.contains(&packed_one));
     }
 
+    #[test]
+    fn setup_skips_unknown_prices_and_does_not_infer_market_permissions() {
+        let example =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let mut cfg = BotConfig::load_with_options(&example, true).unwrap();
+        cfg.monte
+            .tokens
+            .iter_mut()
+            .find(|t| t.symbol == "WMON")
+            .unwrap()
+            .fixed_price_usd = None;
+        let opts = SetupPlanOptions {
+            enable_tokens: vec![],
+            enable_pairs: vec![],
+            enable_shadow_first: true,
+            token_cap_usd: 10.,
+            category_cap_usd: 10.,
+            taker_address: None,
+            ref_prices_usd: Default::default(),
+            allow_template: true,
+            offline: true,
+        };
+        let script =
+            render_setup_plan(&cfg, None, &[], &BTreeSet::new(), None, None, None, &opts).unwrap();
+        assert!(script.contains("Skipped WMON"));
+        assert!(script.contains("Add USDC"));
+        assert!(!script.contains("Add WMON"));
+        assert!(!script.contains("setTokensEnabled("));
+        assert!(!script.contains("setDirectedPairEnabled("));
+    }
+    #[test]
+    fn setup_cap_rounds_down_in_raw_units() {
+        assert_eq!(setup_cap_raw(250.25, 100_000.0, 8), Some(250250));
+        assert_eq!(setup_cap_raw(1.0, 3.0, 6), Some(333333));
+        assert_eq!(setup_cap_raw(0.125, 1.0, 18), Some(125000000000000000));
+        assert_eq!(setup_cap_raw(0.0001, 100000.0, 8), None);
+        assert_eq!(setup_cap_raw(12.56, 1., 0), Some(12));
+        assert_eq!(setup_cap_raw(1e100, 1e100, 18), Some(10u128.pow(18)));
+        assert_eq!(setup_cap_raw(1e100, 1., 18), None);
+        for invalid in [0., -1., f64::NAN, f64::INFINITY] {
+            assert_eq!(setup_cap_raw(invalid, 1., 6), None);
+            assert_eq!(setup_cap_raw(1., invalid, 6), None);
+        }
+    }
+
+    #[test]
+    fn setup_emits_representable_cap_for_small_decimal_price() {
+        let price = 0.000_012_345_678_901_234_568;
+        let expected = 810_000_007_290_000_059_130_000_473u128;
+        assert_eq!(setup_cap_raw(10_000., price, 18), Some(expected));
+        let example =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let cfg = BotConfig::load_with_options(&example, true).unwrap();
+        let opts = SetupPlanOptions {
+            enable_tokens: vec![],
+            enable_pairs: vec![],
+            enable_shadow_first: true,
+            token_cap_usd: 10_000.,
+            category_cap_usd: 10_000.,
+            taker_address: None,
+            ref_prices_usd: std::collections::BTreeMap::from([("WMON".to_owned(), price)]),
+            allow_template: true,
+            offline: true,
+        };
+        let script =
+            render_setup_plan(&cfg, None, &[], &BTreeSet::new(), None, None, None, &opts).unwrap();
+        assert!(
+            script
+                .lines()
+                .any(|line| line.contains("setInventoryCaps(")
+                    && line.contains(&expected.to_string()))
+        );
+    }
     #[test]
     fn init_keys_writes_dotenv_without_overwriting_unless_forced() {
         let dir = std::env::temp_dir().join(format!(

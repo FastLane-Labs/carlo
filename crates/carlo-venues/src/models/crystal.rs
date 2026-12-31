@@ -33,7 +33,7 @@ use crate::math::{
     U256, WAD_F64, encode_address_word, event_topic, fn_selector, pow10_f64, read_abi_address,
     read_abi_bool, read_abi_u256,
 };
-use crate::models::sampled::{SampledCurveLadder, fit_orderbook_curve};
+use crate::models::sampled::{SampledCurveLadder, fit_sampled_curve};
 use crate::types::{
     BlockContext, PoolCapacity, PoolCurve, PoolEventTag, PoolKey, PoolMetadata, QuoteContext,
     QuoteRequest, RpcCallSpec, TokenInfo, UpdateMode, VenueDeltaOutcome, VenueKind, VenuePool,
@@ -417,6 +417,7 @@ pub struct CrystalPool {
     sell_ladder: SampledCurveLadder,
     buy_ladder: SampledCurveLadder,
     mode: CrystalBookMode,
+    cliff_ratio: Option<f64>,
     base_gas: u64,
     gas_per_level: u64,
     ready: bool,
@@ -424,6 +425,13 @@ pub struct CrystalPool {
 }
 
 impl CrystalPool {
+    /// Select the incremental rate floor as a share of spot for curve fitting.
+    /// None uses the entire sampled ladder.
+    pub fn with_cliff_ratio(mut self, ratio: Option<f64>) -> Self {
+        self.cliff_ratio = ratio;
+        self
+    }
+
     pub fn new(
         market: [u8; 20],
         exchange: [u8; 20],
@@ -454,6 +462,7 @@ impl CrystalPool {
             sell_ladder: SampledCurveLadder::default(),
             buy_ladder: SampledCurveLadder::default(),
             mode: CrystalBookMode::Legacy,
+            cliff_ratio: Some(crate::models::sampled::ORDERBOOK_CLIFF_FLOOR_RATIO),
             base_gas: 255_000,
             gas_per_level: 18_000,
             ready: false,
@@ -1196,6 +1205,7 @@ impl VenuePool for CrystalPool {
                     CrystalBookMode::EventOrderbook(CrystalEventBook::new(eb.cfg))
                 }
             },
+            cliff_ratio: self.cliff_ratio,
             base_gas: self.base_gas,
             gas_per_level: self.gas_per_level,
             ready: false,
@@ -1385,7 +1395,7 @@ impl VenuePool for CrystalPool {
             return Ok(ladder.curve(in_dec, out_dec, self.base_gas, self.gas_per_level));
         }
         let cap = self.capacity(token_in, token_out, ctx)?;
-        Ok(fit_orderbook_curve(
+        Ok(fit_sampled_curve(
             self,
             token_in,
             token_out,
@@ -1396,6 +1406,7 @@ impl VenuePool for CrystalPool {
             1,
             self.base_gas,
             self.gas_per_level,
+            self.cliff_ratio,
         ))
     }
 

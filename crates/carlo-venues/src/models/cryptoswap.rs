@@ -107,6 +107,11 @@ pub struct CryptoSwapPool {
 }
 
 impl CryptoSwapPool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         address: [u8; 20],
@@ -125,6 +130,9 @@ impl CryptoSwapPool {
         if a_raw == 0 || gamma_wad == 0 || fee_gamma_wad == 0 {
             bail!("CryptoSwapPool A, gamma, and fee_gamma must be positive");
         }
+        if mid_fee_1e10 > 10_000_000_000 || out_fee_1e10 > 10_000_000_000 {
+            bail!("CryptoSwap fee exceeds 100%");
+        }
         let n = tokens.len();
         let meta = PoolMetadata::new(
             PoolKey::Address(address),
@@ -141,8 +149,8 @@ impl CryptoSwapPool {
             price_scales_wad: vec![1_000_000_000_000_000_000u128; n - 1],
             a_raw,
             gamma_wad,
-            mid_fee_1e10: mid_fee_1e10.min(5_000_000_000),
-            out_fee_1e10: out_fee_1e10.min(5_000_000_000),
+            mid_fee_1e10,
+            out_fee_1e10,
             fee_gamma_wad,
             base_gas: 195_000,
             ready: false,
@@ -362,19 +370,23 @@ impl CryptoSwapPool {
     }
 
     /// Computes Curve V2 dynamic swap fee fraction for post-swap scaled balances `xp`.
-    fn dynamic_fee_frac(&self, xp: &[f64]) -> f64 {
+    fn dynamic_fee_frac(&self, xp: &[f64]) -> Result<f64> {
         let n = xp.len() as f64;
         let s: f64 = xp.iter().sum();
         if s <= 0.0 {
-            return (self.out_fee_1e10 as f64) / FEE_DENOM_1E10;
+            bail!("invalid CryptoSwap balance sum");
         }
         let prod: f64 = xp.iter().product();
         let k0 = (n.powf(n) * prod / s.powf(n)).clamp(0.0, 1.0);
         let fg = (self.fee_gamma_wad as f64) / WAD_F64;
-        let w = fg / (fg + 1.0 - k0);
+        let denom = fg + (1.0 - k0);
+        if !denom.is_finite() || denom <= 0.0 {
+            bail!("invalid CryptoSwap fee denominator");
+        }
+        let w = fg / denom;
         let mid = (self.mid_fee_1e10 as f64) / FEE_DENOM_1E10;
         let out = (self.out_fee_1e10 as f64) / FEE_DENOM_1E10;
-        (w * mid + (1.0 - w) * out).clamp(0.0, 0.5)
+        Ok(w * mid + (1.0 - w) * out)
     }
 
     fn resolve_indices(&self, token_in: [u8; 20], token_out: [u8; 20]) -> Result<(usize, usize)> {
@@ -452,7 +464,7 @@ impl VenuePool for CryptoSwapPool {
             .ok_or_else(|| anyhow::anyhow!("CryptoSwap solve_y failed"))?;
         let dy_scaled = (xp_arr[j] - y_new).max(0.0);
         post[j] = y_new;
-        let fee_frac = self.dynamic_fee_frac(&post[..n]);
+        let fee_frac = self.dynamic_fee_frac(&post[..n])?;
         let net_dy_scaled = dy_scaled * (1.0 - fee_frac);
         let net_out_h = net_dy_scaled / self.coin_scale(j);
         let out_raw = (net_out_h * out_scale)
@@ -513,7 +525,7 @@ impl VenuePool for CryptoSwapPool {
         let d = self
             .solve_d(&xp_arr[..n])
             .ok_or_else(|| anyhow::anyhow!("CryptoSwap invariant D failed"))?;
-        let fee_frac = self.dynamic_fee_frac(&xp_arr[..n]);
+        let fee_frac = self.dynamic_fee_frac(&xp_arr[..n])?;
         let eps = (xp_arr[i] * 1e-6).max(1e-9);
         let mut pert = xp_arr;
         pert[i] += eps;
@@ -532,7 +544,7 @@ impl VenuePool for CryptoSwapPool {
         let max_out_h = (max_out_raw as f64) / out_scale;
         let bal_in_h = (self.balances[i] as f64) / in_scale;
         let max_in_h = if spot_rate > 0.0 {
-            (max_out_h / spot_rate).min(bal_in_h * 4.0)
+            max_out_h / spot_rate
         } else {
             0.0
         };
@@ -674,6 +686,15 @@ impl VenuePool for CryptoSwapPool {
         responses: &[(u32, Vec<u8>)],
         block: &BlockContext,
     ) -> Result<bool> {
+        for (tag, d) in responses {
+            if matches!(*tag, RPC_TAG_CRYPTO_MID_FEE | RPC_TAG_CRYPTO_OUT_FEE)
+                && read_abi_u256(d, 0)
+                    .and_then(U256::to_u128_checked)
+                    .is_none_or(|fee| fee > 10_000_000_000)
+            {
+                bail!("invalid CryptoSwap fee");
+            }
+        }
         let mut changed = false;
         if let Some((_, d)) = responses.iter().find(|(t, _)| *t == RPC_TAG_CRYPTO_A)
             && let Some(v) = read_abi_u256(d, 0).and_then(U256::to_u128_checked)
@@ -696,7 +717,7 @@ impl VenuePool for CryptoSwapPool {
         if let Some((_, d)) = responses.iter().find(|(t, _)| *t == RPC_TAG_CRYPTO_MID_FEE)
             && let Some(v) = read_abi_u256(d, 0).and_then(U256::to_u128_checked)
         {
-            let v64 = (v as u64).min(5_000_000_000);
+            let v64 = v as u64;
             if v64 != self.mid_fee_1e10 {
                 self.mid_fee_1e10 = v64;
                 changed = true;
@@ -705,7 +726,7 @@ impl VenuePool for CryptoSwapPool {
         if let Some((_, d)) = responses.iter().find(|(t, _)| *t == RPC_TAG_CRYPTO_OUT_FEE)
             && let Some(v) = read_abi_u256(d, 0).and_then(U256::to_u128_checked)
         {
-            let v64 = (v as u64).min(5_000_000_000);
+            let v64 = v as u64;
             if v64 != self.out_fee_1e10 {
                 self.out_fee_1e10 = v64;
                 changed = true;

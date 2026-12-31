@@ -34,7 +34,7 @@ pub struct ChainFeedCapabilities {
     /// `getPoolData(0, 20)` RPC polling can be skipped on ordinary hot-path blocks.
     pub provides_pool_events: bool,
     /// Emits `ChainEvent::TxIncluded` when transactions sent by tracked EOAs land onchain,
-    /// releasing EOA nonces and updating `PublicationTracker` / taker backoff immediately.
+    /// releasing EOA nonces and updating `PublicationTracker` immediately.
     pub provides_tx_receipts: bool,
     /// Emits `ChainEvent::AccountUpdated` for tracked EOAs (otherwise periodic RPC balance/nonce
     /// sweeps keep balances in sync).
@@ -300,6 +300,26 @@ pub enum PoolDeltaOutcome {
     NeedsResnapshot(&'static str),
 }
 
+pub(crate) fn apply_taker_policy_log(
+    taker: [u8; 20],
+    spread: &mut Option<u64>,
+    log: &ChainLog,
+) -> bool {
+    if log.address == taker
+        && log.address != [0; 20]
+        && log.topics.first() == Some(&*topics::TAKER_RISK_POLICY_UPDATED)
+    {
+        *spread = log
+            .data
+            .get(64..96)
+            .filter(|word| word[..24].iter().all(|&b| b == 0))
+            .map(|word| u64::from_be_bytes(word[24..].try_into().unwrap()))
+            .filter(|&units| units < 1_000_000);
+        return true;
+    }
+    false
+}
+
 /// Applies a single `PropAMM` log to `snap` in O(1) across all routine publication lanes
 /// (Lane 1 prices, Lane 2 risk/covariance/spreads, Lane 4 wrappers, Lane 8 inventory caps),
 /// `MakerLendingExposureUpdated`, inventory/multiplier/native/WMON checkpoints, and admin flags,
@@ -309,6 +329,13 @@ pub fn apply_prop_amm_log(
     prop_amm: [u8; 20],
     log: &ChainLog,
 ) -> PoolDeltaOutcome {
+    if apply_taker_policy_log(
+        snap.taker_contract,
+        &mut snap.taker_default_spread_units,
+        log,
+    ) {
+        return PoolDeltaOutcome::Applied;
+    }
     if log.address != prop_amm || log.topics.is_empty() {
         return PoolDeltaOutcome::Ignored;
     }
@@ -525,6 +552,9 @@ pub fn apply_prop_amm_log(
     if t0 == *topics::TAKER_CONTRACT_SET {
         if log.topics.len() >= 3 {
             let new_taker = addr_from_topic(&log.topics[2]);
+            if snap.taker_contract != new_taker {
+                snap.taker_default_spread_units = None;
+            }
             snap.taker_contract = new_taker;
             snap.page_words[usize::from(SLOT_TAKER_AND_FLAGS)].0[12..32].copy_from_slice(&new_taker);
             return PoolDeltaOutcome::Applied;
@@ -934,6 +964,7 @@ mod tests {
             lending_sequence: 0,
             admin: [0x11; 20],
             taker_contract: [0u8; 20],
+            taker_default_spread_units: None,
             shadow_mode: false,
             token_enabled_mask: 0b11,
             token_risk_ready_mask: 0b11,

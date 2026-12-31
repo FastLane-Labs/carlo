@@ -5,7 +5,7 @@ use carlo_bot::world::WorldState;
 use carlo_core::chain_feed::ChainFeedCapabilities;
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::snapshot::{DecodedPoolSnapshot, DecodedTokenRecord};
-use carlo_core::xstock::{XSTOCK_MULTIPLIER_LEAD_SECS, XStockTokenSchedule};
+use carlo_core::xstock::XStockTokenSchedule;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -55,10 +55,10 @@ fn apply_xstock_holds_to_plan_masks_held_tokens_preserves_rest_and_is_idempotent
     const NEW_MULT: u128 = 1_050_000_000_000_000_000;
 
     // 0: ordinary non-rebasing token
-    // 1: rebasing xStock with imminent multiplier activation (within lead window)
+    // 1: rebasing xStock with a multiplier activating now
     // 2: rebasing xStock with active unsynchronized multiplier
     // 3: rebasing xStock with synchronized multiplier (already disabled ask side)
-    // 4: rebasing xStock with distant future activation (outside lead window, bid disabled)
+    // 4: rebasing xStock with distant future activation (bid disabled)
     let mut snap = DecodedPoolSnapshot::empty_placeholder(100);
     snap.tokens = vec![
         make_token(0, 0x10, false, 0),
@@ -75,7 +75,7 @@ fn apply_xstock_holds_to_plan_masks_held_tokens_preserves_rest_and_is_idempotent
             XStockTokenSchedule {
                 last_multiplier: ONE_E18,
                 scheduled_multiplier: NEW_MULT,
-                activation_time: now_secs + XSTOCK_MULTIPLIER_LEAD_SECS.saturating_sub(1),
+                activation_time: now_secs,
                 observed_event: true,
                 pending_block_commit: false,
             },
@@ -105,7 +105,7 @@ fn apply_xstock_holds_to_plan_masks_held_tokens_preserves_rest_and_is_idempotent
             XStockTokenSchedule {
                 last_multiplier: ONE_E18,
                 scheduled_multiplier: NEW_MULT,
-                activation_time: now_secs + XSTOCK_MULTIPLIER_LEAD_SECS + 300,
+                activation_time: now_secs + 300,
                 observed_event: true,
                 pending_block_commit: false,
             },

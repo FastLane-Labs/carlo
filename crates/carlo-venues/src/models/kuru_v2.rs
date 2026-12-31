@@ -23,7 +23,7 @@ use crate::math::{
     U256, add_u512, div_ceil_u512_by_u256, div_rem_u512_by_u256, event_topic, fn_selector, mul_wide,
     pow10_f64, pow10_u256, read_abi_address, read_abi_bool, read_abi_u256, sub_u512,
 };
-use crate::models::sampled::fit_orderbook_curve;
+use crate::models::sampled::fit_sampled_curve;
 use crate::types::{
     BlockContext, PoolCapacity, PoolCurve, PoolEventTag, PoolKey, PoolMetadata, QuoteContext,
     QuoteRequest, RpcCallSpec, TokenInfo, UpdateMode, VenueDeltaOutcome, VenueKind, VenuePool,
@@ -239,6 +239,7 @@ pub struct KuruV2Pool {
     bands: BTreeMap<u32, KuruPassiveBand>,
     compiled: Arc<CompiledKuruBook>,
     l2_depth_limit: u32,
+    cliff_ratio: Option<f64>,
     base_gas: u64,
     gas_per_visit: u64,
     ready: bool,
@@ -246,6 +247,18 @@ pub struct KuruV2Pool {
 }
 
 impl KuruV2Pool {
+    pub fn with_gas_model(mut self, base_gas: u64, gas_per_visit: u64) -> Self {
+        self.base_gas = base_gas;
+        self.gas_per_visit = gas_per_visit;
+        self
+    }
+    /// Select the incremental rate floor as a share of spot for curve fitting.
+    /// None uses the entire sampled ladder.
+    pub fn with_cliff_ratio(mut self, ratio: Option<f64>) -> Self {
+        self.cliff_ratio = ratio;
+        self
+    }
+
     pub fn new(
         market: [u8; 20],
         label: impl Into<String>,
@@ -287,6 +300,7 @@ impl KuruV2Pool {
             bands: BTreeMap::new(),
             compiled: Arc::new(CompiledKuruBook::default()),
             l2_depth_limit: 64,
+            cliff_ratio: Some(crate::models::sampled::ORDERBOOK_CLIFF_FLOOR_RATIO),
             base_gas: 255_000,
             gas_per_visit: 60_000,
             ready: false,
@@ -323,7 +337,7 @@ impl KuruV2Pool {
     }
 
     pub fn with_l2_depth_limit(mut self, depth: u32) -> Self {
-        self.l2_depth_limit = depth.clamp(1, 512);
+        self.l2_depth_limit = depth;
         self
     }
 
@@ -1007,6 +1021,7 @@ impl VenuePool for KuruV2Pool {
             bands: BTreeMap::new(),
             compiled: Arc::new(CompiledKuruBook::default()),
             l2_depth_limit: self.l2_depth_limit,
+            cliff_ratio: self.cliff_ratio,
             base_gas: self.base_gas,
             gas_per_visit: self.gas_per_visit,
             ready: false,
@@ -1093,7 +1108,7 @@ impl VenuePool for KuruV2Pool {
                 self.params.base_size_multiplier,
             )
         };
-        Ok(fit_orderbook_curve(
+        Ok(fit_sampled_curve(
             self,
             token_in,
             token_out,
@@ -1104,6 +1119,7 @@ impl VenuePool for KuruV2Pool {
             quantum,
             self.base_gas,
             self.gas_per_visit,
+            self.cliff_ratio,
         ))
     }
 

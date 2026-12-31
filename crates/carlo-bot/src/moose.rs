@@ -26,7 +26,7 @@ use carlo_core::wire::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,8 +38,7 @@ pub struct MooseClient {
     http: reqwest::Client,
     stream_http: reqwest::Client,
     header_timeout: Duration,
-    surplus_fee_bps: Arc<AtomicU16>,
-    surplus_fee_cap_bps: Arc<AtomicU16>,
+    fees: Arc<AtomicU32>,
     wrapped_native: Arc<Mutex<Option<[u8; 20]>>>,
     quote_signer: Arc<Mutex<Option<[u8; 20]>>>,
     direct_swap_policy: Arc<Mutex<Option<[u8; 20]>>>,
@@ -194,13 +193,11 @@ pub struct MooseExecutablePlan {
     pub xstocks_hash: [u8; 32],
     /// Precomputed Moose `preEngineBuffer(routes)` covering proxy/policy/custody/`_quotedOutput`/settlement.
     pub pre_engine_buffer_gas: u64,
-    /// Optional `(via_max_input, direct_maker_max_input)` threshold above which Moose's
-    /// `sharedDepthFits` heuristic requires the 12,500,000 engine gas floor.
+    /// Optional `(via_max_input, direct_maker_max_input)` threshold for the
+    /// 12,500,000 engine gas estimate when `RouteGasModel.shared_depth` is enabled.
     pub shared_depth_trigger_raw: Option<(u128, u128)>,
-    /// Live Moose `surplusFeeBps` learned from `GET /v1/config` (0 if unconfigured).
-    pub surplus_fee_bps: u16,
-    /// Live Moose `surplusFeeCapBps` learned from `GET /v1/config` (0 if unconfigured).
-    pub surplus_fee_cap_bps: u16,
+    /// Verified (surplus fee, cap) in basis points. Zero is a valid explicit value.
+    pub surplus_fees: Option<(u16, u16)>,
 }
 
 impl MooseExecutablePlan {
@@ -266,8 +263,7 @@ impl MooseExecutablePlan {
             xstocks_hash,
             pre_engine_buffer_gas,
             shared_depth_trigger_raw,
-            surplus_fee_bps: 0,
-            surplus_fee_cap_bps: 0,
+            surplus_fees: None,
         })
     }
 
@@ -350,8 +346,7 @@ impl MooseExecutablePlan {
         Ok(())
     }
 
-    /// Returns `true` when `amount_in_raw` satisfies Moose's `sharedDepthFits` heuristic
-    /// requiring the 12,500,000 engine gas floor.
+    /// Returns whether the opt-in shared-depth estimate applies at this size.
     #[inline]
     pub fn requires_shared_depth_gas(&self, amount_in_raw: u128) -> bool {
         self.shared_depth_trigger_raw
@@ -611,15 +606,25 @@ impl MooseDepthSnapshot {
     }
 
     /// Selects the final `Trade.executionGas` for `amount_in_raw` from streamed `gasBands`,
-    /// applying optional percentage headroom, Moose's `sharedDepthFits` 12,500,000 engine gas
+    /// applying optional percentage headroom without the shared-depth gas
     /// floor, and strict `[min_gas, max_gas]` clamping within `[500_000, 20_000_000]`.
     #[inline]
     pub fn select_execution_gas_for(
+        &self,
+        amount: u128,
+        headroom: f64,
+        min: u64,
+        max: u64,
+    ) -> Option<u32> {
+        self.execution_gas_for(amount, headroom, min, max, false)
+    }
+    pub fn execution_gas_for(
         &self,
         amount_in_raw: u128,
         headroom_pct: f64,
         min_gas: u64,
         max_gas: u64,
+        shared_depth: bool,
     ) -> Option<u32> {
         let base_gas = self.estimate_engine_gas_for(amount_in_raw)?;
         let scaled = if headroom_pct.is_finite() && headroom_pct > 0.0 {
@@ -629,9 +634,10 @@ impl MooseDepthSnapshot {
         } else {
             base_gas
         };
-        let with_shared_floor = if self
-            .executable_plan()
-            .is_some_and(|p| p.requires_shared_depth_gas(amount_in_raw))
+        let with_shared_floor = if shared_depth
+            && self
+                .executable_plan()
+                .is_some_and(|p| p.requires_shared_depth_gas(amount_in_raw))
         {
             scaled.max(MOOSE_SHARED_DEPTH_EXECUTION_GAS)
         } else {
@@ -673,7 +679,7 @@ impl MooseClient {
             .gzip(true)
             .timeout(timeout)
             .build()?;
-        let header_timeout = timeout.max(Duration::from_secs(5));
+        let header_timeout = timeout;
         let stream_http = reqwest::Client::builder()
             .tcp_nodelay(true)
             .gzip(true)
@@ -686,8 +692,7 @@ impl MooseClient {
             http,
             stream_http,
             header_timeout,
-            surplus_fee_bps: Arc::new(AtomicU16::new(0)),
-            surplus_fee_cap_bps: Arc::new(AtomicU16::new(0)),
+            fees: Arc::new(AtomicU32::new(u32::MAX)),
             wrapped_native: Arc::new(Mutex::new(None)),
             quote_signer: Arc::new(Mutex::new(None)),
             direct_swap_policy: Arc::new(Mutex::new(None)),
@@ -742,11 +747,9 @@ impl MooseClient {
     }
 
     /// Returns live `(surplus_fee_bps, surplus_fee_cap_bps)` populated from `GET /v1/config`.
-    pub fn surplus_fee_params(&self) -> (u16, u16) {
-        (
-            self.surplus_fee_bps.load(Ordering::Relaxed),
-            self.surplus_fee_cap_bps.load(Ordering::Relaxed),
-        )
+    pub fn surplus_fee_params(&self) -> Option<(u16, u16)> {
+        let value = self.fees.load(Ordering::Acquire);
+        (value != u32::MAX).then_some(((value >> 16) as u16, value as u16))
     }
 
     pub fn is_config_verified(&self) -> bool {
@@ -757,11 +760,18 @@ impl MooseClient {
     /// (for example after a `quoteSigner` rotation).
     pub fn invalidate_config_verification(&self) {
         self.config_verified.store(false, Ordering::Relaxed);
+        self.fees.store(u32::MAX, Ordering::Release);
     }
 
     pub fn set_surplus_fee_params(&self, fee_bps: u16, cap_bps: u16) {
-        self.surplus_fee_bps.store(fee_bps, Ordering::Relaxed);
-        self.surplus_fee_cap_bps.store(cap_bps, Ordering::Relaxed);
+        if fee_bps > 10000 || cap_bps > 10000 {
+            self.invalidate_config_verification();
+            return;
+        }
+        self.fees.store(
+            u32::from(fee_bps) << 16 | u32::from(cap_bps),
+            Ordering::Release,
+        );
         self.config_verified.store(true, Ordering::Relaxed);
     }
 
@@ -774,6 +784,7 @@ impl MooseClient {
     /// `chain_id` and `moose_aggregator_address`, caching `wrappedNative`, `quoteSigner`,
     /// `directSwapPolicy`, and `surplusFee*` parameters.
     pub async fn verify_config(&self) -> Result<MooseConfigResponse> {
+        self.invalidate_config_verification();
         let url = format!("{}/v1/config", self.base_url);
         let resp = self
             .http
@@ -807,11 +818,11 @@ impl MooseClient {
                 format_address(&self.expected_aggregator)
             );
         }
-        if let Some(fee_bps) = cfg.surplus_fee_bps {
-            self.surplus_fee_bps.store(fee_bps, Ordering::Relaxed);
-        }
-        if let Some(cap_bps) = cfg.surplus_fee_cap_bps {
-            self.surplus_fee_cap_bps.store(cap_bps, Ordering::Relaxed);
+        let (Some(fee), Some(cap)) = (cfg.surplus_fee_bps, cfg.surplus_fee_cap_bps) else {
+            bail!("missing Moose surplus fee parameters");
+        };
+        if fee > 10_000 || cap > 10_000 {
+            bail!("invalid Moose surplus fee basis points");
         }
         if let Some(wn) = cfg.wrapped_native.as_ref()
             && let Ok(addr) = parse_address(&wn.address)
@@ -838,7 +849,7 @@ impl MooseClient {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(addr);
         }
-        self.config_verified.store(true, Ordering::Relaxed);
+        self.set_surplus_fee_params(fee, cap);
         Ok(cfg)
     }
 }
@@ -943,33 +954,54 @@ pub fn extract_depth_lanes(
     let mut raw_curves = Vec::new();
     for route in routes {
         if route.hops.len() == 1 {
-            // Multiple pools inside a single 1-hop route share `route.curve.max_input_raw` onchain
-            // (`AdaptiveSwapEngine` enforces the aggregate route cap). Sort external pools best-r0
-            // first and allocate `rem_cap` across them so flattened capacity never exceeds route max!
+            // Clear all external siblings at the marginal rate for the shared capacity.
             let mut ext_pools: Vec<&MooseCurveRaw> = route.hops[0]
                 .pools
                 .iter()
                 .filter(|p| p.pool != exclude_pool && p.curve.max_input_raw > 0)
                 .map(|p| &p.curve)
                 .collect();
-            ext_pools.sort_by(|a, b| {
-                b.r0_wad
-                    .partial_cmp(&a.r0_wad)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let mut rem_cap = route.curve.max_input_raw;
-            for c in ext_pools {
-                if rem_cap == 0 {
-                    break;
+            let cap = route.curve.max_input_raw;
+            if cap == 0 || ext_pools.is_empty() {
+                continue;
+            }
+            let sum = ext_pools
+                .iter()
+                .fold(0u128, |n, c| n.saturating_add(c.max_input_raw));
+            if sum <= cap {
+                raw_curves.extend(ext_pools.into_iter().cloned());
+                continue;
+            }
+            let mut lo = 0.;
+            let mut hi = ext_pools.iter().map(|c| raw_spot(c, 1.)).fold(0., f64::max);
+            for _ in 0..64 {
+                let mid = (lo + hi) * 0.5;
+                if ext_pools
+                    .iter()
+                    .map(|c| curve_allocation(c, mid, 1.))
+                    .sum::<f64>()
+                    < cap as f64
+                {
+                    hi = mid;
+                } else {
+                    lo = mid;
                 }
-                let take = c.max_input_raw.min(rem_cap);
-                if take == 0 {
-                    continue;
-                }
-                let mut curve = c.clone();
-                curve.max_input_raw = take;
-                rem_cap = rem_cap.saturating_sub(take);
+            }
+            // At a flat marginal, allocate the residual among tied pools only.
+            ext_pools.sort_by(|a, b| raw_spot(b, 1.).total_cmp(&raw_spot(a, 1.)));
+            let mut remaining = cap;
+            let start = raw_curves.len();
+            for c in &ext_pools {
+                let mut curve = (*c).clone();
+                curve.max_input_raw = (curve_allocation(c, hi, 1.).floor() as u128).min(remaining);
+                remaining -= curve.max_input_raw;
                 raw_curves.push(curve);
+            }
+            for (curve, c) in raw_curves[start..].iter_mut().zip(ext_pools) {
+                let at_low = (curve_allocation(c, lo, 1.).ceil() as u128).min(c.max_input_raw);
+                let add = remaining.min(at_low.saturating_sub(curve.max_input_raw));
+                curve.max_input_raw += add;
+                remaining -= add;
             }
         } else if !route.hops.is_empty() {
             let touches_self = route
@@ -998,6 +1030,22 @@ pub fn extract_depth_lanes(
         .collect();
     lanes.sort_by_key(|l| l.start_offset_wad);
     lanes
+}
+
+fn raw_spot(c: &MooseCurveRaw, scale: f64) -> f64 {
+    c.r0_wad / 1e18 * c.output_scale.unwrap_or(scale) / c.input_scale
+}
+fn curve_allocation(c: &MooseCurveRaw, w: f64, scale: f64) -> f64 {
+    let drop = c.r0_wad - w * c.input_scale / c.output_scale.unwrap_or(scale) * 1e18;
+    if drop < 0.0 {
+        return 0.0;
+    }
+    carlo_core::taker::marginal_allocation(
+        (-c.r1_wad).max(0.),
+        -c.r2_wad,
+        drop,
+        c.max_input_raw as f64 / c.input_scale,
+    ) * c.input_scale
 }
 
 /// Evaluates Moose's canonical signed-curve baseline (`_quotedOutput(trade.routes, amountIn)`)
@@ -1053,36 +1101,8 @@ pub fn estimate_signed_baseline_human(
     }
 
     // Waterfill by raw marginal rate `m(x_raw) = (r0 + r1*x + 0.5*r2*x^2) * (out_scale / in_scale)`
-    let raw_r0 = |c: &MooseCurveRaw| -> f64 {
-        let c_out_scale = c.output_scale.unwrap_or(out_token_scale);
-        (c.r0_wad / 1e18) * (c_out_scale / c.input_scale)
-    };
-    let alloc_at_waterline = |c: &MooseCurveRaw, w_raw: f64| -> f64 {
-        let cap = c.max_input_raw as f64;
-        let c_out_scale = c.output_scale.unwrap_or(out_token_scale);
-        let scale = c_out_scale / c.input_scale;
-        if scale <= 0.0 {
-            return 0.0;
-        }
-        let r_target = (w_raw / scale) * 1e18;
-        if r_target >= c.r0_wad {
-            return 0.0;
-        }
-        let drop = c.r0_wad - r_target;
-        let k1 = if c.r1_wad < 0.0 { -c.r1_wad } else { 0.0 };
-        let k2 = if c.r2_wad < 0.0 { -c.r2_wad } else { 0.0 };
-        if k1 == 0.0 && k2 == 0.0 {
-            return cap;
-        }
-        let x = if k2 == 0.0 {
-            drop / k1
-        } else {
-            let disc = k1 * k1 + 2.0 * k2 * drop;
-            ((disc.sqrt() - k1) / k2).max(0.0)
-        };
-        (x * c.input_scale).min(cap)
-    };
-
+    let raw_r0 = |c: &MooseCurveRaw| raw_spot(c, out_token_scale);
+    let alloc_at_waterline = |c: &MooseCurveRaw, w: f64| curve_allocation(c, w, out_token_scale);
     let max_w = curves.iter().map(raw_r0).fold(0.0f64, f64::max);
     if max_w <= 0.0 {
         return None;
@@ -1247,8 +1267,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_fee_and_explicit_zero_are_distinct() {
+        let client = MooseClient::new("http://127.0.0.1".into(), [1; 20], 143).unwrap();
+        assert!(client.surplus_fee_params().is_none());
+        client.set_surplus_fee_params(0, 0);
+        assert_eq!(client.surplus_fee_params(), Some((0, 0)));
+        client.invalidate_config_verification();
+        assert!(client.surplus_fee_params().is_none());
+        client.set_surplus_fee_params(300, 10001);
+        assert!(!client.is_config_verified());
+        assert!(client.surplus_fee_params().is_none());
+    }
+    #[test]
     fn shared_one_hop_route_capacity_is_never_multiplied_across_sibling_pools() {
-        let route = MooseRoute {
+        let mut route = MooseRoute {
             curve: MooseCurveRaw {
                 input_scale: 1e18,
                 output_scale: Some(1e6),
@@ -1291,11 +1323,21 @@ mod tests {
             }],
         };
 
-        let lanes = extract_depth_lanes(&[route], 18, [0xaa; 20]);
+        let lanes = extract_depth_lanes(std::slice::from_ref(&route), 18, [0xaa; 20]);
         let total_cap: u128 = lanes.iter().map(|l| l.max_input_raw).sum();
         assert_eq!(
             total_cap, 15_000_000_000_000_000_000_000,
             "flattened sibling pools must never exceed shared route.curve.max_input_raw"
+        );
+        // A slightly better spot cannot consume the whole shared capacity
+        // when its marginal crosses the flat sibling before the limit.
+        route.hops[0].pools[0].curve.r1_wad = -1e12;
+        let split = extract_depth_lanes(std::slice::from_ref(&route), 18, [0xaa; 20]);
+        assert_eq!(split.len(), 2);
+        assert!(split.iter().all(|l| l.max_input_raw > 0));
+        assert_eq!(
+            split.iter().map(|l| l.max_input_raw).sum::<u128>(),
+            route.curve.max_input_raw
         );
     }
 

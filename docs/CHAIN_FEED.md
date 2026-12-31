@@ -31,6 +31,8 @@ pub struct ChainFeedCapabilities {
 
 ### How `ProposalTree` Handles Speculative Blocks & Rollbacks
 
+Before a proposal arrives, receipts, account snapshots and transaction inclusions share one entry keyed by proposal identity. Overflow evicts that entry as a unit in first-arrival order. A rejected proposal ID and its block hash share one retention slot in the core and venue histories.
+
 When `provides_pool_events == true`, `apply_prop_amm_log` updates each proposal's copy-on-write `Arc<DecodedPoolSnapshot>` in O(1) across routine lanes (`MakerPageUpdated` Lanes 1/2/4/8, inventory/multiplier/lending checkpoints, enablement/pause/shadow/defense flags):
 
 - **Branch isolation:** Competing proposals at the same height (and pre-`BlockEnd` `TxnEnd` / `AccountUpdated` events tagged with `proposal_id`) mutate only their own overlay.
@@ -86,7 +88,7 @@ Whenever rebasing xStock tokens (`is_rebasing = true`) are listed on `PropAMM` o
 
 - **Execution-events feeds:** Forward `ChainEvent::StorageUpdated` for Backed storage slots `0x106` (`lastMultiplier`), `0x10b` (`newMultiplier`), and `0x10c` (`newMultiplierActivationTime`) on `ctx.tracked_xstocks` (covering both event-emitting and silent Backed implementations) and/or include `MultiplierScheduled(uint256,uint256)` / `MultiplierUpdated(uint256)` logs in `ChainEvent::Block { logs }`.
 - **RPC polling / RPC fallback:** Automatically installs an EVM log filter (`eth_newFilter` + `eth_getFilterChanges`, falling back to ranged `eth_getLogs`) for `MultiplierScheduled` / `MultiplierUpdated` across all tracked rebasing xStocks.
-- **Fail-closed hold & verified sync:** Carlo pulls Maker sides and halts Taker routes ahead of activation and submits `PropAMM.syncMultipliers(tokens, expectedMultipliers)`, which verifies `expectedMultiplier == getCurrentMultiplier()` onchain before syncing and allowing the token to re-enable.
+- **Multiplier synchronization** starts when the live multiplier differs from the stored value. The default policy excludes the affected asset while the update is incomplete or the values disagree. A scheduled future change alone leaves both sides available. A confirmed sync is reconciled against the applied snapshot and a fresh valuation is needed after a rebase.
 
 ---
 

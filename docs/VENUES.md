@@ -4,6 +4,14 @@
 
 `carlo-venues` provides a deterministic, Copy-on-Write, fork-safe registry (`VenueStore`) and 18 built-in onchain DEX/CLOB pool models (`VenuePool`) that run either standalone or attached to `EngineCore` via `RuntimeBuilder::with_venue_store`.
 
+### Quote model settings
+
+- The V2 curve matches the spot rate and its slope at zero, and cumulative output at one third of the input reserve. Within that range its modeled output understates the continuous quote by at most 1/243 (41.16 bps, before raw-unit rounding). The largest difference occurs at two ninths of the reserve. The approximation range only applies to `curve()`. The exact `quote()` and pool `capacity()` are independent.
+- Sampled order books support `with_cliff_ratio(None)` to retain the full book. Metric and LFJ bins default to no trimming.
+- Concentrated liquidity requires tick data by default. `with_virtual_depth(true)` permits an approximation when ticks are missing. Check `uses_virtual_depth()` to identify it. Set the tick traversal budget with `with_max_ticks_walked`.
+- Models expose gas estimates via `with_base_gas` or `with_gas_model`. For Balancer V3, `with_gas_model(base_gas, gas_per_wrap)` adjusts both the quote and curve estimates. StableSwap and CryptoSwap reject invalid fee inputs. `StableSwapPool::with_admin_fee_1e10` now returns a `Result`.
+- The PropAMM adapter estimates capacity. Settlement checks run in the contract. `with_apply_auction_defense(false)` changes only the adapter's projection of auction defense.
+
 ---
 
 ## 1. Architecture Overview

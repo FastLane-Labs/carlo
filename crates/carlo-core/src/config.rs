@@ -36,13 +36,12 @@ pub struct BotConfig {
     /// Built-in metrics / Prometheus Grafana exporter configuration.
     #[serde(default)]
     pub metrics: MetricsConfig,
-    /// Engine, threading, queue, backoff, and timing tuning knobs (all configurable; zero hardcoded
-    /// magic constants in the hot loop).
+    /// Runtime scheduling, threading, queue and timing settings.
     #[serde(default)]
     pub runtime: RuntimeTuningConfig,
 }
 
-/// Configurable engine, threading, backoff, and timing knobs for the deterministic Core runtime.
+/// Configurable engine, threading and timing knobs for the deterministic Core runtime.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeTuningConfig {
     /// Pin the single-threaded deterministic Core OS thread to a specific Linux CPU core.
@@ -59,7 +58,7 @@ pub struct RuntimeTuningConfig {
     #[serde(default = "default_max_events_per_turn")]
     pub max_events_per_turn: usize,
     /// Number of dedicated OS worker threads in the parallel `TxBroadcaster` signing/send pool
-    /// (default: 4, range: 1..=32).
+    /// (default 4, range 1 to 32).
     #[serde(default = "default_broadcast_workers")]
     pub broadcast_workers: usize,
     /// Optional per-worker Linux CPU core IDs for pinning `TxBroadcaster` OS threads (empty = unpinned).
@@ -89,22 +88,6 @@ pub struct RuntimeTuningConfig {
     /// for reconciliation (default: 6 s).
     #[serde(default = "default_receipt_timeout_secs")]
     pub receipt_timeout_secs: u64,
-    /// Exponential backoff base / max (ms) for Lane 1 (`pushPrices`) failures (defaults: 500 / 10000).
-    #[serde(default = "default_price_backoff_base_ms")]
-    pub price_backoff_base_ms: u64,
-    #[serde(default = "default_price_backoff_max_ms")]
-    pub price_backoff_max_ms: u64,
-    /// Exponential backoff base / max (ms) for Lane 2/4 (`pushRiskParams` / `pushWrapperParams`)
-    /// failures (defaults: 1000 / 15000).
-    #[serde(default = "default_lane_backoff_base_ms")]
-    pub lane_backoff_base_ms: u64,
-    #[serde(default = "default_lane_backoff_max_ms")]
-    pub lane_backoff_max_ms: u64,
-    /// Exponential backoff base / max (ms) for Taker failures (defaults: 1000 / 30000).
-    #[serde(default = "default_taker_backoff_base_ms")]
-    pub taker_backoff_base_ms: u64,
-    #[serde(default = "default_taker_backoff_max_ms")]
-    pub taker_backoff_max_ms: u64,
     /// Heartbeat refresh cadence (ms) keeping healthy quiet Monte signals fresh (default: 250).
     #[serde(default = "default_valuation_heartbeat_ms")]
     pub valuation_heartbeat_ms: u64,
@@ -136,16 +119,29 @@ pub struct RuntimeTuningConfig {
     /// `PropAMM` bootstrapping is disabled.
     #[serde(default = "default_true")]
     pub confirm_maker_disable_on_shutdown: bool,
-    /// Confirm onchain Maker quoting is disabled in both `latest` and `finalized` RPC reads at
-    /// startup of a live/onchain-shadow `PropAMM` runtime (default: `true`), immediately clearing
-    /// stale quoting left behind by an unclean prior exit before starting the strategy loop.
-    #[serde(default = "default_true")]
+    /// Explicitly clear quotes left behind by a previous run before starting.
+    #[serde(default)]
     pub confirm_maker_disable_on_startup: bool,
     /// Optional timeout (seconds) for confirming onchain Maker disable on shutdown/startup
     /// (default: `0` = wait until finalized confirmation across transient RPC gaps/reorgs;
     /// non-zero returns an error if confirmation does not complete in time).
     #[serde(default)]
     pub shutdown_disable_timeout_secs: u64,
+    /// Timeout for each RPC request in milliseconds.
+    #[serde(default = "default_rpc_timeout_ms")]
+    pub rpc_timeout_ms: u64,
+    /// Maximum permitted future source timestamp skew.
+    #[serde(default = "default_source_skew_ms")]
+    pub source_future_skew_ms: u64,
+    /// Maximum leader observation age independent of polling cadence.
+    #[serde(default = "default_leader_age_ms")]
+    pub leader_max_age_ms: u64,
+    /// Expire permissions when a control stops updating.
+    #[serde(default)]
+    pub expire_side_permissions: bool,
+    /// Apply maker side controls to taking as well.
+    #[serde(default)]
+    pub taker_side_controls: bool,
 }
 
 impl Default for RuntimeTuningConfig {
@@ -163,12 +159,6 @@ impl Default for RuntimeTuningConfig {
             proposal_tree_capacity: default_proposal_tree_capacity(),
             receipt_rpc_defer_ms: default_receipt_rpc_defer_ms(),
             receipt_timeout_secs: default_receipt_timeout_secs(),
-            price_backoff_base_ms: default_price_backoff_base_ms(),
-            price_backoff_max_ms: default_price_backoff_max_ms(),
-            lane_backoff_base_ms: default_lane_backoff_base_ms(),
-            lane_backoff_max_ms: default_lane_backoff_max_ms(),
-            taker_backoff_base_ms: default_taker_backoff_base_ms(),
-            taker_backoff_max_ms: default_taker_backoff_max_ms(),
             valuation_heartbeat_ms: default_valuation_heartbeat_ms(),
             feed_gap_hold_ms: default_feed_gap_hold_ms(),
             fresh_feed_age_ms: default_fresh_feed_age_ms(),
@@ -178,34 +168,77 @@ impl Default for RuntimeTuningConfig {
             idle_tick_ms: default_idle_tick_ms(),
             in_flight_tick_ms: default_in_flight_tick_ms(),
             confirm_maker_disable_on_shutdown: true,
-            confirm_maker_disable_on_startup: true,
+            confirm_maker_disable_on_startup: false,
             shutdown_disable_timeout_secs: 0,
+            rpc_timeout_ms: default_rpc_timeout_ms(),
+            source_future_skew_ms: default_source_skew_ms(),
+            leader_max_age_ms: default_leader_age_ms(),
+            expire_side_permissions: false,
+            taker_side_controls: false,
         }
     }
 }
 
-fn default_event_queue_capacity() -> usize { 8192 }
-fn default_max_events_per_turn() -> usize { 256 }
-fn default_broadcast_workers() -> usize { 4 }
-fn default_precision_spin_window_us() -> u64 { 500 }
-fn default_max_signal_coalesce() -> usize { 64 }
-fn default_proposal_tree_capacity() -> usize { 16 }
-fn default_receipt_rpc_defer_ms() -> u64 { 1_500 }
-fn default_receipt_timeout_secs() -> u64 { 6 }
-fn default_price_backoff_base_ms() -> u64 { 500 }
-fn default_price_backoff_max_ms() -> u64 { 10_000 }
-fn default_lane_backoff_base_ms() -> u64 { 1_000 }
-fn default_lane_backoff_max_ms() -> u64 { 15_000 }
-fn default_taker_backoff_base_ms() -> u64 { 1_000 }
-fn default_taker_backoff_max_ms() -> u64 { 30_000 }
-fn default_valuation_heartbeat_ms() -> u64 { 250 }
-fn default_feed_gap_hold_ms() -> u64 { 10_000 }
-fn default_fresh_feed_age_ms() -> u64 { 2_000 }
-fn default_maintenance_low_balance_warn_mon() -> f64 { 0.5 }
-fn default_lending_max_phases_per_cycle() -> usize { 4 }
-fn default_shadow_max_probe_pairs() -> usize { 6 }
-fn default_idle_tick_ms() -> u64 { 100 }
-fn default_in_flight_tick_ms() -> u64 { 250 }
+fn default_rpc_timeout_ms() -> u64 {
+    5000
+}
+fn default_source_skew_ms() -> u64 {
+    5000
+}
+fn default_leader_age_ms() -> u64 {
+    2000
+}
+fn default_refill_replacement_budget() -> u64 {
+    20
+}
+fn default_event_queue_capacity() -> usize {
+    8192
+}
+fn default_max_events_per_turn() -> usize {
+    256
+}
+fn default_broadcast_workers() -> usize {
+    4
+}
+fn default_precision_spin_window_us() -> u64 {
+    500
+}
+fn default_max_signal_coalesce() -> usize {
+    64
+}
+fn default_proposal_tree_capacity() -> usize {
+    16
+}
+fn default_receipt_rpc_defer_ms() -> u64 {
+    1_500
+}
+fn default_receipt_timeout_secs() -> u64 {
+    6
+}
+fn default_valuation_heartbeat_ms() -> u64 {
+    250
+}
+fn default_feed_gap_hold_ms() -> u64 {
+    10_000
+}
+fn default_fresh_feed_age_ms() -> u64 {
+    2_000
+}
+fn default_maintenance_low_balance_warn_mon() -> f64 {
+    0.5
+}
+fn default_lending_max_phases_per_cycle() -> usize {
+    4
+}
+fn default_shadow_max_probe_pairs() -> usize {
+    6
+}
+fn default_idle_tick_ms() -> u64 {
+    100
+}
+fn default_in_flight_tick_ms() -> u64 {
+    250
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -406,9 +439,10 @@ pub struct MonteConfig {
     /// Optional side-control subjects (e.g. ["prop_amm.sides.*"]) from an external risk process.
     /// Payload: `{"sides": {"<monte_valuation_key>": {"bid": bool, "ask": bool} | null},
     /// "valid": bool, "timestamp_ns": u64}`. `bid: false` stops the pool buying the token and
-    /// `ask: false` stops it selling (e.g. reduce-only). Controls close sides, never open them;
-    /// `null` removes a control; an invalid control, or one older than `risk.stale_valuation_ms`,
-    /// closes both sides, so the publisher must republish within that window. Default: [] (off).
+    /// `ask: false` stops it selling. Maker honors these controls by default. Taker opts in
+    /// with `runtime.taker_side_controls`. Invalid controls close both sides and `null`
+    /// clears the override. Grants and restrictions persist unless
+    /// `runtime.expire_side_permissions` requires renewal within `risk.stale_valuation_ms`.
     #[serde(default)]
     pub side_control_subjects: Vec<String>,
     /// Optional strategy ID allowlist for `strategy.*.status` NATS messages.
@@ -606,11 +640,6 @@ pub struct CadenceConfig {
     /// FastLane urgent update configuration & triggers.
     #[serde(default)]
     pub fastlane: FastLaneCadenceConfig,
-    /// Minimum interval in ms between consecutive price update evaluations.
-    /// Deprecated / unused: retained for config backwards compatibility. The event-driven Core
-    /// loop reacts immediately to incoming events rather than polling on this interval.
-    #[serde(default = "default_eval_interval_ms")]
-    pub eval_interval_ms: u64,
     /// Maximum blocks after `head_block` that a signed `pushPrices` payload stays valid onchain
     /// (`validUntilBlock = head_block + max_price_tx_age_blocks`). Prevents delayed mempool replay.
     #[serde(default = "default_max_price_tx_age_blocks")]
@@ -622,7 +651,6 @@ impl Default for CadenceConfig {
         Self {
             regular: default_regular_triggers(),
             fastlane: FastLaneCadenceConfig::default(),
-            eval_interval_ms: default_eval_interval_ms(),
             max_price_tx_age_blocks: default_max_price_tx_age_blocks(),
         }
     }
@@ -670,7 +698,7 @@ impl Default for GasConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefillConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     /// Refill an updater EOA when its MON balance falls below this threshold.
     #[serde(default = "default_refill_trigger_mon")]
@@ -691,12 +719,16 @@ pub struct RefillConfig {
     /// Refill monitor interval in seconds.
     #[serde(default = "default_refill_check_interval_secs")]
     pub check_interval_secs: u64,
+    /// Maximum replacement fee per gas relative to the current fee budget.
+    #[serde(default = "default_refill_replacement_budget")]
+    pub replacement_fee_multiple: u64,
 }
 
 impl Default for RefillConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
+            replacement_fee_multiple: default_refill_replacement_budget(),
             trigger_mon: default_refill_trigger_mon(),
             target_mon: default_refill_target_mon(),
             refiller_gas_reserve_mon: default_refiller_gas_reserve_mon(),
@@ -719,10 +751,6 @@ pub struct SendersConfig {
     /// Blocks after target block before an unmined EOA nonce is polled & reused/replaced.
     #[serde(default = "default_reuse_after_blocks")]
     pub reuse_after_blocks: u64,
-    /// Deprecated / unused: retained for config backwards compatibility. Receipt and sender-resync
-    /// sweeps now run on the Core event loop's block/timer cadence.
-    #[serde(default = "default_sender_poll_ms")]
-    pub rpc_poll_interval_ms: u64,
     /// Blocks between periodic RPC balance sweeps for idle EOAs (discovers external funding).
     #[serde(default = "default_idle_poll_interval_blocks")]
     pub idle_poll_interval_blocks: u64,
@@ -747,7 +775,6 @@ impl Default for SendersConfig {
             updater_keys_env: default_updater_keys_env(),
             gas_refiller_key_env: default_gas_refiller_key_env(),
             reuse_after_blocks: default_reuse_after_blocks(),
-            rpc_poll_interval_ms: default_sender_poll_ms(),
             idle_poll_interval_blocks: default_idle_poll_interval_blocks(),
             replacement_bump_pct: default_replacement_bump_pct(),
             proportional_replacement_tip: true,
@@ -831,7 +858,7 @@ pub struct NeverlandMaintenanceConfig {
     #[serde(default = "default_nv_excess_hf")]
     pub excess_withdraw_health_factor: f64,
     /// Target borrow notional in USD keyed by token symbol (e.g. "WETH") or 0x token address.
-    /// Any allowed Neverland asset with active debt omitted here defaults to target 0 (unwind).
+    /// Any allowed Neverland asset with active debt omitted here has no scheduled target adjustment.
     #[serde(default)]
     pub target_borrows_usd: BTreeMap<String, f64>,
 }
@@ -865,7 +892,7 @@ pub struct EulerMaintenanceConfig {
     #[serde(default = "default_euler_excess_cov")]
     pub excess_withdraw_coverage: f64,
     /// Target borrow notional in USD keyed by Euler liability vault address (`0x...`).
-    /// Any active Euler vault omitted here defaults to target 0 (unwind).
+    /// Any active Euler vault omitted here has no scheduled target adjustment.
     #[serde(default)]
     pub target_borrows_usd: BTreeMap<String, f64>,
 }
@@ -904,12 +931,11 @@ pub struct TakerConfig {
     /// Per-request HTTP timeout in ms for Moose `/v1/config` and `/v1/depth/stream` headers (default: 2500).
     #[serde(default = "default_moose_timeout_ms")]
     pub moose_timeout_ms: u64,
-    /// Fractional volume haircut in `[0.0, 0.95]` applied to ideal volume (`buffered = ideal * (1 - buffer)`).
-    /// Going over the rate causes a revert; going under still fills profitably — default 0.25 (25% buffer).
+    /// Optional fractional haircut applied to the optimal trade size.
     #[serde(default = "default_taker_volume_buffer")]
     pub taker_volume_buffer: f64,
     /// Inclusion hurdle multiplier on raw transaction gas cost (`surplus_usd > gas_cost_usd * multiplier`),
-    /// enforcing the default taker fire gate (default: 1.20).
+    /// A multiplier of one uses estimated gas cost without additional margin.
     #[serde(default = "default_required_surplus_gas_multiplier")]
     pub required_surplus_gas_multiplier: f64,
     /// Minimum net surplus in USD required above the gas hurdle before firing (default: 0.0).
@@ -925,10 +951,10 @@ pub struct TakerConfig {
     /// Mirror of `PropAMMMooseTaker.maxRiskCreditBps` (default: 50 = 0.5% when explicitly opted in).
     #[serde(default = "default_max_risk_credit_bps")]
     pub max_risk_credit_bps: u16,
-    /// Share of net surplus bid on FastLane when the upcoming leader supports FastLane (default: 0.25).
+    /// Share of net surplus bid on FastLane when the upcoming leader supports FastLane (default 0).
     #[serde(default = "default_taker_fastlane_bid_pct")]
     pub fastlane_bid_pct: f64,
-    /// Share of net surplus spent on priority fee when falling back to PGA (default: 0.15).
+    /// Share of net surplus spent on priority fee when falling back to PGA (default 0).
     #[serde(default = "default_taker_pga_tip_pct")]
     pub pga_tip_pct: f64,
     /// Hard cap on any single taker FastLane bid in MON (default: 10.0).
@@ -938,14 +964,14 @@ pub struct TakerConfig {
     /// (default: 2.0). Unlike FastLane bids, PGA tips are NOT refunded if the swap reverts!
     #[serde(default = "default_taker_max_pga_tip_mon")]
     pub max_pga_tip_mon: f64,
-    /// Bundle fresh Monte `pushPrices` atomically via `PropAMM.executeTakerWithPrices` (default: true).
-    #[serde(default = "default_true")]
+    /// Request a fresh price write with each taker transaction.
+    #[serde(default)]
     pub bundle_fresh_prices: bool,
     /// Extra gas overhead added on top of Moose's `swapDirect` transaction gas for `PropAMM` +
     /// `PropAMMMooseTaker` wrapper frames (default: 650_000).
     #[serde(default = "default_taker_wrapper_gas_overhead")]
     pub wrapper_gas_overhead: u64,
-    /// Optional percentage headroom in `[0.0, 200.0]` applied to Moose's streamed `gasBands`
+    /// Optional nonnegative percentage headroom applied to Moose's streamed `gasBands`
     /// engine gas estimate before clamping into `[min_execution_gas, max_execution_gas]` (default: 0.0).
     #[serde(default)]
     pub execution_gas_headroom_pct: f64,
@@ -957,27 +983,39 @@ pub struct TakerConfig {
     /// matching `DirectSwapPolicy.MAX_EXECUTION_GAS`).
     #[serde(default = "default_taker_max_execution_gas")]
     pub max_execution_gas: u64,
-    /// Minimum trade notional in USD to consider firing (default: 50.0).
+    /// Minimum trade notional in USD to consider firing (default 0).
     #[serde(default = "default_taker_min_trade_usd")]
     pub min_trade_usd: f64,
-    /// Maximum trade notional in USD per taker transaction (default: 10000.0).
+    /// Maximum trade notional in USD per taker transaction (unbounded by default).
     #[serde(default = "default_taker_max_trade_usd")]
     pub max_trade_usd: f64,
-    /// Minimum cooldown in ms between taker attempts on the same directed pair (default: 1000ms).
-    #[serde(default = "default_taker_cooldown_ms")]
-    pub cooldown_ms: u64,
     /// Maximum age in ms for Monte's onchain market-rate signal before refusing to fire (default: 5000ms).
     #[serde(default = "default_stale_valuation_ms")]
     pub stale_market_rate_ms: u64,
     /// Optional explicit Monte valuation key for native MON USD price (defaults to configured WMON token).
     #[serde(default)]
     pub mon_valuation_key: Option<String>,
-    /// Direct NATS JSON subjects supplying onchain market rates (default: ["prop_amm.taker_rate.*"]).
-    #[serde(default = "default_taker_rate_subjects")]
-    pub rate_subjects: Vec<String>,
+    /// Direct NATS market rates. Omission selects the wildcard only for configured
+    /// pairs. An explicit list (including an empty list) always takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_subjects: Option<Vec<String>>,
     /// Directed pairs eligible for taker execution.
     #[serde(default)]
     pub pairs: Vec<TakerPairConfig>,
+}
+
+impl TakerConfig {
+    /// Resolve NATS subscriptions for the selected consumers at startup.
+    pub fn rate_subjects(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        match &self.rate_subjects {
+            Some(subjects) => subjects.clone(),
+            None if self.pairs.is_empty() => Vec::new(),
+            None => vec!["prop_amm.taker_rate.*".to_owned()],
+        }
+    }
 }
 
 impl Default for TakerConfig {
@@ -997,17 +1035,16 @@ impl Default for TakerConfig {
             pga_tip_pct: default_taker_pga_tip_pct(),
             max_fastlane_bid_mon: default_taker_max_fastlane_bid_mon(),
             max_pga_tip_mon: default_taker_max_pga_tip_mon(),
-            bundle_fresh_prices: true,
+            bundle_fresh_prices: false,
             wrapper_gas_overhead: default_taker_wrapper_gas_overhead(),
             execution_gas_headroom_pct: 0.0,
             min_execution_gas: default_taker_min_execution_gas(),
             max_execution_gas: default_taker_max_execution_gas(),
             min_trade_usd: default_taker_min_trade_usd(),
             max_trade_usd: default_taker_max_trade_usd(),
-            cooldown_ms: default_taker_cooldown_ms(),
             stale_market_rate_ms: default_stale_valuation_ms(),
             mon_valuation_key: None,
-            rate_subjects: default_taker_rate_subjects(),
+            rate_subjects: None,
             pairs: Vec::new(),
         }
     }
@@ -1155,7 +1192,7 @@ impl BotConfig {
         if self.chain.exec_events.enabled && self.chain.exec_events.subjects.is_empty() {
             bail!("chain.exec_events.enabled=true requires at least one subject in chain.exec_events.subjects");
         }
-        if self.chain.exec_events.fallback_timeout_ms == 0 {
+        if self.chain.exec_events.enabled && self.chain.exec_events.fallback_timeout_ms == 0 {
             bail!("chain.exec_events.fallback_timeout_ms must be > 0");
         }
         let prop_amm = parse_address(&self.contract.prop_amm_address)
@@ -1390,35 +1427,64 @@ impl BotConfig {
         if self.cadence.max_price_tx_age_blocks == 0 {
             bail!("cadence.max_price_tx_age_blocks must be >= 1");
         }
-        let max_age_u32 = u32::from(self.risk.max_age_blocks);
-        if (max_age_u32 > 1 && self.cadence.max_price_tx_age_blocks >= max_age_u32)
-            || (max_age_u32 == 1 && self.cadence.max_price_tx_age_blocks > 1)
-        {
-            bail!(
-                "cadence.max_price_tx_age_blocks ({}) must be strictly less than risk.max_age_blocks ({}) so delayed mempool price txs cannot revive expired pools",
-                self.cadence.max_price_tx_age_blocks,
-                self.risk.max_age_blocks
-            );
-        }
         if self.cadence.fastlane.enabled && self.cadence.fastlane.bid_mon <= 0.0 {
             bail!("cadence.fastlane.bid_mon must be > 0 when FastLane is enabled");
         }
         if self.senders.refill.enabled && self.senders.refill.trigger_mon > self.senders.refill.target_mon {
             bail!("senders.refill.trigger_mon cannot exceed target_mon");
         }
-        if self.senders.replacement_bump_pct == 0 || self.senders.replacement_bump_pct > 200 {
-            bail!("senders.replacement_bump_pct must be in 1..=200");
-        }
         for addr in &self.senders.high_balance_senders {
             parse_address(addr).with_context(|| {
                 format!("invalid senders.high_balance_senders address '{addr}'")
             })?;
         }
-        if !self.shadow.probe_usd.is_finite() || self.shadow.probe_usd <= 0.0 {
-            bail!("shadow.probe_usd must be finite and > 0");
+        if self.shadow.probe_interval_secs > 0
+            && self.runtime.shadow_max_probe_pairs > 0
+            && self.shadow.mode == ShadowMode::Onchain
+            && (!self.shadow.probe_usd.is_finite() || self.shadow.probe_usd <= 0.0)
+        {
+            bail!("active shadow probes require a positive finite size");
         }
-        if self.shadow.probe_interval_secs == 0 {
-            bail!("shadow.probe_interval_secs must be >= 1");
+        self.validate_runtime_settings(true)?;
+        if self.senders.refill.enabled
+            && (self.senders.refill.check_interval_secs == 0
+                || self.senders.refill.replacement_fee_multiple == 0)
+        {
+            bail!("refill requires a positive interval and a finite replacement fee multiple >= 1");
+        }
+        if (self.lending.enabled || self.lending.capital_manager_enabled)
+            && self.lending.check_interval_secs == 0
+        {
+            bail!("capital cycle interval must be positive");
+        }
+        if !self.gas.auto_gas_headroom_pct.is_finite() || self.gas.auto_gas_headroom_pct < 0.0 {
+            bail!("gas headroom must be finite and nonnegative");
+        }
+        if !self.runtime.maintenance_low_balance_warn_mon.is_finite()
+            || self.runtime.maintenance_low_balance_warn_mon < 0.0
+        {
+            bail!("runtime.maintenance_low_balance_warn_mon must be finite and >= 0");
+        }
+        if self.lending.enabled && self.runtime.lending_max_phases_per_cycle == 0 {
+            bail!("runtime.lending_max_phases_per_cycle must be >= 1");
+        }
+        self.validate_lending()?;
+        self.validate_taker()?;
+        Ok(())
+    }
+
+    /// Check effective worker settings before constructing timers or event queues.
+    pub fn validate_runtime_settings(&self, poll_heads: bool) -> Result<()> {
+        if poll_heads && self.chain.head_poll_ms == 0 {
+            bail!("active chain.head_poll_ms must be positive");
+        }
+        if self.runtime.idle_tick_ms == 0
+            || self.runtime.in_flight_tick_ms == 0
+            || self.chain.block_time_ms == 0
+            || self.runtime.rpc_timeout_ms == 0
+            || (self.cadence.fastlane.enabled && self.cadence.fastlane.leader_poll_ms == 0)
+        {
+            bail!("active polling and RPC intervals must be positive");
         }
         if self.runtime.event_queue_capacity < 64 {
             bail!("runtime.event_queue_capacity must be >= 64");
@@ -1426,7 +1492,7 @@ impl BotConfig {
         if self.runtime.max_events_per_turn == 0 {
             bail!("runtime.max_events_per_turn must be >= 1");
         }
-        if self.runtime.broadcast_workers == 0 || self.runtime.broadcast_workers > 32 {
+        if !(1..=32).contains(&self.runtime.broadcast_workers) {
             bail!("runtime.broadcast_workers must be in 1..=32");
         }
         if self.runtime.proposal_tree_capacity < 4 {
@@ -1438,31 +1504,32 @@ impl BotConfig {
         if self.runtime.valuation_heartbeat_ms == 0 {
             bail!("runtime.valuation_heartbeat_ms must be >= 1");
         }
-        if !self.runtime.maintenance_low_balance_warn_mon.is_finite()
-            || self.runtime.maintenance_low_balance_warn_mon < 0.0
-        {
-            bail!("runtime.maintenance_low_balance_warn_mon must be finite and >= 0");
-        }
-        if self.runtime.lending_max_phases_per_cycle == 0 {
-            bail!("runtime.lending_max_phases_per_cycle must be >= 1");
-        }
-        self.validate_lending()?;
-        self.validate_taker()?;
         Ok(())
     }
 
-    fn validate_taker(&self) -> Result<()> {
+    /// Validate the depth client independently of optional built-in trading pairs.
+    pub fn validate_moose_client(&self) -> Result<()> {
         use crate::wire::parse_address;
         let t = &self.taker;
+        if t.moose_timeout_ms == 0 {
+            bail!("taker.moose_timeout_ms must be positive");
+        }
         let agg = parse_address(&t.moose_aggregator_address)
             .map_err(|e| anyhow::anyhow!("invalid taker.moose_aggregator_address: {e}"))?;
         if agg == [0u8; 20] {
             bail!("taker.moose_aggregator_address cannot be zero");
         }
-        if !t.execution_gas_headroom_pct.is_finite()
-            || !(0.0..=200.0).contains(&t.execution_gas_headroom_pct)
-        {
-            bail!("taker.execution_gas_headroom_pct must be in [0.0, 200.0]");
+        Ok(())
+    }
+
+    fn validate_taker(&self) -> Result<()> {
+        let t = &self.taker;
+        if !t.enabled || t.pairs.is_empty() {
+            return Ok(());
+        }
+        self.validate_moose_client()?;
+        if !t.execution_gas_headroom_pct.is_finite() || t.execution_gas_headroom_pct < 0.0 {
+            bail!("taker.execution_gas_headroom_pct must be finite and nonnegative");
         }
         if t.min_execution_gas < crate::taker::MOOSE_MIN_EXECUTION_GAS
             || t.min_execution_gas > crate::taker::MOOSE_MAX_EXECUTION_GAS
@@ -1487,14 +1554,18 @@ impl BotConfig {
         if !t.taker_volume_buffer.is_finite() || !(0.0..=0.95).contains(&t.taker_volume_buffer) {
             bail!("taker.taker_volume_buffer must be in [0.0, 0.95]");
         }
-        if !t.required_surplus_gas_multiplier.is_finite() || t.required_surplus_gas_multiplier <= 0.0 {
-            bail!("taker.required_surplus_gas_multiplier must be > 0");
+        if !t.required_surplus_gas_multiplier.is_finite() || t.required_surplus_gas_multiplier < 0.0
+        {
+            bail!("taker.required_surplus_gas_multiplier must be >= 0");
         }
         if !t.min_net_surplus_usd.is_finite() || t.min_net_surplus_usd < 0.0 {
             bail!("taker.min_net_surplus_usd must be finite and >= 0");
         }
-        if !t.extra_edge_bps.is_finite() || !(0.0..=655.35).contains(&t.extra_edge_bps) {
-            bail!("taker.extra_edge_bps must be in [0.0, 655.35]");
+        if !t.extra_edge_bps.is_finite()
+            || t.extra_edge_bps < 0.0
+            || (t.extra_edge_bps * 100.).round() >= 1_000_000.
+        {
+            bail!("taker.extra_edge_bps must round to fewer than one million spread units");
         }
         if t.max_risk_credit_bps > 5000 {
             bail!("taker.max_risk_credit_bps must be <= 5000");
@@ -1511,8 +1582,12 @@ impl BotConfig {
         if !t.max_pga_tip_mon.is_finite() || t.max_pga_tip_mon < 0.0 {
             bail!("taker.max_pga_tip_mon must be finite and >= 0");
         }
-        if !t.min_trade_usd.is_finite() || t.min_trade_usd <= 0.0 || !t.max_trade_usd.is_finite() || t.max_trade_usd < t.min_trade_usd {
-            bail!("taker.min_trade_usd must be > 0 and <= taker.max_trade_usd");
+        if !t.min_trade_usd.is_finite()
+            || t.min_trade_usd < 0.0
+            || !t.max_trade_usd.is_finite()
+            || t.max_trade_usd < t.min_trade_usd
+        {
+            bail!("taker.min_trade_usd must be >= 0 and <= taker.max_trade_usd");
         }
         if t.stale_market_rate_ms == 0 {
             bail!("taker.stale_market_rate_ms must be > 0");
@@ -1545,7 +1620,7 @@ impl BotConfig {
                 .and_then(|tok| tok.fixed_price_usd)
                 .is_some();
             let has_price_pair =
-                (has_in_key || has_out_key) && (has_in_key || in_has_fixed) && (has_out_key || out_has_fixed);
+                (has_in_key || (has_out_key && in_has_fixed)) && (has_out_key || out_has_fixed);
             if !has_direct_rate && !has_price_pair {
                 bail!(
                     "taker pair {}->{} must set monte_market_rate_key, or monte_onchain_price_in_key & monte_onchain_price_out_key (one side may be omitted if that token sets fixed_price_usd in [[monte.tokens]])",
@@ -1569,6 +1644,9 @@ impl BotConfig {
     fn validate_lending(&self) -> Result<()> {
         use crate::wire::parse_address;
         let l = &self.lending;
+        if !l.enabled {
+            return Ok(());
+        }
         if !l.min_debt_delta_usd.is_finite() || l.min_debt_delta_usd < 0.0 {
             bail!("lending.min_debt_delta_usd must be finite and nonnegative");
         }
@@ -1578,8 +1656,8 @@ impl BotConfig {
         if !l.min_idle_collateral_usd.is_finite() || l.min_idle_collateral_usd < 0.0 {
             bail!("lending.min_idle_collateral_usd must be finite and nonnegative");
         }
-        if l.borrow_headroom_buffer_bps >= 5000 {
-            bail!("lending.borrow_headroom_buffer_bps must be < 5000");
+        if l.borrow_headroom_buffer_bps > 10000 {
+            bail!("lending.borrow_headroom_buffer_bps must be <= 10000");
         }
         if l.enabled && !l.neverland.enabled && !l.euler.enabled {
             bail!("lending.enabled=true requires lending.neverland.enabled=true and/or lending.euler.enabled=true");
@@ -1616,32 +1694,43 @@ impl BotConfig {
             }
             Ok(())
         };
-        check_ladder(
-            "lending.neverland",
-            l.neverland.hard_stop_health_factor,
-            l.neverland.critical_health_factor,
-            l.neverland.warning_health_factor,
-            l.neverland.target_health_factor,
-            l.neverland.excess_withdraw_health_factor,
-        )?;
-        for (asset, &usd) in &l.neverland.target_borrows_usd {
-            if !usd.is_finite() || usd < 0.0 {
-                bail!("lending.neverland.target_borrows_usd[{asset}] must be finite and nonnegative");
+        if l.neverland.enabled {
+            check_ladder(
+                "lending.neverland",
+                l.neverland.hard_stop_health_factor,
+                l.neverland.critical_health_factor,
+                l.neverland.warning_health_factor,
+                l.neverland.target_health_factor,
+                l.neverland.excess_withdraw_health_factor,
+            )?;
+            for (asset, &usd) in &l.neverland.target_borrows_usd {
+                if !usd.is_finite() || usd < 0.0 {
+                    bail!(
+                        "lending.neverland.target_borrows_usd[{asset}] must be finite and nonnegative"
+                    );
+                }
             }
         }
-        check_ladder(
-            "lending.euler",
-            l.euler.hard_stop_coverage,
-            l.euler.critical_coverage,
-            l.euler.warning_coverage,
-            l.euler.target_coverage,
-            l.euler.excess_withdraw_coverage,
-        )?;
-        for (vault, &usd) in &l.euler.target_borrows_usd {
-            parse_address(vault)
-                .map_err(|e| anyhow::anyhow!("lending.euler.target_borrows_usd key '{vault}' must be an EVM address: {e}"))?;
-            if !usd.is_finite() || usd < 0.0 {
-                bail!("lending.euler.target_borrows_usd[{vault}] must be finite and nonnegative");
+        if l.euler.enabled {
+            check_ladder(
+                "lending.euler",
+                l.euler.hard_stop_coverage,
+                l.euler.critical_coverage,
+                l.euler.warning_coverage,
+                l.euler.target_coverage,
+                l.euler.excess_withdraw_coverage,
+            )?;
+            for (vault, &usd) in &l.euler.target_borrows_usd {
+                parse_address(vault).map_err(|e| {
+                    anyhow::anyhow!(
+                        "lending.euler.target_borrows_usd key '{vault}' must be an EVM address: {e}"
+                    )
+                })?;
+                if !usd.is_finite() || usd < 0.0 {
+                    bail!(
+                        "lending.euler.target_borrows_usd[{vault}] must be finite and nonnegative"
+                    );
+                }
             }
         }
         Ok(())
@@ -1743,9 +1832,6 @@ fn default_fastlane_triggers() -> TriggerThresholds {
         spread_move_pct: Some(50.0),
     }
 }
-fn default_eval_interval_ms() -> u64 {
-    50
-}
 fn default_priority_fee_pct() -> f64 {
     10.0
 }
@@ -1837,10 +1923,10 @@ fn default_moose_timeout_ms() -> u64 {
     2_500
 }
 fn default_taker_volume_buffer() -> f64 {
-    0.25
+    0.0
 }
 fn default_required_surplus_gas_multiplier() -> f64 {
-    1.20
+    1.0
 }
 fn default_max_feed_silence_secs() -> f64 {
     10.0
@@ -1849,10 +1935,10 @@ fn default_max_risk_credit_bps() -> u16 {
     50
 }
 fn default_taker_fastlane_bid_pct() -> f64 {
-    0.25
+    0.0
 }
 fn default_taker_pga_tip_pct() -> f64 {
-    0.15
+    0.0
 }
 fn default_taker_max_fastlane_bid_mon() -> f64 {
     10.0
@@ -1870,22 +1956,13 @@ fn default_taker_max_execution_gas() -> u64 {
     crate::taker::MOOSE_MAX_EXECUTION_GAS
 }
 fn default_taker_min_trade_usd() -> f64 {
-    50.0
+    0.0
 }
 fn default_taker_max_trade_usd() -> f64 {
-    10_000.0
-}
-fn default_taker_cooldown_ms() -> u64 {
-    1_000
-}
-fn default_taker_rate_subjects() -> Vec<String> {
-    vec!["prop_amm.taker_rate.*".to_owned()]
+    f64::MAX
 }
 fn default_reuse_after_blocks() -> u64 {
     5
-}
-fn default_sender_poll_ms() -> u64 {
-    300
 }
 fn default_shadow_probe_usd() -> f64 {
     1_000.0
@@ -1902,6 +1979,59 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn file_settings_reject_zero_active_polling_and_drain_budgets() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        for (section, field) in [
+            ("chain", "head_poll_ms"),
+            ("runtime", "max_events_per_turn"),
+        ] {
+            let mut table: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            table
+                .get_mut(section)
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert(field.into(), toml::Value::Integer(0));
+            assert!(
+                BotConfig::from_toml_table_with_diagnostics(table, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_rate_subjects_require_a_consumer() {
+        let mut taker: TakerConfig = toml::from_str("").unwrap();
+        assert!(taker.rate_subjects().is_empty());
+        let explicit: TakerConfig =
+            toml::from_str(r#"rate_subjects = ["prop_amm.taker_rate.*"]"#).unwrap();
+        assert_eq!(explicit.rate_subjects(), ["prop_amm.taker_rate.*"]);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        taker.pairs = BotConfig::load_with_options(&path, true)
+            .unwrap()
+            .taker
+            .pairs;
+        assert_eq!(taker.rate_subjects(), ["prop_amm.taker_rate.*"]);
+        taker.rate_subjects = Some(vec![]);
+        assert!(taker.rate_subjects().is_empty());
+    }
+
+    #[test]
+    fn selected_depth_client_and_broadcaster_validate_their_own_settings() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let mut cfg = BotConfig::load_with_options(&path, true).unwrap();
+        cfg.taker.pairs.clear();
+        cfg.taker.moose_timeout_ms = 0;
+        cfg.runtime.broadcast_workers = 32;
+        cfg.validate_with_options(true).unwrap();
+        assert!(cfg.validate_moose_client().is_err());
+        cfg.runtime.broadcast_workers = 33;
+        assert!(cfg.validate_with_options(true).is_err());
+    }
     #[test]
     fn config_validation_rejects_unrunnable_configs_and_allows_template_explicitly() {
         let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
@@ -2002,6 +2132,25 @@ mod tests {
             max_trade_usd: None,
         });
         assert!(taker_cfg.validate().is_ok());
+        taker_cfg.taker.extra_edge_bps = 9999.99;
+        assert!(taker_cfg.validate().is_ok());
+        taker_cfg.taker.extra_edge_bps = 9999.999;
+        assert!(taker_cfg.validate().is_err());
+        taker_cfg.taker.enabled = false;
+        assert!(taker_cfg.validate().is_ok());
+        taker_cfg.taker.enabled = true;
+        taker_cfg.taker.extra_edge_bps = 0.0;
+        let neutral = TakerConfig::default();
+        assert_eq!(
+            (
+                neutral.taker_volume_buffer,
+                neutral.required_surplus_gas_multiplier,
+                neutral.min_trade_usd
+            ),
+            (0., 1., 0.)
+        );
+        assert_eq!((neutral.fastlane_bid_pct, neutral.pga_tip_pct), (0., 0.));
+        assert!(!neutral.bundle_fresh_prices && !RefillConfig::default().enabled);
 
         // Single-sided price key is valid when the omitted side (USDC) has fixed_price_usd configured!
         let mut single_side_taker = cfg.clone();
@@ -2324,7 +2473,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_bad_pair_spread_keys_and_unsafe_price_tx_age() {
+    fn validate_rejects_bad_pair_spread_keys_and_accepts_independent_payload_lifetime() {
         let quickstart_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
         let base_toml = std::fs::read_to_string(&quickstart_path).unwrap();
@@ -2361,7 +2510,7 @@ mod tests {
         let mut bad_age = base_cfg.clone();
         bad_age.risk.max_age_blocks = 10;
         bad_age.cadence.max_price_tx_age_blocks = 10;
-        assert!(bad_age.validate_with_options(true).is_err());
+        assert!(bad_age.validate_with_options(true).is_ok());
 
         bad_age.cadence.max_price_tx_age_blocks = 9;
         assert!(bad_age.validate_with_options(true).is_ok());

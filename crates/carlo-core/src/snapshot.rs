@@ -71,6 +71,8 @@ pub struct DecodedPoolSnapshot {
     pub lending_sequence: u32,
     pub admin: [u8; 20],
     pub taker_contract: [u8; 20],
+    /// Last observed default from the selected taker contract, in hundredths of a bp.
+    pub taker_default_spread_units: Option<u64>,
     pub shadow_mode: bool,
     pub token_enabled_mask: u64,
     pub token_risk_ready_mask: u64,
@@ -96,6 +98,15 @@ pub struct DecodedPoolSnapshot {
 }
 
 impl DecodedPoolSnapshot {
+    /// The wire value zero inherits the taker contract's configured spread.
+    pub fn effective_taker_spread_units(&self, encoded: u64) -> Option<u64> {
+        if encoded == 0 {
+            self.taker_default_spread_units
+        } else {
+            Some(encoded)
+        }
+    }
+
     /// Constructs an empty placeholder snapshot (0 tokens, paused, not enabled) used before the
     /// first canonical snapshot arrives or in synthetic unit tests.
     pub fn empty_placeholder(block_number: u64) -> Self {
@@ -123,6 +134,7 @@ impl DecodedPoolSnapshot {
             lending_sequence: 0,
             admin: [0u8; 20],
             taker_contract: [0u8; 20],
+            taker_default_spread_units: None,
             shadow_mode: false,
             token_enabled_mask: 0,
             token_risk_ready_mask: 0,
@@ -400,15 +412,15 @@ fn parse_page_words(
     }
 
     let mut covariance_ticks = vec![vec![0i16; category_count]; category_count];
-    for b in 0..category_count {
-        for a in 0..=b {
+    (0..category_count).for_each(|b| {
+        (0..=b).for_each(|a| {
             let idx = b * (b + 1) / 2 + a;
             let cw = page_words[usize::from(SLOT_COVARIANCE) + idx / COVARIANCE_PER_WORD];
             let raw = cw.get_u64((idx % COVARIANCE_PER_WORD) * 16, 16) as u16 as i16;
             covariance_ticks[b][a] = raw;
             covariance_ticks[a][b] = raw;
-        }
-    }
+        });
+    });
 
     Ok(DecodedPoolSnapshot {
         schema_version,
@@ -434,6 +446,7 @@ fn parse_page_words(
         lending_sequence: euler_word.get_u64(160, 32) as u32,
         admin: word_to_address(&page_words[usize::from(SLOT_ADMIN)]),
         taker_contract: word_to_address(&taker_flags),
+        taker_default_spread_units: None,
         shadow_mode,
         token_enabled_mask,
         token_risk_ready_mask,

@@ -10,7 +10,7 @@
 //!    feed or an RPC log filter (`MultiplierScheduled(uint256,uint256)` and
 //!    `MultiplierUpdated(uint256)`).
 //!
-//! When a multiplier change is imminent (within [`XSTOCK_MULTIPLIER_LEAD_SECS`]) or active and
+//! When a multiplier change is active and
 //! differs from `PropAMM`'s stored `S.MULTIPLIER`, the token is held out of Maker quoting and
 //! Taker routing. Once active (`now_unix_secs >= activation_time`), [`XStockMultiplierTracker::pending_syncs`]
 //! returns `(token, expected_multiplier)` so the updater submits `PropAMM.syncMultipliers(tokens, expectedMultipliers)`
@@ -20,10 +20,6 @@ use crate::chain_feed::ChainLog;
 use crate::snapshot::DecodedPoolSnapshot;
 use crate::wire::topics;
 use std::collections::HashMap;
-
-/// Lead window (seconds) before a scheduled multiplier activation during which the token's
-/// Maker sides are pulled off and Taker routes are blocked.
-pub const XSTOCK_MULTIPLIER_LEAD_SECS: u64 = 3;
 
 /// `BackedAutoFeeToken` storage slot `0x106` (`lastMultiplier`).
 pub const XSTOCK_SLOT_LAST_MULTIPLIER: [u8; 32] = slot_u16(0x0106);
@@ -269,15 +265,9 @@ impl XStockMultiplierTracker {
     }
 
     /// Returns `true` when `token` should be held out of Maker quoting and Taker routing because
-    /// its effective issuer multiplier differs from `stored_multiplier` now or will within `lead_secs`.
+    /// its effective issuer multiplier differs from `stored_multiplier` now.
     #[inline]
-    pub fn is_held(
-        &self,
-        token: &[u8; 20],
-        stored_multiplier: u128,
-        now_unix_secs: u64,
-        lead_secs: u64,
-    ) -> bool {
+    pub fn is_held(&self, token: &[u8; 20], stored_multiplier: u128, now_unix_secs: u64) -> bool {
         let Some(sched) = self.schedules.get(token) else {
             return false;
         };
@@ -286,11 +276,6 @@ impl XStockMultiplierTracker {
         }
         if let Some(now_m) = sched.effective_at(now_unix_secs)
             && now_m != stored_multiplier
-        {
-            return true;
-        }
-        if let Some(soon_m) = sched.effective_at(now_unix_secs.saturating_add(lead_secs))
-            && soon_m != stored_multiplier
         {
             return true;
         }
@@ -397,7 +382,7 @@ mod tests {
 
         let mut tracker = XStockMultiplierTracker::new();
         tracker.seed_from_snapshot(&snap);
-        assert!(!tracker.is_held(&spyx, m_old, 1_000, XSTOCK_MULTIPLIER_LEAD_SECS));
+        assert!(!tracker.is_held(&spyx, m_old, 1_000));
         assert!(tracker.pending_syncs(&snap, 1_000).is_empty());
 
         // Issuer schedules 4-for-1 split activating at t = 1_010 via storage writes (0x106, 0x10b, 0x10c).
@@ -415,7 +400,7 @@ mod tests {
         ));
         // Mid-tx (after 0x106 + 0x10b BEFORE 0x10c and BlockEnd): fail-closed held, but MUST NOT
         // fire a premature sync on torn mid-tx state!
-        assert!(tracker.is_held(&spyx, m_old, 1_005, XSTOCK_MULTIPLIER_LEAD_SECS));
+        assert!(tracker.is_held(&spyx, m_old, 1_005));
         assert!(tracker.pending_syncs(&snap, 1_005).is_empty());
 
         assert!(tracker.apply_storage_update(
@@ -426,21 +411,21 @@ mod tests {
         ));
         tracker.on_block_applied();
 
-        // At t = 1_005 (outside 3s lead): not held, nothing to sync yet.
-        assert!(!tracker.is_held(&spyx, m_old, 1_005, XSTOCK_MULTIPLIER_LEAD_SECS));
+        // At t = 1_005: not held, nothing to sync yet.
+        assert!(!tracker.is_held(&spyx, m_old, 1_005));
         assert!(tracker.pending_syncs(&snap, 1_005).is_empty());
 
-        // At t = 1_008 (inside 3s lead): proactively held out, STILL not due to sync until t >= 1_010!
-        assert!(tracker.is_held(&spyx, m_old, 1_008, XSTOCK_MULTIPLIER_LEAD_SECS));
+        // At t = 1_008, quoting remains available until activation.
+        assert!(!tracker.is_held(&spyx, m_old, 1_008));
         assert!(tracker.pending_syncs(&snap, 1_008).is_empty());
 
         // At t = 1_010 (activated!): held AND due to sync with exact expected multiplier m_new!
-        assert!(tracker.is_held(&spyx, m_old, 1_010, XSTOCK_MULTIPLIER_LEAD_SECS));
+        assert!(tracker.is_held(&spyx, m_old, 1_010));
         assert_eq!(tracker.pending_syncs(&snap, 1_010), vec![(spyx, m_new)]);
 
         // Once onchain snapshot confirms stored_multiplier == m_new, hold releases and pending_syncs clears.
         snap.tokens[0].stored_multiplier = m_new;
-        assert!(!tracker.is_held(&spyx, m_new, 1_010, XSTOCK_MULTIPLIER_LEAD_SECS));
+        assert!(!tracker.is_held(&spyx, m_new, 1_010));
         assert!(tracker.pending_syncs(&snap, 1_010).is_empty());
     }
 
@@ -464,7 +449,7 @@ mod tests {
             data,
         };
         assert!(tracker.apply_logs(&[log], Some(1_700_000_000), Some(&snap)));
-        assert!(tracker.is_held(&spyx, m_old, 1_700_000_000, XSTOCK_MULTIPLIER_LEAD_SECS));
+        assert!(tracker.is_held(&spyx, m_old, 1_700_000_000));
         assert_eq!(
             tracker.pending_syncs(&snap, 1_700_000_000),
             vec![(spyx, m_new)]

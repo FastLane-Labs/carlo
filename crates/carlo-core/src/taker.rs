@@ -21,9 +21,8 @@ pub const MOOSE_MAX_EXECUTION_GAS: u64 = 20_000_000;
 /// Moose engine gas floor used when an order can saturate both a continuous direct maker and its
 /// shared multi-hop corridor (`sharedDepthFits`).
 pub const MOOSE_SHARED_DEPTH_EXECUTION_GAS: u64 = 12_500_000;
-/// Maximum canonical anchor lag in blocks tolerated before skipping an executable depth plan
-/// (Moose `DirectSwapPolicy` enforces `<= 67` at inclusion, leaving 7 blocks margin).
-pub const MOOSE_MAX_ANCHOR_LAG_BLOCKS: u64 = 60;
+/// Maximum anchor distance at inclusion per DirectSwapPolicy.
+pub const MOOSE_MAX_ANCHOR_LAG_BLOCKS: u64 = 67;
 
 /// Raw Moose `SwapMath.Curve` parameters decoded from `/v1/depth/stream` `routes`.
 #[derive(Clone, Debug)]
@@ -48,17 +47,18 @@ pub struct MooseLaneDepth {
     /// Linear fractional impact per 1 human `token_in` (WAD).
     pub slope_wad_per_input: u128,
     /// Quadratic fractional curvature per `(1 human token_in)^2` (WAD).
-    pub quad_wad_per_input2: u128,
+    pub quad_wad_per_input2: i128,
 }
 
 impl MooseLaneDepth {
-    pub fn to_abi_tuple(&self) -> (u128, u128, u128, u128) {
-        (
+    /// The onchain sizing helper has unsigned curvature. Execution uses the signed route unchanged.
+    pub fn to_abi_tuple(&self) -> Option<(u128, u128, u128, u128)> {
+        Some((
             self.max_input_raw,
             self.start_offset_wad,
             self.slope_wad_per_input,
-            self.quad_wad_per_input2,
-        )
+            u128::try_from(self.quad_wad_per_input2).ok()?,
+        ))
     }
 }
 
@@ -105,24 +105,33 @@ pub fn extract_depth_lane_with_offset(
     } else {
         0.0
     };
-    let neg_r2 = if curve.r2_wad.is_finite() && curve.r2_wad < 0.0 {
-        -curve.r2_wad
-    } else {
-        0.0
-    };
-
+    let neg_r2 = -curve.r2_wad;
     let k1 = (neg_r1 / curve.r0_wad) * scale_ratio;
     let k2 = (neg_r2 / curve.r0_wad) * scale_ratio * scale_ratio;
-    if !k1.is_finite() || !k2.is_finite() || k1 < 0.0 || k2 < 0.0 {
+    if !k1.is_finite() || !k2.is_finite() || k1 < 0.0 {
         return None;
     }
 
     // Clamp to contract's quadratic safe ceiling (1e36 WAD) so extremely illiquid pools never overflow.
     let start_offset_wad = ((rel_offset * WAD_F64).round().clamp(0.0, WAD_F64 - 1.0)) as u128;
     let slope_wad_per_input = ((k1 * WAD_F64).round().clamp(0.0, 1e36)) as u128;
-    let quad_wad_per_input2 = ((k2 * WAD_F64).round().clamp(0.0, 1e36)) as u128;
+    let quad_wad_per_input2 = ((k2 * WAD_F64).round().clamp(-1e36, 1e36)) as i128;
+    // Stop at the turning point of the encoded marginal. The inverse has
+    // no decreasing branch beyond it, even if the pool has more liquidity.
+    let mut max_input_raw = curve.max_input_raw;
+    if quad_wad_per_input2 < 0 {
+        let turn = crate::wire::mul_div_u128(
+            slope_wad_per_input,
+            10u128.checked_pow(u32::from(token_in_decimals))?,
+            quad_wad_per_input2.unsigned_abs(),
+        );
+        max_input_raw = max_input_raw.min(turn);
+        if max_input_raw == 0 {
+            return None;
+        }
+    }
     Some(MooseLaneDepth {
-        max_input_raw: curve.max_input_raw,
+        max_input_raw,
         start_offset_wad,
         slope_wad_per_input,
         quad_wad_per_input2,
@@ -149,6 +158,8 @@ pub struct TakerSizingParams {
 
 #[derive(Clone, Debug)]
 pub struct TakerLocalSizing {
+    /// Remaining room before this swap, used for competing outputs in a batch.
+    pub output_category_room_usd: f64,
     pub ideal_amount_in_raw: u128,
     pub buffered_amount_in_raw: u128,
     pub buffered_notional_usd: f64,
@@ -421,6 +432,18 @@ pub fn size_taker_swap_local(
     lanes: &[MooseLaneDepth],
     params: &TakerSizingParams,
 ) -> Option<TakerLocalSizing> {
+    size_taker_swap_local_with_limit(snap, live_prices_usd, lanes, params, u128::MAX)
+}
+
+/// Keep the exact raw route limit through final rounding, even when the
+/// notional used to search for an optimum cannot represent every raw unit.
+pub fn size_taker_swap_local_with_limit(
+    snap: &DecodedPoolSnapshot,
+    live_prices_usd: &[Option<f64>],
+    lanes: &[MooseLaneDepth],
+    params: &TakerSizingParams,
+    route_limit_raw: u128,
+) -> Option<TakerLocalSizing> {
     if snap.paused
         || !snap.risk_ready
         || !snap.wrapper_ready
@@ -571,11 +594,15 @@ pub fn size_taker_swap_local(
         return None;
     }
 
-    let mut hard_max_raw = avail_in_raw.min(lane_cap_sum).min(max_input_override_raw);
+    let hard_max_raw = avail_in_raw
+        .min(lane_cap_sum)
+        .min(max_input_override_raw)
+        .min(route_limit_raw);
 
     // Check TOKEN_CAP / CATEGORY_CAP room for incoming `token_out` (including net growth on same-category swaps).
     let raw_tok_cap = snap.token_cap_raw(params.token_out_idx);
     let rem_out_tok_raw = raw_tok_cap.saturating_sub(tok_out.physical_balance);
+    let mut output_category_room_usd = f64::INFINITY;
     let mut max_out_cap_human = (rem_out_tok_raw as f64) / out_scale;
     let raw_cat_cap_wad = snap.category_cap_usd_wad(in_cat);
     if raw_cat_cap_wad < u128::MAX {
@@ -596,34 +623,12 @@ pub fn size_taker_swap_local(
             }
             cur_cat_usd += (bal as f64) / 10f64.powi(i32::from(t.decimals)) * p;
         }
-        let rem_cat_usd = (cat_cap_usd - cur_cat_usd).max(0.0);
+        output_category_room_usd = (cat_cap_usd - cur_cat_usd).max(0.0);
         if in_cat != out_cat {
-            max_out_cap_human = max_out_cap_human.min(rem_cat_usd / price_out_usd);
-        } else {
-            // Profitable same-category arb increases category USD by `(market_rate * price_out - price_in)` per human tokenIn.
-            let net_gain_usd_per_in = params.market_rate * price_out_usd - price_in_usd;
-            if net_gain_usd_per_in > 0.0 {
-                if rem_cat_usd <= 0.0 {
-                    return None;
-                }
-                let max_in_same_cat_raw = ((rem_cat_usd / net_gain_usd_per_in) * in_scale)
-                    .floor()
-                    .clamp(0.0, u128::MAX as f64) as u128;
-                hard_max_raw = hard_max_raw.min(max_in_same_cat_raw);
-                if hard_max_raw == 0 {
-                    return None;
-                }
-            }
+            max_out_cap_human = max_out_cap_human.min(output_category_room_usd / price_out_usd);
         }
     }
-    if max_out_cap_human <= 0.0 {
-        return None;
-    }
-    let max_in_from_caps_raw = ((max_out_cap_human / params.market_rate) * in_scale)
-        .floor()
-        .clamp(0.0, u128::MAX as f64) as u128;
-    hard_max_raw = hard_max_raw.min(max_in_from_caps_raw);
-    if hard_max_raw == 0 {
+    if max_out_cap_human <= 0.0 || hard_max_raw == 0 {
         return None;
     }
 
@@ -807,10 +812,64 @@ pub fn size_taker_swap_local(
         return None;
     }
 
+    let output_at = |x| moose_modeled_output_precomputed(params.market_rate, pre_lanes, x);
+    // Bound the increasing token output first, then check category growth in USD.
+    // Within one category a larger trade can fit where a smaller one fails,
+    // because the input leaves inventory. Only bisect a binding constraint.
+    let input_credit = if in_cat == out_cat { price_in_usd } else { 0.0 };
+    let limits = [
+        (1.0, 0.0, max_out_cap_human),
+        (price_out_usd, input_credit, output_category_room_usd),
+    ];
+    let mut best_output = output_at(best_x);
+    for (value, credit, room) in limits {
+        if best_output * value - best_x * credit <= room {
+            continue;
+        }
+        let mut high = best_x;
+        best_x = 0.0;
+        best_output = 0.0;
+        for _ in 0..42 {
+            let mid = (high + best_x) * 0.5;
+            let output = output_at(mid);
+            if output * value - mid * credit <= room {
+                best_x = mid;
+                best_output = output;
+            } else {
+                high = mid;
+            }
+        }
+    }
     let ideal_amount_in_raw = ((best_x * in_scale).floor().clamp(0.0, hard_max_raw as f64)) as u128;
-    let buffered_amount_in_raw = ((best_x * (1.0 - params.volume_buffer) * in_scale)
-        .floor()
-        .clamp(0.0, hard_max_raw as f64)) as u128;
+    let quantize = |raw| {
+        quantize_xstock_representable_amount(raw, tok_in.is_rebasing, tok_in.stored_multiplier)
+    };
+    let buffered = (best_x * (1.0 - params.volume_buffer) * in_scale).floor() as u128;
+    let mut buffered_amount_in_raw = quantize(buffered.min(hard_max_raw));
+    let mut exp_out_human = output_at(buffered_amount_in_raw as f64 / in_scale);
+    // Check the actual representable proposal in the same order. Buffering
+    // and rounding can move it back into an interval of higher net exposure.
+    for (value, credit, room) in limits {
+        let x = buffered_amount_in_raw as f64 / in_scale;
+        if exp_out_human * value - x * credit <= room {
+            continue;
+        }
+        let (mut low, mut high) = (0, buffered_amount_in_raw);
+        buffered_amount_in_raw = 0;
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            let raw = quantize(mid);
+            let x = raw as f64 / in_scale;
+            let output = output_at(x);
+            if output * value - x * credit <= room {
+                low = mid;
+                buffered_amount_in_raw = raw;
+                exp_out_human = output;
+            } else {
+                high = mid;
+            }
+        }
+    }
     if buffered_amount_in_raw == 0 {
         return None;
     }
@@ -829,8 +888,9 @@ pub fn size_taker_swap_local(
         .ceil()
         .clamp(0.0, u128::MAX as f64) as u128
         + out_dust_raw;
-    let exp_out_human = moose_modeled_output_precomputed(params.market_rate, pre_lanes, buffered_human);
-    let expected_output_raw = ((exp_out_human * out_scale).floor().clamp(0.0, u128::MAX as f64)) as u128;
+    let expected_output_raw = ((exp_out_human * out_scale)
+        .floor()
+        .clamp(0.0, u128::MAX as f64)) as u128;
     if expected_output_raw <= min_amount_out_raw {
         return None;
     }
@@ -841,6 +901,7 @@ pub fn size_taker_swap_local(
 
     let market_rate_wad = ((params.market_rate * WAD_F64).round().clamp(1.0, u128::MAX as f64)) as u128;
     Some(TakerLocalSizing {
+        output_category_room_usd,
         ideal_amount_in_raw,
         buffered_amount_in_raw,
         buffered_notional_usd,
@@ -852,6 +913,25 @@ pub fn size_taker_swap_local(
         market_rate_wad,
         max_input_override_raw,
     })
+}
+
+/// Invert k1*x + k2*x²/2 on the decreasing marginal branch, including signed curvature.
+pub fn marginal_allocation(k1: f64, k2: f64, drop: f64, cap: f64) -> f64 {
+    if drop < 0.0 {
+        return 0.0;
+    }
+    let cap = if k2 < 0.0 { cap.min(k1 / -k2) } else { cap };
+    if k1 == 0.0 && k2 == 0.0 {
+        return cap;
+    }
+    if drop == 0.0 {
+        return 0.0;
+    }
+    let disc = k1 * k1 + 2. * k2 * drop;
+    if disc <= 0.0 {
+        return cap;
+    }
+    (2. * drop / (k1 + disc.sqrt())).min(cap)
 }
 
 #[derive(Clone, Copy)]
@@ -885,20 +965,7 @@ impl PrecomputedLane {
         if self.cap <= 0.0 || self.offset >= 1.0 || delta < self.offset {
             return 0.0;
         }
-        let eff_delta = delta - self.offset;
-        if self.k1 == 0.0 && self.k2 == 0.0 {
-            return self.cap;
-        }
-        if eff_delta <= 0.0 {
-            return 0.0;
-        }
-        let u = if self.k2 == 0.0 {
-            eff_delta / self.k1
-        } else {
-            let disc = self.k1 * self.k1 + 2.0 * self.k2 * eff_delta;
-            ((disc.sqrt() - self.k1) / self.k2).max(0.0)
-        };
-        u.min(self.cap)
+        marginal_allocation(self.k1, self.k2, delta - self.offset, self.cap)
     }
 }
 
@@ -1035,36 +1102,83 @@ pub fn compute_taker_outer_gas_limit_with_buffer(
     via_fastlane: bool,
     bundles_prices: bool,
 ) -> u64 {
-    // Gas required at the entry of `MooseAggregator` proxy so `swapDirect` clears its hard
-    // `gasleft()` guard after its own proxy DELEGATECALL + authorizeTrade + transferFrom + _quotedOutput.
-    let buffer = pre_engine_buffer.max(900_000);
-    let moose_inner_floor = moose_execution_gas
-        .saturating_add(moose_execution_gas / 63)
-        .saturating_add(buffer)
-        .saturating_mul(64)
-        .div_ceil(63);
-    let mut needed = moose_tx_gas.max(moose_inner_floor);
-
-    // Real EVM 63/64 hops OUTSIDE MooseAggregator proxy:
-    //   Direct executeTaker:               3 (PropAMM proxy, taker.call, moose.call)
-    //   Direct executeTakerWithPrices:     5 (+ executeTakerChild CALL + PropAMM proxy)
-    //   FastLane executeTaker:             9 (+ AuctionHandler proxy, this.bidWrapper CALL + proxy, fastLaneCall, PropAMM proxy, self.call)
-    //   FastLane executeTakerWithPrices:  11 (+ executeTakerChild CALL + PropAMM proxy)
-    let outer_hops: u32 = match (via_fastlane, bundles_prices) {
-        (false, false) => 3,
-        (false, true) => 5,
-        (true, false) => 9,
-        (true, true) => 11,
-    };
-    for _ in 0..outer_hops {
-        needed = needed.saturating_mul(64).div_ceil(63).saturating_add(15_000);
-    }
-    let extra = wrapper_gas_overhead
-        .saturating_add(if bundles_prices { 250_000 } else { 0 })
-        .saturating_add(if via_fastlane { 150_000 } else { 0 });
-    needed.saturating_add(extra).min(MONAD_MAX_TX_GAS)
+    RouteGasModel::default().estimate(
+        moose_tx_gas,
+        moose_execution_gas,
+        pre_engine_buffer,
+        wrapper_gas_overhead,
+        via_fastlane,
+        bundles_prices,
+    )
 }
 
+/// Optional padding for the Moose estimator. Forwarding ratios and call depth are structural.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteGasModel {
+    pub per_hop: u64,
+    pub bundle: u64,
+    pub auction: u64,
+    pub shared_depth: bool,
+    pub plain_bytes: u64,
+    pub bundle_bytes: u64,
+    pub auction_bytes: u64,
+}
+impl Default for RouteGasModel {
+    fn default() -> Self {
+        Self {
+            per_hop: 15_000,
+            bundle: 250_000,
+            auction: 150_000,
+            shared_depth: false,
+            plain_bytes: 512,
+            bundle_bytes: 2048,
+            auction_bytes: 512,
+        }
+    }
+}
+impl RouteGasModel {
+    pub fn estimate(
+        &self,
+        moose_tx_gas: u64,
+        moose_execution_gas: u64,
+        pre_engine_buffer: u64,
+        wrapper_gas_overhead: u64,
+        via_fastlane: bool,
+        bundles_prices: bool,
+    ) -> u64 {
+        // Gas required at the entry of `MooseAggregator` proxy so `swapDirect` clears its hard
+        // `gasleft()` guard after its own proxy DELEGATECALL + authorizeTrade + transferFrom + _quotedOutput.
+        let buffer = pre_engine_buffer.max(900_000);
+        let moose_inner_floor = moose_execution_gas
+            .saturating_add(moose_execution_gas / 63)
+            .saturating_add(buffer)
+            .saturating_mul(64)
+            .div_ceil(63);
+        let mut needed = moose_tx_gas.max(moose_inner_floor);
+
+        // Real EVM 63/64 hops OUTSIDE MooseAggregator proxy:
+        //   Direct executeTaker:               3 (PropAMM proxy, taker.call, moose.call)
+        //   Direct executeTakerWithPrices:     5 (+ executeTakerChild CALL + PropAMM proxy)
+        //   FastLane executeTaker:             9 (+ AuctionHandler proxy, this.bidWrapper CALL + proxy, fastLaneCall, PropAMM proxy, self.call)
+        //   FastLane executeTakerWithPrices:  11 (+ executeTakerChild CALL + PropAMM proxy)
+        let outer_hops: u32 = match (via_fastlane, bundles_prices) {
+            (false, false) => 3,
+            (false, true) => 5,
+            (true, false) => 9,
+            (true, true) => 11,
+        };
+        for _ in 0..outer_hops {
+            needed = needed
+                .saturating_mul(64)
+                .div_ceil(63)
+                .saturating_add(self.per_hop);
+        }
+        let extra = wrapper_gas_overhead
+            .saturating_add(if bundles_prices { self.bundle } else { 0 })
+            .saturating_add(if via_fastlane { self.auction } else { 0 });
+        needed.saturating_add(extra).min(MONAD_MAX_TX_GAS)
+    }
+}
 /// Computes the outer transaction gas limit using the baseline 900k Moose pre-engine buffer.
 pub fn compute_taker_outer_gas_limit(
     moose_tx_gas: u64,
@@ -1179,7 +1293,7 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
                     should_fire: true,
                     raw_gas_cost_usd,
                     min_gas_hurdle_usd,
-                    net_surplus_usd: fl_net_surplus_usd,
+                    net_surplus_usd: fl_net_surplus_usd - bid_usd,
                     payment: TakerPayment::FastLane { bid_wei },
                     max_allowed_tip_wei: max_tip_from_margin.max(inp.min_pga_priority_fee_wei),
                     reason: "fire_fastlane",
@@ -1235,32 +1349,20 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
         should_fire: true,
         raw_gas_cost_usd,
         min_gas_hurdle_usd,
-        net_surplus_usd,
+        net_surplus_usd: remaining_surplus_usd,
         payment: TakerPayment::DirectPga { priority_fee_wei },
         max_allowed_tip_wei,
         reason: "fire_pga",
     }
 }
 
-/// Exact mirror of `PropAMMInventory.transferDust`: returns `0` for non-rebasing tokens, and
-/// `ceil((shareDust(m) + 1) * m / 1e18)` for any rebasing xStock so transfer dust covers `floor`
-/// rounding plus the full tolerated `-shareDust(m)` share shortfall.
+/// Mirrors `PropAMMInventory.transferDust` in raw token units.
 fn transfer_dust(is_rebasing: bool, stored_multiplier: u128) -> u128 {
     const WAD: u128 = 1_000_000_000_000_000_000;
     if !is_rebasing || stored_multiplier == 0 {
         0
     } else {
-        let share_dust = if stored_multiplier >= 2 * WAD {
-            2
-        } else {
-            (2 * WAD).div_ceil(stored_multiplier).max(2)
-        };
-        let factor = share_dust.saturating_add(1);
-        let q = stored_multiplier / WAD;
-        let r = stored_multiplier % WAD;
-        factor
-            .saturating_mul(q)
-            .saturating_add(factor.saturating_mul(r).div_ceil(WAD))
+        stored_multiplier.div_ceil(WAD).max(2)
     }
 }
 
@@ -1317,6 +1419,7 @@ mod tests {
             lending_sequence: 0,
             admin: [1u8; 20],
             taker_contract: [2u8; 20],
+            taker_default_spread_units: None,
             shadow_mode: false,
             token_enabled_mask: 0b11,
             token_risk_ready_mask: 0b11,
@@ -1414,6 +1517,132 @@ mod tests {
     }
 
     #[test]
+    fn final_size_fits_net_category_room_after_buffer_and_rounding() {
+        let mut s = test_snapshot(100_000_000, 100_000_000_000_000_000_000, 0, 0);
+        s.tokens[1].category = 0;
+        s.tokens[1].wrapper_kind = 2;
+        s.tokens[1].wrapper_coeff_wad = 50_000_000_000_000_000;
+        s.tokens[1].wrapper_refund_permille = 1000;
+        s.categories[0].wrapper_target_micro_usd = 100_000_000;
+        let mut cap = Word::zero();
+        cap.or_bits(0, 24, (200_300_000_000_000_000_000u128 >> 52) | (52 << 16))
+            .unwrap();
+        s.page_words[usize::from(SLOT_CATEGORY_CAP)] = cap;
+        let lane = MooseLaneDepth {
+            max_input_raw: 100_000_000_000_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 500_000_000_000_000,
+            quad_wad_per_input2: 0,
+        };
+        let prices = [Some(1.), Some(1.)];
+        let lanes = [lane];
+        let mut params = TakerSizingParams {
+            token_in_idx: 1,
+            token_out_idx: 0,
+            market_rate: 1.02,
+            volume_buffer: 0.25,
+            min_trade_usd: 0.,
+            max_trade_usd: 100.,
+            extra_edge_bps: 0.,
+            allow_risk_credit: true,
+            max_risk_credit_bps: 500,
+        };
+        let sz = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
+        assert!((sz.ideal_amount_in_raw as f64 / 1e18 - 69.31).abs() < 0.1);
+        assert!(sz.buffered_notional_usd < 51.98);
+        let growth = sz.expected_output_raw as f64 / 1e6 - sz.buffered_notional_usd;
+        assert!(
+            growth <= sz.output_category_room_usd,
+            "growth {growth} exceeds room, {sz:?}"
+        );
+
+        params.volume_buffer = 0.;
+        let limit = 51_980_000_000_000_000_001;
+        let limited =
+            size_taker_swap_local_with_limit(&s, &prices, &lanes, &params, limit).unwrap();
+        assert!(limited.buffered_amount_in_raw <= limit);
+        assert!(
+            limited.expected_output_raw as f64 / 1e6 - limited.buffered_notional_usd
+                <= limited.output_category_room_usd
+        );
+
+        // With a refund the economic optimum can reduce inventory value.
+        params.market_rate = 0.995;
+        let mut full = Word::zero();
+        full.or_bits(0, 24, (200_000_000_000_000_000_000u128 >> 52) | (52 << 16))
+            .unwrap();
+        s.page_words[usize::from(SLOT_CATEGORY_CAP)] = full;
+        let reducing = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
+        assert_eq!(reducing.output_category_room_usd, 0.);
+        assert!(reducing.expected_output_raw as f64 / 1e6 < reducing.buffered_notional_usd);
+
+        // The token cap permits about 52 units. At this rate the midpoint
+        // increases category exposure, but a 50-unit trade reduces it.
+        let mut token_cap = Word::zero();
+        token_cap
+            .or_bits(0, 24, (152_000_000u128 >> 12) | (12 << 16))
+            .unwrap();
+        token_cap.or_bits(24, 24, 0x00ff_ffff).unwrap();
+        s.page_words[usize::from(SLOT_TOKEN_CAP)] = token_cap;
+        let room = s.token_cap_raw(0) - s.tokens[0].physical_balance;
+        params.market_rate = 1.01;
+        for max in [50., 100.] {
+            params.max_trade_usd = max;
+            let trade = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
+            assert_eq!(trade.output_category_room_usd, 0.);
+            assert!(trade.buffered_notional_usd >= 50.);
+            assert!(trade.expected_output_raw <= room);
+            assert!(trade.expected_output_raw as f64 / 1e6 < trade.buffered_notional_usd);
+            assert!(trade.expected_output_raw > trade.min_amount_out_raw);
+        }
+    }
+
+    #[test]
+    fn signed_allocation_stays_on_the_decreasing_branch() {
+        let curve = MooseCurveRaw {
+            input_scale: 1.,
+            output_scale: None,
+            r0_wad: 1e18,
+            r1_wad: -1e17,
+            r2_wad: 6e17,
+            max_input_raw: 1,
+        };
+        // One raw unit would already be past the turn at 1/6.
+        assert!(extract_depth_lane(&curve, 0).is_none());
+        let scaled = MooseCurveRaw {
+            input_scale: 1e6,
+            max_input_raw: 1_000_000,
+            ..curve
+        };
+        let lane = extract_depth_lane(&scaled, 6).unwrap();
+        assert_eq!(lane.max_input_raw, 166_666);
+        let modeled = moose_modeled_output_human(1e6, 1., std::slice::from_ref(&lane), 1.);
+        assert!(modeled > 0. && modeled <= 1. / 6.);
+        let two = moose_modeled_output_human(1e6, 1., &[lane.clone(), lane], 0.2);
+        let exact = 2. * 0.1 * (1. - 0.05 * 0.1 + 0.1 * 0.1 * 0.1);
+        assert!((two - exact).abs() < 1e-10);
+        for (k1, k2, drop, want) in [
+            (0., 0., 0., 1.),
+            (0., -1., 0.1, 0.),
+            (0., 1., 0., 0.),
+            (1., -2., 0., 0.),
+            (1., -2., 0.25, 0.5),
+            (1., -2., 1., 0.5),
+            (1., -2., 0.1875, 0.25),
+            (0., 2., 0.25, 0.5),
+        ] {
+            let pre = PrecomputedLane {
+                k1,
+                k2,
+                offset: 0.,
+                cap: 1.,
+            };
+            assert_eq!(pre.alloc(drop), want);
+            assert_eq!(marginal_allocation(k1, k2, drop, 1.), want);
+        }
+    }
+
+    #[test]
     fn depth_extraction_strips_stale_r0_and_normalizes_input_scale() {
         // Real Moose curve shape: USDC (6 dec) -> WMON (18 dec), r0 = 123.5689e18, r1 = -1.4419e13
         let c1 = MooseCurveRaw {
@@ -1421,7 +1650,7 @@ mod tests {
             output_scale: None,
             r0_wad: 123.568965587e18,
             r1_wad: -14_419_659_196_258.0,
-            r2_wad: 766_012_670.0, // positive convex r2 -> conservatively clamped to 0
+            r2_wad: 766_012_670.0, // positive curvature retained up to the turning point
             max_input_raw: 3_471_683_793,
         };
         // Identical liquidity depth at a 2x stale r0 (proportional r1): must yield identical k1!
@@ -1436,7 +1665,8 @@ mod tests {
         let d1 = extract_depth_lane(&c1, 6).unwrap();
         let d2 = extract_depth_lane(&c2, 6).unwrap();
         assert_eq!(d1.slope_wad_per_input, d2.slope_wad_per_input);
-        assert_eq!(d1.quad_wad_per_input2, 0);
+        assert!(d1.quad_wad_per_input2 < 0);
+        assert!(d1.to_abi_tuple().is_none());
         assert!(d2.quad_wad_per_input2 > 0);
         // Check non-decimal input_scale invariance (input_scale = 100 * 10^6 => 100x larger scale_ratio)
         let c3 = MooseCurveRaw {
@@ -1575,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn outer_gas_limit_accounts_for_real_proxy_depth_and_dust_at_unit_multiplier() {
+    fn outer_gas_limit_accounts_for_real_proxy_depth() {
         let g_direct = compute_taker_outer_gas_limit(11_461_878, 9_808_197, 650_000, false, true);
         let g_fl = compute_taker_outer_gas_limit(11_461_878, 9_808_197, 650_000, true, true);
         // Must clear MooseAggregator 6-frame (direct) and 10-frame (FastLane) 63/64 checks!
@@ -1584,13 +1814,20 @@ mod tests {
         assert!(g_fl <= MONAD_MAX_TX_GAS);
         let g_huge = compute_taker_outer_gas_limit(40_000_000, 29_000_000, 1_000_000, true, true);
         assert_eq!(g_huge, MONAD_MAX_TX_GAS);
+    }
 
-        // Rebasing dust rule matches PropAMMInventory.transferDust: ceil((shareDust(m) + 1) * m / 1e18)
-        assert_eq!(transfer_dust(false, 1_000_000_000_000_000_000), 0);
-        assert_eq!(transfer_dust(true, 1_000_000_000_000_000_000), 3);
-        assert_eq!(transfer_dust(true, 1_050_000_000_000_000_000), 4);
-        assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 8);
-        assert_eq!(transfer_dust(true, 105_000_000_000_000_000), 3);
+    #[test]
+    fn xstock_transfer_dust_matches_one_share_rounded_up_with_two_unit_minimum() {
+        const WAD: u128 = 1_000_000_000_000_000_000;
+        assert_eq!(transfer_dust(false, WAD), 0);
+        assert_eq!(transfer_dust(true, 0), 0);
+        assert_eq!(transfer_dust(true, 105_000_000_000_000_000), 2);
+        assert_eq!(transfer_dust(true, WAD), 2);
+        assert_eq!(transfer_dust(true, 1_050_000_000_000_000_000), 2);
+        assert_eq!(transfer_dust(true, 2 * WAD), 2);
+        assert_eq!(transfer_dust(true, 2 * WAD + 1), 3);
+        assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 3);
+        assert_eq!(transfer_dust(true, 10 * WAD), 10);
     }
 
     #[test]
@@ -1748,7 +1985,7 @@ mod tests {
                     quad_wad_per_input2: if next_u64(&mut rng) & 1 == 0 {
                         0
                     } else {
-                        (next_f64(&mut rng, 0.0, 5e-5) * 1e18) as u128
+                        (next_f64(&mut rng, 0.0, 5e-5) * 1e18) as i128
                     },
                 });
             }

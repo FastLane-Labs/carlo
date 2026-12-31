@@ -286,6 +286,32 @@ impl RpcBatchRequest {
     }
 }
 
+/// Per-asset results for the pinned issuer snapshot. Missing reads never replace known schedules.
+#[derive(Default, Debug)]
+pub struct XStockScheduleReads {
+    pub observed: Vec<([u8; 20], XStockTokenSchedule)>,
+    pub unavailable: Vec<[u8; 20]>,
+}
+
+impl XStockScheduleReads {
+    pub(crate) fn into_observed(self) -> Vec<([u8; 20], XStockTokenSchedule)> {
+        for token in self.unavailable {
+            tracing::warn!(token = %format_address(&token), "issuer schedule unavailable, preserving prior observation");
+        }
+        self.observed
+    }
+}
+fn decode_taker_spread(word: &[u8]) -> Result<u64> {
+    if word.len() != 32 || word[..24].iter().any(|&b| b != 0) {
+        bail!("invalid defaultExtraSpreadUnits response");
+    }
+    let units = u64::from_be_bytes(word[24..].try_into().unwrap());
+    if units >= 1_000_000 {
+        bail!("invalid defaultExtraSpreadUnits value");
+    }
+    Ok(units)
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     urls: Vec<String>,
@@ -437,6 +463,11 @@ impl RpcClient {
                             ));
                             continue;
                         }
+                        if matches!(code, Some(-32602..=-32600))
+                            || matches!(status.as_u16(), 401 | 403)
+                        {
+                            bail!("RPC request rejected permanently for {method}: {msg}");
+                        }
                         return Err(anyhow!("rpc {method}: {msg}"));
                     }
                     if status.as_u16() == 429 || status.is_server_error() {
@@ -502,7 +533,7 @@ impl RpcClient {
             }));
         }
         let mut last_err = None;
-        for url in &self.urls {
+        'peers: for (peer, url) in self.urls.iter().enumerate() {
             let safe_url = redact_rpc_url(url);
             match self.http.post(url).json(&batch).send().await {
                 Ok(resp) => {
@@ -525,19 +556,29 @@ impl RpcClient {
                         else {
                             continue;
                         };
-                        let item_res = if let Some(err_obj) =
-                            item.get("error").filter(|v| !v.is_null())
-                        {
-                            let msg = err_obj
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown rpc error");
-                            Err(anyhow!("rpc batch error: {msg}"))
-                        } else if let Some(res) = item.get("result") {
-                            Ok(res.clone())
-                        } else {
-                            Err(anyhow!("missing result in rpc batch item"))
-                        };
+                        let item_res =
+                            if let Some(err_obj) = item.get("error").filter(|v| !v.is_null()) {
+                                let msg = err_obj
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown rpc error");
+                                let code = err_obj.get("code").and_then(Value::as_i64);
+                                // Retry only a pinned, read-only storage batch on another peer.
+                                if peer + 1 < self.urls.len()
+                                    && is_failover_rpc_error(status, code, msg)
+                                    && requests.iter().all(|r| {
+                                        r.method == "eth_getStorageAt"
+                                            && r.params[2]["blockHash"].is_string()
+                                    })
+                                {
+                                    continue 'peers;
+                                }
+                                Err(anyhow!("rpc batch error: {msg}"))
+                            } else if let Some(res) = item.get("result") {
+                                Ok(res.clone())
+                            } else {
+                                Err(anyhow!("missing result in rpc batch item"))
+                            };
                         match by_id.entry(id) {
                             std::collections::hash_map::Entry::Occupied(mut occ) => {
                                 *occ.get_mut() =
@@ -588,16 +629,22 @@ impl RpcClient {
             .get("number")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("missing block number for tag {tag}"))?;
-        let hash_hex = blk.get("hash").and_then(|v| v.as_str()).unwrap_or("0x");
+        let hash_hex = blk
+            .get("hash")
+            .and_then(Value::as_str)
+            .context("missing block hash")?;
         let base_hex = blk
             .get("baseFeePerGas")
             .and_then(|v| v.as_str())
-            .unwrap_or("0x0");
+            .context("missing base fee")?;
         let timestamp = blk
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(|s| parse_hex_u64(s).ok());
-        let block_hash = parse_hex_word(hash_hex).map(|w| w.0).unwrap_or([0u8; 32]);
+            .map(parse_hex_u64)
+            .transpose()?;
+        let block_hash: [u8; 32] = parse_hex_data_bytes(hash_hex)?
+            .try_into()
+            .map_err(|_| anyhow!("invalid block hash length"))?;
         Ok(BlockHead {
             block_number: parse_hex_u64(num_hex)?,
             block_hash,
@@ -629,24 +676,21 @@ impl RpcClient {
         parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad nonce result"))?)
     }
 
-    /// Reads canonical nonce and native MON balance pinned to `head_block` (falling back to
-    /// `"latest"` only if an RPC endpoint rejects historical block tags), plus `"pending"` nonce.
-    pub async fn get_account_snapshot(&self, address: [u8; 20], head_block: u64) -> Result<SenderAccountSnapshot> {
+    /// Resolve confirmed nonce and balance at the requested height, plus the pending nonce.
+    pub async fn get_account_snapshot(
+        &self,
+        address: [u8; 20],
+        head_block: u64,
+    ) -> Result<SenderAccountSnapshot> {
         let block_tag = format!("0x{head_block:x}");
         let (latest_res, pending_res, bal_res) = tokio::join!(
             self.get_nonce(address, &block_tag),
             self.get_nonce(address, "pending"),
             self.get_balance_at(address, &block_tag),
         );
-        let latest_nonce = match latest_res {
-            Ok(n) => n,
-            Err(_) => self.get_nonce(address, "latest").await?,
-        };
-        let pending_nonce = pending_res.unwrap_or(latest_nonce);
-        let balance_wei = match bal_res {
-            Ok(b) => b,
-            Err(_) => self.get_balance_at(address, "latest").await?,
-        };
+        let latest_nonce = latest_res?;
+        let pending_nonce = pending_res?;
+        let balance_wei = bal_res?;
         Ok(SenderAccountSnapshot {
             address,
             latest_nonce,
@@ -752,8 +796,27 @@ impl RpcClient {
         Ok((head, control))
     }
 
-    /// Reads `(allowRiskCredit, maxRiskCreditBps, defaultExtraSpreadUnits)` from a deployed
-    /// `PropAMMMooseTaker` contract for startup config cross-checking.
+    /// Read the inherited spread at bootstrap and resnapshot, never during planning.
+    pub(crate) async fn seed_taker_spread(&self, snap: &mut DecodedPoolSnapshot, tag: &str) {
+        if snap.taker_contract == [0; 20] {
+            return;
+        }
+        match self
+            .eth_call_at(
+                snap.taker_contract,
+                &function_selector("defaultExtraSpreadUnits()"),
+                tag,
+            )
+            .await
+            .and_then(|word| decode_taker_spread(&word))
+        {
+            Ok(units) => snap.taker_default_spread_units = Some(units),
+            Err(err) => {
+                tracing::warn!(error=%err, "inherited taker spread unavailable at snapshot")
+            }
+        }
+    }
+
     pub async fn read_moose_taker_risk_policy_at(
         &self,
         taker_contract: [u8; 20],
@@ -772,9 +835,7 @@ impl RpcClient {
         }
         let allow = allow_ret[31] != 0;
         let max_cap = u16::from_be_bytes([cap_ret[30], cap_ret[31]]);
-        let mut s_bytes = [0u8; 8];
-        s_bytes.copy_from_slice(&spread_ret[24..32]);
-        let default_spread = u64::from_be_bytes(s_bytes);
+        let default_spread = decode_taker_spread(&spread_ret)?;
         Ok((allow, max_cap, default_spread))
     }
 
@@ -958,47 +1019,35 @@ impl RpcClient {
         if res.is_null() {
             return Ok(None);
         }
-        let status = parse_hex_u64(res.get("status").and_then(|v| v.as_str()).unwrap_or("0x0"))? == 1;
-        let block_number = parse_hex_u64(res.get("blockNumber").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
+        let field = |name: &str| {
+            res.get(name)
+                .and_then(Value::as_str)
+                .with_context(|| format!("missing receipt {name}"))
+        };
+        let status = match parse_hex_u64(field("status")?)? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid receipt status"),
+        };
+        let block_number = parse_hex_u64(field("blockNumber")?)?;
         let tx_index = res
             .get("transactionIndex")
-            .and_then(|v| v.as_str())
-            .and_then(|s| parse_hex_u64(s).ok())
-            .and_then(|n| u32::try_from(n).ok());
-        let gas_used = parse_hex_u64(res.get("gasUsed").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
-        let effective_gas_price = parse_hex_u128(
-            res.get("effectiveGasPrice")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0x0"),
-        )?;
-        let mut logs = Vec::new();
-        if let Some(arr) = res.get("logs").and_then(|v| v.as_array()) {
-            for item in arr {
-                let addr_str = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
-                let Ok(addr) = carlo_core::wire::parse_address(addr_str) else {
-                    continue;
-                };
-                let mut topics = Vec::new();
-                if let Some(ts) = item.get("topics").and_then(|v| v.as_array()) {
-                    for t in ts {
-                        if let Some(ts_str) = t.as_str()
-                            && let Ok(w) = parse_hex_word(ts_str) {
-                                topics.push(w.0);
-                            }
-                    }
-                }
-                let data = item
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_hex_bytes(s).ok())
-                    .unwrap_or_default();
-                logs.push(ReceiptLog {
-                    address: addr,
-                    topics,
-                    data,
-                });
-            }
-        }
+            .and_then(Value::as_str)
+            .map(parse_hex_u64)
+            .transpose()?
+            .map(u32::try_from)
+            .transpose()?;
+        // Used for sender balance reconciliation, so a missing cost is not a zero-cost inclusion.
+        let gas_used = parse_hex_u64(field("gasUsed")?)?;
+        let effective_gas_price = parse_hex_u128(field("effectiveGasPrice")?)?;
+        let logs = parse_rpc_chain_logs(res.get("logs").context("receipt missing logs")?)?
+            .into_iter()
+            .map(|l| ReceiptLog {
+                address: l.address,
+                topics: l.topics,
+                data: l.data,
+            })
+            .collect();
         Ok(Some(TxReceipt {
             status,
             block_number,
@@ -1036,10 +1085,7 @@ impl RpcClient {
     pub async fn read_xstock_issuer_multiplier_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
         let sel = *SEL_GET_CURRENT_MULTIPLIER;
         let ret = self.eth_call_at(token, &sel, block_tag).await?;
-        if ret.len() < 32 {
-            bail!("short getCurrentMultiplier response ({} bytes)", ret.len());
-        }
-        Ok(u128_from_word(&ret[0..32]))
+        decode_multiplier(&ret).context("invalid getCurrentMultiplier tuple")
     }
 
     /// Reads initial Backed xStock multiplier schedules (`getCurrentMultiplier()` + raw slots
@@ -1050,9 +1096,9 @@ impl RpcClient {
         tokens: &[[u8; 20]],
         block_tag: &str,
         block_timestamp: Option<u64>,
-    ) -> Vec<([u8; 20], XStockTokenSchedule)> {
+    ) -> Result<XStockScheduleReads> {
         if tokens.is_empty() {
-            return Vec::new();
+            return Ok(XStockScheduleReads::default());
         }
         let call_data = format!("0x{}", hex::encode(*SEL_GET_CURRENT_MULTIPLIER));
         let mut reqs = Vec::with_capacity(tokens.len() * 4);
@@ -1075,48 +1121,34 @@ impl RpcClient {
                 json!([addr_hex, "0x10c", block_tag]),
             ));
         }
-        let Ok(results) = self.call_batch(&reqs).await else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(tokens.len());
+        let results = self.call_batch(&reqs).await?;
+        let mut out = XStockScheduleReads::default();
         for (i, &tok) in tokens.iter().enumerate() {
             let base = i * 4;
-            if base + 3 >= results.len() {
-                break;
-            }
-            let live_mult = results[base]
-                .as_ref()
-                .ok()
+            let word = |idx: usize| {
+                results
+                    .get(base + idx)?
+                    .as_ref()
+                    .ok()?
+                    .as_str()
+                    .and_then(|s| parse_hex_word(s).ok())
+                    .map(|w| w.0)
+            };
+            let live = results
+                .get(base)
+                .and_then(|r| r.as_ref().ok())
                 .and_then(Value::as_str)
                 .and_then(|s| parse_hex_bytes(s).ok())
-                .filter(|b| b.len() >= 32)
-                .map(|b| u128_from_word(&b[0..32]))
-                .unwrap_or(0);
-            let last_mult = results[base + 1]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_word(s).ok())
-                .map(|w| u128_from_word(&w.0))
-                .unwrap_or(0);
-            let new_mult = results[base + 2]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_word(s).ok())
-                .map(|w| u128_from_word(&w.0))
-                .unwrap_or(0);
-            let act_time = results[base + 3]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_word(s).ok())
-                .map(|w| {
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&w.0[24..32]);
-                    u64::from_be_bytes(b)
-                })
-                .unwrap_or(0);
+                .and_then(|data| decode_multiplier(&data));
+            let (Some(live_mult), Some(last), Some(new), Some(activation)) =
+                (live, word(1), word(2), word(3))
+            else {
+                out.unavailable.push(tok);
+                continue;
+            };
+            let last_mult = u128_from_word(&last);
+            let new_mult = u128_from_word(&new);
+            let act_time = u64::from_be_bytes(activation[24..].try_into().unwrap());
 
             let sched = if new_mult != 0 && last_mult != 0 {
                 let consistent = if live_mult == 0 {
@@ -1158,10 +1190,12 @@ impl RpcClient {
                 None
             };
             if let Some(s) = sched {
-                out.push((tok, s));
+                out.observed.push((tok, s));
+            } else {
+                out.unavailable.push(tok);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Installs a stateful EVM log filter (`eth_newFilter`) matching `addresses` and any topic0 in `topics0`.
@@ -1555,13 +1589,23 @@ impl RpcClient {
         prop_amm: [u8; 20],
         block_tag: &str,
     ) -> Result<([u8; 20], [u8; 20])> {
-        let ref_sel = function_selector("gasRefiller()");
-        let lend_sel = function_selector("lendingManager()");
-        let (ref_ret, lend_ret) = tokio::try_join!(
-            self.eth_call_at(prop_amm, &ref_sel, block_tag),
-            self.eth_call_at(prop_amm, &lend_sel, block_tag),
-        )?;
-        Ok((decode_address_return(&ref_ret)?, decode_address_return(&lend_ret)?))
+        tokio::try_join!(
+            self.read_role_at(prop_amm, "gasRefiller()", block_tag),
+            self.read_role_at(prop_amm, "lendingManager()", block_tag),
+        )
+    }
+
+    pub(crate) async fn read_role_at(
+        &self,
+        prop_amm: [u8; 20],
+        method: &str,
+        tag: &str,
+    ) -> Result<[u8; 20]> {
+        decode_address_return(
+            &self
+                .eth_call_at(prop_amm, &function_selector(method), tag)
+                .await?,
+        )
     }
 
     /// Reads `PropAMM.isApprovedUpdater(account)` at `block_tag`.
@@ -1687,8 +1731,10 @@ pub(crate) fn is_failover_rpc_error(status: reqwest::StatusCode, code: Option<i6
         || lower.contains("overloaded")
         || lower.contains("try again")
         || lower.contains("bad gateway")
+        || lower.contains("unknown block")
         || lower.contains("header not found")
         || lower.contains("block not found")
+        || lower.contains("block hash not found")
         || lower.contains("missing trie node")
         || lower.contains("internal error")
 }
@@ -1723,7 +1769,7 @@ fn u128_from_word(word: &[u8]) -> u128 {
 fn parse_hex_u64(s: &str) -> Result<u64> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if stripped.is_empty() {
-        return Ok(0);
+        bail!("empty RPC quantity");
     }
     u64::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u64: {s}"))
 }
@@ -1731,7 +1777,7 @@ fn parse_hex_u64(s: &str) -> Result<u64> {
 fn parse_hex_u128(s: &str) -> Result<u128> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if stripped.is_empty() {
-        return Ok(0);
+        bail!("empty RPC quantity");
     }
     u128::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u128: {s}"))
 }
@@ -1772,27 +1818,28 @@ fn parse_rpc_chain_logs(val: &Value) -> Result<Vec<ChainLog>> {
         if item.get("removed").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        let Some(addr_str) = item.get("address").and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(address) = parse_address(addr_str) else {
-            continue;
-        };
-        let mut topics = Vec::new();
-        if let Some(ts) = item.get("topics").and_then(Value::as_array) {
-            for t in ts {
-                if let Some(ts_str) = t.as_str()
-                    && let Ok(w) = parse_hex_word(ts_str)
-                {
-                    topics.push(w.0);
-                }
-            }
-        }
-        let data = item
-            .get("data")
-            .and_then(Value::as_str)
-            .and_then(|s| parse_hex_bytes(s).ok())
-            .unwrap_or_default();
+        let address = parse_address(
+            item.get("address")
+                .and_then(Value::as_str)
+                .context("missing log address")?,
+        )?;
+        let topics = item
+            .get("topics")
+            .and_then(Value::as_array)
+            .context("missing log topics")?
+            .iter()
+            .map(|t| {
+                let bytes = parse_hex_data_bytes(t.as_str().context("invalid log topic")?)?;
+                bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("expected 32-byte log topic"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let data = parse_hex_data_bytes(
+            item.get("data")
+                .and_then(Value::as_str)
+                .context("missing log data")?,
+        )?;
         out.push(ChainLog {
             address,
             topics,
@@ -1802,8 +1849,17 @@ fn parse_rpc_chain_logs(val: &Value) -> Result<Vec<ChainLog>> {
     Ok(out)
 }
 
+// IXStock.getCurrentMultiplier returns three uint256 words. Only the first
+// enters the local schedule, whose multiplier is represented as u128.
+fn decode_multiplier(data: &[u8]) -> Option<u128> {
+    (data.len() == 96 && data[..16] == [0; 16]).then(|| u128_from_word(&data[..32]))
+}
+
 fn parse_hex_word(s: &str) -> Result<Word> {
     let raw = parse_hex_bytes(s)?;
+    if raw.is_empty() {
+        bail!("missing RPC word");
+    }
     if raw.len() > 32 {
         bail!("storage word longer than 32 bytes");
     }
@@ -1816,6 +1872,18 @@ fn parse_hex_word(s: &str) -> Result<Word> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn missing_rpc_values_are_not_zeroes() {
+        assert!(parse_hex_u64("0x").is_err());
+        assert!(parse_hex_u128("").is_err());
+        assert_eq!(parse_hex_u128("0x0").unwrap(), 0);
+        let mut logs = json!([{"address":format_address(&[1;20]),"topics":[]}]);
+        assert!(parse_rpc_chain_logs(&logs).is_err());
+        logs[0]["data"] = json!("0x");
+        assert!(parse_rpc_chain_logs(&logs).is_ok());
+        logs[0]["topics"] = json!(["0x01"]);
+        assert!(parse_rpc_chain_logs(&logs).is_err());
+    }
     #[test]
     fn failover_classifies_rate_limits_and_preserves_deterministic_reverts() {
         assert!(is_failover_rpc_error(
@@ -2213,9 +2281,17 @@ mod tests {
                             .iter()
                             .map(|it| {
                                 let id = it["id"].clone();
+                                if it["params"][0].as_str() == Some(&format_address(&[0x98;20])) && it["params"][1] == "0x10b" {
+                                    return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"missing slot"}});
+                                }
                                 let method = it["method"].as_str().unwrap_or("");
                                 let result = if method == "eth_call" {
-                                    format!("0x{}", hex::encode(Word::from_u128(m_old).0))
+                                    let mut tuple = hex::encode(Word::from_u128(m_old).0);
+                                    if it["params"][0]["to"] != format_address(&[0x97; 20]) {
+                                        tuple.push_str(&hex::encode(Word::from_u128(m_new).0));
+                                        tuple.push_str(&hex::encode(Word::from_u64(act_ts).0));
+                                    }
+                                    format!("0x{tuple}")
                                 } else {
                                     let slot = it["params"][1].as_str().unwrap_or("");
                                     match slot {
@@ -2262,8 +2338,11 @@ mod tests {
 
         // 1. Cold-start batched schedule read captures pending future split from slots 0x106/0x10b/0x10c.
         let seeded = client
-            .read_xstock_schedules_at(&[spyx], "0x64", Some(act_ts - 60))
-            .await;
+            .read_xstock_schedules_at(&[spyx, [0x97; 20], [0x98; 20]], "0x64", Some(act_ts - 60))
+            .await
+            .unwrap();
+        assert_eq!(seeded.unavailable, vec![[0x97; 20], [0x98; 20]]);
+        let seeded = seeded.observed;
         assert_eq!(seeded.len(), 1);
         assert_eq!(seeded[0].0, spyx);
         assert_eq!(seeded[0].1.last_multiplier, m_old);
@@ -2385,5 +2464,85 @@ mod tests {
             "read_prop_amm_name_at must read immutable bytecode via eth_getCode, not eth_call"
         );
         server.abort();
+    }
+
+    async fn pinned_read_peers(first_error: &'static str) -> RpcClient {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let mut urls = vec![];
+        for first in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", listener.local_addr().unwrap()));
+            tokio::spawn(async move {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut buf = vec![];
+                let request: Value = loop {
+                    assert_ne!(c.read_buf(&mut buf).await.unwrap(), 0);
+                    if let Some(end) = buf.windows(4).position(|b| b == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice(&buf[end + 4..])
+                    {
+                        break body;
+                    }
+                };
+                let reply = |call: &Value| {
+                    assert_eq!(
+                        call["params"].as_array().unwrap().last().unwrap()["blockHash"],
+                        format!("0x{}", "02".repeat(32))
+                    );
+                    if first {
+                        json!({"id":call["id"],"error":{"code":-32602,"message":first_error}})
+                    } else {
+                        json!({"id":call["id"],"result":"0x10"})
+                    }
+                };
+                let body = match request.as_array() {
+                    Some(items) => Value::Array(items.iter().map(reply).collect()),
+                    None => reply(&request),
+                }
+                .to_string();
+                c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            });
+        }
+        RpcClient::new(urls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pinned_storage_reads_retry_missing_hashes_but_reject_malformed_params() {
+        for message in [
+            "unknown block",
+            "block hash not found",
+            "invalid params: malformed block hash",
+        ] {
+            let single = pinned_read_peers(message)
+                .await
+                .get_storage_word_at_block_hash([1; 20], 2, [2; 32])
+                .await;
+            let batch = pinned_read_peers(message)
+                .await
+                .get_storage_words_at_block_hash([1; 20], &[2, 3], [2; 32])
+                .await;
+            if message.starts_with("invalid params") {
+                assert!(single.unwrap_err().to_string().contains(message));
+                assert!(batch.unwrap_err().to_string().contains(message));
+            } else {
+                assert_eq!(single.unwrap(), Word::from_u64(16));
+                assert_eq!(batch.unwrap(), vec![Word::from_u64(16); 2]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_block_retries_same_hash_on_another_endpoint() {
+        let rpc = pinned_read_peers("unknown block").await;
+        let v = rpc
+            .call_inner(
+                "eth_getBalance",
+                json!([format_address(&[1;20]),{"blockHash":format!("0x{}","02".repeat(32))}]),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v, "0x10");
     }
 }

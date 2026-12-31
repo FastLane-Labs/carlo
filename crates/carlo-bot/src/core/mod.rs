@@ -15,9 +15,8 @@ mod recovery;
 use crate::protocol::{ActionBuf, Command, Event};
 use crate::strategy::Strategy;
 use crate::world::{CachedPairDepth, WorldState};
-use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
-use carlo_core::proposal_tree::ProposalKey;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -53,9 +52,6 @@ pub struct EngineCore<S: Strategy> {
     /// Dispatches whose pre-broadcast outcome timed out and quarantined their sender for RPC
     /// reconciliation while preserving dispatch identity for any late `TxBroadcast` or receipt.
     pre_broadcast_timed_out: HashSet<u64>,
-    /// Pre-`BlockEnd` `TxnEnd` inclusions that arrived for an unseen or inactive `proposal_id`,
-    /// replayed cleanly once that proposal becomes active (or discarded on rejection/finality).
-    buffered_inclusions: BTreeMap<ProposalKey, Vec<ChainTxInclusion>>,
     resnap_in_flight: bool,
     active_resnap: Option<QueuedResnap>,
     queued_resnap: Option<QueuedResnap>,
@@ -112,7 +108,6 @@ impl<S: Strategy> EngineCore<S> {
             active_assignments: HashMap::new(),
             scheduled_send_at: HashMap::new(),
             pre_broadcast_timed_out: HashSet::new(),
-            buffered_inclusions: BTreeMap::new(),
             resnap_in_flight: false,
             active_resnap: None,
             queued_resnap: None,
@@ -193,7 +188,7 @@ impl<S: Strategy> EngineCore<S> {
 
     #[cfg(test)]
     pub(crate) fn buffered_inclusions_len(&self) -> usize {
-        self.buffered_inclusions.len()
+        self.world.chain.deferred_inclusion_groups()
     }
 
     /// Next monotonic wakeup deadline requested by either the active [`Strategy`] or Core timers.
@@ -206,7 +201,7 @@ impl<S: Strategy> EngineCore<S> {
         }
         // If any tx is pending, wake on the anchored in-flight tick cadence.
         if !self.world.in_flight.is_empty() {
-            let poll_wait = Duration::from_millis(self.world.cfg.runtime.in_flight_tick_ms.max(1));
+            let poll_wait = Duration::from_millis(self.world.cfg.runtime.in_flight_tick_ms);
             let anchor = self.in_flight_tick_anchor.unwrap_or(self.world.now);
             let candidate = anchor + poll_wait;
             earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));
@@ -262,8 +257,9 @@ impl<S: Strategy> EngineCore<S> {
             let mut actions = std::mem::take(&mut self.actions_buf);
             actions.drain();
             self.strategy.on_event(&self.world, &event, &mut actions);
+            let first_dispatch = self.next_dispatch_id;
             for action in actions.drain() {
-                self.translate_action(action, cmds);
+                self.translate_action(action, first_dispatch, cmds);
             }
             self.actions_buf = actions;
             // Drain any rejection follow-ups AFTER the entire primary batch has run so mid-batch
@@ -559,11 +555,11 @@ impl<S: Strategy> EngineCore<S> {
         let Some(entry) = self.world.moose_depths.get_mut(&upd.pair) else {
             return;
         };
-        if !entry
+        if entry
             .depth
             .stream
             .as_ref()
-            .is_some_and(|s| s.material_id == upd.material_id)
+            .is_none_or(|s| s.material_id != upd.material_id)
         {
             return;
         }
@@ -594,8 +590,9 @@ impl<S: Strategy> EngineCore<S> {
                 return;
             }
             let mut current = std::mem::take(&mut self.followup_buf);
+            let first_dispatch = self.next_dispatch_id;
             for action in current.drain() {
-                self.translate_action(action, cmds);
+                self.translate_action(action, first_dispatch, cmds);
             }
             if self.followup_buf.is_empty() {
                 self.followup_buf = current;

@@ -53,6 +53,39 @@ pub enum TxRouteIntent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuctionOptions {
+    pub execute_on_loss: bool,
+    pub pay_bid_on_fail: bool,
+    pub maker_contract_funding: bool,
+}
+impl Default for AuctionOptions {
+    fn default() -> Self {
+        Self {
+            execute_on_loss: true,
+            pay_bid_on_fail: false,
+            maker_contract_funding: false,
+        }
+    }
+}
+impl AuctionOptions {
+    pub fn route(
+        self,
+        fastlane_auction: [u8; 20],
+        bid_wei: u128,
+        target_block: u64,
+        bid_funded_by_contract: bool,
+    ) -> TxRouteIntent {
+        TxRouteIntent::FastLaneBid {
+            fastlane_auction,
+            bid_wei,
+            target_block,
+            bid_funded_by_contract,
+            execute_on_loss: self.execute_on_loss,
+            pay_bid_on_fail: self.pay_bid_on_fail,
+        }
+    }
+}
 impl TxRouteIntent {
     /// Constructs a standard `FastLaneBid` route (`execute_on_loss = true`, `pay_bid_on_fail = false`).
     #[inline]

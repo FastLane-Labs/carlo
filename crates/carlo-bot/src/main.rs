@@ -79,6 +79,12 @@ enum Command {
         no_shadow_first: bool,
         #[arg(long, default_value_t = 100_000.0)]
         token_cap_usd: f64,
+        /// Enable only the named token (repeatable).
+        #[arg(long = "enable-token", value_name = "SYMBOL")]
+        enable_tokens: Vec<String>,
+        /// Enable one direction of a pair (repeatable).
+        #[arg(long = "enable-pair", value_name = "IN/OUT")]
+        enable_pairs: Vec<String>,
         #[arg(long, default_value_t = 100_000.0)]
         category_cap_usd: f64,
         #[arg(long)]
@@ -225,6 +231,8 @@ async fn async_main() -> Result<()> {
         Command::PlanSetup {
             config,
             no_shadow_first,
+            enable_tokens,
+            enable_pairs,
             token_cap_usd,
             category_cap_usd,
             taker_address,
@@ -250,6 +258,8 @@ async fn async_main() -> Result<()> {
                 &config,
                 SetupPlanOptions {
                     enable_shadow_first: !no_shadow_first,
+                    enable_tokens,
+                    enable_pairs,
                     token_cap_usd,
                     category_cap_usd,
                     taker_address,
@@ -277,12 +287,13 @@ async fn async_main() -> Result<()> {
             pin_cpu,
             busy_poll,
         } => {
-            let (shutdown_rx, prepare_rx) = spawn_process_shutdown_signals();
+            let (shutdown_rx, prepare_rx, force_rx) = spawn_process_shutdown_signals();
             let (cfg, ignored) = load_config_for_run_with_diagnostics(&config, shadow_mode)?;
             warn_ignored_config_keys(&config, &ignored);
             let mut builder = RuntimeBuilder::standard(cfg, shadow_mode)
                 .with_pin_cpu(pin_cpu)
-                .with_prepare_shutdown(prepare_rx);
+                .with_prepare_shutdown(prepare_rx)
+                .with_shutdown_cancellation(force_rx);
             if busy_poll {
                 builder = builder.with_busy_poll(Some(true));
             }

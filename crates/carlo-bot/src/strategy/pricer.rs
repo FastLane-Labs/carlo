@@ -39,6 +39,45 @@ pub trait ExecutionPricer: 'static {
         inputs: TakerFireInputs,
     ) -> TakerFireDecision;
 
+    /// Price the selected route at its own gas limit. Override for other route preferences.
+    fn price_taker_route(
+        &mut self,
+        world: &WorldState,
+        pair: &str,
+        target: u64,
+        direct_gas: u64,
+        mut inputs: TakerFireInputs,
+    ) -> TakerFireDecision {
+        if inputs.fastlane_available {
+            let decision = self.price_taker(world, pair, target, inputs.clone());
+            if matches!(
+                decision.payment,
+                carlo_core::taker::TakerPayment::FastLane { .. }
+            ) {
+                return decision;
+            }
+            inputs.fastlane_available = false;
+        }
+        inputs.outer_gas_limit = direct_gas;
+        self.price_taker(world, pair, target, inputs)
+    }
+    /// Defaults to the reservation floor. A pricer can add a contingent bid in output units.
+    fn taker_min_out(
+        &self,
+        _world: &WorldState,
+        _decision: &TakerFireDecision,
+        floor: u128,
+        _raw_per_mon: f64,
+    ) -> u128 {
+        floor
+    }
+    fn auction_options(
+        &self,
+        _world: &WorldState,
+        _taker: bool,
+    ) -> carlo_core::execution::AuctionOptions {
+        carlo_core::execution::AuctionOptions::default()
+    }
     /// Selects the EOA tier used for a taker transaction (defaults to [`SenderTier::Any`]).
     fn taker_sender_tier(
         &self,

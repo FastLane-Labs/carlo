@@ -102,20 +102,25 @@ All four sub-traits take `&mut self` (no `Mutex` needed) and `&WorldState`:
 
 ### `RiskPolicy`
 Defined in [`crates/carlo-bot/src/strategy/risk.rs`](../crates/carlo-bot/src/strategy/risk.rs):
-- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` — Authoritative category-halt mask honored by **both** Maker quotes (closes sides to `0`) and Taker planning.
+- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` identifies affected maker categories. To apply a restriction to taking as well, override `evaluate_taker_policy` and set the corresponding `blocked_categories` bit. The [custom strategy example](../crates/carlo-bot/examples/custom_strategy.rs) uses both hooks for category 0.
 - `evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan>` — Maker prices, spreads, and `sides_mask`.
 - `evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay` — `halt_all_taking`, `blocked_categories`, `extra_edge_bps`, `allow_risk_credit`, side overrides, and valuation overlays.
 - `should_push_risk`, `needs_rpc_lending_for_risk`, `build_risk_input_sync` — Lane 2 (`pushRiskParams`) control (return `false` from `needs_rpc_lending_for_risk` for zero-RPC synchronous builds).
+- `exposure_marks(...)` supplies category valuation inputs for both synchronous and asynchronous risk builds. The reference policy prefers live marks and uses stored auxiliary marks when available.
 - `should_push_wrappers`, `build_wrapper_input` — Lane 4 (`pushWrapperParams`) control (proposal-keyed caching in `DefaultRiskPolicy`).
 
 ### `ExecutionPricer`
 Defined in [`crates/carlo-bot/src/strategy/pricer.rs`](../crates/carlo-bot/src/strategy/pricer.rs):
 - `price_maker(...) -> MakerExecutionPrice`, `price_maintenance(...) -> TxFeeQuote`, `price_taker(...) -> TakerFireDecision`.
-- **Monad gas rule:** Monad bills `gas_limit`, **not** `gas_used`. Always price gas against exact `gas_limit` and respect `max_effective_tip_cap`.
+- `price_taker_route(...)` prices the chosen route using its transaction gas limit. A direct send uses its own gas budget even when the first choice was a bundle or an auction.
+- `taker_min_out(...)` returns the settlement floor by default. To recover a contingent FastLane bid, override `ExecutionPricer::taker_min_out` and add the bid in raw output units (`bid_wei / 1e18 × raw_per_mon`, rounded up) to the floor for that payment. The result applies to both the inner trade and the wrapper. Use `auction_options(...)` and `taker_bid_funded_by_contract(...)` to control auction execution and funding.
+
+The default `taker_sender_tier` returns `SenderTier::Any`. The `HighBalance` and `Standard` tiers prefer the configured `senders.high_balance_senders` subset and its complement, respectively. Either can use the other tier when the preferred senders are unavailable. `Specific(address)` requires that sender.
 
 ### `SendScheduler`
 Defined in [`crates/carlo-bot/src/strategy/scheduler.rs`](../crates/carlo-bot/src/strategy/scheduler.rs):
-- `decide_maker(...) -> MakerScheduleDecision` (supports `send_at: Option<Instant>` precision release), `decide_taker(...) -> TakerScheduleDecision`.
+- `decide_maker(...) -> MakerScheduleDecision` supports release at `send_at: Option<Instant>`.
+- `decide_taker(world, pair_label, expected_surplus_usd, window: RangeInclusive<u64>)` selects the target and expiry before pricing and ranking. The inclusive window runs from the later of `head + 1` and `anchor + 1` through `anchor + MOOSE_MAX_ANCHOR_LAG_BLOCKS`. The default scheduler clamps `head + max(1, lookahead_blocks)` to that window and sets expiry to the selected block.
 - `next_wake_at(&self, world)`, `is_quiet_window(&self, world)` (defers background RPC maintenance), `is_fastlane_enabled(&self, world, target_block)`.
 - Sync lifecycle hooks: `on_block`, `on_proposal_rejected`, `on_tx_broadcast` (pre-send `sent_at`), `on_tx_included`.
 
@@ -124,6 +129,12 @@ Defined in [`crates/carlo-bot/src/strategy/planner.rs`](../crates/carlo-bot/src/
 - `plan(&mut self, world, risk, pricer, scheduler, out: &mut ActionBuf)` — Synchronously sizes and emits `Action::ExecuteTaker` or `Action::ExecuteTakerBatch` directly from cached executable Moose depth plans (`world.moose_depths`) or custom venues.
 - `on_depth_updated(&mut self, world, pair, risk, pricer, scheduler, out: &mut ActionBuf)` — O(1) per-pair hook triggered on `Event::MooseDepthUpdated`.
 - Lifecycle hooks: `on_attempt_dispatched`, `on_dispatch_error`, `on_tx_confirmed`, `on_action_rejected`.
+
+An embedded subscriber can consume explicit `taker.rate_subjects` without a trading pair when the taker and NATS valuations are enabled. In Rust, `TakerConfig::rate_subjects` is optional. Use `None` for the pair-dependent default, `Some(subjects)` for explicit subscriptions or `Some(vec![])` to disable them. `with_moose_depth_pairs` activates the same depth client validation as configured pairs.
+
+The reference planner can submit the same pair again on any eligible event, including from another sender while a previous attempt is pending. It shares available balances and capacity across candidates in a single batch. Use the planner hooks for any desired retry or duplicate policy. Maker scheduling remains independent. A maker action can specify `fallback_for_bundle` to defer an identical price publication only when that taker tag secured a price sequence in the same action batch. Optional bundles carry a complete `UnbundledTakerQuote` for late fallback, including payment, sender tier, minimum, expiry and gas limit. Required price legs cannot be dropped.
+
+`MooseTakerPlanner::with_gas_model(RouteGasModel)` sets per-hop estimates and padding. Enable `shared_depth` for routes that need a shared execution budget.
 
 ---
 

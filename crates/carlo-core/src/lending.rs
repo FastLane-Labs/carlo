@@ -21,9 +21,6 @@ use crate::wire::{mul_div_ceil_u128, mul_div_u128};
 pub const BASE_UNIT_8: u128 = 100_000_000; // 1e8 Neverland / Aave V3 oracle base currency
 pub const WAD_18: u128 = 1_000_000_000_000_000_000;
 const BPS_DENOM: u128 = 10_000;
-/// Conservative LTV assumption used ONLY on Euler cold-start (when collateral_assets == 0 so
-/// `accountLiquidity` has no live ratio yet). Post-deposit re-sync enforces exact onchain coverage.
-const EULER_COLD_START_LTV: f64 = 0.70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LendingAmount {
@@ -60,8 +57,8 @@ pub struct NeverlandReserveState {
     pub total_protocol_debt: u128,
     /// Raw token borrow cap (`borrowCapWhole * 10^decimals`; 0 means uncapped).
     pub borrow_cap_raw: u128,
-    /// Operator target borrow in USD (0.0 means unwind to 0).
-    pub target_borrow_usd: f64,
+    /// An omitted debt target leaves routine debt management inactive. Some(0.0) requests repayment.
+    pub target_borrow_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,8 +109,10 @@ pub struct EulerVaultState {
     pub debt_assets: u128,
     pub collateral_value: u128,
     pub liability_value: u128,
-    /// Operator target borrow in USD (0.0 means unwind to 0).
-    pub target_borrow_usd: f64,
+    /// An omitted debt target leaves routine debt management inactive. Some(0.0) requests repayment.
+    pub target_borrow_usd: Option<f64>,
+    /// Borrow LTV for this liability/collateral vault pair, read at the snapshot block.
+    pub borrow_ltv_bps: u16,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -397,13 +396,12 @@ fn plan_neverland_emergency(
         }
     }
 
-    // 2. If no idle debt tokens could repay, deposit ALL available idle collateral (emergency bypasses min_idle buffer!).
-    let req_col_base = required_neverland_collateral_base(
+    // Existing debt needs liquidation protection even with no borrowing capacity.
+    let req_col_base = mul_div_ceil(
         nv.total_debt_base,
-        cfg.neverland.target_health_factor,
-        cfg.borrow_headroom_buffer_bps,
-        nv,
-    )?;
+        f64_to_bps(cfg.neverland.target_health_factor),
+        u128::from(lt_bps),
+    );
     let add_base = req_col_base.saturating_sub(nv.total_collateral_base);
     if add_base > 0 && nv.collateral.is_active && !nv.collateral.is_frozen && nv.collateral.price_base > 0 {
         let want_raw = base_to_raw_ceil(add_base, nv.collateral.decimals, nv.collateral.price_base);
@@ -450,9 +448,16 @@ fn plan_neverland_target_repays(cfg: &LendingConfig, nv: &NeverlandState) -> Opt
         if res.current_variable_debt == 0 || res.wallet_balance == 0 || res.price_base == 0 {
             continue;
         }
-        let current_usd = base_to_usd(raw_to_base(res.current_variable_debt, res.decimals, res.price_base));
-        let full_unwind = res.target_borrow_usd <= 0.0;
-        let excess_usd = current_usd - res.target_borrow_usd.max(0.0);
+        let current_usd = base_to_usd(raw_to_base(
+            res.current_variable_debt,
+            res.decimals,
+            res.price_base,
+        ));
+        let Some(target) = res.target_borrow_usd else {
+            continue;
+        };
+        let full_unwind = target == 0.0;
+        let excess_usd = current_usd - target;
         if !full_unwind && excess_usd < cfg.min_debt_delta_usd {
             continue;
         }
@@ -490,12 +495,12 @@ fn neverland_desired_additional_debt_base(cfg: &LendingConfig, nv: &NeverlandSta
             || res.is_frozen
             || !res.borrowing_enabled
             || res.price_base == 0
-            || res.target_borrow_usd <= 0.0
+            || res.target_borrow_usd.unwrap_or_default() <= 0.0
         {
             continue;
         }
         let cur_base = raw_to_base(res.current_variable_debt, res.decimals, res.price_base);
-        let tgt_base = usd_to_base(res.target_borrow_usd);
+        let tgt_base = usd_to_base(res.target_borrow_usd.unwrap_or_default());
         let shortfall_base = tgt_base.saturating_sub(cur_base);
         if base_to_usd(shortfall_base) < cfg.min_debt_delta_usd {
             continue;
@@ -532,12 +537,24 @@ fn plan_neverland_collateral_topup(
         return None;
     }
 
-    let req_col_base = required_neverland_collateral_base(
-        projected_debt_base,
-        cfg.neverland.target_health_factor,
-        cfg.borrow_headroom_buffer_bps,
-        nv,
-    )?;
+    let req_col_base = if below_warning {
+        let (_, lt) = neverland_effective_ltv_lt(nv);
+        if lt == 0 {
+            return None;
+        }
+        mul_div_ceil(
+            nv.total_debt_base,
+            f64_to_bps(cfg.neverland.target_health_factor),
+            u128::from(lt),
+        )
+    } else {
+        required_neverland_collateral_base(
+            projected_debt_base,
+            cfg.neverland.target_health_factor,
+            cfg.borrow_headroom_buffer_bps,
+            nv,
+        )?
+    };
     let add_base = req_col_base.saturating_sub(nv.total_collateral_base);
     if add_base == 0 {
         return None;
@@ -631,13 +648,15 @@ fn plan_neverland_target_borrows(cfg: &LendingConfig, nv: &NeverlandState) -> Op
             || res.is_frozen
             || !res.borrowing_enabled
             || res.price_base == 0
-            || res.target_borrow_usd <= 0.0
+            || res.target_borrow_usd.unwrap_or_default() <= 0.0
         {
             continue;
         }
         let cur_base = raw_to_base(res.current_variable_debt, res.decimals, res.price_base);
-        let tgt_base = usd_to_base(res.target_borrow_usd);
-        let want_add_base = tgt_base.saturating_sub(cur_base).min(remaining_headroom_base);
+        let tgt_base = usd_to_base(res.target_borrow_usd.unwrap_or_default());
+        let want_add_base = tgt_base
+            .saturating_sub(cur_base)
+            .min(remaining_headroom_base);
         if base_to_usd(want_add_base) < cfg.min_debt_delta_usd {
             continue;
         }
@@ -662,15 +681,31 @@ fn plan_neverland_target_borrows(cfg: &LendingConfig, nv: &NeverlandState) -> Op
     }
 }
 
-fn plan_neverland_excess_withdraw(cfg: &LendingConfig, nv: &NeverlandState) -> Option<LendingAction> {
+// Collateral is shared across Neverland reserves. A target on another
+// reserve does not authorize routine withdrawals against unmanaged debt.
+fn managed_neverland_collateral(nv: &NeverlandState) -> bool {
+    nv.reserves.iter().any(|r| r.target_borrow_usd.is_some())
+        && !nv
+            .reserves
+            .iter()
+            .any(|r| r.current_variable_debt > 0 && r.target_borrow_usd.is_none())
+}
+
+fn plan_neverland_excess_withdraw(
+    cfg: &LendingConfig,
+    nv: &NeverlandState,
+) -> Option<LendingAction> {
     if nv.collateral.a_token_balance == 0 || nv.collateral.price_base == 0 {
         return None;
     }
     // Never withdraw while any reserve still wants to borrow more!
-    if neverland_desired_additional_debt_base(cfg, nv) > 0 {
+    if !managed_neverland_collateral(nv) || neverland_desired_additional_debt_base(cfg, nv) > 0 {
         return None;
     }
-    let any_target_borrow = nv.reserves.iter().any(|r| r.target_borrow_usd > 0.0);
+    let any_target_borrow = nv
+        .reserves
+        .iter()
+        .any(|r| r.target_borrow_usd.unwrap_or_default() > 0.0);
     if nv.total_debt_base == 0 && !any_target_borrow {
         return Some(LendingAction::NeverlandWithdrawCollateral {
             amount: LendingAmount::Max,
@@ -694,8 +729,15 @@ fn neverland_excess_collateral_raw(cfg: &LendingConfig, nv: &NeverlandState) -> 
         return 0;
     }
     if nv.total_debt_base == 0 {
-        let any_target = nv.reserves.iter().any(|r| r.target_borrow_usd > 0.0);
-        return if any_target { 0 } else { nv.collateral.a_token_balance };
+        let any_target = nv
+            .reserves
+            .iter()
+            .any(|r| r.target_borrow_usd.unwrap_or_default() > 0.0);
+        return if any_target {
+            0
+        } else {
+            nv.collateral.a_token_balance
+        };
     }
     let hf = neverland_health_factor(nv);
     if hf <= cfg.neverland.excess_withdraw_health_factor {
@@ -875,8 +917,9 @@ fn plan_euler_target_repay(cfg: &LendingConfig, v: &EulerVaultState) -> Option<L
         return None;
     }
     let current_usd = raw_to_usd_f64(v.debt_assets, v.debt_decimals, v.debt_price_usd);
-    let full_unwind = v.target_borrow_usd <= 0.0;
-    let excess_usd = current_usd - v.target_borrow_usd.max(0.0);
+    let target = v.target_borrow_usd?;
+    let full_unwind = target == 0.0;
+    let excess_usd = current_usd - target;
     if !full_unwind && excess_usd < cfg.min_debt_delta_usd {
         return None;
     }
@@ -901,11 +944,15 @@ fn plan_euler_target_repay(cfg: &LendingConfig, v: &EulerVaultState) -> Option<L
 }
 
 fn euler_desired_add_debt_raw(cfg: &LendingConfig, v: &EulerVaultState) -> u128 {
-    if v.borrow_paused || v.target_borrow_usd <= 0.0 || v.debt_price_usd <= 0.0 || v.vault_cash_available == 0 {
+    if v.borrow_paused
+        || v.target_borrow_usd.unwrap_or_default() <= 0.0
+        || v.debt_price_usd <= 0.0
+        || v.vault_cash_available == 0
+    {
         return 0;
     }
     let cur_usd = raw_to_usd_f64(v.debt_assets, v.debt_decimals, v.debt_price_usd);
-    let shortfall_usd = v.target_borrow_usd - cur_usd;
+    let shortfall_usd = v.target_borrow_usd.unwrap_or_default() - cur_usd;
     if shortfall_usd < cfg.min_debt_delta_usd {
         return 0;
     }
@@ -970,6 +1017,7 @@ fn plan_euler_collateral_topup(
         if cfg.neverland.enabled
             && let Some(nv) = snap.neverland.as_ref()
             && nv.collateral.asset == v.collateral_asset
+            && managed_neverland_collateral(nv)
             && neverland_desired_additional_debt_base(cfg, nv) == 0
         {
             let donor_excess = neverland_excess_collateral_raw(cfg, nv);
@@ -1033,10 +1081,14 @@ fn plan_euler_target_borrow(cfg: &LendingConfig, v: &EulerVaultState) -> Option<
         // Unit-of-account invariant linear scaling from live `liability_value / debt_assets`!
         mul_div_floor(v.debt_assets, safe_add_liab_value, v.liability_value)
     } else {
-        // First borrow on a funded collateral vault: we know live collateral USD value and
-        // live risk-adjusted `collateral_value`, conservatively cap using collateral USD * cold LTV / warning_cov.
-        let col_usd = raw_to_usd_f64(v.collateral_assets, v.collateral_decimals, v.collateral_price_usd);
-        let safe_usd = col_usd * EULER_COLD_START_LTV / cfg.euler.warning_coverage;
+        // First borrow uses the vault’s LTV for the selected collateral.
+        let col_usd = raw_to_usd_f64(
+            v.collateral_assets,
+            v.collateral_decimals,
+            v.collateral_price_usd,
+        );
+        let safe_usd =
+            col_usd * (f64::from(v.borrow_ltv_bps) / 10_000.) / cfg.euler.warning_coverage;
         usd_to_raw_f64_floor(safe_usd, v.debt_decimals, v.debt_price_usd)
     };
 
@@ -1060,7 +1112,8 @@ fn plan_euler_excess_withdraw(cfg: &LendingConfig, v: &EulerVaultState) -> Optio
     if euler_desired_add_debt_raw(cfg, v) > 0 {
         return None;
     }
-    if v.debt_assets == 0 && v.target_borrow_usd <= 0.0 {
+    v.target_borrow_usd?;
+    if v.debt_assets == 0 && v.target_borrow_usd == Some(0.0) {
         return Some(LendingAction::EulerWithdrawCollateral {
             liability_vault: v.liability_vault,
             amount: LendingAmount::Max,
@@ -1085,7 +1138,11 @@ fn euler_excess_collateral_raw(cfg: &LendingConfig, v: &EulerVaultState) -> u128
         return 0;
     }
     if v.debt_assets == 0 {
-        return if v.target_borrow_usd > 0.0 { 0 } else { v.collateral_assets };
+        return if v.target_borrow_usd.unwrap_or_default() > 0.0 {
+            0
+        } else {
+            v.collateral_assets
+        };
     }
     let cov = euler_coverage(v);
     if cov <= cfg.euler.excess_withdraw_coverage || v.collateral_value == 0 {
@@ -1116,14 +1173,19 @@ fn find_euler_collateral_donor(
         if exclude_idx == Some(i) || donor.collateral_asset != collateral_asset {
             continue;
         }
-        if !allow_donor_with_pending_borrow && euler_desired_add_debt_raw(cfg, donor) > 0 {
+        if !allow_donor_with_pending_borrow
+            && (donor.target_borrow_usd.is_none() || euler_desired_add_debt_raw(cfg, donor) > 0)
+        {
             continue;
         }
         let excess = euler_excess_collateral_raw(cfg, donor);
         let take = need_raw.min(excess);
         let take_usd = raw_to_usd_f64(take, donor.collateral_decimals, donor.collateral_price_usd);
         if take > 0 && take_usd >= min_delta_usd {
-            let amt = if donor.debt_assets == 0 && donor.target_borrow_usd <= 0.0 && take >= donor.collateral_assets {
+            let amt = if donor.debt_assets == 0
+                && donor.target_borrow_usd.unwrap_or_default() <= 0.0
+                && take >= donor.collateral_assets
+            {
                 LendingAmount::Max
             } else {
                 LendingAmount::Exact(take)
@@ -1158,14 +1220,16 @@ fn euler_required_additional_collateral_raw(
         let add_col_val = req_col_val - v.collateral_value;
         return mul_div_ceil(v.collateral_assets, add_col_val, v.collateral_value);
     }
-    // Cold-start (zero debt or zero collateral): estimate conservatively via USD prices + cold LTV,
-    // and rely on post-deposit re-sync to enforce exact onchain coverage before borrowing!
-    if v.debt_price_usd <= 0.0 {
+    if v.borrow_ltv_bps == 0 || v.debt_price_usd <= 0.0 {
         return 0;
     }
     let post_debt_usd = raw_to_usd_f64(post_debt_raw, v.debt_decimals, v.debt_price_usd);
-    let req_col_usd = post_debt_usd * target_coverage / EULER_COLD_START_LTV;
-    let cur_col_usd = raw_to_usd_f64(v.collateral_assets, v.collateral_decimals, v.collateral_price_usd);
+    let req_col_usd = post_debt_usd * target_coverage / (f64::from(v.borrow_ltv_bps) / 10_000.);
+    let cur_col_usd = raw_to_usd_f64(
+        v.collateral_assets,
+        v.collateral_decimals,
+        v.collateral_price_usd,
+    );
     if req_col_usd <= cur_col_usd {
         return 0;
     }
@@ -1176,17 +1240,18 @@ fn euler_required_additional_collateral_raw(
 // Exact Integer & Dust-Safe Arithmetic Helpers
 // =============================================================================
 
-/// Selects `LendingAmount::Max` for dust-free full unwind ONLY when `wallet_balance >= debt * 1.01`
-/// (ensuring 1-block interest accrual cannot cause `safeTransferFrom` to revert).
-fn choose_repay_amount(current_debt: u128, wallet_balance: u128, want_raw: u128, full_unwind: bool) -> LendingAmount {
+/// Full repayment is clamped to the debt and wallet by PropAMMLending.
+fn choose_repay_amount(
+    current_debt: u128,
+    wallet_balance: u128,
+    want_raw: u128,
+    full_unwind: bool,
+) -> LendingAmount {
     if current_debt == 0 || wallet_balance == 0 || want_raw == 0 {
         return LendingAmount::Exact(0);
     }
     if full_unwind {
-        let safe_full_buffer = mul_div_ceil(current_debt, 101, 100);
-        if wallet_balance >= safe_full_buffer {
-            return LendingAmount::Max;
-        }
+        return LendingAmount::Max;
     }
     LendingAmount::Exact(want_raw.min(current_debt).min(wallet_balance))
 }
@@ -1320,7 +1385,7 @@ mod tests {
                 available_liquidity: 1_000 * WAD_18,
                 total_protocol_debt: 0,
                 borrow_cap_raw: 0,
-                target_borrow_usd: 10_000.0,
+                target_borrow_usd: Some(10_000.0),
             }],
         }
     }
@@ -1357,7 +1422,7 @@ mod tests {
         nv.health_factor_wad = 1_214_285_714_285_714_285;
         nv.reserves[0].current_variable_debt = 5_250_000_000_000_000_000; // 5.25 WETH = $10,500
         nv.reserves[0].wallet_balance = 2 * WAD_18; // 2 WETH idle in PropAMM
-        nv.reserves[0].target_borrow_usd = 20_000.0; // even if operator wants MORE borrow!
+        nv.reserves[0].target_borrow_usd = Some(20_000.0); // even if operator wants MORE borrow!
 
         let plan = plan_lending_step(&cfg, &LendingSnapshot { neverland: Some(nv), euler: vec![] });
         assert!(plan.needs_resync_followup);
@@ -1376,7 +1441,7 @@ mod tests {
         nv.available_borrows_base = 40_000 * BASE_UNIT_8;
         nv.current_lt_bps = 8500;
         nv.account_ltv_bps = 8000;
-        nv.reserves[0].target_borrow_usd = 20_000.0; // wants 10 WETH
+        nv.reserves[0].target_borrow_usd = Some(20_000.0); // wants 10 WETH
         nv.reserves[0].available_liquidity = 3 * WAD_18; // only 3 WETH available in pool!
         nv.reserves[0].borrow_cap_raw = 100 * WAD_18;
         nv.reserves[0].total_protocol_debt = 98 * WAD_18; // only 2 WETH left under borrow cap!
@@ -1399,6 +1464,7 @@ mod tests {
     fn euler_paused_blocks_borrow_but_allows_dust_free_full_unwind() {
         let cfg = enabled_cfg();
         let vault = EulerVaultState {
+            borrow_ltv_bps: 7000,
             liability_vault: [0xaa; 20],
             collateral_vault: [0xbb; 20],
             collateral_asset: [0x01; 20],
@@ -1408,7 +1474,7 @@ mod tests {
             debt_asset: [0x02; 20],
             debt_decimals: 18,
             debt_price_usd: 2_000.0,
-            debt_wallet_balance: 5 * WAD_18, // enough for full 2 WETH debt + 1% interest buffer!
+            debt_wallet_balance: 2 * WAD_18, // Exact balance suffices for an authorized full repayment.
             vault_cash_available: 100 * WAD_18,
             borrow_paused: true,
             collateral_assets: 10_000_000_000,
@@ -1416,7 +1482,7 @@ mod tests {
             debt_assets: 2 * WAD_18,
             collateral_value: 6_400 * WAD_18, // 1.60x coverage (between target 1.50 and excess 1.85)
             liability_value: 4_000 * WAD_18,
-            target_borrow_usd: 10_000.0, // wants more borrow, but borrow_paused!
+            target_borrow_usd: Some(10_000.0), // wants more borrow, but borrow_paused!
         };
 
         // While paused with target > current, MUST NOT borrow!
@@ -1432,10 +1498,35 @@ mod tests {
             [LendingAction::EulerWithdrawCollateral { reason: "euler_excess_collateral_withdraw", .. }]
         ));
 
-        // Set target = 0 -> full unwind uses Max so 1-block interest leaves zero dust!
+        let mut unmanaged = vault.clone();
+        unmanaged.target_borrow_usd = None;
+        let unchanged = plan_lending_step(
+            &cfg,
+            &LendingSnapshot {
+                neverland: None,
+                euler: vec![unmanaged],
+            },
+        );
+        assert!(unchanged.actions.is_empty());
+        assert_eq!(choose_repay_amount(100, 100, 100, true), LendingAmount::Max);
+        assert_eq!(
+            choose_repay_amount(100, 0, 100, true),
+            LendingAmount::Exact(0)
+        );
+        assert_eq!(
+            choose_repay_amount(100, 90, 60, false),
+            LendingAmount::Exact(60)
+        );
+        // An explicit zero authorizes full repayment.
         let mut unwind = vault.clone();
-        unwind.target_borrow_usd = 0.0;
-        let p_repay = plan_lending_step(&cfg, &LendingSnapshot { neverland: None, euler: vec![unwind.clone()] });
+        unwind.target_borrow_usd = Some(0.0);
+        let p_repay = plan_lending_step(
+            &cfg,
+            &LendingSnapshot {
+                neverland: None,
+                euler: vec![unwind.clone()],
+            },
+        );
         assert_eq!(
             p_repay.actions,
             vec![LendingAction::EulerRepay {
@@ -1466,9 +1557,10 @@ mod tests {
         nv.collateral.wallet_balance = 5_000_000_000; // only equals min_idle_collateral_usd -> 0 spendable idle!
         nv.collateral.a_token_balance = 40_000_000_000; // $40k sitting idle in Neverland with 0 debt & 0 target!
         nv.total_collateral_base = 40_000 * BASE_UNIT_8;
-        nv.reserves[0].target_borrow_usd = 0.0;
+        nv.reserves[0].target_borrow_usd = Some(0.0);
 
         let euler = EulerVaultState {
+            borrow_ltv_bps: 7000,
             liability_vault: [0xaa; 20],
             collateral_vault: [0xbb; 20],
             collateral_asset: [0x01; 20], // SAME USDC collateral asset!
@@ -1486,10 +1578,59 @@ mod tests {
             debt_assets: 0,
             collateral_value: 0,
             liability_value: 0,
-            target_borrow_usd: 10_000.0, // needs ~$21,429 USDC collateral!
+            target_borrow_usd: Some(10_000.0), // needs ~$21,429 USDC collateral!
         };
 
-        let plan = plan_lending_step(&cfg, &LendingSnapshot { neverland: Some(nv), euler: vec![euler] });
+        let mut unset = nv.clone();
+        unset.reserves[0].target_borrow_usd = None;
+        assert!(
+            plan_lending_step(
+                &cfg,
+                &LendingSnapshot {
+                    neverland: Some(unset),
+                    euler: vec![euler.clone()]
+                }
+            )
+            .actions
+            .is_empty()
+        );
+        let mut donor = euler.clone();
+        donor.target_borrow_usd = None;
+        donor.collateral_assets = 10_000_000_000;
+        donor.collateral_shares = donor.collateral_assets;
+        let mut borrower = base_neverland();
+        borrower.collateral.wallet_balance = 0;
+        assert!(
+            plan_lending_step(
+                &cfg,
+                &LendingSnapshot {
+                    neverland: Some(borrower.clone()),
+                    euler: vec![donor.clone()]
+                }
+            )
+            .actions
+            .is_empty()
+        );
+        donor.target_borrow_usd = Some(0.0);
+        assert!(matches!(
+            plan_lending_step(
+                &cfg,
+                &LendingSnapshot {
+                    neverland: Some(borrower),
+                    euler: vec![donor]
+                }
+            )
+            .actions
+            .first(),
+            Some(LendingAction::EulerWithdrawCollateral { .. })
+        ));
+        let plan = plan_lending_step(
+            &cfg,
+            &LendingSnapshot {
+                neverland: Some(nv),
+                euler: vec![euler],
+            },
+        );
         assert!(plan.needs_resync_followup);
         assert!(matches!(
             &plan.actions[0],
@@ -1507,7 +1648,7 @@ mod tests {
         healthy.available_borrows_base = 40_000 * BASE_UNIT_8;
         healthy.current_lt_bps = 8500;
         healthy.account_ltv_bps = 8000;
-        healthy.reserves[0].target_borrow_usd = 20_000.0;
+        healthy.reserves[0].target_borrow_usd = Some(20_000.0);
         let prot_healthy = plan_lending_protective_step(
             &cfg,
             &LendingSnapshot { neverland: Some(healthy), euler: vec![] },
@@ -1530,6 +1671,7 @@ mod tests {
         crit_nv.reserves[0].wallet_balance = 0; // zero idle WETH (borrowed & sold!)
 
         let donor_euler = EulerVaultState {
+            borrow_ltv_bps: 7000,
             liability_vault: [0xaa; 20],
             collateral_vault: [0xbb; 20],
             collateral_asset: [0x01; 20], // same USDC collateral
@@ -1547,7 +1689,7 @@ mod tests {
             debt_assets: 0,
             collateral_value: 20_000 * WAD_18,
             liability_value: 0,
-            target_borrow_usd: 0.0,
+            target_borrow_usd: Some(0.0),
         };
 
         let prot_crit = plan_lending_protective_step(
@@ -1592,6 +1734,7 @@ mod tests {
         // so it looks like it has excess collateral, EXCEPT its target_borrow_usd is $20k (pending
         // additional borrow = $10k!). Routine cross-venue topup must NOT drain it and cause ping-pong.
         let donor_with_pending_borrow = EulerVaultState {
+            borrow_ltv_bps: 7000,
             liability_vault: [0xaa; 20],
             collateral_vault: [0xbb; 20],
             collateral_asset: [0x01; 20],
@@ -1609,7 +1752,7 @@ mod tests {
             debt_assets: 5_000_000_000_000_000_000, // 5 WETH = $10k
             collateral_value: 40_000 * WAD_18,
             liability_value: 10_000 * WAD_18,
-            target_borrow_usd: 20_000.0,
+            target_borrow_usd: Some(20_000.0),
         };
 
         // Non-emergency Neverland top-up (HF = 1.45, between critical 1.30 and low 1.50), zero wallet.
@@ -1619,7 +1762,7 @@ mod tests {
         low_nv.health_factor_wad = 1_450_000_000_000_000_000;
         low_nv.collateral.wallet_balance = 0;
         low_nv.reserves[0].current_variable_debt = 5_000_000_000_000_000_000;
-        low_nv.reserves[0].target_borrow_usd = 10_000.0;
+        low_nv.reserves[0].target_borrow_usd = Some(10_000.0);
 
         let routine = plan_lending_protective_step(
             &cfg,
@@ -1663,5 +1806,53 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn borrowing_buffer_does_not_disable_health_recovery() {
+        let mut cfg = enabled_cfg();
+        let mut nv = base_neverland();
+        nv.total_collateral_base = 15_000 * BASE_UNIT_8;
+        nv.total_debt_base = 10_500 * BASE_UNIT_8;
+        nv.current_lt_bps = 8500;
+        nv.account_ltv_bps = 8000;
+        nv.health_factor_wad = 1_214_285_714_285_714_285;
+        nv.reserves[0].current_variable_debt = 5 * WAD_18 + WAD_18 / 4;
+        let snap = LendingSnapshot {
+            neverland: Some(nv),
+            euler: vec![],
+        };
+        let counts = [0, 9900, 9999, 10000].map(|b| {
+            cfg.borrow_headroom_buffer_bps = b;
+            plan_lending_protective_step(&cfg, &snap).actions.len()
+        });
+        assert_eq!(counts, [1, 1, 1, 1]);
+    }
+    #[test]
+    fn unmanaged_neverland_debt_keeps_its_collateral() {
+        let cfg = enabled_cfg();
+        let mut nv = base_neverland();
+        nv.total_collateral_base = 40_000 * BASE_UNIT_8;
+        nv.collateral.a_token_balance = 40_000_000_000;
+        nv.total_debt_base = 2_000 * BASE_UNIT_8;
+        nv.current_lt_bps = 8500;
+        nv.account_ltv_bps = 8000;
+        nv.health_factor_wad = 17 * WAD_18;
+        nv.reserves[0].current_variable_debt = WAD_18;
+        nv.reserves[0].target_borrow_usd = None;
+        assert!(plan_neverland_excess_withdraw(&cfg, &nv).is_none());
+        let mut other = nv.reserves[0].clone();
+        other.asset = [3; 20];
+        other.current_variable_debt = 0;
+        other.target_borrow_usd = Some(0.0);
+        nv.reserves.push(other);
+        assert!(plan_neverland_excess_withdraw(&cfg, &nv).is_none());
+        nv.reserves[0].target_borrow_usd = Some(2_000.0);
+        assert!(plan_neverland_excess_withdraw(&cfg, &nv).is_some());
+        nv.available_borrows_base = 30_000 * BASE_UNIT_8;
+        nv.reserves[0].target_borrow_usd = Some(4_000.0);
+        let mut blocked = cfg;
+        blocked.borrow_headroom_buffer_bps = 10_000;
+        assert!(plan_neverland_target_borrows(&blocked, &nv).is_none());
     }
 }

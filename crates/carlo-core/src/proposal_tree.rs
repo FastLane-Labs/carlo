@@ -19,7 +19,10 @@
 //!    advance ONLY `P`'s overlay (buffering receipts that arrive before `P`'s block node exists
 //!    instead of mutating the active parent) while leaving parent and sibling overlays untouched.
 
-use crate::chain_feed::{ChainBlockHead, ChainLog, PoolDeltaOutcome, apply_prop_amm_log};
+use crate::chain_feed::{
+    ChainBlockHead, ChainLog, ChainTxInclusion, PoolDeltaOutcome, apply_prop_amm_log,
+    apply_taker_policy_log,
+};
 use crate::sender_pool::SenderAccountSnapshot;
 use crate::snapshot::DecodedPoolSnapshot;
 use crate::wire::sequence_advances;
@@ -37,6 +40,116 @@ pub const REASON_TREE_UNSYNCED: &str = "tree_unsynced_needs_resnapshot";
 /// height-derived key for zero-hash local shadow heads).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProposalKey(pub [u8; 32]);
+
+/// Recent rejection identities in insertion order. Eviction drops one marker at a time.
+#[derive(Clone, Debug, Default)]
+pub struct RecentProposals {
+    // Each rejected ID has a history slot. Several slots can refer to the same hash.
+    keys: HashMap<ProposalKey, usize>,
+    order: std::collections::VecDeque<(ProposalKey, Option<ProposalKey>)>,
+}
+impl RecentProposals {
+    pub fn contains(&self, key: &ProposalKey) -> bool {
+        self.keys.contains_key(key)
+    }
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.order.clear();
+    }
+    pub fn record(&mut self, key: ProposalKey, capacity: usize) {
+        self.record_with_hash(key, [0; 32], capacity);
+    }
+    pub fn record_with_hash(&mut self, key: ProposalKey, hash: [u8; 32], capacity: usize) {
+        let alias = (hash != [0; 32] && hash != key.0).then_some(ProposalKey(hash));
+        if self.contains(&key) {
+            // An ID-only rejection can acquire its hash later.
+            if let Some(hash) = alias
+                && let Some((_, slot)) = self.order.iter_mut().find(|(id, _)| *id == key)
+                && slot.is_none()
+            {
+                *slot = Some(hash);
+                *self.keys.entry(hash).or_default() += 1;
+            }
+            return;
+        }
+        self.keys.insert(key, 1);
+        if let Some(hash) = alias {
+            // Complete a hash-only rejection in place. A different ID already paired
+            // with this hash keeps its own slot.
+            if self.contains(&hash)
+                && let Some(entry) = self
+                    .order
+                    .iter_mut()
+                    .find(|(id, h)| *id == hash && h.is_none())
+            {
+                *entry = (key, Some(hash));
+                return;
+            }
+            *self.keys.entry(hash).or_default() += 1;
+        }
+        self.order.push_back((key, alias));
+        if self.order.len() > capacity.saturating_mul(8)
+            && let Some((old, alias)) = self.order.pop_front()
+        {
+            for k in [Some(old), alias].into_iter().flatten() {
+                if let Some(count) = self.keys.get_mut(&k) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.keys.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sparse pre-block updates. Only overflow needs to find the oldest arrival.
+#[derive(Clone, Debug)]
+pub struct ProposalBuffer<T> {
+    next: u64,
+    entries: BTreeMap<ProposalKey, (u64, T)>,
+}
+impl<T> Default for ProposalBuffer<T> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+impl<T: Default> ProposalBuffer<T> {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub fn contains_key(&self, key: &ProposalKey) -> bool {
+        self.entries.contains_key(key)
+    }
+    pub fn remove(&mut self, key: &ProposalKey) -> Option<T> {
+        self.entries.remove(key).map(|v| v.1)
+    }
+    pub fn get_or_insert(&mut self, key: ProposalKey, capacity: usize) -> &mut T {
+        if self.entries.len() >= capacity
+            && !self.entries.contains_key(&key)
+            && let Some((&old, _)) = self.entries.iter().min_by_key(|(_, v)| v.0)
+        {
+            self.entries.remove(&old);
+        }
+        &mut self
+            .entries
+            .entry(key)
+            .or_insert_with(|| {
+                self.next = self.next.wrapping_add(1);
+                (self.next, T::default())
+            })
+            .1
+    }
+}
 
 impl ProposalKey {
     pub fn from_head(head: &ChainBlockHead) -> Self {
@@ -86,6 +199,13 @@ struct BufferedProposalReceipt {
     applied_price_seq: Option<u16>,
 }
 
+// One arrival order and eviction unit for all pre-block streams.
+#[derive(Default)]
+struct PendingProposal {
+    receipts: Vec<BufferedProposalReceipt>,
+    accounts: Vec<SenderAccountSnapshot>,
+    inclusions: Vec<ChainTxInclusion>,
+}
 /// One node in the active proposal DAG.
 #[derive(Clone, Debug)]
 pub struct ProposalNode {
@@ -98,6 +218,7 @@ pub struct ProposalNode {
     /// Senders whose speculative nonce/balance overlay was actually modified on THIS node
     /// (excluding untouched senders merely inherited from ancestors).
     pub dirty_senders: BTreeSet<[u8; 20]>,
+    deferred_inclusions: Vec<ChainTxInclusion>,
     /// Highest Lane 1 price sequence confirmed applied on this branch.
     pub highest_applied_price_seq: u16,
     /// Whether this proposal has reached `BlockEnd` (or arrived as a complete RPC snapshot).
@@ -178,13 +299,8 @@ pub struct ProposalTree {
     finalized_senders: BTreeMap<[u8; 20], SenderProposalOverlay>,
     /// Recently rejected keys/hashes (bounded ring) so delayed RPC responses or out-of-order
     /// block messages can never resurrect a rejected proposal.
-    rejected_keys: HashSet<ProposalKey>,
-    rejected_hashes: HashSet<[u8; 32]>,
-    /// Receipts tagged with an explicit `proposal_id` that arrived before the proposal's own
-    /// `Block` event (never applied to the active parent!).
-    pending_receipts: BTreeMap<ProposalKey, Vec<BufferedProposalReceipt>>,
-    /// Proposal-scoped `AccountUpdated` snapshots that arrived before their proposal's `Block`.
-    pending_account_updates: BTreeMap<ProposalKey, Vec<SenderAccountSnapshot>>,
+    rejected_keys: RecentProposals,
+    pending: ProposalBuffer<PendingProposal>,
     /// Monotonic chain epoch bumped on every fork, rollback, or resync invalidation.
     chain_epoch: u64,
     /// False whenever an unrecovered gap, structural mutation, or ancestor-less rejection occurs.
@@ -201,10 +317,8 @@ impl ProposalTree {
             active_key: None,
             finalized_block: 0,
             finalized_senders: BTreeMap::new(),
-            rejected_keys: HashSet::new(),
-            rejected_hashes: HashSet::new(),
-            pending_receipts: BTreeMap::new(),
-            pending_account_updates: BTreeMap::new(),
+            rejected_keys: Default::default(),
+            pending: Default::default(),
             chain_epoch: 1,
             synced: false,
             next_seq: 1,
@@ -297,7 +411,38 @@ impl ProposalTree {
 
     pub fn is_rejected(&self, key: ProposalKey, block_hash: [u8; 32]) -> bool {
         self.rejected_keys.contains(&key)
-            || (block_hash != [0u8; 32] && self.rejected_hashes.contains(&block_hash))
+            || (block_hash != [0u8; 32] && self.rejected_keys.contains(&ProposalKey(block_hash)))
+    }
+
+    // getPoolData excludes the separate taker policy. Only this proposal or its
+    // own parent can supply that observation. Never copy it from an active sibling.
+    fn restore_taker_spread(
+        &self,
+        key: ProposalKey,
+        parent: Option<ProposalKey>,
+        pool: &mut Arc<DecodedPoolSnapshot>,
+        logs: &[ChainLog],
+    ) {
+        let taker = pool.taker_contract;
+        if taker == [0; 20] {
+            return;
+        }
+        let mut spread = pool.taker_default_spread_units.or_else(|| {
+            self.nodes
+                .get(&key)
+                .or_else(|| parent.and_then(|p| self.nodes.get(&p)))
+                .filter(|node| node.pool.taker_contract == taker)
+                .and_then(|node| node.pool.taker_default_spread_units)
+        });
+        // The last matching update wins. The snapshot already includes all pool logs.
+        for log in logs.iter().rev() {
+            if apply_taker_policy_log(taker, &mut spread, log) {
+                break;
+            }
+        }
+        if pool.taker_default_spread_units != spread {
+            Arc::make_mut(pool).taker_default_spread_units = spread;
+        }
     }
 
     /// Seeds or replaces the active tip from an authoritative canonical snapshot (startup, RPC
@@ -305,7 +450,7 @@ impl ProposalTree {
     pub fn seed_canonical(
         &mut self,
         head: ChainBlockHead,
-        pool: Arc<DecodedPoolSnapshot>,
+        mut pool: Arc<DecodedPoolSnapshot>,
         sender_overlays: Option<BTreeMap<[u8; 20], SenderProposalOverlay>>,
         allow_lower_height: bool,
     ) -> Result<ProposalKey, &'static str> {
@@ -336,6 +481,7 @@ impl ProposalTree {
             // never prune the new canonical head and rewind state backwards.
             self.clear_cached_nodes_except(key);
         }
+        self.restore_taker_spread(key, parent_key, &mut pool, &[]);
         let highest_seq = pool.price_sequence;
         let seq = self.alloc_seq();
         let mut node = ProposalNode {
@@ -345,6 +491,7 @@ impl ProposalTree {
             pool,
             senders,
             dirty_senders: BTreeSet::new(),
+            deferred_inclusions: self.take_deferred_inclusions(&key).unwrap_or_default(),
             highest_applied_price_seq: highest_seq,
             block_ended: true,
             seq,
@@ -376,7 +523,7 @@ impl ProposalTree {
         }
 
         // Complete snapshot (RPC polling or full-snapshot ChainFeed): install directly.
-        if let Some(snap) = snapshot {
+        if let Some(mut snap) = snapshot {
             let reorg_detected = self.detect_reorg(&head, key);
             if reorg_detected {
                 self.bump_epoch();
@@ -392,6 +539,7 @@ impl ProposalTree {
             if parent_key.is_none() {
                 self.clear_cached_nodes_except(key);
             }
+            self.restore_taker_spread(key, parent_key, &mut snap, logs);
             let highest_seq = snap.price_sequence;
             let seq = self.alloc_seq();
             let mut node = ProposalNode {
@@ -401,6 +549,7 @@ impl ProposalTree {
                 pool: snap,
                 senders,
                 dirty_senders: BTreeSet::new(),
+                deferred_inclusions: self.take_deferred_inclusions(&key).unwrap_or_default(),
                 highest_applied_price_seq: highest_seq,
                 block_ended: true,
                 seq,
@@ -602,6 +751,7 @@ impl ProposalTree {
             pool: pool_arc,
             senders: Arc::clone(&parent.senders),
             dirty_senders: BTreeSet::new(),
+            deferred_inclusions: Vec::new(),
             highest_applied_price_seq: highest_seq,
             block_ended: true,
             seq,
@@ -626,6 +776,49 @@ impl ProposalTree {
         }
     }
 
+    pub fn defer_inclusion(&mut self, key: ProposalKey, inc: ChainTxInclusion) {
+        if let Some(node) = self.nodes.get_mut(&key) {
+            node.deferred_inclusions.push(inc);
+        } else if !self.is_rejected(key, [0; 32]) {
+            self.pending
+                .get_or_insert(key, self.capacity)
+                .inclusions
+                .push(inc);
+        }
+    }
+    pub fn take_deferred_inclusions(&mut self, key: &ProposalKey) -> Option<Vec<ChainTxInclusion>> {
+        let node = self.nodes.get_mut(key)?;
+        (!node.deferred_inclusions.is_empty())
+            .then(|| std::mem::take(&mut node.deferred_inclusions))
+    }
+    pub fn has_deferred_inclusions(&self, key: &ProposalKey) -> bool {
+        self.nodes
+            .get(key)
+            .is_some_and(|n| !n.deferred_inclusions.is_empty())
+            || self
+                .pending
+                .entries
+                .get(key)
+                .is_some_and(|(_, p)| !p.inclusions.is_empty())
+    }
+    pub fn deferred_inclusion_groups(&self) -> usize {
+        self.nodes
+            .values()
+            .filter(|n| !n.deferred_inclusions.is_empty())
+            .count()
+            + self
+                .pending
+                .entries
+                .values()
+                .filter(|(_, p)| !p.inclusions.is_empty())
+                .count()
+    }
+    pub fn clear_deferred_updates(&mut self) {
+        self.pending.clear();
+        for node in self.nodes.values_mut() {
+            node.deferred_inclusions.clear();
+        }
+    }
     /// Records a speculative transaction inclusion (`TxnEnd`) on the target proposal.
     ///
     /// - If `proposal_id` is `Some(pid)` (`pid != 0`) and `pid` is NOT yet in `ProposalTree`,
@@ -657,15 +850,9 @@ impl ProposalTree {
                 return self.active_key == Some(pk);
             }
             // Proposal not seen yet -> buffer safely instead of corrupting the parent/active node!
-            if self.pending_receipts.len() >= 64
-                && !self.pending_receipts.contains_key(&pk)
-                && let Some(first_key) = self.pending_receipts.keys().next().copied()
-            {
-                self.pending_receipts.remove(&first_key);
-            }
-            self.pending_receipts
-                .entry(pk)
-                .or_default()
+            self.pending
+                .get_or_insert(pk, self.capacity)
+                .receipts
                 .push(BufferedProposalReceipt {
                     sender,
                     mined_nonce,
@@ -726,15 +913,9 @@ impl ProposalTree {
             }
             return self.active_key == Some(pk);
         }
-        if self.pending_account_updates.len() >= 64
-            && !self.pending_account_updates.contains_key(&pk)
-            && let Some(first_key) = self.pending_account_updates.keys().next().copied()
-        {
-            self.pending_account_updates.remove(&first_key);
-        }
-        self.pending_account_updates
-            .entry(pk)
-            .or_default()
+        self.pending
+            .get_or_insert(pk, self.capacity)
+            .accounts
             .push(snapshot);
         false
     }
@@ -775,13 +956,11 @@ impl ProposalTree {
     ) -> RejectionOutcome {
         if let Some(k) = ProposalKey::from_id_or_hash(proposal_id, block_hash) {
             self.record_rejected_marker(k, block_hash);
-            self.pending_receipts.remove(&k);
-            self.pending_account_updates.remove(&k);
+            self.pending.remove(&k);
         } else if block_hash != [0u8; 32] {
             let k = ProposalKey(block_hash);
             self.record_rejected_marker(k, block_hash);
-            self.pending_receipts.remove(&k);
-            self.pending_account_updates.remove(&k);
+            self.pending.remove(&k);
         }
 
         // 1. Identify root node(s) directly matching the rejection.
@@ -886,8 +1065,7 @@ impl ProposalTree {
 
         let mut touched_senders: BTreeSet<[u8; 20]> = BTreeSet::new();
         for &rk in &to_remove {
-            self.pending_receipts.remove(&rk);
-            self.pending_account_updates.remove(&rk);
+            self.pending.remove(&rk);
             if let Some(node) = self.nodes.remove(&rk) {
                 if node.head.block_hash != [0u8; 32] {
                     self.by_block_hash.remove(&node.head.block_hash);
@@ -975,8 +1153,7 @@ impl ProposalTree {
                 .filter(|k| !keep.contains(k))
                 .collect();
             for k in to_prune {
-                self.pending_receipts.remove(&k);
-                self.pending_account_updates.remove(&k);
+                self.pending.remove(&k);
                 if let Some(n) = self.nodes.remove(&k) {
                     if n.head.block_hash != [0u8; 32] {
                         self.by_block_hash.remove(&n.head.block_hash);
@@ -1042,8 +1219,7 @@ impl ProposalTree {
             .map(|(&k, _)| k)
             .collect();
         for k in stale {
-            self.pending_receipts.remove(&k);
-            self.pending_account_updates.remove(&k);
+            self.pending.remove(&k);
             if let Some(n) = self.nodes.remove(&k)
                 && n.head.block_hash != [0u8; 32]
             {
@@ -1151,8 +1327,7 @@ impl ProposalTree {
             .filter(|&k| k != keep_key)
             .collect();
         for k in removed_keys {
-            self.pending_receipts.remove(&k);
-            self.pending_account_updates.remove(&k);
+            self.pending.remove(&k);
             if let Some(n) = self.nodes.remove(&k)
                 && n.head.block_hash != [0u8; 32]
             {
@@ -1196,18 +1371,21 @@ impl ProposalTree {
         &mut self,
         node: &mut ProposalNode,
     ) -> Vec<SenderAccountSnapshot> {
-        if let Some(buffered) = self.pending_receipts.remove(&node.key) {
-            for r in buffered {
-                apply_receipt_to_node(
-                    node,
-                    r.sender,
-                    r.mined_nonce,
-                    r.balance_after_wei,
-                    r.applied_price_seq,
-                );
-            }
+        let Some(pending) = self.pending.remove(&node.key) else {
+            return Vec::new();
+        };
+        node.deferred_inclusions.extend(pending.inclusions);
+        for r in pending.receipts {
+            apply_receipt_to_node(
+                node,
+                r.sender,
+                r.mined_nonce,
+                r.balance_after_wei,
+                r.applied_price_seq,
+            );
         }
-        if let Some(buffered_accts) = self.pending_account_updates.remove(&node.key) {
+        let buffered_accts = pending.accounts;
+        if !buffered_accts.is_empty() {
             let map = Arc::make_mut(&mut node.senders);
             for snap in &buffered_accts {
                 let overlay = SenderProposalOverlay {
@@ -1327,14 +1505,8 @@ impl ProposalTree {
     }
 
     fn record_rejected_marker(&mut self, key: ProposalKey, block_hash: [u8; 32]) {
-        if self.rejected_keys.len() > self.capacity.saturating_mul(8) {
-            self.rejected_keys.clear();
-            self.rejected_hashes.clear();
-        }
-        self.rejected_keys.insert(key);
-        if block_hash != [0u8; 32] {
-            self.rejected_hashes.insert(block_hash);
-        }
+        self.rejected_keys
+            .record_with_hash(key, block_hash, self.capacity);
     }
 
     fn prune_to_capacity(&mut self) {
@@ -1434,6 +1606,82 @@ mod tests {
         h
     }
 
+    #[test]
+    fn interleaved_early_events_share_one_eviction_order() {
+        let mut tree = ProposalTree::new(4);
+        let key = |n| ProposalKey([n; 32]);
+        let account = |n| SenderAccountSnapshot {
+            address: [n; 20],
+            latest_nonce: 7,
+            pending_nonce: 7,
+            balance_wei: 99,
+            block_number: 101,
+        };
+        tree.record_account_snapshot_for_proposal(Some(key(5).0), account(5));
+        for n in [2, 3, 4, 5] {
+            let proposal = key(n);
+            tree.record_tx_inclusion(Some(proposal.0), [n; 20], 6, None, None);
+            tree.defer_inclusion(
+                proposal,
+                ChainTxInclusion {
+                    proposal_id: Some(proposal.0),
+                    ..Default::default()
+                },
+            );
+        }
+        // A fifth key arrives on the account stream. All fragments of the oldest key leave together.
+        tree.record_account_snapshot_for_proposal(Some(key(1).0), account(1));
+        assert!(!tree.pending.contains_key(&key(5)));
+        for n in [2, 3, 4] {
+            let pending = tree.pending.remove(&key(n)).unwrap();
+            assert_eq!((pending.receipts.len(), pending.inclusions.len()), (1, 1));
+        }
+        assert_eq!(tree.pending.remove(&key(1)).unwrap().accounts.len(), 1);
+    }
+
+    #[test]
+    fn rejected_ids_share_a_hash_until_the_last_id_is_evicted() {
+        let key = |n| ProposalKey([n; 32]);
+        let mut rejected = RecentProposals::default();
+        let hash = key(42);
+        // A hash-only rejection can be completed later without consuming another slot.
+        rejected.record(hash, 1);
+        rejected.record_with_hash(key(1), hash.0, 1);
+        rejected.record_with_hash(key(2), hash.0, 1);
+        rejected.record_with_hash(key(1), hash.0, 1);
+        for id in 3..=8 {
+            rejected.record(key(id), 1);
+        }
+        assert!(rejected.contains(&key(1)));
+        assert!(rejected.contains(&key(2)));
+        assert!(rejected.contains(&hash));
+
+        rejected.record(key(9), 1);
+        assert!(!rejected.contains(&key(1)));
+        assert!(rejected.contains(&key(2)));
+        assert!(rejected.contains(&hash));
+        rejected.record(key(10), 1);
+        assert!(!rejected.contains(&key(2)));
+        assert!(!rejected.contains(&hash));
+    }
+
+    #[test]
+    fn overflow_evicts_oldest_arrival_and_preserves_recent_rejections() {
+        let mut queued: ProposalBuffer<Vec<u8>> = ProposalBuffer::default();
+        let key = |n| ProposalKey([n; 32]);
+        for n in [8, 1, 8, 4] {
+            queued.get_or_insert(key(n), 2).push(n);
+        }
+        assert!(queued.remove(&key(8)).is_none());
+        assert_eq!(queued.remove(&key(1)), Some(vec![1]));
+        assert_eq!(queued.remove(&key(4)), Some(vec![4]));
+        let mut rejected = RecentProposals::default();
+        for n in 1..100 {
+            rejected.record(key(n), 4);
+        }
+        assert!(!rejected.contains(&key(1)));
+        assert!(rejected.contains(&key(98)) && rejected.contains(&key(99)));
+    }
     #[test]
     fn rejecting_old_sibling_never_rolls_back_valid_descendant() {
         let mut tree = ProposalTree::new(16);

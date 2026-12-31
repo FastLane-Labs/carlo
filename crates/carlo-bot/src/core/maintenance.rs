@@ -32,7 +32,7 @@ impl<S: Strategy> EngineCore<S> {
         let defer = if self.world.feed_caps.provides_tx_receipts && !self.world.using_fallback_rpc {
             Duration::from_millis(self.world.cfg.runtime.receipt_rpc_defer_ms)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(self.world.cfg.chain.head_poll_ms)
         };
         let timeout = Duration::from_secs(self.world.cfg.runtime.receipt_timeout_secs);
         let now = self.world.now;
@@ -131,10 +131,11 @@ impl<S: Strategy> EngineCore<S> {
         // 4. Capital management (live mode only; supports standalone custom CapitalManager via
         //    `lending.capital_manager_enabled` without requiring Neverland/Euler lending).
         if self.world.shadow_mode == ShadowMode::Off
-            && (self.world.cfg.lending.enabled || self.world.cfg.lending.capital_manager_enabled)
+            && ((self.world.prop_amm_bootstrap && self.world.cfg.lending.enabled)
+                || self.world.cfg.lending.capital_manager_enabled)
             && !self.capital_in_flight
         {
-            let cap_interval = Duration::from_secs(self.world.cfg.lending.check_interval_secs.max(5));
+            let cap_interval = Duration::from_secs(self.world.cfg.lending.check_interval_secs);
             if self
                 .last_capital_cycle
                 .is_none_or(|t| now.saturating_duration_since(t) >= cap_interval)
@@ -153,40 +154,32 @@ impl<S: Strategy> EngineCore<S> {
 
         // 6. Durable `gasRefiller` EOA refill cycle (non-local shadow).
         if self.world.shadow_mode != ShadowMode::Local
+            && self.world.prop_amm_bootstrap
             && self.world.cfg.senders.refill.enabled
             && !self.refill_in_flight
         {
             let refill_interval =
-                Duration::from_secs(self.world.cfg.senders.refill.check_interval_secs.max(5));
+                Duration::from_secs(self.world.cfg.senders.refill.check_interval_secs);
             if self
                 .last_refill_cycle
                 .is_none_or(|t| now.saturating_duration_since(t) >= refill_interval)
             {
                 self.last_refill_cycle = Some(now);
                 self.refill_in_flight = true;
-                let updater_balances = self
-                    .world
-                    .senders
-                    .as_ref()
-                    .map(|p| {
-                        p.statuses()
-                            .into_iter()
-                            .map(|s| (s.address, s.balance_wei))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 cmds.push(Command::RunRefillCycle {
                     head: head.clone(),
                     snap: Arc::clone(&snap),
-                    updater_balances,
                 });
             }
         }
 
         // 7. Dual shadow-mode swap probes (PropAMM bootstrap only).
-        if self.world.prop_amm_bootstrap && self.world.shadow_mode != ShadowMode::Off {
-            let probe_interval =
-                Duration::from_secs(self.world.cfg.shadow.probe_interval_secs.max(1));
+        if self.world.prop_amm_bootstrap
+            && self.world.shadow_mode != ShadowMode::Off
+            && self.world.cfg.runtime.shadow_max_probe_pairs > 0
+            && self.world.cfg.shadow.probe_interval_secs > 0
+        {
+            let probe_interval = Duration::from_secs(self.world.cfg.shadow.probe_interval_secs);
             if self
                 .last_shadow_probe
                 .is_none_or(|t| now.saturating_duration_since(t) >= probe_interval)
@@ -209,12 +202,11 @@ impl<S: Strategy> EngineCore<S> {
         if snap.token_count < 2 || prices.len() < 2 {
             return;
         }
-        let max_pairs = self.world.cfg.runtime.shadow_max_probe_pairs.max(1);
         let probe_usd = self.world.cfg.shadow.probe_usd;
-        for j in (1..snap.token_count).take(max_pairs) {
-            let sym_a = token_symbol_for_addr(&self.world.cfg, snap.tokens[0].address);
+        for (i, j) in crate::planning::probe_pairs(&self.world.cfg, snap) {
+            let sym_a = token_symbol_for_addr(&self.world.cfg, snap.tokens[i].address);
             let sym_b = token_symbol_for_addr(&self.world.cfg, snap.tokens[j].address);
-            let spread_bps = (f64::from(snap.tokens[0].bid_spread_units)
+            let spread_bps = (f64::from(snap.tokens[i].bid_spread_units)
                 + f64::from(snap.tokens[j].ask_spread_units))
                 / 100.0;
             let pair_label = format!("{sym_a}->{sym_b}");
@@ -226,7 +218,7 @@ impl<S: Strategy> EngineCore<S> {
                 pair = %pair_label,
                 probe_usd,
                 eff_spread_bps = format!("{spread_bps:.2}"),
-                "[SHADOW-LOCAL] simulated Maker quote"
+                "[SHADOW-LOCAL] local bid/ask arithmetic"
             );
         }
     }

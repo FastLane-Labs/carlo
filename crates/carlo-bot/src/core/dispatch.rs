@@ -21,7 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
 
 impl<S: Strategy> EngineCore<S> {
-    pub(super) fn translate_action(&mut self, action: Action, cmds: &mut Vec<Command>) {
+    pub(super) fn translate_action(
+        &mut self,
+        action: Action,
+        first_dispatch: u64,
+        cmds: &mut Vec<Command>,
+    ) {
         if self.maker_shutdown_active {
             match action {
                 Action::PushPrices(act) => {
@@ -55,7 +60,28 @@ impl<S: Strategy> EngineCore<S> {
             return;
         }
         match action {
-            Action::PushPrices(act) => self.handle_push_prices(act, cmds),
+            Action::PushPrices(act) => {
+                if let Some(tag) = act.fallback_for_bundle
+                    && self
+                        .world
+                        .publications
+                        .pending_prices
+                        .iter()
+                        .rev()
+                        .take_while(|p| p.dispatch_id >= first_dispatch)
+                        .any(|p| {
+                            p.conditional
+                                && self
+                                    .world
+                                    .in_flight
+                                    .get_by_id(p.dispatch_id)
+                                    .is_some_and(|tx| tx.client_tag == tag)
+                        })
+                {
+                    return;
+                }
+                self.handle_push_prices(act, cmds);
+            }
             Action::PushRisk(act) => self.handle_push_risk(act, cmds),
             Action::PushWrappers(act) => self.handle_push_wrappers(act, cmds),
             Action::SyncXStocks {
@@ -71,6 +97,7 @@ impl<S: Strategy> EngineCore<S> {
             }
             Action::CancelDispatch(id_or_tag) => self.handle_cancel_dispatch(id_or_tag),
             Action::RequestLendingRiskBuild {
+                token_prices_usd,
                 risk_sequence,
                 shorts_rev,
                 clears_capital_refresh,
@@ -99,8 +126,7 @@ impl<S: Strategy> EngineCore<S> {
                             return;
                         }
                     };
-                    let prices = self.world.live_token_prices_usd(&snap);
-                    self.world.publications.last_hedge_risk_attempt = Some(self.world.now);
+
                     cmds.push(Command::BuildRiskPayload {
                         epoch: self.world.chain.chain_epoch(),
                         head,
@@ -108,7 +134,7 @@ impl<S: Strategy> EngineCore<S> {
                         risk_sequence,
                         shorts_rev,
                         clears_capital_refresh,
-                        token_prices_usd: prices,
+                        token_prices_usd,
                         offchain_shorts,
                     });
                 }
@@ -195,7 +221,55 @@ impl<S: Strategy> EngineCore<S> {
 
         let mut dispatches = Vec::with_capacity(batch.len());
 
-        for act in batch {
+        let mut remaining = batch.into_iter();
+        let mut resolved = false;
+        while !remaining.as_slice().is_empty() {
+            // A preceding action may have used the final sequence. Select the full
+            // alternative before telemetry, ranking and sender reservation.
+            if !resolved
+                && (remaining.len() > 1 || remaining.as_slice()[0].bundled_price_plan.is_some())
+                && self
+                    .world
+                    .publications
+                    .next_price_sequence_for(&snap)
+                    .is_none()
+            {
+                resolved = true;
+                let mut changed = false;
+                for t in remaining.as_mut_slice() {
+                    if t.bundled_price_plan.is_none() || t.requires_bundled_prices {
+                        continue;
+                    }
+                    let Some(quote) = t.unbundled.take() else {
+                        continue;
+                    };
+                    if quote.min_out != t.planned_min_amount_out_raw
+                        && !carlo_core::wire::patch_moose_taker_swap_min_out_in_place(
+                            &mut t.taker_calldata,
+                            quote.min_out,
+                        )
+                    {
+                        t.decision.should_fire = false;
+                        continue;
+                    }
+                    t.bundled_price_plan = None;
+                    t.planned_min_amount_out_raw = quote.min_out;
+                    t.decision = quote.decision;
+                    t.outer_gas_limit = quote.gas_limit;
+                    t.valid_until_block = quote.valid_until_block;
+                    t.sender_tier = quote.sender_tier;
+                    t.bid_funded_by_contract = quote.bid_funded_by_contract;
+                    changed = true;
+                }
+                if changed {
+                    remaining.as_mut_slice().sort_by(|a, b| {
+                        b.decision
+                            .net_surplus_usd
+                            .total_cmp(&a.decision.net_surplus_usd)
+                    });
+                }
+            }
+            let mut act = remaining.next().unwrap();
             // Unbypassable authorization gate.
             if !act.decision.should_fire
                 || act.outer_gas_limit == 0
@@ -213,11 +287,10 @@ impl<S: Strategy> EngineCore<S> {
                 TakerPayment::FastLane { .. } => "fastlane",
                 TakerPayment::DirectPga { .. } => "pga",
             };
-            let bid_or_tip_mon = match act.decision.payment {
+            let bid_or_tip_mon = |gas: u64| match act.decision.payment {
                 TakerPayment::FastLane { bid_wei } => (bid_wei as f64) / 1e18,
                 TakerPayment::DirectPga { priority_fee_wei } => {
-                    (u128::from(act.outer_gas_limit).saturating_mul(priority_fee_wei) as f64)
-                        / 1e18
+                    (u128::from(gas).saturating_mul(priority_fee_wei) as f64) / 1e18
                 }
             };
 
@@ -235,7 +308,7 @@ impl<S: Strategy> EngineCore<S> {
                     route_label,
                     act.expected_surplus_usd,
                     act.decision.net_surplus_usd,
-                    bid_or_tip_mon,
+                    bid_or_tip_mon(act.outer_gas_limit),
                     true,
                 );
                 info!(
@@ -259,68 +332,56 @@ impl<S: Strategy> EngineCore<S> {
             }
 
             // Optional atomic `executeTakerWithPrices` bundling (never downgrade if required!).
-            let (calldata, bundled_seq, bundled_plan) =
-                if let Some(plan) = act.bundled_price_plan.clone() {
-                    match self.world.publications.next_price_sequence_for(&snap) {
-                        Some(seq) => {
-                            let Ok(packed) = pack_prices_payload(
-                                seq,
-                                true,
-                                plan.sides_mask,
-                                snap.registry_generation,
-                                act.valid_until_block.min(u64::from(u32::MAX)) as u32,
-                                &plan.packed_prices,
-                            ) else {
-                                self.reject_action(
-                                    act.client_tag,
-                                    ActionRejectReason::EncodingFailed,
-                                );
-                                continue;
-                            };
-                            (
-                                encode_execute_taker_with_prices_call(
-                                    &act.tokens_touched,
-                                    &act.taker_calldata,
-                                    &packed,
-                                    act.taker_gas_limit,
-                                ),
-                                Some(seq),
-                                Some(plan),
-                            )
-                        }
-                        None => {
-                            if act.requires_bundled_prices {
-                                self.reject_action(
-                                    act.client_tag,
-                                    ActionRejectReason::SequenceExhausted,
-                                );
-                                continue;
-                            }
-                            (
-                                encode_execute_taker_call(&act.tokens_touched, &act.taker_calldata),
-                                None,
-                                None,
-                            )
-                        }
+            let (calldata, bundled_seq, bundled_plan) = if let Some(mut plan) =
+                act.bundled_price_plan.take()
+            {
+                if !snap.enabled {
+                    plan.sides_mask = 0;
+                }
+                match self.world.publications.next_price_sequence_for(&snap) {
+                    Some(seq) => {
+                        let Ok(packed) = pack_prices_payload(
+                            seq,
+                            snap.enabled,
+                            plan.sides_mask,
+                            snap.registry_generation,
+                            act.valid_until_block.min(u64::from(u32::MAX)) as u32,
+                            &plan.packed_prices,
+                        ) else {
+                            self.reject_action(act.client_tag, ActionRejectReason::EncodingFailed);
+                            continue;
+                        };
+                        (
+                            encode_execute_taker_with_prices_call(
+                                &act.tokens_touched,
+                                &act.taker_calldata,
+                                &packed,
+                                act.taker_gas_limit,
+                            ),
+                            Some(seq),
+                            Some(plan),
+                        )
                     }
-                } else {
-                    if act.requires_bundled_prices {
-                        self.reject_action(
-                            act.client_tag,
-                            ActionRejectReason::BundledPricesRequired,
-                        );
+                    None => {
+                        self.reject_action(act.client_tag, ActionRejectReason::SequenceExhausted);
                         continue;
                     }
-                    (
-                        encode_execute_taker_call(&act.tokens_touched, &act.taker_calldata),
-                        None,
-                        None,
-                    )
-                };
+                }
+            } else {
+                if act.requires_bundled_prices {
+                    self.reject_action(act.client_tag, ActionRejectReason::BundledPricesRequired);
+                    continue;
+                }
+                (
+                    encode_execute_taker_call(&act.tokens_touched, &act.taker_calldata),
+                    None,
+                    None,
+                )
+            };
 
             let (tx_route, tip_wei, value_wei) = match act.decision.payment {
                 TakerPayment::FastLane { bid_wei } => (
-                    TxRouteIntent::fastlane_bid(
+                    act.auction_options.route(
                         snap.fastlane_auction,
                         bid_wei,
                         act.target_block,
@@ -367,18 +428,21 @@ impl<S: Strategy> EngineCore<S> {
 
             let bundled_sides_mask = bundled_plan.as_ref().map(|p| p.sides_mask);
             if let (Some(seq), Some(plan)) = (bundled_seq, bundled_plan) {
-                self.world.publications.register_price_dispatch(PendingPriceTx {
-                    dispatch_id,
-                    tx_hash: None,
-                    sender: assignment.address,
-                    nonce: assignment.nonce,
-                    sequence: seq,
-                    registry_generation: snap.registry_generation,
-                    valid_until_block: act.valid_until_block,
-                    submitted_block: head.block_number,
-                    sides_mask: plan.sides_mask,
-                    prices_usd: plan.prices_usd,
-                });
+                self.world
+                    .publications
+                    .register_price_dispatch(PendingPriceTx {
+                        conditional: true,
+                        dispatch_id,
+                        tx_hash: None,
+                        sender: assignment.address,
+                        nonce: assignment.nonce,
+                        sequence: seq,
+                        registry_generation: snap.registry_generation,
+                        valid_until_block: act.valid_until_block,
+                        submitted_block: head.block_number,
+                        sides_mask: plan.sides_mask,
+                        prices_usd: plan.prices_usd,
+                    });
                 self.sync_issued_price_seq_atomic();
             }
 
@@ -419,7 +483,7 @@ impl<S: Strategy> EngineCore<S> {
                 route_label,
                 act.expected_surplus_usd,
                 act.decision.net_surplus_usd,
-                bid_or_tip_mon,
+                bid_or_tip_mon(act.outer_gas_limit),
                 false,
             );
             dispatches.push(TxDispatch {

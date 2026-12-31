@@ -39,6 +39,21 @@ The two binaries run **different** readiness checks:
 | **`carlo-inprocess --config ... --doctor --listen-secs 5`** | Verifies your **inline** Monte `SignalGraph`, raw `md.*` feeds (or direct feeds), `@root` / configured token valuations, taker rates, and required auxiliary signals. Use this whenever you run `carlo-inprocess`. |
 | **`carlo-bot doctor --config ... --listen-secs 5`** | Verifies Monad RPC, `PropAMMFactory`, onchain Page 0 parity, `.env` updater balances, FastLane API, Moose `/v1/config`, and **externally published** Monte NATS subjects (`signal.<group>.*` from `monte_signal_runner`, `strategy.*.status`, or `prop_amm.valuation.*`). Do **not** expect external valuations here if you only run `carlo-inprocess`. |
 
+### Migrating an existing configuration
+
+Run `check-config --strict` after removing `cadence.eval_interval_ms`, `senders.rpc_poll_interval_ms`, `taker.cooldown_ms` and the six `runtime` keys matching `{price,lane,taker}_backoff_{base,max}_ms`.
+
+- Both side grants and restrictions persist until changed or cleared. Set `runtime.expire_side_permissions = true` to require fresh permissions. Set `runtime.taker_side_controls = true` separately to apply controls to Taker as well as Maker.
+- Omitted taker settings now give zero volume haircut, a 1× gas cost hurdle, no notional band and zero surplus shares for auction bids and PGA tips. A zero `pga_tip_pct` leaves the configured priority fee in effect, subject to the total spending cap. The quickstart explicitly selects a trade band, volume buffer, gas hurdle and spending caps. To recover a bid through the output floor, override [`ExecutionPricer::taker_min_out`](./CUSTOM_MODULES_GUIDE.md#executionpricer).
+- Required price refreshes still bundle. Set `taker.bundle_fresh_prices = true` to bundle optional refreshes. Both Moose fee fields must be known to price a route. A zero fee is valid when explicitly reported.
+- Zero base fee headroom blocks apply no multiplier. `taker.execution_gas_headroom_pct` pads the Moose engine estimate. The 12.5M shared-route estimate requires `RouteGasModel.shared_depth`. `gas.auto_gas_headroom_pct` pads modeled or estimated transaction gas for Maker and maintenance operations. Both accept zero.
+- `senders.replacement_bump_pct` defaults to 15. At zero, the sender pool still raises the previous fee cap and priority tip by at least one wei on replacement. The refill worker can reuse both values unchanged. `senders.proportional_replacement_tip` controls whether the desired tip scales with a raised replacement fee cap. See [sender selection and scheduling](./CUSTOM_MODULES_GUIDE.md#executionpricer).
+- Rust hosts should handle the `Result` from `RpcPollingChainFeed::new`. `spawn_process_shutdown_signals()` returns `(shutdown, prepare, force_cancel)`. Pass the third receiver to `RuntimeBuilder::with_shutdown_cancellation` so the initial stop can finish Maker confirmation. A repeated stop explicitly cancels the wait.
+- A zero encoded taker spread inherits `defaultExtraSpreadUnits`. The planner uses the observed value at bootstrap and resnapshot and applies policy events when provided by the feed. If unavailable, the local estimate omits the unknown spread. The contract still applies it on settlement. `doctor` reports the effective spread and the MON fee valuation source.
+- An explicit `taker.mon_valuation_key` selects that source exclusively. With no explicit key, the planner uses the live WMON valuation.
+- `senders.refill.enabled` and `runtime.confirm_maker_disable_on_startup` default to false. Managed shutdown confirmation defaults to true. Omitting a lending debt target leaves it unmanaged during routine rebalancing. Set a zero target to request repayment.
+- Local shadow mode uses a simulated head and synthetic balances of about $100,000 per token. It seeds prices from `fixed_price_usd` or a $1 placeholder. Local probe outputs are estimates. Onchain shadow probes call the deployed contract.
+
 ### Offline Validation & Local Sandbox Commands
 
 ```sh
@@ -142,10 +157,13 @@ From the repository root, run `plan-setup` (pass `--taker-address 0xYOUR_MOOSE_T
 cargo run --release -p carlo-bot -- plan-setup \
   --config config/my_pool.toml \
   --price WMON=0.05 \
+  --enable-token USDC --enable-token WMON \
+  --enable-pair USDC/WMON \
   --token-cap-usd 100000 \
   --category-cap-usd 100000 \
   --taker-address 0xYOUR_MOOSE_TAKER
 ```
+Registration leaves trading permissions unchanged. Repeat `--enable-token` for each token and `--enable-pair IN/OUT` for each direction you want. The example enables only USDC to WMON. Missing reference prices skip the dependent setup steps. The planner rounds token and category limits down to raw units.
 
 Run the printed commands from your offline/hardware admin shell, fund each updater EOA with MON (e.g., 50 MON), and deposit initial token inventory via `PropAMM.depositToken(token, amount)`.
 
@@ -237,16 +255,18 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 ```
 
 - `bid: false` stops buying the token; `ask: false` stops selling it; `null` clears the override.
-- Both Maker and `MooseTakerPlanner` honor side controls.
-- **Fail-closed:** `valid: false` or age `> risk.stale_valuation_ms` shuts **both** sides off until refreshed.
+- Side controls normally apply to maker quotes. Set `runtime.taker_side_controls = true` to apply them to taking.
+- Invalid controls close both sides for the affected token. The last valid grants and restrictions both persist until changed or cleared by default. Set `runtime.expire_side_permissions = true` to close both sides after `risk.stale_valuation_ms`.
+- Without a source timestamp, freshness uses time since arrival. With a timestamp, the source must also be within the age budget and no more than `runtime.source_future_skew_ms` ahead of the local clock.
+- `runtime.feed_gap_hold_ms = 0` gives the in-process feed guard a one-nanosecond hold.
 
 ### Confirmed Maker Shutdown (Preventing Stale Quotes During Stops & Restarts)
 
-By default (`[runtime] confirm_maker_disable_on_shutdown = true` and `confirm_maker_disable_on_startup = true`), `carlo-bot` and `carlo-inprocess` enforce an on-chain disable barrier before exiting any live or onchain-shadow `PropAMM` session:
+Managed maker sessions confirm shutdown by default (`runtime.confirm_maker_disable_on_shutdown = true`). Set `runtime.confirm_maker_disable_on_startup = true` to clear unconfirmed quotes from an earlier run. Startup recovery defaults to off. An initial stop during recovery lets confirmation finish and exits before starting the strategy. A repeated stop cancels confirmation and returns an error.
 
 1. **Halt & Fence:** On `SIGTERM` / `SIGINT` (or `SIGUSR1` prepare), `EngineCore` irreversibly rejects new trading/publication actions (`ActionRejectReason::ShuttingDown`), cancels pending `send_at` tokens, bumps `TxBroadcaster`'s epoch, and freezes the highest issued Lane-1 `price_sequence`.
 2. **Disable Past Issued Sequence:** Using configured updater keys (never requiring the cold `admin` key and never clearing an existing admin `paused` bit), `MakerShutdownController` submits direct EIP-1559 `pushPrices(enabled=false, sides=0)` transactions advancing `CONTROL.sequence` at or beyond every sequence issued by this process—permanently invalidating any older in-flight `pushPrices` or `executeTakerWithPrices` transactions.
-3. **Verify Both `latest` and `finalized`:** The runtime stays alive (keeping RPC and ingress intact; repeated `SIGINT`/`SIGTERM` signals do not bypass the barrier) until block-hash-verified `SLOT_CONTROL` reads confirm `enabled == false` in **both** `latest` and `finalized` at or past the disable height.
+3. **Confirm onchain state.** Both `latest` and `finalized` must show the maker disabled at or past the requested sequence and height. A zero timeout permits waiting through transient errors. A terminal error or a second stop signal ends the wait with an error. In that case, verify the pool independently before assuming quotes have stopped.
 
 **Two-phase operator shutdown workflow:**
 

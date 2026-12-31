@@ -34,8 +34,6 @@ use tracing::{info, warn};
 
 /// Default polling interval while waiting for onchain disable inclusion and finalization.
 pub const DEFAULT_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Validity window in blocks stamped on direct shutdown disable `pushPrices` transactions.
-const DISABLE_TX_VALID_UNTIL_BLOCKS: u64 = 16;
 
 /// Paired, block-hash-verified `finalized` and `latest` `PropAMM` Maker control readings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +74,7 @@ pub struct MakerShutdownConfig {
     pub prop_amm: [u8; 20],
     pub gas: GasConfig,
     pub replacement_bump_pct: u64,
+    pub validity_blocks: u32,
     pub fastlane_gas_overhead: u64,
     /// Optional confirmation deadline (`None` = wait until finalized confirmation across transient
     /// RPC gaps and reorgs).
@@ -92,6 +91,7 @@ impl MakerShutdownConfig {
             prop_amm,
             gas: cfg.gas.clone(),
             replacement_bump_pct: cfg.senders.replacement_bump_pct,
+            validity_blocks: cfg.cadence.max_price_tx_age_blocks,
             fastlane_gas_overhead: cfg.cadence.fastlane.gas_overhead,
             timeout,
             poll_interval: DEFAULT_SHUTDOWN_POLL_INTERVAL,
@@ -185,9 +185,43 @@ impl MakerShutdownController {
         phase: &str,
         issued_through: u16,
     ) -> Result<ConfirmedMakerDisable> {
+        let wait = self.confirm_loop(phase, issued_through);
+        if let Some(duration) = self.cfg.timeout {
+            tokio::time::timeout(duration, wait).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out after {duration:?} waiting for finalized PropAMM maker disable (phase={phase}, issued_through={issued_through})"
+                )
+            })?
+        } else {
+            wait.await
+        }
+    }
+
+    /// A second explicit stop cancels the wait, never certifies the pool as disabled.
+    /// Dropping the sender alone is not a request to abandon verification.
+    pub async fn confirm_disabled_until_cancelled(
+        &self,
+        phase: &str,
+        issued_through: u16,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<ConfirmedMakerDisable> {
+        tokio::select! {
+            result = self.confirm_disabled(phase, issued_through) => result,
+            _ = async {
+                if cancel.wait_for(|force| *force).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => bail!("maker disable cancelled before finalized confirmation (phase={phase}, issued_through={issued_through})"),
+        }
+    }
+    async fn confirm_loop(
+        &self,
+        phase: &str,
+        issued_through: u16,
+    ) -> Result<ConfirmedMakerDisable> {
         let _guard = self.serialize.lock().await;
-        let started_at = Instant::now();
         let mut progress = DisableProgress::default();
+        let mut rejected_updaters = 0;
         let mut next_report = Instant::now() + Duration::from_secs(5);
         let poll_interval = self.cfg.poll_interval.max(Duration::from_millis(10));
 
@@ -199,7 +233,22 @@ impl MakerShutdownController {
         );
 
         loop {
-            match self.check_or_submit_once(phase, &mut progress, issued_through).await {
+            let before = progress.next_signer_idx;
+            match self
+                .check_or_submit_once(phase, &mut progress, issued_through)
+                .await
+            {
+                // Only a rejection after selecting an updater consumes its turn.
+                // Rotate immediately, even at the same head.
+                Err(err) if progress.next_signer_idx != before && updater_rejected(&err) => {
+                    rejected_updaters += 1;
+                    if rejected_updaters == self.signers.len() {
+                        return Err(err.context(format!(
+                            "maker disable unconfirmed during {phase}, all updaters rejected"
+                        )));
+                    }
+                    continue;
+                }
                 Ok(Some(confirmed)) => {
                     info!(
                         phase,
@@ -214,16 +263,6 @@ impl MakerShutdownController {
                     return Ok(confirmed);
                 }
                 Ok(None) => {
-                    if let Some(limit) = self.cfg.timeout
-                        && started_at.elapsed() >= limit
-                    {
-                        bail!(
-                            "timed out after {}s waiting for finalized PropAMM maker disable (phase={phase}, issued_through={issued_through}, confirm_from={}, submitted_txs={})",
-                            limit.as_secs(),
-                            progress.confirm_from,
-                            progress.submitted_txs
-                        );
-                    }
                     if Instant::now() >= next_report {
                         warn!(
                             phase,
@@ -236,15 +275,9 @@ impl MakerShutdownController {
                     }
                 }
                 Err(err) => {
-                    if self.signers.is_empty() && err.to_string().contains("no updater signers") {
-                        return Err(err);
-                    }
-                    if let Some(limit) = self.cfg.timeout
-                        && started_at.elapsed() >= limit
-                    {
-                        bail!(
-                            "timed out after {}s waiting for finalized PropAMM maker disable (phase={phase}, issued_through={issued_through}): {err}",
-                            limit.as_secs()
+                    if terminal_disable_error(&err) {
+                        return Err(
+                            err.context(format!("maker disable unconfirmed during {phase}"))
                         );
                     }
                     if Instant::now() >= next_report {
@@ -260,6 +293,7 @@ impl MakerShutdownController {
                     }
                 }
             }
+            rejected_updaters = 0;
             tokio::time::sleep(poll_interval).await;
         }
     }
@@ -295,7 +329,9 @@ impl MakerShutdownController {
                 return Ok(None);
             }
             if self.signers.is_empty() {
-                bail!("cannot disable PropAMM maker onchain: no updater signers configured");
+                return Err(anyhow::Error::new(PermanentDisableError(
+                    "no updater signers configured",
+                )));
             }
 
             let (reg_gen, fallback_prices) = self
@@ -303,7 +339,7 @@ impl MakerShutdownController {
                 .await?;
             let disable_seq = next_disable_price_sequence(live.price_sequence, issued_through);
             let valid_until_block = height
-                .saturating_add(DISABLE_TX_VALID_UNTIL_BLOCKS)
+                .saturating_add(u64::from(self.cfg.validity_blocks))
                 .min(u64::from(u32::MAX)) as u32;
             let packed = pack_disable_prices_payload(
                 disable_seq,
@@ -311,7 +347,8 @@ impl MakerShutdownController {
                 valid_until_block,
                 live.token_count,
                 &fallback_prices,
-            )?;
+            )
+            .context(PermanentDisableError("cannot encode maker disable"))?;
             let calldata = encode_single_bytes_call("pushPrices(bytes)", &packed);
 
             let signer = &self.signers[progress.next_signer_idx % self.signers.len()];
@@ -323,14 +360,13 @@ impl MakerShutdownController {
                 head.base_fee_wei,
                 self.cfg.gas.priority_fee_pct_of_base_fee,
                 self.cfg.gas.min_priority_fee_gwei,
-            )
-            .max(1);
+            );
             let mut max_fee_wei = compute_fee_cap(
                 head.base_fee_wei,
-                self.cfg.gas.base_fee_headroom_blocks.max(2),
+                self.cfg.gas.base_fee_headroom_blocks,
                 tip_wei,
             );
-            let bump_pct = self.cfg.replacement_bump_pct.max(15);
+            let bump_pct = self.cfg.replacement_bump_pct;
             if let Some(&(prev_max, prev_tip)) =
                 progress.last_fee_by_signer_nonce.get(&(sender, nonce))
             {
@@ -345,22 +381,32 @@ impl MakerShutdownController {
                 self.cfg.fastlane_gas_overhead,
             )
             .compute(reg_gen, live.token_count, live.category_count.max(1));
-            let access_list = vec![AccessListEntry {
-                address: self.cfg.prop_amm,
-                storage_keys: price_push_access_list_keys(live.token_count),
-            }];
+            let access_list = if self.cfg.gas.use_access_list {
+                vec![AccessListEntry {
+                    address: self.cfg.prop_amm,
+                    storage_keys: price_push_access_list_keys(live.token_count),
+                }]
+            } else {
+                Vec::new()
+            };
             let tx = Eip1559Tx {
                 chain_id: self.cfg.chain_id,
                 nonce,
                 max_priority_fee_per_gas: tip_wei,
                 max_fee_per_gas: max_fee_wei,
-                gas_limit: scaled.price_push_access_list,
+                gas_limit: if self.cfg.gas.use_access_list {
+                    scaled.price_push_access_list
+                } else {
+                    scaled.price_push_direct
+                },
                 to: self.cfg.prop_amm,
                 value: 0,
                 data: calldata,
                 access_list,
             };
-            let signed = signer.sign_eip1559(&tx)?;
+            let signed = signer
+                .sign_eip1559(&tx)
+                .context(PermanentDisableError("cannot sign maker disable"))?;
             let env = SignedTxEnvelope {
                 dispatch_id: 0,
                 client_tag: 0,
@@ -458,6 +504,58 @@ impl MakerShutdownController {
     }
 }
 
+#[derive(Debug)]
+struct PermanentDisableError(&'static str);
+impl std::fmt::Display for PermanentDisableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for PermanentDisableError {}
+
+fn updater_rejected(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let reason = cause.to_string().to_ascii_lowercase();
+        [
+            "insufficient funds",
+            "invalid sender",
+            "invalid signature",
+            "cannot sign maker disable",
+            "not updater",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+    })
+}
+
+fn terminal_disable_error(error: &anyhow::Error) -> bool {
+    if error.is::<PermanentDisableError>() || updater_rejected(error) {
+        return true;
+    }
+    // RPC and transport adapters may wrap provider rejections. Connectivity, fork
+    // changes, nonce races and unfinalized heads remain retryable.
+    error.chain().any(|cause| {
+        let reason = cause.to_string().to_ascii_lowercase();
+        [
+            "unexpected propamm layout version",
+            "invalid chain id",
+            "chain id mismatch",
+            "method not found",
+            "invalid params",
+            "unauthorized",
+            "forbidden",
+            "http 401",
+            "http 403",
+            "invalid api key",
+            "unsupported transaction type",
+            "intrinsic gas too low",
+            "invalid argument",
+            "rpc request rejected permanently",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+    })
+}
 #[inline]
 fn bump_wei(prev: u128, pct: u64) -> u128 {
     let scaled = prev
@@ -466,18 +564,31 @@ fn bump_wei(prev: u128, pct: u64) -> u128 {
     scaled.max(prev.saturating_add(1))
 }
 
-/// Installs OS process signal handlers returning `(shutdown_rx, prepare_shutdown_rx)`:
+fn request_stop(stop: &watch::Sender<bool>, force: &watch::Sender<bool>) {
+    if stop.send_replace(true) {
+        force.send_replace(true);
+        warn!("repeated shutdown signal cancels the confirmation wait with an error");
+    } else {
+        info!("received shutdown signal, beginning confirmed maker shutdown");
+    }
+}
+
+/// Installs OS process signal handlers returning `(shutdown, prepare, force_cancel)`.
 /// - `SIGINT` and (on Unix) `SIGTERM` / `SIGHUP` trigger graceful shutdown (`shutdown_rx = true`).
-///   Repeated signals are logged and ignored so a second signal cannot bypass on-chain disable confirmation.
+///   A repeated stop explicitly cancels pending confirmation and exits with an error.
 /// - On Unix, `SIGUSR1` triggers two-phase prepare-shutdown (`prepare_shutdown_rx = true`) on a
 ///   separate channel so a pending `SIGUSR1` can never displace `SIGTERM`.
-pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiver<bool>) {
+pub fn spawn_process_shutdown_signals() -> (
+    watch::Receiver<bool>,
+    watch::Receiver<bool>,
+    watch::Receiver<bool>,
+) {
+    let (force_tx, force_rx) = watch::channel(false);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (prepare_tx, prepare_rx) = watch::channel(false);
 
     #[cfg(unix)]
     {
-        let shutdown_tx_c = shutdown_tx.clone();
         tokio::spawn(async move {
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -485,7 +596,6 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
             let mut sighup =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-            let mut triggered = false;
             loop {
                 tokio::select! {
                     _ = async {
@@ -510,15 +620,7 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                         }
                     } => {}
                 }
-                if !triggered {
-                    triggered = true;
-                    info!("received shutdown signal; beginning confirmed maker shutdown");
-                    let _ = shutdown_tx_c.send(true);
-                } else {
-                    warn!(
-                        "received repeated shutdown signal while confirming onchain maker disable; waiting for confirmation"
-                    );
-                }
+                request_stop(&shutdown_tx, &force_tx);
             }
         });
 
@@ -538,22 +640,13 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
     {
         let _ = prepare_tx;
         tokio::spawn(async move {
-            let mut triggered = false;
             while tokio::signal::ctrl_c().await.is_ok() {
-                if !triggered {
-                    triggered = true;
-                    info!("received Ctrl-C; beginning confirmed maker shutdown");
-                    let _ = shutdown_tx.send(true);
-                } else {
-                    warn!(
-                        "received repeated Ctrl-C while confirming onchain maker disable; waiting for confirmation"
-                    );
-                }
+                request_stop(&shutdown_tx, &force_tx);
             }
         });
     }
 
-    (shutdown_rx, prepare_rx)
+    (shutdown_rx, prepare_rx, force_rx)
 }
 
 #[cfg(test)]
@@ -879,6 +972,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_secs(3)),
                     poll_interval: Duration::from_millis(20),
@@ -984,6 +1078,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_secs(3)),
                     poll_interval: Duration::from_millis(15),
@@ -998,6 +1093,142 @@ mod tests {
             assert!(confirmed.paused, "admin pause bit must never be cleared");
             assert_eq!(confirmed.submitted_txs, 2);
         });
+    }
+
+    #[tokio::test]
+    async fn shutdown_rotates_after_an_unfunded_updater_and_reports_exhaustion() {
+        struct TestTransport {
+            inner: MockTransport,
+            attempts: std::sync::atomic::AtomicUsize,
+            stale_attempts: usize,
+        }
+        impl TxTransport for TestTransport {
+            fn name(&self) -> &'static str {
+                "mock-two-updaters"
+            }
+            fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
+                if self
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    < self.stale_attempts
+                {
+                    return Box::pin(async { anyhow::bail!("execution reverted: stale sequence") });
+                }
+                if env.sender == test_signer().address() {
+                    Box::pin(async { anyhow::bail!("insufficient funds for gas * price + value") })
+                } else {
+                    self.inner.send_raw_tx(env)
+                }
+            }
+        }
+        for (first_unfunded, has_funded, stale) in [
+            (false, true, 0),
+            (true, true, 0),
+            (true, false, 0),
+            (true, true, 2),
+        ] {
+            let head = MockBlock {
+                number: 100,
+                hash: [0xa0; 32],
+                base_fee_wei: 50_000_000_000,
+                control: build_control_word(2, 2, 5, 100, 0x0f, false, true),
+                metadata: build_metadata_word(3),
+                price_words: vec![build_price_word(
+                    encode_price_usd(1.).unwrap(),
+                    encode_price_usd(0.05).unwrap(),
+                )],
+            };
+            let mut st = MockChainState {
+                latest: head.clone(),
+                finalized: head.clone(),
+                by_hash: HashMap::new(),
+                by_number: HashMap::new(),
+                nonce: 7,
+                on_send_advance: Some(Box::new(|st, env| {
+                    let (seq, enabled, sides, _, _) = decode_push_prices_from_raw_tx(&env.raw_tx);
+                    assert!(!enabled);
+                    let next = MockBlock {
+                        number: 101,
+                        hash: [0xa1; 32],
+                        control: build_control_word(2, 2, seq, 101, sides, false, enabled),
+                        ..st.latest.clone()
+                    };
+                    st.record_block(next.clone());
+                    st.latest = next.clone();
+                    st.finalized = next;
+                })),
+            };
+            st.record_block(head);
+            let state = Arc::new(StdMutex::new(st));
+            let (url, server) = spawn_mock_rpc(Arc::clone(&state)).await;
+            let transport = Arc::new(TestTransport {
+                inner: MockTransport {
+                    state,
+                    sent: Arc::new(StdMutex::new(Vec::new())),
+                },
+                attempts: 0.into(),
+                stale_attempts: stale,
+            });
+            let other = LocalSigner::from_hex(&format!("0x{:064x}", 2)).unwrap();
+            let ctrl = MakerShutdownController::new(
+                RpcClient::new(vec![url]).unwrap(),
+                transport,
+                if !has_funded {
+                    vec![test_signer()]
+                } else if first_unfunded {
+                    vec![test_signer(), other]
+                } else {
+                    vec![other]
+                },
+                MakerShutdownConfig {
+                    chain_id: 143,
+                    prop_amm: [0x42; 20],
+                    gas: GasConfig::default(),
+                    replacement_bump_pct: 15,
+                    validity_blocks: 16,
+                    fastlane_gas_overhead: 285_000,
+                    timeout: None,
+                    poll_interval: Duration::from_millis(20),
+                },
+            );
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), ctrl.confirm_disabled("shutdown", 8))
+                    .await
+                    .expect("shutdown must finish after exhausting updaters");
+            server.abort();
+            if !has_funded {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("all updaters rejected"));
+                assert!(err.root_cause().to_string().contains("insufficient funds"));
+                continue;
+            }
+            assert_eq!(
+                result
+                    .expect("an available updater should confirm shutdown")
+                    .sequence,
+                9
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_disable_failures_are_distinct_from_reorgs_and_transient_rpc_errors() {
+        for reason in [
+            "unexpected PropAMM layout version",
+            "method not found",
+            "invalid chain id",
+        ] {
+            assert!(terminal_disable_error(&anyhow::anyhow!(reason)));
+        }
+        for reason in [
+            "RPC timeout",
+            "PropAMM control fork mismatch at equal height",
+            "nonce too low",
+            "execution reverted: stale sequence",
+            "unknown block",
+        ] {
+            assert!(!terminal_disable_error(&anyhow::anyhow!(reason)));
+        }
     }
 
     #[test]
@@ -1043,6 +1274,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_millis(120)),
                     poll_interval: Duration::from_millis(20),
@@ -1053,6 +1285,45 @@ mod tests {
                 .confirm_disabled("shutdown", 5)
                 .await
                 .expect_err("must fail closed if maker disable never confirms on chain");
+            let mut ctrl = ctrl;
+            ctrl.cfg.timeout = None;
+            let _guard = ctrl.serialize.lock().await;
+            for stop_first in [true, false] {
+                let (stop, _) = watch::channel(false);
+                let (cancel, rx) = watch::channel(false);
+                if stop_first {
+                    request_stop(&stop, &cancel);
+                }
+                let confirmation = ctrl.confirm_disabled_until_cancelled("core-exit", 5, rx);
+                tokio::pin!(confirmation);
+                if !stop_first {
+                    request_stop(&stop, &cancel);
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), &mut confirmation)
+                        .await
+                        .is_err()
+                );
+                request_stop(&stop, &cancel);
+                assert!(
+                    confirmation
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cancelled")
+                );
+            }
+            let (stop, _) = watch::channel(false);
+            let (cancel, rx) = watch::channel(false);
+            request_stop(&stop, &cancel);
+            request_stop(&stop, &cancel);
+            assert!(
+                ctrl.confirm_disabled_until_cancelled("shutdown", 5, rx)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cancelled")
+            );
             srv.abort();
             assert!(err.to_string().contains("timed out"));
             // At most one submission on the same head hash!
@@ -1130,6 +1401,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_secs(3)),
                     poll_interval: Duration::from_millis(15),

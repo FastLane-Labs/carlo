@@ -300,6 +300,37 @@ pub fn fit_orderbook_curve<P: VenuePool + ?Sized>(
     gas_base: u64,
     gas_per_step: u64,
 ) -> PoolCurve {
+    fit_sampled_curve(
+        pool,
+        token_in,
+        token_out,
+        ctx,
+        cap,
+        in_decimals,
+        out_decimals,
+        input_quantum,
+        gas_base,
+        gas_per_step,
+        Some(ORDERBOOK_CLIFF_FLOOR_RATIO),
+    )
+}
+
+/// Fit across the supplied capacity. The optional ratio selects a leading
+/// order-book prefix for fitting only and does not affect individual quotes.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_sampled_curve<P: VenuePool + ?Sized>(
+    pool: &P,
+    token_in: [u8; 20],
+    token_out: [u8; 20],
+    ctx: &QuoteContext,
+    cap: PoolCapacity,
+    in_decimals: u8,
+    out_decimals: u8,
+    input_quantum: u128,
+    gas_base: u64,
+    gas_per_step: u64,
+    cliff_ratio: Option<f64>,
+) -> PoolCurve {
     if cap.max_input_raw == 0 || cap.spot_rate <= 0.0 {
         return PoolCurve {
             r0: 0.0,
@@ -322,7 +353,7 @@ pub fn fit_orderbook_curve<P: VenuePool + ?Sized>(
     let r0 = cap.spot_rate;
 
     // Sample up to 6 quantized rungs covering [5%, 15%, 30%, 50%, 75%, 100%] of capacity,
-    // trimming any tail cliff whose incremental marginal rate falls >200 bps below `r0`.
+    // Optional trimming uses incremental rates, independent of the exact venue capacity.
     let fracs = [5u128, 15, 30, 50, 75, 100];
     let mut prefix: Vec<(u128, u128)> = Vec::with_capacity(fracs.len());
     let mut prev_in = 0u128;
@@ -343,7 +374,7 @@ pub fn fit_orderbook_curve<P: VenuePool + ?Sized>(
         let dx_h = ((quote.consumed_in_raw - prev_in) as f64) / in_scale;
         let dy_h = ((quote.amount_out_raw - prev_out) as f64) / out_scale;
         let inc_rate = if dx_h > 0.0 { dy_h / dx_h } else { 0.0 };
-        if !prefix.is_empty() && inc_rate < r0 * ORDERBOOK_CLIFF_FLOOR_RATIO {
+        if !prefix.is_empty() && cliff_ratio.is_some_and(|ratio| inc_rate < r0 * ratio) {
             break;
         }
         prefix.push((quote.consumed_in_raw, quote.amount_out_raw));

@@ -102,21 +102,23 @@ library PropAMMStorage {
     uint256 internal constant T_XSTOCK_MULT_VERIFIED = uint256(keccak256("montePropAMM.xstockMultVerified.v1"));
 
     /// @notice Configurable onchain execution defense parameters stored in slot 3 (`DEFENSE_CONFIG`).
+    /// @dev New pools start disabled with zeroed fields. Admins supply the selected
+    ///      friction values and ordered priority tiers when enabling the relevant checks.
     struct DefenseConfig {
         bool enabled;
         bool fastlaneEnabled;
         bool priorityFeeEnabled;
         bool sameBlockDiscountEnabled;
-        uint16 fastlaneFrictionUnits; // 0.01 bp (default 1200 = 12 bp)
-        uint16 tier1RatioBps; // priorityFee / baseFee in bps (default 5000 = 0.5x => gasPrice > 1.5x baseFee)
-        uint16 tier1FrictionUnits; // 0.01 bp (default 600 = 6 bp)
-        uint16 tier2RatioBps; // priorityFee / baseFee in bps (default 10000 = 1.0x => gasPrice > 2.0x baseFee)
-        uint16 tier2FrictionUnits; // 0.01 bp (default 800 = 8 bp)
-        uint16 tier3RatioBps; // priorityFee / baseFee in bps (default 15000 = 1.5x => gasPrice > 2.5x baseFee)
-        uint16 tier3FrictionUnits; // 0.01 bp (default 1200 = 12 bp)
-        uint8 sameBlockDivisor; // divides raw friction on same-block price (default 4)
-        uint16 sameBlockSubtractUnits; // subtracted after division, floored at 0 (default 100 = 1 bp)
-        uint16 zeroBaseFeeFrictionUnits; // applied when baseFee == 0 and gasPrice > 0 (default 1200 = 12 bp)
+        uint16 fastlaneFrictionUnits; // 0.01 bp per unit
+        uint16 tier1RatioBps; // priorityFee / baseFee in bps
+        uint16 tier1FrictionUnits; // 0.01 bp per unit
+        uint16 tier2RatioBps; // priorityFee / baseFee in bps
+        uint16 tier2FrictionUnits; // 0.01 bp per unit
+        uint16 tier3RatioBps; // priorityFee / baseFee in bps
+        uint16 tier3FrictionUnits; // 0.01 bp per unit
+        uint8 sameBlockDivisor; // must be positive when the same-block discount is enabled
+        uint16 sameBlockSubtractUnits; // 0.01 bp units subtracted after division, floored at zero
+        uint16 zeroBaseFeeFrictionUnits; // 0.01 bp units when baseFee == 0 and gasPrice > 0
     }
 
     /// @dev Compiler-visible declaration occupying slots 1..127 in PropAMM.
@@ -149,23 +151,6 @@ library PropAMMStorage {
         uint256 fastlaneAuction; // 109
         uint256[17] pageReserved; // 110..126
         uint256 proxyImplementation; // 127 (owned exclusively by PropAMMProxy)
-    }
-
-    function defaultDefenseConfig() internal pure returns (DefenseConfig memory cfg) {
-        cfg.enabled = true;
-        cfg.fastlaneEnabled = true;
-        cfg.priorityFeeEnabled = true;
-        cfg.sameBlockDiscountEnabled = true;
-        cfg.fastlaneFrictionUnits = 1200; // 12 bp
-        cfg.tier1RatioBps = 5000; // priorityFee > 0.5 * baseFee (gasPrice > 1.5x baseFee)
-        cfg.tier1FrictionUnits = 600; // 6 bp
-        cfg.tier2RatioBps = 10000; // priorityFee > 1.0 * baseFee (gasPrice > 2.0x baseFee)
-        cfg.tier2FrictionUnits = 800; // 8 bp
-        cfg.tier3RatioBps = 15000; // priorityFee > 1.5 * baseFee (gasPrice > 2.5x baseFee)
-        cfg.tier3FrictionUnits = 1200; // 12 bp
-        cfg.sameBlockDivisor = 4;
-        cfg.sameBlockSubtractUnits = 100; // 1 bp
-        cfg.zeroBaseFeeFrictionUnits = 1200; // 12 bp
     }
 
     function packDefenseConfig(DefenseConfig memory cfg) internal pure returns (uint256 packed) {
@@ -398,7 +383,7 @@ library PropAMMStorage {
             }
         }
         write(METADATA, INITIAL_METADATA);
-        write(DEFENSE_CONFIG, packDefenseConfig(defaultDefenseConfig()));
+        write(DEFENSE_CONFIG, 0); // Execution defenses require explicit admin configuration.
     }
 
     function requireInitialized() internal view {

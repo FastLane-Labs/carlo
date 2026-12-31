@@ -68,22 +68,7 @@ pub fn token_symbol_for_addr<'a>(cfg: &'a BotConfig, addr: [u8; 20]) -> Cow<'a, 
 }
 
 pub fn default_defense_config() -> DefenseConfig {
-    DefenseConfig {
-        enabled: true,
-        fastlane_enabled: true,
-        priority_fee_enabled: true,
-        same_block_discount_enabled: true,
-        fastlane_friction_units: 1200,
-        tier1_ratio_bps: 5000,
-        tier1_friction_units: 600,
-        tier2_ratio_bps: 10000,
-        tier2_friction_units: 800,
-        tier3_ratio_bps: 15000,
-        tier3_friction_units: 1200,
-        same_block_divisor: 4,
-        same_block_subtract_units: 100,
-        zero_base_fee_friction_units: 1200,
-    }
+    DefenseConfig::unpack(&Word::zero())
 }
 
 #[inline]
@@ -201,38 +186,6 @@ fn compute_compromised_categories_inner(
         }
     }
 
-    if snap.lambda_q > 0 && snap.covariance_ticks.len() == cats {
-        if cats <= 64 {
-            let mut initial_mask = 0u64;
-            for (c, &comp) in compromised.iter().enumerate() {
-                if comp {
-                    initial_mask |= 1u64 << c;
-                }
-            }
-            let mut rem = initial_mask;
-            while rem != 0 {
-                let c = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                for (other, other_flag) in compromised.iter_mut().enumerate() {
-                    if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
-                        *other_flag = true;
-                    }
-                }
-            }
-        } else {
-            let initial = compromised.clone();
-            for (c, &comp) in initial.iter().enumerate() {
-                if !comp {
-                    continue;
-                }
-                for (other, other_flag) in compromised.iter_mut().enumerate() {
-                    if snap.covariance_ticks[c].get(other).copied().unwrap_or(0) != 0 {
-                        *other_flag = true;
-                    }
-                }
-            }
-        }
-    }
     compromised
 }
 
@@ -342,7 +295,6 @@ fn compute_effective_spreads_from_slices(
     let mut eff_spreads = Vec::with_capacity(n);
     for i in 0..n {
         let mut min_enabled = f64::INFINITY;
-        let mut min_any = f64::INFINITY;
         let sym_i = cfg_toks[i].map(|c| c.symbol.as_str());
         for j in 0..n {
             if i == j {
@@ -358,22 +310,18 @@ fn compute_effective_spreads_from_slices(
             let cat_sum = cat_bps_vec[i] + cat_bps_vec[j];
             let s_in = bid_bps_vec[i] + ask_bps_vec[j] + cat_sum + ps;
             let s_out = bid_bps_vec[j] + ask_bps_vec[i] + cat_sum + ps;
-            min_any = min_any.min(s_in).min(s_out);
-            if snap.is_directed_pair_enabled(i, j) {
+            if s_in > 0.0 && snap.is_directed_pair_enabled(i, j) {
                 min_enabled = min_enabled.min(s_in);
             }
-            if snap.is_directed_pair_enabled(j, i) {
+            if s_out > 0.0 && snap.is_directed_pair_enabled(j, i) {
                 min_enabled = min_enabled.min(s_out);
             }
         }
-        let chosen = if min_enabled.is_finite() {
+        eff_spreads.push(if min_enabled.is_finite() {
             min_enabled
-        } else if min_any.is_finite() {
-            min_any
         } else {
-            bid_bps_vec[i] + ask_bps_vec[i] + 2.0 * cat_bps_vec[i]
-        };
-        eff_spreads.push(chosen.max(1.0));
+            0.0
+        });
     }
     eff_spreads
 }
@@ -745,13 +693,6 @@ pub fn build_risk_input_from_slices(
         .iter()
         .map(|tok| cfg.find_token_by_address(&tok.address))
         .collect();
-    let effective_prices: Vec<Option<f64>> = snap
-        .tokens
-        .iter()
-        .enumerate()
-        .map(|(i, tok)| token_prices_usd.get(i).copied().flatten().or(tok.price_usd))
-        .collect();
-
     let convert_to_anchor = |token_idx: usize, c: usize, delta_units: f64| -> Result<f64> {
         if delta_units == 0.0 {
             return Ok(0.0);
@@ -760,14 +701,18 @@ pub fn build_risk_input_from_slices(
         if token_idx == anchor_idx {
             return Ok(delta_units);
         }
-        let asset_px = effective_prices[token_idx].ok_or_else(|| {
+        let asset_px = token_prices_usd.get(token_idx).copied().flatten().ok_or_else(|| {
             anyhow!(
                 "missing USD valuation for token index {token_idx} needed to convert exposure to anchor units"
             )
         })?;
-        let anchor_px = effective_prices[anchor_idx].ok_or_else(|| {
-            anyhow!("missing USD valuation for category {c} anchor token index {anchor_idx}")
-        })?;
+        let anchor_px = token_prices_usd
+            .get(anchor_idx)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                anyhow!("missing USD valuation for category {c} anchor token index {anchor_idx}")
+            })?;
         if asset_px <= 0.0 || anchor_px <= 0.0 {
             bail!("non-positive valuation converting debt/short to anchor units in category {c}");
         }
@@ -872,7 +817,6 @@ pub fn build_risk_input(
         .map(|tok| {
             cfg.find_token_by_address(&tok.address)
                 .and_then(|ct| resolve_explicit_valuation(ct, signals, now, val_max_age))
-                .or(tok.price_usd)
         })
         .collect();
     let shorts = snapshot_offchain_shorts(cfg, snap, signals, now)?;
@@ -1123,6 +1067,7 @@ pub fn build_synthetic_local_snapshot(
         lending_sequence: 0,
         admin: [0u8; 20],
         taker_contract: [0u8; 20],
+        taker_default_spread_units: None,
         shadow_mode: true,
         token_enabled_mask: mask_n,
         token_risk_ready_mask: mask_n,
@@ -1144,4 +1089,36 @@ pub fn build_synthetic_local_snapshot(
         fastlane_auction: parse_address(&cfg.contract.fastlane_auction_address)?,
         page_words,
     })
+}
+
+pub(crate) fn probe_pairs(cfg: &BotConfig, snap: &DecodedPoolSnapshot) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for tp in &cfg.taker.pairs {
+        let i_opt = cfg
+            .find_token_config(&tp.token_in)
+            .and_then(|t| parse_address(&t.address).ok())
+            .and_then(|a| snap.tokens.iter().position(|st| st.address == a));
+        let o_opt = cfg
+            .find_token_config(&tp.token_out)
+            .and_then(|t| parse_address(&t.address).ok())
+            .and_then(|a| snap.tokens.iter().position(|st| st.address == a));
+        if let (Some(i), Some(o)) = (i_opt, o_opt)
+            && i != o
+            && !pairs.contains(&(i, o))
+        {
+            pairs.push((i, o));
+        }
+    }
+
+    if pairs.is_empty() {
+        for i in 0..snap.token_count {
+            for j in 0..snap.token_count {
+                if i != j && snap.is_directed_pair_enabled(i, j) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+    }
+    pairs.truncate(cfg.runtime.shadow_max_probe_pairs);
+    pairs
 }

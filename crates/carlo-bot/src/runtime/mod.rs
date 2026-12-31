@@ -43,7 +43,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySen
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 use tracing::{error, info, warn};
@@ -79,7 +79,7 @@ struct QueuedEvent {
     ev: Event,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SignalKind {
     Valuation = 0,
     Aux = 1,
@@ -88,45 +88,75 @@ enum SignalKind {
     SideControl = 4,
 }
 
-/// Zero-overhead per-key / global invalidation fence on [`EventReceiver`].
+// A queued recovery supersedes older samples, but cannot cancel a control
+// that must be delivered before it. Only delivered updates supersede controls.
+#[derive(Default, Clone, Copy)]
+struct SignalSequence {
+    delivered: u64,
+    deferred: u64,
+}
+
+/// Priority signals can overtake any number of older keys in a batch. Retire a
+/// sequence checkpoint only after both queues have drained past its tail.
 ///
 /// On the steady-state fast path (`seq == 0 || seq > max_seq`), checking the fence is a single
 /// integer comparison with zero hash lookups and zero allocations.
 #[derive(Default)]
 struct SignalFence {
+    retention: usize,
+    checkpoint: Option<(u64, usize, usize)>,
     max_seq: u64,
     global_seq: u64,
     prefix_seqs: Vec<(String, u64)>,
     /// Keyed by signal store key -> `[Valuation, Aux, MarketRate, Short, SideControl]` max seqs.
     /// Using `String` keys lets normal-lane lookups borrow `&str` with zero heap allocation.
-    by_key: HashMap<String, [u64; 5]>,
+    by_key: HashMap<String, [SignalSequence; 5]>,
 }
 
 impl SignalFence {
-    fn record_key(&mut self, kind: SignalKind, key: &str, seq: u64) {
-        if let Some(arr) = self.by_key.get_mut(key) {
-            let slot = &mut arr[kind as usize];
-            if seq > *slot {
-                *slot = seq;
-            }
-            return;
+    fn advance(&mut self, high: bool) {
+        if let Some((_, high_left, normal_left)) = &mut self.checkpoint {
+            let left = if high { high_left } else { normal_left };
+            *left = left.saturating_sub(1);
         }
-        if self.by_key.len() >= 4096 {
-            let floor = self.max_seq.saturating_sub(4096);
-            self.by_key.retain(|_, arr| arr.iter().any(|&s| s >= floor));
-        }
-        let mut arr = [0u64; 5];
-        arr[kind as usize] = seq;
-        self.by_key.insert(key.to_owned(), arr);
     }
 
-    fn record_high(&mut self, seq: u64, delta: &SignalDelta) {
+    fn checkpoint(&mut self, high: &Receiver<QueuedEvent>, normal: &Receiver<QueuedEvent>) {
+        if let Some((through, 0, 0)) = self.checkpoint {
+            self.by_key.retain(|_, slots| {
+                slots
+                    .iter()
+                    .any(|s| s.delivered > through || s.deferred > through)
+            });
+            self.prefix_seqs.retain(|(_, s)| *s > through);
+            self.checkpoint = None;
+        }
+        if self.checkpoint.is_none() && self.by_key.len() + self.prefix_seqs.len() >= self.retention
+        {
+            self.checkpoint = Some((self.max_seq, high.len(), normal.len()));
+        }
+    }
+
+    fn record(&mut self, seq: u64, delta: &SignalDelta, deferred: bool) {
         if seq == 0 {
             return;
         }
         if seq > self.max_seq {
             self.max_seq = seq;
         }
+        let mut record_key = |kind: SignalKind, key: &str| {
+            let slots = match self.by_key.get_mut(key) {
+                Some(slots) => slots,
+                None => self.by_key.entry(key.to_owned()).or_default(),
+            };
+            let order = &mut slots[kind as usize];
+            let latest = if deferred {
+                &mut order.deferred
+            } else {
+                &mut order.delivered
+            };
+            *latest = (*latest).max(seq);
+        };
         match delta {
             SignalDelta::InvalidateAllNats => {
                 self.global_seq = self.global_seq.max(seq);
@@ -136,39 +166,31 @@ impl SignalFence {
                 {
                     *existing = (*existing).max(seq);
                 } else {
-                    if self.prefix_seqs.len() >= 64
-                        && let Some((min_idx, _)) =
-                            self.prefix_seqs.iter().enumerate().min_by_key(|(_, (_, s))| *s)
-                    {
-                        self.prefix_seqs.swap_remove(min_idx);
-                    }
                     self.prefix_seqs.push((prefix.clone(), seq));
                 }
             }
-            SignalDelta::Valuation { key, .. } => self.record_key(SignalKind::Valuation, key, seq),
+            SignalDelta::Valuation { key, .. } => record_key(SignalKind::Valuation, key),
             SignalDelta::ValuationBatch(items) => {
                 for (key, _, _, _) in items {
-                    self.record_key(SignalKind::Valuation, key, seq);
+                    record_key(SignalKind::Valuation, key);
                 }
             }
-            SignalDelta::Aux { key, .. } => self.record_key(SignalKind::Aux, key, seq),
-            SignalDelta::MarketRate { key, .. } => {
-                self.record_key(SignalKind::MarketRate, key, seq)
-            }
-            SignalDelta::Short { key, .. } => self.record_key(SignalKind::Short, key, seq),
+            SignalDelta::Aux { key, .. } => record_key(SignalKind::Aux, key),
+            SignalDelta::MarketRate { key, .. } => record_key(SignalKind::MarketRate, key),
+            SignalDelta::Short { key, .. } => record_key(SignalKind::Short, key),
             SignalDelta::SideControl { key, .. } | SignalDelta::ClearSideControl { key } => {
-                self.record_key(SignalKind::SideControl, key, seq);
+                record_key(SignalKind::SideControl, key);
             }
             SignalDelta::Batch(items) => {
                 for item in items {
-                    self.record_high(seq, item);
+                    self.record(seq, item, deferred);
                 }
             }
         }
     }
 
     #[inline]
-    fn is_superseded(&self, seq: u64, kind: SignalKind, key: &str) -> bool {
+    fn is_superseded(&self, seq: u64, kind: SignalKind, key: &str, sample: bool) -> bool {
         if !matches!(kind, SignalKind::SideControl) {
             if seq < self.global_seq {
                 return true;
@@ -181,46 +203,118 @@ impl SignalFence {
                 return true;
             }
         }
-        self.by_key
-            .get(key)
-            .is_some_and(|arr| seq < arr[kind as usize])
+        self.by_key.get(key).is_some_and(|slots| {
+            let order = &slots[kind as usize];
+            seq < order.delivered || (sample && seq < order.deferred)
+        })
     }
 
-    fn filter_normal(&self, seq: u64, delta: SignalDelta) -> Option<SignalDelta> {
+    fn retain_signal(&self, seq: u64, delta: &mut SignalDelta) -> bool {
         match delta {
-            SignalDelta::Valuation { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::Valuation, key)).then_some(delta)
+            SignalDelta::Valuation { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::Valuation, key, *valid)
             }
-            SignalDelta::ValuationBatch(mut items) => {
-                items.retain(|(k, _, _, _)| !self.is_superseded(seq, SignalKind::Valuation, k));
-                (!items.is_empty()).then_some(SignalDelta::ValuationBatch(items))
+            SignalDelta::ValuationBatch(items) => {
+                items.retain(|(key, _, valid, _)| {
+                    !self.is_superseded(seq, SignalKind::Valuation, key, *valid)
+                });
+                !items.is_empty()
             }
-            SignalDelta::Aux { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::Aux, key)).then_some(delta)
+            SignalDelta::Aux { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::Aux, key, *valid)
             }
-            SignalDelta::MarketRate { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::MarketRate, key)).then_some(delta)
+            SignalDelta::MarketRate { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::MarketRate, key, *valid)
             }
-            SignalDelta::Short { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::Short, key)).then_some(delta)
+            SignalDelta::Short { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::Short, key, *valid)
             }
-            SignalDelta::SideControl { ref key, .. }
-            | SignalDelta::ClearSideControl { ref key } => {
-                (!self.is_superseded(seq, SignalKind::SideControl, key)).then_some(delta)
+            SignalDelta::SideControl { key, .. } | SignalDelta::ClearSideControl { key } => {
+                !self.is_superseded(seq, SignalKind::SideControl, key, false)
             }
-            SignalDelta::InvalidateSourcePrefix { .. } | SignalDelta::InvalidateAllNats => {
-                Some(delta)
-            }
+            SignalDelta::InvalidateSourcePrefix { .. } | SignalDelta::InvalidateAllNats => true,
             SignalDelta::Batch(items) => {
-                let mut filtered = Vec::with_capacity(items.len());
-                for item in items {
-                    if let Some(kept) = self.filter_normal(seq, item) {
-                        filtered.push(kept);
-                    }
-                }
-                (!filtered.is_empty()).then_some(SignalDelta::Batch(filtered))
+                items.retain_mut(|item| self.retain_signal(seq, item));
+                !items.is_empty()
             }
         }
+    }
+}
+
+// Only the current owner may take or republish the single bounded batch.
+// While merging, its invalidation history must survive even though the slot is empty.
+const OVERFLOW_EMPTY: u8 = 0;
+const OVERFLOW_OWNED: u8 = 1;
+const OVERFLOW_READY: u8 = 2;
+
+#[derive(Default)]
+struct SignalOverflow {
+    latest: HashMap<(SignalKind, String), (u64, SignalDelta)>,
+}
+
+impl SignalOverflow {
+    fn insert(&mut self, seq: u64, delta: SignalDelta, capacity: usize) -> bool {
+        if !matches!(
+            delta,
+            SignalDelta::ValuationBatch(_) | SignalDelta::Batch(_)
+        ) {
+            return self.collect(seq, delta, capacity);
+        }
+        // Stage a coherent envelope before replacing any pending samples.
+        let mut batch = Self::default();
+        if !batch.collect(seq, delta, capacity) {
+            return false;
+        }
+        let free = capacity - self.latest.len();
+        if batch.latest.len() > free
+            && batch
+                .latest
+                .keys()
+                .filter(|k| !self.latest.contains_key(*k))
+                .count()
+                > free
+        {
+            return false;
+        }
+        self.latest.extend(batch.latest);
+        true
+    }
+
+    fn collect(&mut self, seq: u64, delta: SignalDelta, capacity: usize) -> bool {
+        let (kind, key) = match delta {
+            SignalDelta::Valuation { ref key, .. } => (SignalKind::Valuation, key),
+            SignalDelta::MarketRate { ref key, .. } => (SignalKind::MarketRate, key),
+            SignalDelta::Aux { ref key, .. } => (SignalKind::Aux, key),
+            SignalDelta::Short { ref key, .. } => (SignalKind::Short, key),
+            SignalDelta::ValuationBatch(items) => {
+                return items
+                    .into_iter()
+                    .all(|(key, price_usd, valid, source_timestamp_ns)| {
+                        self.collect(
+                            seq,
+                            SignalDelta::Valuation {
+                                key,
+                                price_usd,
+                                valid,
+                                source_timestamp_ns,
+                            },
+                            capacity,
+                        )
+                    });
+            }
+            SignalDelta::Batch(items) => {
+                return items
+                    .into_iter()
+                    .all(|item| self.collect(seq, item, capacity));
+            }
+            _ => unreachable!("controls always use priority delivery"),
+        };
+        let key = (kind, key.clone());
+        if self.latest.len() >= capacity && !self.latest.contains_key(&key) {
+            return false;
+        }
+        self.latest.insert(key, (seq, delta));
+        true
     }
 }
 
@@ -231,11 +325,10 @@ pub enum CustomSendError<T> {
     Disconnected(T),
 }
 
-/// Lock-free, cloneable priority sender pushing [`Event`]s into Core's ingress.
+/// Cloneable priority sender pushing [`Event`]s into Core's ingress.
 ///
-/// - **Internal outcome lane** (`send_outcome`): wait-free unbounded lane reserved strictly for
-///   Core-originated `TxBroadcaster` completions/rejections so external queue saturation can never
-///   drop a reservation outcome or block `TxBroadcaster::shutdown`.
+/// - **Internal outcome lane**: reliable broadcaster completions only. Saturated
+///   external queues cannot drop a transaction outcome.
 /// - **High-priority lane** (`send_high` / `try_send_high` / `send_custom_high` /
 ///   `try_send_custom_high` / `try_send_custom_high_result`): chain heads, block starts, reorgs,
 ///   resnapshots, RPC receipt resolutions, latency-critical custom events, and **risk halts / side
@@ -254,6 +347,9 @@ pub enum CustomSendError<T> {
 #[derive(Clone)]
 pub struct EventSender {
     outcome_tx: Sender<Event>,
+    overflow_tx: Sender<SignalOverflow>,
+    overflow_rx: Receiver<SignalOverflow>,
+    overflow_state: Arc<AtomicU8>,
     high_tx: Sender<QueuedEvent>,
     normal_tx: Sender<QueuedEvent>,
     signal_seq: Arc<AtomicU64>,
@@ -278,6 +374,69 @@ impl EventSender {
         if self.outcome_tx.send(ev).is_ok() {
             self.enqueued.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Routine samples never take space from chain events or shutdown.
+    /// The listener polls this future inside its shutdown select.
+    pub(crate) async fn deliver_signal(&self, delta: SignalDelta) -> bool {
+        let urgent = is_urgent_risk_delta(&delta);
+        let mut item = self.wrap(Event::SignalDelta(delta));
+        let lane = if urgent {
+            &self.high_tx
+        } else {
+            &self.normal_tx
+        };
+        loop {
+            match lane.try_send(item) {
+                Ok(()) => {
+                    self.enqueued.fetch_add(1, Ordering::Release);
+                    return true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(ev)) if !urgent => {
+                    let Event::SignalDelta(delta) = ev.ev else {
+                        unreachable!()
+                    };
+                    return self.coalesce_signal(ev.seq, delta);
+                }
+                Err(TrySendError::Full(ev)) => {
+                    item = ev;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    fn coalesce_signal(&self, seq: u64, delta: SignalDelta) -> bool {
+        let previous = self.overflow_state.swap(OVERFLOW_OWNED, Ordering::AcqRel);
+        if previous == OVERFLOW_OWNED {
+            // Another writer or Core already owns the batch. Count just this envelope.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let mut pending = if previous == OVERFLOW_READY {
+            self.overflow_rx
+                .try_recv()
+                .expect("exclusive overflow owner")
+        } else {
+            SignalOverflow::default()
+        };
+        if !pending.insert(seq, delta, self.normal_tx.capacity().unwrap()) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        if pending.latest.is_empty() {
+            self.overflow_state.store(OVERFLOW_EMPTY, Ordering::Release);
+            return true;
+        }
+        if previous == OVERFLOW_EMPTY {
+            self.enqueued.fetch_add(1, Ordering::Release);
+        }
+        assert!(
+            self.overflow_tx.try_send(pending).is_ok(),
+            "exclusive overflow slot"
+        );
+        self.overflow_state.store(OVERFLOW_READY, Ordering::Release);
+        true
     }
 
     #[inline]
@@ -437,11 +596,16 @@ impl EventSender {
 
 pub struct EventReceiver {
     outcome_rx: Receiver<Event>,
+    overflow_rx: Receiver<SignalOverflow>,
+    overflow_state: Arc<AtomicU8>,
     high_rx: Receiver<QueuedEvent>,
     normal_rx: Receiver<QueuedEvent>,
     enqueued: Arc<AtomicU64>,
     dequeued: u64,
     consecutive_high: u8,
+    priority_drained: usize,
+    deferred_normal: Option<(usize, QueuedEvent)>,
+    deferred_overflow: Option<(usize, SignalOverflow)>,
     signal_fence: SignalFence,
 }
 
@@ -451,32 +615,87 @@ impl EventReceiver {
         self.enqueued.load(Ordering::Acquire) != self.dequeued
     }
 
-    #[inline]
-    fn accept_high(&mut self, q: QueuedEvent) -> Event {
-        self.dequeued = self.dequeued.wrapping_add(1);
-        self.consecutive_high = self.consecutive_high.saturating_add(1);
-        if q.seq != 0
-            && let Event::SignalDelta(ref delta) = q.ev
+    fn checkpoint_signals(&mut self) {
+        // A sample taken for a fairness turn may still be behind its controls.
+        // Queue lengths alone no longer include it until it is delivered.
+        if self.deferred_normal.is_none()
+            && self.deferred_overflow.is_none()
+            && self.overflow_state.load(Ordering::Acquire) == OVERFLOW_EMPTY
         {
-            self.signal_fence.record_high(q.seq, delta);
+            self.signal_fence.checkpoint(&self.high_rx, &self.normal_rx);
         }
-        q.ev
+    }
+
+    fn accept_overflow(&mut self, pending: SignalOverflow) -> Event {
+        // A constantly refilled slot must give the priority lane its turn.
+        self.consecutive_high = self.consecutive_high.saturating_add(1);
+        self.dequeued = self.dequeued.wrapping_add(1);
+        let pending = pending.latest;
+        let mut items = Vec::with_capacity(pending.len());
+        for (seq, mut delta) in pending.into_values() {
+            if self.signal_fence.retain_signal(seq, &mut delta) {
+                self.signal_fence.record(seq, &delta, false);
+                items.push(delta);
+            }
+        }
+        self.checkpoint_signals();
+        match items.len() {
+            0 => Event::Wake,
+            1 => Event::SignalDelta(items.pop().unwrap()),
+            _ => Event::SignalDelta(SignalDelta::Batch(items)),
+        }
     }
 
     #[inline]
-    fn accept_normal(&mut self, q: QueuedEvent) -> Option<Event> {
+    fn accept_high(&mut self, q: QueuedEvent) -> Option<Event> {
+        self.dequeued = self.dequeued.wrapping_add(1);
+        self.consecutive_high = self.consecutive_high.saturating_add(1);
+        self.priority_drained += 1;
+        self.signal_fence.advance(true);
+        if let Event::SignalDelta(mut delta) = q.ev {
+            if q.seq < self.signal_fence.max_seq
+                && !self.signal_fence.retain_signal(q.seq, &mut delta)
+            {
+                return None;
+            }
+            self.signal_fence.record(q.seq, &delta, false);
+            self.checkpoint_signals();
+            return Some(Event::SignalDelta(delta));
+        }
+        Some(q.ev)
+    }
+
+    #[inline]
+    fn accept_normal(&mut self, q: QueuedEvent, deferred: bool) -> Option<Event> {
+        // Wait only for the priority prefix already visible at dequeue. This
+        // includes controls even when their producer has not resumed after send.
+        if q.seq != 0 && !deferred {
+            let ahead = self.high_rx.len();
+            if ahead > 0 {
+                if let Event::SignalDelta(delta) = &q.ev {
+                    self.signal_fence.record(q.seq, delta, true);
+                }
+                self.deferred_normal = Some((self.priority_drained + ahead, q));
+                return None;
+            }
+        }
         self.dequeued = self.dequeued.wrapping_add(1);
         self.consecutive_high = 0;
-        if q.seq == 0 || q.seq > self.signal_fence.max_seq {
+        self.signal_fence.advance(false);
+        if q.seq == 0 {
             return Some(q.ev);
         }
-        match q.ev {
-            Event::SignalDelta(delta) => self
-                .signal_fence
-                .filter_normal(q.seq, delta)
-                .map(Event::SignalDelta),
-            other => Some(other),
+        let Event::SignalDelta(mut delta) = q.ev else {
+            return Some(q.ev);
+        };
+        if q.seq < self.signal_fence.max_seq && !self.signal_fence.retain_signal(q.seq, &mut delta)
+        {
+            return None;
         }
+        if deferred {
+            self.signal_fence.record(q.seq, &delta, false);
+        }
+        Some(Event::SignalDelta(delta))
     }
 
     /// Drains internal broadcaster outcomes first, then high-priority chain/risk events, then
@@ -502,23 +721,66 @@ impl EventReceiver {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
-            if self.consecutive_high >= 32 {
+            if self.deferred_overflow.is_none()
+                && self.overflow_state.load(Ordering::Acquire) == OVERFLOW_READY
+                && (self.consecutive_high == 0 || self.high_rx.is_empty())
+                && self
+                    .overflow_state
+                    .compare_exchange(
+                        OVERFLOW_READY,
+                        OVERFLOW_OWNED,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                let pending = self.overflow_rx.try_recv().expect("published overflow");
+                self.overflow_state.store(OVERFLOW_EMPTY, Ordering::Release);
+                let ahead = self.high_rx.len();
+                if ahead > 0 {
+                    // Supersede older samples, but always deliver priority controls first.
+                    for (seq, delta) in pending.latest.values() {
+                        self.signal_fence.record(*seq, delta, true);
+                    }
+                }
+                self.deferred_overflow = Some((self.priority_drained + ahead, pending));
+            }
+            if let Some((through, _)) = &self.deferred_overflow
+                && self.priority_drained >= *through
+            {
+                let (_, pending) = self.deferred_overflow.take().unwrap();
+                return Ok((self.accept_overflow(pending), false));
+            }
+            if let Some((through, _)) = &self.deferred_normal {
+                if self.priority_drained >= *through {
+                    let (_, q) = self.deferred_normal.take().unwrap();
+                    if let Some(ev) = self.accept_normal(q, true) {
+                        return Ok((ev, false));
+                    }
+                    continue;
+                }
+            } else if self.consecutive_high >= 32 {
                 self.consecutive_high = 0;
                 if let Ok(q) = self.normal_rx.try_recv() {
-                    if let Some(ev) = self.accept_normal(q) {
+                    if let Some(ev) = self.accept_normal(q, false) {
                         return Ok((ev, false));
                     }
                     continue;
                 }
             }
             match self.high_rx.try_recv() {
-                Ok(q) => return Ok((self.accept_high(q), true)),
+                Ok(q) => {
+                    if let Some(ev) = self.accept_high(q) {
+                        return Ok((ev, true));
+                    }
+                    continue;
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
             self.consecutive_high = 0;
             let q = self.normal_rx.try_recv()?;
-            if let Some(ev) = self.accept_normal(q) {
+            if let Some(ev) = self.accept_normal(q, false) {
                 return Ok((ev, false));
             }
         }
@@ -528,8 +790,10 @@ impl EventReceiver {
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Event, RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Ok(ev) = self.try_recv() {
-                return Ok(ev);
+            match self.try_recv() {
+                Ok(ev) => return Ok(ev),
+                Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+                Err(TryRecvError::Empty) => {}
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -539,44 +803,15 @@ impl EventReceiver {
                     Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
                 };
             }
-            enum Selected {
-                Outcome(Result<Event, crossbeam_channel::RecvError>),
-                High(Result<QueuedEvent, crossbeam_channel::RecvError>),
-                Normal(Result<QueuedEvent, crossbeam_channel::RecvError>),
-                Timeout,
-            }
-            let picked = {
-                let mut sel = crossbeam_channel::Select::new();
-                let out_idx = sel.recv(&self.outcome_rx);
-                let hi_idx = sel.recv(&self.high_rx);
-                let norm_idx = sel.recv(&self.normal_rx);
-                match sel.select_timeout(rem) {
-                    Ok(oper) if oper.index() == out_idx => {
-                        Selected::Outcome(oper.recv(&self.outcome_rx))
-                    }
-                    Ok(oper) if oper.index() == hi_idx => Selected::High(oper.recv(&self.high_rx)),
-                    Ok(oper) => {
-                        debug_assert_eq!(oper.index(), norm_idx);
-                        Selected::Normal(oper.recv(&self.normal_rx))
-                    }
-                    Err(_) => Selected::Timeout,
-                }
-            };
-            match picked {
-                Selected::Outcome(Ok(ev)) => {
-                    self.dequeued = self.dequeued.wrapping_add(1);
-                    return Ok(ev);
-                }
-                Selected::High(Ok(q)) => return Ok(self.accept_high(q)),
-                Selected::Normal(Ok(q)) => {
-                    if let Some(ev) = self.accept_normal(q) {
-                        return Ok(ev);
-                    }
-                }
-                Selected::Outcome(Err(_)) | Selected::High(Err(_)) | Selected::Normal(Err(_)) => {
-                    return Err(RecvTimeoutError::Disconnected);
-                }
-                Selected::Timeout => return Err(RecvTimeoutError::Timeout),
+            // Re-enter the priority scheduler after waking. Selecting and
+            // consuming one ready channel here could bypass an earlier control.
+            let mut sel = crossbeam_channel::Select::new();
+            sel.recv(&self.outcome_rx);
+            sel.recv(&self.high_rx);
+            sel.recv(&self.normal_rx);
+            sel.recv(&self.overflow_rx);
+            if sel.ready_timeout(rem).is_err() {
+                return Err(RecvTimeoutError::Timeout);
             }
         }
     }
@@ -585,6 +820,8 @@ impl EventReceiver {
 pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let cap = capacity.max(64);
     let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
+    let (overflow_tx, overflow_rx) = crossbeam_channel::bounded(1);
+    let overflow_state = Arc::new(AtomicU8::new(OVERFLOW_EMPTY));
     let (high_tx, high_rx) = crossbeam_channel::bounded(cap.clamp(256, 4096));
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(cap);
     let signal_seq = Arc::new(AtomicU64::new(0));
@@ -593,6 +830,9 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     (
         EventSender {
             outcome_tx,
+            overflow_tx,
+            overflow_rx: overflow_rx.clone(),
+            overflow_state: Arc::clone(&overflow_state),
             high_tx,
             normal_tx,
             signal_seq,
@@ -601,12 +841,20 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
         },
         EventReceiver {
             outcome_rx,
+            overflow_rx,
+            overflow_state,
+            priority_drained: 0,
+            deferred_normal: None,
+            deferred_overflow: None,
             high_rx,
             normal_rx,
             enqueued,
             dequeued: 0,
             consecutive_high: 0,
-            signal_fence: SignalFence::default(),
+            signal_fence: SignalFence {
+                retention: cap,
+                ..Default::default()
+            },
         },
     )
 }
@@ -722,6 +970,7 @@ pub struct RuntimeBuilder<S: Strategy> {
     confirm_maker_disable_on_shutdown_override: Option<bool>,
     confirm_maker_disable_on_startup_override: Option<bool>,
     prepare_shutdown_rx: Option<watch::Receiver<bool>>,
+    force_cancel_rx: Option<watch::Receiver<bool>>,
     updater_signers_override: Option<Vec<LocalSigner>>,
     on_started: Vec<StartupHook>,
 }
@@ -765,6 +1014,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             confirm_maker_disable_on_shutdown_override: None,
             confirm_maker_disable_on_startup_override: None,
             prepare_shutdown_rx: None,
+            force_cancel_rx: None,
             updater_signers_override: None,
             on_started: Vec::new(),
         }
@@ -903,6 +1153,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
         self
     }
 
+    /// A separate, latched stop request can abandon a pending disable confirmation.
+    pub fn with_shutdown_cancellation(mut self, rx: watch::Receiver<bool>) -> Self {
+        self.force_cancel_rx = Some(rx);
+        self
+    }
+
     /// Injects updater [`LocalSigner`] instances directly instead of reading private keys from
     /// `cfg.senders.updater_keys_env` (useful for secrets managers and isolated integration tests).
     pub fn with_updater_signers(mut self, signers: Vec<LocalSigner>) -> Self {
@@ -955,6 +1211,23 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let prop_amm_bootstrap = self.prop_amm_bootstrap;
         let synthetic_local =
             prop_amm_bootstrap && shadow_mode == ShadowMode::Local && prop_amm == [0u8; 20];
+        let use_depth = cfg.taker.enabled
+            && !synthetic_local
+            && (!cfg.taker.pairs.is_empty() || !self.extra_moose_depth_pairs.is_empty());
+        if use_depth {
+            cfg.validate_moose_client()?;
+        }
+        let primary_rpc = self
+            .chain_feed
+            .as_ref()
+            .map_or(!cfg.chain.exec_events.enabled, |feed| feed.is_rpc_primary());
+        let builtin_poll = self.chain_feed.is_none() && primary_rpc;
+        cfg.validate_runtime_settings(builtin_poll || (!synthetic_local && !primary_rpc))?;
+        if !synthetic_local && !primary_rpc && cfg.chain.exec_events.fallback_timeout_ms == 0 {
+            anyhow::bail!(
+                "active RPC fallback requires a positive chain.exec_events.fallback_timeout_ms"
+            );
+        }
         let quiet_window = Arc::new(AtomicBool::new(false));
 
         // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
@@ -965,6 +1238,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let (internal_sd_tx, internal_sd_rx) = watch::channel(*shutdown.borrow());
         let (internal_prepare_tx, mut internal_prepare_rx) = watch::channel(false);
         let mut ext_prepare_rx = self.prepare_shutdown_rx;
+        let force_cancel = self
+            .force_cancel_rx
+            .unwrap_or_else(|| watch::channel(false).1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut stop_guard = RuntimeStopGuard {
             internal_sd_tx: internal_sd_tx.clone(),
@@ -977,7 +1253,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             cfg.chain.rpc_urls.clone(),
             RpcClientConfig {
                 tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
-                timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(cfg.runtime.rpc_timeout_ms),
                 max_concurrent_calls: cfg.chain.max_concurrent_rpc_calls,
                 max_concurrent_high_gas_calls: cfg.chain.max_concurrent_high_gas_calls,
                 high_gas_threshold: cfg.chain.high_gas_eth_call_threshold,
@@ -997,7 +1273,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             submit_urls,
             RpcClientConfig {
                 tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
-                timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(cfg.runtime.rpc_timeout_ms),
                 max_concurrent_calls: 0,
                 max_concurrent_high_gas_calls: 0,
                 high_gas_threshold: u64::MAX,
@@ -1032,7 +1308,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     }
                     pool = pool.with_high_balance_senders(&hb);
                 }
-                let refiller = if cfg.senders.refill.enabled {
+                let refiller = if prop_amm_bootstrap && cfg.senders.refill.enabled {
                     let raw = std::env::var(&cfg.senders.gas_refiller_key_env)
                         .ok()
                         .map(|s| s.trim().to_owned())
@@ -1073,7 +1349,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 cfg.chain.rpc_urls.clone(),
                 RpcClientConfig {
                     tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
-                    timeout: Duration::from_secs(5),
+                    timeout: Duration::from_millis(cfg.runtime.rpc_timeout_ms),
                     max_concurrent_calls: 0,
                     max_concurrent_high_gas_calls: 0,
                     high_gas_threshold: u64::MAX,
@@ -1132,7 +1408,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
         // 2b. Startup unclean-exit recovery: confirm PropAMM Maker quoting is disabled in both
         //     `latest` and `finalized` before starting Strategy / feed warmup.
         if confirm_on_startup && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
-            let confirmed = ctrl.confirm_disabled("startup", 0).await?;
+            let confirmed = ctrl
+                .confirm_disabled_until_cancelled("startup", 0, force_cancel.clone())
+                .await?;
+            if *shutdown.borrow() {
+                return Ok(());
+            }
             if confirmed.submitted_txs > 0 {
                 // Re-read canonical head and Page 0 snapshot so Core starts at the post-disable
                 // price sequence and refreshed EOA nonces.
@@ -1147,6 +1428,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
             }
         }
 
+        if use_depth && !cfg.taker.pairs.is_empty() && prop_amm_bootstrap {
+            rpc.seed_taker_spread(Arc::make_mut(&mut initial_snap), &initial_head.block_tag())
+                .await;
+        }
         // Seed updater nonces/balances before starting Core.
         let mut seeded_pool = sender_pool;
         if let Some(pool) = seeded_pool.as_mut() {
@@ -1178,25 +1463,25 @@ impl<S: Strategy> RuntimeBuilder<S> {
             self.journal.unwrap_or_else(|| Arc::new(NoopJournalSink));
         let capital: Arc<dyn CapitalManager> = match self.capital {
             Some(c) => c,
-            None => Arc::new(DefaultLendingCapitalManager::from_config(&cfg, shadow_mode)?),
+            None if !prop_amm_bootstrap => Arc::new(NoopCapitalManager),
+            None => Arc::new(DefaultLendingCapitalManager::from_config(
+                &cfg,
+                shadow_mode,
+            )?),
         };
         let custom_effects: Arc<dyn EffectHandler> = self
             .custom_effects
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
         let extra_moose_depth_pairs = self.extra_moose_depth_pairs;
-        let moose = if cfg.taker.enabled
-            && (!cfg.taker.pairs.is_empty() || !extra_moose_depth_pairs.is_empty())
-        {
+        let moose = if use_depth {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
             let client = MooseClient::with_timeout(
                 cfg.taker.moose_api_url.clone(),
                 agg,
                 cfg.chain.chain_id,
-                Duration::from_millis(cfg.taker.moose_timeout_ms.max(50)),
+                Duration::from_millis(cfg.taker.moose_timeout_ms),
             )?;
-            if !synthetic_local
-                && let Err(err) = client.verify_config().await
-            {
+            if let Err(err) = client.verify_config().await {
                 warn!(
                     error = %err,
                     "Moose /v1/config check failed at startup; depth stream supervisor will retry before publishing executable plans"
@@ -1226,11 +1511,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 Box::new(NatsExecEventsFeed::new(nats_addr, ee.subjects.clone(), caps))
             }
             None => Box::new(
-                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms.max(20))
+                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms)?
                     .with_prop_amm_bootstrap(prop_amm_bootstrap),
             ),
         };
         let feed_name = chain_feed.name();
+        let is_rpc_primary = chain_feed.is_rpc_primary();
         let feed_caps = chain_feed.capabilities();
 
         // 4. Create Core's two-lane lock-free ingress, work-stealing TxBroadcaster, and AsyncWorkers.
@@ -1281,7 +1567,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         // 5. Spawn FastLane leader schedule poller (pushes full LeaderBlockInfo into Core).
         if cfg.cadence.fastlane.enabled {
             let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
-            let poll_ms = cfg.cadence.fastlane.leader_poll_ms.max(100);
+            let poll_ms = cfg.cadence.fastlane.leader_poll_ms;
             let tx_c = event_tx.clone();
             let mut sd = internal_sd_rx.clone();
             tokio::spawn(async move {
@@ -1306,10 +1592,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         //     Uses a bounded latest-state `MooseDepthMailbox` so Tokio workers never block on
         //     event-queue backpressure and withdrawals supersede obsolete books immediately.
         let mut moose_depth_mailbox: Option<MooseDepthMailbox> = None;
-        if cfg.taker.enabled
-            && !synthetic_local
-            && let Some(moose_client) = moose
-        {
+        if let Some(moose_client) = moose {
             let mut raw_pairs: Vec<([u8; 20], [u8; 20])> =
                 Vec::with_capacity(cfg.taker.pairs.len() + extra_moose_depth_pairs.len());
             let mut token_decimals: HashMap<[u8; 20], u8> = HashMap::new();
@@ -1359,10 +1642,16 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 6. Spawn optional Monte NATS listener (valuations, offchain shorts, taker rates, side controls).
+        // Embedded consumers can use rate subjects without the built-in depth planner.
+        let taker_rate_subjects = if self.accept_nats_valuations {
+            cfg.taker.rate_subjects()
+        } else {
+            Vec::new()
+        };
         let has_nats_subjects = !cfg.monte.strategy_status_subjects.is_empty()
             || (self.accept_nats_valuations && !cfg.monte.valuation_subjects.is_empty())
             || !cfg.monte.offchain_short_subjects.is_empty()
-            || (self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.rate_subjects.is_empty())
+            || !taker_rate_subjects.is_empty()
             || !cfg.monte.side_control_subjects.is_empty();
         if !self.disable_nats_listener && has_nats_subjects {
             let known_keys: HashSet<String> = cfg
@@ -1370,17 +1659,14 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 .tokens
                 .iter()
                 .filter_map(|t| t.monte_valuation_key.clone())
+                .chain(cfg.taker.mon_valuation_key.iter().cloned())
                 .collect();
             let nats_cfg = MonteNatsConfig {
                 nats_addr: cfg.monte.nats_addr.clone(),
                 strategy_status_subjects: cfg.monte.strategy_status_subjects.clone(),
                 valuation_subjects: cfg.monte.valuation_subjects.clone(),
                 offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
-                taker_rate_subjects: if self.accept_nats_valuations && cfg.taker.enabled {
-                    cfg.taker.rate_subjects.clone()
-                } else {
-                    Vec::new()
-                },
+                taker_rate_subjects,
                 side_control_subjects: cfg.monte.side_control_subjects.clone(),
                 allowed_strategy_ids: cfg.monte.allowed_strategy_ids.clone(),
                 known_valuation_keys: known_keys,
@@ -1409,21 +1695,25 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 tracked_xstocks.push(addr);
             }
         }
-        let initial_xstock_schedules =
-            if prop_amm_bootstrap && !synthetic_local && !tracked_xstocks.is_empty() {
+        let initial_xstock_schedules = if prop_amm_bootstrap
+            && !synthetic_local
+            && !tracked_xstocks.is_empty()
+        {
             rpc.read_xstock_schedules_at(
                 &tracked_xstocks,
                 &initial_head.block_tag(),
                 initial_head.timestamp,
             )
             .await
+            .inspect_err(|err| tracing::warn!(error=%err, "initial issuer schedules unavailable"))
+            .map(crate::rpc::XStockScheduleReads::into_observed)
+            .ok()
         } else {
-            Vec::new()
+            None
         };
 
         let last_block_ms = Arc::new(AtomicU64::new(0));
         let primary_disconnected = Arc::new(AtomicBool::new(false));
-        let is_rpc_primary = feed_name == "rpc-polling";
         chain_feed.spawn_direct(
             ChainFeedContext {
                 chain_id: cfg.chain.chain_id,
@@ -1443,8 +1733,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
         if !is_rpc_primary && !synthetic_local {
             let tx_c = event_tx.clone();
             let rpc_c = rpc.clone();
-            let fallback_timeout_ms = cfg.chain.exec_events.fallback_timeout_ms.max(500);
-            let poll_interval = Duration::from_millis(cfg.chain.head_poll_ms.max(50));
+            let fallback_timeout_ms = cfg.chain.exec_events.fallback_timeout_ms;
+            let poll_interval = Duration::from_millis(cfg.chain.head_poll_ms);
             let mut sd = internal_sd_rx.clone();
             let origin = Instant::now();
             tokio::spawn(async move {
@@ -1503,7 +1793,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let stop_flag_c = Arc::clone(&stop_flag);
         let pin_cpu = self.pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = self.busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
-        let max_drain = cfg.runtime.max_events_per_turn.max(1);
+        let max_drain = cfg.runtime.max_events_per_turn;
         let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
         let spin_before_timer = Duration::from_micros(cfg.runtime.spin_before_timer_us);
         let strategy_factory = self.strategy_factory;
@@ -1573,10 +1863,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     }
                     core.seed_initial_state(initial_head, initial_snap)
                         .map_err(|e| anyhow!(e))?;
-                    if !initial_xstock_schedules.is_empty() {
+                    if let Some(schedules) = initial_xstock_schedules {
                         core.world
                             .xstock_multipliers
-                            .seed_rpc_schedules(&initial_xstock_schedules);
+                            .seed_rpc_schedules(&schedules);
                     }
                     quiet_core.store(core.is_quiet_window(), Ordering::Release);
                     Ok((core, inline_proc))
@@ -1608,7 +1898,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 let mut cmds_buf: Vec<Command> = Vec::with_capacity(16);
                 let mut depth_events_buf: Vec<Event> = Vec::new();
                 let mut last_timer = Instant::now();
-                let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms.max(1));
+                let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms);
 
                 while !stop_flag_c.load(Ordering::Acquire) {
                     // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal),
@@ -2011,7 +2301,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             &issued_price_seq,
                         )
                         .await;
-                        ctrl.confirm_disabled("shutdown", issued_through).await.map(|_| ())
+                        ctrl.confirm_disabled_until_cancelled("shutdown", issued_through, force_cancel.clone()).await.map(|_| ())
                     } else {
                         Ok(())
                     };
@@ -2037,7 +2327,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     )
                     .await;
                     if let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
-                        match ctrl.confirm_disabled("prepare", issued_through).await {
+                        let preparation = ctrl.confirm_disabled_until_cancelled("prepare", issued_through, force_cancel.clone()).await;
+                        match preparation {
                             Ok(confirmed) => {
                                 info!(
                                     finalized_block = confirmed.finalized_block,
@@ -2064,7 +2355,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     };
                     let disable_res = if confirm_on_shutdown && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
                         let issued_through = issued_price_seq.load(Ordering::Acquire);
-                        ctrl.confirm_disabled("core-exit", issued_through).await.map(|_| ())
+                        ctrl.confirm_disabled_until_cancelled("core-exit", issued_through, force_cancel.clone()).await.map(|_| ())
                     } else {
                         Ok(())
                     };
@@ -2168,7 +2459,7 @@ impl Drop for CoreExitNotifyGuard {
 /// Resolves when a shutdown `watch::Receiver<bool>` becomes `true` OR when all senders are dropped
 /// (ignoring redundant `false` updates and succeeding immediately if already `true`).
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
+    if *rx.borrow_and_update() {
         return;
     }
     while rx.changed().await.is_ok() {
@@ -2271,4 +2562,233 @@ pub fn pin_current_thread(cpu: usize) -> Result<()> {
 pub fn pin_current_thread(cpu: usize) -> Result<()> {
     warn!(cpu, "CPU pinning is only supported on Linux; continuing unpinned");
     Ok(())
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    fn rate(key: &str, valid: bool) -> SignalDelta {
+        SignalDelta::MarketRate {
+            key: key.into(),
+            rate: 1.,
+            valid,
+            source_timestamp_ns: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_priority_batch_filters_superseded_members_in_place() {
+        let (tx, mut rx) = event_channel(64);
+        for _ in 0..tx.high_tx.capacity().unwrap() {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        let batch = tx.deliver_signal(SignalDelta::Batch(vec![
+            rate("a", true),
+            rate("b", false),
+            SignalDelta::ValuationBatch(vec![
+                ("a".into(), 10., true, None),
+                ("c".into(), 0., false, None),
+            ]),
+            SignalDelta::ClearSideControl { key: "d".into() },
+        ]));
+        tokio::pin!(batch);
+        tokio::select! {
+            biased;
+            _ = &mut batch => panic!("priority queue is full"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+        assert!(tx.try_send(Event::SignalDelta(SignalDelta::Batch(vec![
+            rate("a", false),
+            SignalDelta::Valuation {
+                key: "a".into(),
+                price_usd: 0.,
+                valid: false,
+                source_timestamp_ns: None
+            },
+        ]))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+        assert!(batch.await);
+        let mut delivered = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|ev| match ev {
+            Event::SignalDelta(SignalDelta::Batch(items)) => Some(items),
+            _ => None,
+        });
+        assert_eq!(delivered.next().unwrap().len(), 2);
+        let late = delivered.next().unwrap();
+        assert!(matches!(&late[..], [
+            SignalDelta::MarketRate { key, valid: false, .. },
+            SignalDelta::ValuationBatch(items),
+            SignalDelta::ClearSideControl { key: cleared },
+        ] if key == "b" && matches!(&items[..], [(k, _, false, _)] if k == "c") && cleared == "d"));
+        assert!(delivered.next().is_none());
+        assert!(!rx.has_pending());
+    }
+
+    #[tokio::test]
+    async fn invalidation_precedes_deferred_recovery_on_both_paths() {
+        for overflow in [false, true] {
+            let (tx, mut rx) = event_channel(64);
+            if overflow {
+                for _ in 0..64 {
+                    assert!(tx.try_send(Event::TimerTick));
+                }
+            } else {
+                // Give the normal queue a fairness turn ahead of the invalidation.
+                for _ in 0..32 {
+                    assert!(tx.try_send_high(Event::Wake));
+                }
+            }
+            assert!(tx.deliver_signal(rate("a", false)).await);
+            assert!(tx.deliver_signal(rate("a", true)).await);
+            let mut seen = vec![];
+            while let Ok(ev) = rx.try_recv() {
+                if let Event::SignalDelta(SignalDelta::MarketRate { valid, .. }) = ev {
+                    seen.push(valid);
+                }
+            }
+            assert_eq!(seen, [false, true]);
+            assert!(!rx.has_pending());
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_merge_owns_one_pending_batch_until_republication() {
+        for prefix in [false, true] {
+            let (tx, mut rx) = event_channel(64);
+            for _ in 0..64 {
+                assert!(tx.try_send(Event::TimerTick));
+            }
+            assert!(tx.deliver_signal(rate("src:A", true)).await);
+            // Pause the writer after it has claimed the only batch. A second
+            // producer cannot replace it or publish an extra notification.
+            assert_eq!(
+                tx.overflow_state.swap(OVERFLOW_OWNED, Ordering::AcqRel),
+                OVERFLOW_READY
+            );
+            let held = tx.overflow_rx.try_recv().unwrap();
+            assert!(tx.clone().deliver_signal(rate("other", true)).await);
+            assert_eq!(tx.dropped_count(), 1);
+            while rx.try_recv().is_ok() {}
+            assert!(rx.has_pending());
+            let invalidation = if prefix {
+                SignalDelta::InvalidateSourcePrefix {
+                    prefix: "src:".into(),
+                }
+            } else {
+                rate("src:A", false)
+            };
+            assert!(tx.try_send(Event::SignalDelta(invalidation)));
+            assert!(rx.try_recv().is_ok());
+            for i in 0..65 {
+                assert!(tx.try_send(Event::SignalDelta(rate(&format!("k{i}"), false))));
+                assert!(rx.try_recv().is_ok());
+            }
+            assert!(tx.overflow_tx.try_send(held).is_ok());
+            tx.overflow_state.store(OVERFLOW_READY, Ordering::Release);
+            assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+            assert!(!rx.has_pending());
+            assert!(tx.deliver_signal(rate("src:A", true)).await);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Event::SignalDelta(SignalDelta::MarketRate {
+                    valid: true,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_routine_samples_leave_priority_open_for_shutdown() {
+        let (tx, mut rx) = event_channel(64);
+        for _ in 0..64 {
+            assert!(tx.try_send(Event::TimerTick));
+        }
+        assert!(tx.deliver_signal(rate("a", true)).await);
+        assert!(tx.try_send_high(Event::BeginMakerShutdown));
+        for _ in 0..255 {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        assert!(tx.deliver_signal(rate("b", true)).await);
+        assert!(matches!(rx.try_recv(), Ok(Event::BeginMakerShutdown)));
+    }
+
+    #[tokio::test]
+    async fn full_priority_send_can_be_cancelled_by_session_shutdown() {
+        let (tx, mut rx) = event_channel(64);
+        for _ in 0..256 {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        let (stop, mut shutdown) = watch::channel(false);
+        let listener = async {
+            tokio::select! {
+                biased;
+                _=shutdown.wait_for(|value|*value)=>{},
+                _=tx.deliver_signal(rate("halt",false))=>panic!("full priority lane"),
+            }
+        };
+        tokio::join!(listener, async {
+            tokio::task::yield_now().await;
+            stop.send(true).unwrap();
+        });
+        while rx.try_recv().is_ok() {}
+        assert!(!rx.has_pending());
+    }
+
+    #[test]
+    fn priority_order_is_independent_of_post_send_accounting() {
+        let (tx, mut rx) = event_channel(64);
+        let halt = || {
+            Event::SignalDelta(SignalDelta::SideControl {
+                key: "a".into(),
+                bid: false,
+                ask: false,
+                valid: true,
+                source_timestamp_ns: None,
+            })
+        };
+        tx.high_tx.try_send(tx.wrap(halt())).ok().unwrap();
+        assert!(rx.try_recv().is_ok());
+        for _ in 0..31 {
+            assert!(tx.try_send_high(Event::Wake));
+            assert!(rx.try_recv().is_ok());
+        }
+        assert!(tx.try_send_high(halt()));
+        assert!(tx.try_send(Event::SignalDelta(rate("a", true))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::SignalDelta(SignalDelta::SideControl { .. }))
+        ));
+        tx.enqueued.fetch_add(1, Ordering::Release);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::SignalDelta(SignalDelta::MarketRate { .. }))
+        ));
+        assert!(!rx.has_pending());
+    }
+
+    #[tokio::test]
+    async fn invalid_runtime_budgets_fail_before_workers_start() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        for field in ["max_events_per_turn", "head_poll_ms"] {
+            let mut cfg = BotConfig::load_with_options(&path, true).unwrap();
+            if field == "max_events_per_turn" {
+                cfg.runtime.max_events_per_turn = 0;
+            } else {
+                cfg.chain.head_poll_ms = 0;
+            }
+            let (_sender, stop) = watch::channel(false);
+            let err = RuntimeBuilder::standard(cfg, Some(ShadowMode::Off))
+                .run(stop)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+        }
+        assert!(
+            RpcPollingChainFeed::new(RpcClient::new(vec!["http://localhost".into()]).unwrap(), 0)
+                .is_err()
+        );
+    }
 }

@@ -2,7 +2,7 @@
 //!
 //! Supports arbitrary fee schedules (ppm, e.g. `3000` = 30 bps, `2500` = 25 bps), incremental
 //! `Sync(uint112,uint112)` log updates, `getReserves()` RPC polling, exact integer `getAmountOut`,
-//! and closed-form analytical `(r0, r1, r2)` volume-rate derivatives.
+//! and a monotone marginal fit matching spot, local slope and output at one third of input reserves.
 
 use crate::math::{U256, event_topic, fn_selector, pow10_f64, read_abi_u256};
 use crate::types::{
@@ -127,6 +127,22 @@ impl ConstantProductV2Pool {
         self.fee_ppm
     }
 
+    fn amount_out(&self, r_in: u128, r_out: u128, input: u128) -> Result<u128> {
+        let gamma_num = U256::from_u128(FEE_DENOM_PPM - u128::from(self.fee_ppm));
+        let amount_in_with_fee = U256::from_u128(input)
+            .checked_mul(gamma_num)
+            .ok_or_else(|| anyhow::anyhow!("V2 input overflow"))?;
+        let denom = U256::from_u128(r_in)
+            .checked_mul(U256::from_u128(FEE_DENOM_PPM))
+            .and_then(|v| v.checked_add(amount_in_with_fee))
+            .ok_or_else(|| anyhow::anyhow!("V2 denominator overflow"))?;
+        let amount_out = amount_in_with_fee
+            .mul_div(U256::from_u128(r_out), denom)
+            .ok_or_else(|| anyhow::anyhow!("V2 mul_div overflow"))?
+            .to_u128_saturating();
+        Ok(amount_out)
+    }
+
     fn resolve_dir(&self, token_in: [u8; 20], token_out: [u8; 20]) -> Result<(u128, u128, u8, u8)> {
         if token_in == self.token0.address && token_out == self.token1.address {
             Ok((
@@ -190,18 +206,7 @@ impl VenuePool for ConstantProductV2Pool {
             bail!("amount_in_raw must be positive");
         }
         let (r_in, r_out, dec_in, dec_out) = self.resolve_dir(req.token_in, req.token_out)?;
-        let gamma_num = U256::from_u128(FEE_DENOM_PPM - u128::from(self.fee_ppm));
-        let amount_in_with_fee = U256::from_u128(req.amount_in_raw)
-            .checked_mul(gamma_num)
-            .ok_or_else(|| anyhow::anyhow!("V2 input overflow"))?;
-        let denom = U256::from_u128(r_in)
-            .checked_mul(U256::from_u128(FEE_DENOM_PPM))
-            .and_then(|v| v.checked_add(amount_in_with_fee))
-            .ok_or_else(|| anyhow::anyhow!("V2 denominator overflow"))?;
-        let amount_out = amount_in_with_fee
-            .mul_div(U256::from_u128(r_out), denom)
-            .ok_or_else(|| anyhow::anyhow!("V2 mul_div overflow"))?
-            .to_u128_saturating();
+        let amount_out = self.amount_out(r_in, r_out, req.amount_in_raw)?;
 
         let in_scale = pow10_f64(dec_in);
         let out_scale = pow10_f64(dec_out);
@@ -246,25 +251,21 @@ impl VenuePool for ConstantProductV2Pool {
         let r_out_h = (r_out as f64) / out_scale;
         let gamma = 1.0 - f64::from(self.fee_ppm) / 1_000_000.0;
 
-        // Exact analytical derivatives of y(x) = gamma * r_out * x / (r_in + gamma * x):
-        //   m(x)   = y'(x)   = gamma * r_out * r_in / (r_in + gamma * x)^2
-        //   r0     = m(0)    = gamma * r_out / r_in
-        //   r1     = m'(0)   = -2 * r0 * (gamma / r_in)
-        //   r2     = m''(0)  = +6 * r0 * (gamma / r_in)^2
-        let r0 = gamma * r_out_h / r_in_h;
-        let beta = gamma / r_in_h;
-        let r1 = -2.0 * r0 * beta;
-        let r2 = 6.0 * r0 * beta * beta;
-
-        // Conservative fillable capacity: 50% of input reserve (keeps local expansion meaningful).
-        let max_input_raw = r_in;
+        // Exact output is r0*x/(1+t), t=gamma*x/R. Match spot and slope
+        // at zero, then integrated output at x=R/3. Relative output error
+        // is t²*(t-gamma/3)/(1+gamma/3), between -1/243 and zero.
+        let alpha = gamma / r_in_h;
+        let r0 = alpha * r_out_h;
+        let r1 = -2.0 * r0 * alpha;
+        let r2 = 6.0 * r0 * alpha * alpha / (1.0 + gamma / 3.0);
+        let max_input_raw = r_in / 3;
         Ok(PoolCurve {
             r0,
             r1,
             r2,
             max_input_raw,
             max_input_human: (max_input_raw as f64) / in_scale,
-            max_output_raw: r_out.saturating_sub(1),
+            max_output_raw: self.amount_out(r_in, r_out, max_input_raw)?,
             input_decimals: dec_in,
             output_decimals: dec_out,
             gas_base: self.base_gas,

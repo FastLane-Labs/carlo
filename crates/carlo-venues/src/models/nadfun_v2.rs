@@ -72,6 +72,11 @@ pub struct NadFunV2Pool {
 }
 
 impl NadFunV2Pool {
+    pub fn with_base_gas(mut self, base_gas: u64) -> Self {
+        self.base_gas = base_gas;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pair_address: [u8; 20],

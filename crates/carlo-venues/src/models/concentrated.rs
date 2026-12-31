@@ -68,6 +68,7 @@ pub struct ConcentratedLiquidityPool {
     ticks: BTreeMap<i32, i128>,
     base_gas: u64,
     gas_per_tick: u64,
+    allow_virtual_depth: bool,
     max_ticks_walked: usize,
     ready: bool,
     last_block: u64,
@@ -78,6 +79,21 @@ pub struct ConcentratedLiquidityPool {
 }
 
 impl ConcentratedLiquidityPool {
+    pub fn with_gas_model(mut self, base_gas: u64, gas_per_tick: u64) -> Self {
+        self.base_gas = base_gas;
+        self.gas_per_tick = gas_per_tick;
+        self
+    }
+    /// Allow a single-range approximation only while no ticks are loaded.
+    pub fn with_virtual_depth(mut self, allow: bool) -> Self {
+        self.allow_virtual_depth = allow;
+        self.invalidate_capacity_cache();
+        self
+    }
+    pub fn uses_virtual_depth(&self) -> bool {
+        self.allow_virtual_depth && self.ticks.is_empty()
+    }
+
     /// Creates a standalone Uniswap V3 / Pancake V3 concentrated-liquidity pool.
     pub fn new_v3(
         address: [u8; 20],
@@ -114,6 +130,7 @@ impl ConcentratedLiquidityPool {
             ticks: BTreeMap::new(),
             base_gas: 120_000,
             gas_per_tick: GAS_PER_TICK_CROSS,
+            allow_virtual_depth: false,
             max_ticks_walked: DEFAULT_MAX_TICKS_WALKED,
             ready: false,
             last_block: 0,
@@ -161,6 +178,7 @@ impl ConcentratedLiquidityPool {
             ticks: BTreeMap::new(),
             base_gas: 110_000,
             gas_per_tick: 20_000,
+            allow_virtual_depth: false,
             max_ticks_walked: DEFAULT_MAX_TICKS_WALKED,
             ready: false,
             last_block: 0,
@@ -197,7 +215,7 @@ impl ConcentratedLiquidityPool {
     }
 
     pub fn with_max_ticks_walked(mut self, max_ticks: usize) -> Self {
-        self.max_ticks_walked = max_ticks.max(1);
+        self.max_ticks_walked = max_ticks;
         self.invalidate_capacity_cache();
         self
     }
@@ -313,7 +331,7 @@ impl ConcentratedLiquidityPool {
             };
             let (target_tick, net_delta, has_boundary) = match next_tick_entry {
                 Some((t, net)) => (t, net, true),
-                None if !self.ticks.is_empty() => {
+                None if !self.uses_virtual_depth() => {
                     // When an initialized tick window is populated, stop at the loaded tick
                     // horizon rather than extrapolating active liquidity to MIN_TICK/MAX_TICK
                     // (staying consistent with `compute_capacity_raw` / `capacity()`).
@@ -436,7 +454,7 @@ impl ConcentratedLiquidityPool {
     /// Computes total fillable capacity across initialized ticks (or active virtual reserves if
     /// no tick boundaries are populated).
     fn compute_capacity_raw(&self, zero_for_one: bool) -> (u128, u128) {
-        if self.ticks.is_empty() {
+        if self.uses_virtual_depth() {
             // Single-range fallback when only slot0 + active liquidity were polled.
             let sp = self.sqrt_price_x96.to_f64() / (Q96_U128 as f64);
             if sp <= 0.0 || self.liquidity == 0 {
@@ -557,6 +575,7 @@ impl VenuePool for ConcentratedLiquidityPool {
             ticks: BTreeMap::new(),
             base_gas: self.base_gas,
             gas_per_tick: self.gas_per_tick,
+            allow_virtual_depth: self.allow_virtual_depth,
             max_ticks_walked: self.max_ticks_walked,
             ready: false,
             last_block: 0,

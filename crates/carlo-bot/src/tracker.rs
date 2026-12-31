@@ -1,4 +1,4 @@
-//! Canonical vs. in-flight publication sequence tracker and configurable per-lane backoff.
+//! Canonical and pending publication sequences.
 //!
 //! Single-owner (lives inside `WorldState` with zero locks) and accepts explicit `now: Instant`
 //! for 100% deterministic offline replay.
@@ -15,6 +15,7 @@ pub const LANE_WRAPPERS: u8 = 4;
 
 #[derive(Clone, Debug)]
 pub struct PendingPriceTx {
+    pub conditional: bool,
     pub dispatch_id: u64,
     pub tx_hash: Option<[u8; 32]>,
     pub sender: [u8; 20],
@@ -45,41 +46,13 @@ pub struct PendingLaneTx {
     pub risk_meta: Option<ConfirmedRiskMeta>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct LaneBackoff {
-    pub consecutive_failures: u32,
-    pub next_retry_at: Option<Instant>,
-}
-
-impl LaneBackoff {
-    #[inline]
-    pub fn is_active(&self, now: Instant) -> bool {
-        self.next_retry_at.is_some_and(|t| now < t)
-    }
-
-    pub fn record_failure(&mut self, now: Instant, base_ms: u64, max_ms: u64) {
-        if base_ms == 0 || max_ms == 0 {
-            return;
-        }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
-        let delay_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
-        self.next_retry_at = Some(now + Duration::from_millis(delay_ms));
-    }
-
-    pub fn reset(&mut self) {
-        self.consecutive_failures = 0;
-        self.next_retry_at = None;
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConfirmedLaneUpdates {
     pub risk: Option<(u32, Option<ConfirmedRiskMeta>)>,
     pub wrapper_seq: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PublicationTracker {
     pub pending_prices: Vec<PendingPriceTx>,
     pub pending_risk: Option<PendingLaneTx>,
@@ -90,86 +63,15 @@ pub struct PublicationTracker {
     /// (covering standalone `pushPrices`, bundled `executeTakerWithPrices`, and restored in-flight
     /// dispatches). Used by safe Maker shutdown to guarantee no older in-flight tx can land later.
     pub highest_issued_price_seq: u16,
-    pub price_backoff: LaneBackoff,
-    pub risk_backoff: LaneBackoff,
-    pub wrapper_backoff: LaneBackoff,
     pub last_risk_shorts_rev: u64,
     pub pending_capital_risk_refresh: bool,
-    pub last_hedge_risk_attempt: Option<Instant>,
     pub last_risk_push_at: Option<Instant>,
-    price_backoff_base_ms: u64,
-    price_backoff_max_ms: u64,
-    lane_backoff_base_ms: u64,
-    lane_backoff_max_ms: u64,
-}
-
-impl Default for PublicationTracker {
-    fn default() -> Self {
-        Self::from_tuning(&RuntimeTuningConfig::default())
-    }
 }
 
 impl PublicationTracker {
-    pub fn from_tuning(tuning: &RuntimeTuningConfig) -> Self {
-        Self {
-            pending_prices: Vec::new(),
-            pending_risk: None,
-            pending_wrapper: None,
-            last_seen_gen: 0,
-            highest_applied_price_seq: 0,
-            highest_issued_price_seq: 0,
-            price_backoff: LaneBackoff::default(),
-            risk_backoff: LaneBackoff::default(),
-            wrapper_backoff: LaneBackoff::default(),
-            last_risk_shorts_rev: 0,
-            pending_capital_risk_refresh: false,
-            last_hedge_risk_attempt: None,
-            last_risk_push_at: None,
-            price_backoff_base_ms: tuning.price_backoff_base_ms,
-            price_backoff_max_ms: tuning.price_backoff_max_ms,
-            lane_backoff_base_ms: tuning.lane_backoff_base_ms,
-            lane_backoff_max_ms: tuning.lane_backoff_max_ms,
-        }
-    }
-
-    #[inline]
-    pub fn is_backed_off(&self, lane: u8, now: Instant) -> bool {
-        match lane {
-            LANE_PRICES => self.price_backoff.is_active(now),
-            LANE_RISK => self.risk_backoff.is_active(now),
-            LANE_WRAPPERS => self.wrapper_backoff.is_active(now),
-            _ => false,
-        }
-    }
-
-    pub fn record_failure(&mut self, lane: u8, now: Instant) {
-        match lane {
-            LANE_PRICES => self.price_backoff.record_failure(
-                now,
-                self.price_backoff_base_ms,
-                self.price_backoff_max_ms,
-            ),
-            LANE_RISK => self.risk_backoff.record_failure(
-                now,
-                self.lane_backoff_base_ms,
-                self.lane_backoff_max_ms,
-            ),
-            LANE_WRAPPERS => self.wrapper_backoff.record_failure(
-                now,
-                self.lane_backoff_base_ms,
-                self.lane_backoff_max_ms,
-            ),
-            _ => {}
-        }
-    }
-
-    pub fn reset_backoff(&mut self, lane: u8) {
-        match lane {
-            LANE_PRICES => self.price_backoff.reset(),
-            LANE_RISK => self.risk_backoff.reset(),
-            LANE_WRAPPERS => self.wrapper_backoff.reset(),
-            _ => {}
-        }
+    /// Compatibility constructor. Publication tracking no longer consumes timing policy.
+    pub fn from_tuning(_tuning: &RuntimeTuningConfig) -> Self {
+        Self::default()
     }
 
     pub fn observe_canonical_price_seq(&mut self, canon_seq: u16) {
@@ -243,31 +145,23 @@ impl PublicationTracker {
             self.pending_prices.clear();
             self.pending_risk = None;
             self.pending_wrapper = None;
-            self.price_backoff.reset();
-            self.risk_backoff.reset();
-            self.wrapper_backoff.reset();
         }
         let canon_seq = snap.price_sequence;
         self.observe_canonical_price_seq(canon_seq);
-        let prev_len = self.pending_prices.len();
         self.pending_prices.retain(|p| {
             p.registry_generation == reg_gen
                 && p.valid_until_block >= head_block
                 && (canon_seq == 0 || sequence_advances(canon_seq, p.sequence))
         });
-        if self.pending_prices.len() < prev_len && canon_seq != 0 {
-            self.price_backoff.reset();
-        }
 
         let mut confirmed = ConfirmedLaneUpdates::default();
-        let timeout = Duration::from_secs(receipt_timeout_secs.max(12));
+        let timeout = Duration::from_secs(receipt_timeout_secs);
         if let Some(pr) = self.pending_risk.as_ref() {
             if pr.registry_generation != reg_gen {
                 self.pending_risk = None;
             } else if snap.risk_sequence >= pr.sequence {
                 confirmed.risk = Some((pr.sequence, pr.risk_meta));
                 self.pending_risk = None;
-                self.risk_backoff.reset();
             } else if now.saturating_duration_since(pr.submitted_at) > timeout {
                 self.pending_risk = None;
             }
@@ -278,7 +172,6 @@ impl PublicationTracker {
             } else if snap.wrapper_sequence >= pw.sequence {
                 confirmed.wrapper_seq = Some(pw.sequence);
                 self.pending_wrapper = None;
-                self.wrapper_backoff.reset();
             } else if now.saturating_duration_since(pw.submitted_at) > timeout {
                 self.pending_wrapper = None;
             }
@@ -296,23 +189,16 @@ impl PublicationTracker {
             snap.price_sequence
         };
         let reg_gen = snap.registry_generation;
-        let in_flight_count = self
-            .pending_prices
-            .iter()
-            .filter(|p| p.registry_generation == reg_gen)
-            .count();
-        if in_flight_count >= 14 {
-            return None;
-        }
         let latest = self
             .pending_prices
             .iter()
             .rev()
-            .find(|p| p.registry_generation == reg_gen)
+            .find(|p| p.registry_generation == reg_gen && sequence_advances(base, p.sequence))
             .map(|p| p.sequence)
             .unwrap_or(base);
         let next = next_price_sequence(latest);
-        if base != 0 && !sequence_advances(base, next) {
+        // Until the first publication lands, bound the cold window from sequence zero.
+        if (base == 0 && next >= 16) || !sequence_advances(base, next) {
             return None;
         }
         Some(next)
@@ -397,7 +283,7 @@ impl PublicationTracker {
             .pending_prices
             .iter()
             .rev()
-            .find(|p| p.registry_generation == snap.registry_generation)
+            .find(|p| !p.conditional && p.registry_generation == snap.registry_generation)
         {
             let unconfirmed_side_pull = latest.submitted_block < snap.block_number
                 && (snap.sides_mask & !latest.sides_mask) != 0;
@@ -436,27 +322,9 @@ impl PublicationTracker {
         dispatch_id: u64,
         tx_seq: Option<u16>,
         prop_amm: &[u8; 20],
-        snap: &DecodedPoolSnapshot,
+        _snap: &DecodedPoolSnapshot,
         inc: &ChainTxInclusion,
-        now: Instant,
-    ) -> (bool, Option<ConfirmedRiskMeta>, Option<u32>) {
-        self.on_lane_inclusion_routed(lane, dispatch_id, tx_seq, prop_amm, snap, inc, true, now)
-    }
-
-    /// Route-aware inclusion reconciler used by [`crate::core::EngineCore`]: `allow_price_revert_backoff`
-    /// is `true` only for on-time direct `pushPrices` dispatches (FastLane outer reverts, late
-    /// landings, and expired pushes never throttle routine direct heartbeats on `LANE_PRICES`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn on_lane_inclusion_routed(
-        &mut self,
-        lane: u8,
-        dispatch_id: u64,
-        tx_seq: Option<u16>,
-        prop_amm: &[u8; 20],
-        snap: &DecodedPoolSnapshot,
-        inc: &ChainTxInclusion,
-        allow_price_revert_backoff: bool,
-        now: Instant,
+        _now: Instant,
     ) -> (bool, Option<ConfirmedRiskMeta>, Option<u32>) {
         let applied = inc.status && inc.has_maker_page_updated(prop_amm, lane);
 
@@ -468,29 +336,9 @@ impl PublicationTracker {
                     .find(|p| p.dispatch_id == dispatch_id)
                     .cloned();
                 self.pending_prices.retain(|p| p.dispatch_id != dispatch_id);
-                if applied {
-                    if let Some(s) = tx_seq.or_else(|| removed.as_ref().map(|r| r.sequence)) {
-                        self.observe_applied_price_seq(s);
-                    }
-                    self.price_backoff.reset();
-                } else {
-                    let seq = tx_seq.or_else(|| removed.as_ref().map(|r| r.sequence));
-                    let benign_supersede =
-                        seq.is_some_and(|s| self.is_price_seq_superseded(snap.price_sequence, s));
-                    let was_side_pull = removed
-                        .as_ref()
-                        .is_some_and(|r| (snap.sides_mask & !r.sides_mask) != 0);
-                    // Only on-time direct reverts count as Lane 1 failures. FastLane outer reverts,
-                    // late/expired landings, superseded sequences, and FastLane outer-success
-                    // `RelayBidFailed` outcomes reflect normal block/auction competition rather
-                    // than a broken direct price lane.
-                    if !benign_supersede
-                        && !was_side_pull
-                        && allow_price_revert_backoff
-                        && !inc.status
-                    {
-                        self.record_failure(LANE_PRICES, now);
-                    }
+                if applied && let Some(s) = tx_seq.or_else(|| removed.as_ref().map(|r| r.sequence))
+                {
+                    self.observe_applied_price_seq(s);
                 }
                 (applied, None, None)
             }
@@ -513,10 +361,8 @@ impl PublicationTracker {
                     self.pending_risk = None;
                 }
                 if applied {
-                    self.risk_backoff.reset();
                     (true, meta, seq)
                 } else {
-                    self.record_failure(LANE_RISK, now);
                     (false, None, None)
                 }
             }
@@ -534,10 +380,8 @@ impl PublicationTracker {
                     self.pending_wrapper = None;
                 }
                 if applied {
-                    self.wrapper_backoff.reset();
                     (true, None, seq)
                 } else {
-                    self.record_failure(LANE_WRAPPERS, now);
                     (false, None, None)
                 }
             }
@@ -549,6 +393,40 @@ impl PublicationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_sequences_use_the_wire_window_including_wrap() {
+        for (base, last, expected) in [
+            (0, 14, Some(15)),
+            (0, 15, None),
+            (42, 56, Some(57)),
+            (42, 57, None),
+            (65534, 65535, Some(1)),
+            (65521, 65535, None),
+        ] {
+            let mut tracker = PublicationTracker::default();
+            let mut snap = DecodedPoolSnapshot::empty_placeholder(1);
+            snap.price_sequence = base;
+            tracker.register_price_dispatch(PendingPriceTx {
+                conditional: true,
+                dispatch_id: 1,
+                tx_hash: None,
+                sender: [0; 20],
+                nonce: 0,
+                sequence: last,
+                registry_generation: snap.registry_generation,
+                valid_until_block: 2,
+                submitted_block: 1,
+                sides_mask: 0,
+                prices_usd: vec![],
+            });
+            assert_eq!(
+                tracker.next_price_sequence_for(&snap),
+                expected,
+                "base={base} last={last}"
+            );
+        }
+    }
 
     #[test]
     fn on_rollback_preserves_wrapped_u16_price_sequence() {

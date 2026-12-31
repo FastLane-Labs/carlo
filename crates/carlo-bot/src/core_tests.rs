@@ -979,6 +979,8 @@ fn parallel_taker_batch_allocates_distinct_tiered_eoas_and_broadcaster_aborts_st
                     max_allowed_tip_wei: 5_000_000_000,
                 },
                 outer_gas_limit: 250_000,
+                unbundled: None,
+                auction_options: Default::default(),
                 taker_gas_limit: 180_000,
                 access_list: vec![],
                 send_at,
@@ -1425,8 +1427,7 @@ fn event_driven_xstock_listener_holds_quotes_and_submits_expected_multiplier_syn
     );
     mine_cmds(&mut core, &val102, 101, t0 + Duration::from_secs(8), 1_700_000_108 * 1_000_000_000);
 
-    // 2. Block 102 (ts = 1_700_000_108, 2s before activation -> inside 3s lead window):
-    //    spyx is proactively held OFF (both Maker sides pulled and Taker overlay blocked), still no sync yet!
+// Block 102 precedes activation. Both maker and taker remain eligible.
     let mut head102 = head_with_id(102, 0x12, 0x11, t0 + Duration::from_secs(8));
     head102.timestamp = Some(1_700_000_108);
     let cmds102 = core.step(
@@ -1442,9 +1443,9 @@ fn event_driven_xstock_listener_holds_quotes_and_submits_expected_multiplier_syn
         1_700_000_108 * 1_000_000_000,
     );
     let snap_now = core.world.pool().unwrap();
-    assert!(core.world.is_xstock_held(snap_now, 1));
+    assert!(!core.world.is_xstock_held(snap_now, 1));
     let overlay = crate::strategy::TakerPolicyOverlay::from_config(&cfg);
-    assert_eq!(overlay.allowed_sides_for_token(&core.world, snap_now, 1), 0);
+    assert_ne!(overlay.allowed_sides_for_token(&core.world, snap_now, 1), 0);
     assert!(
         !cmds102.iter().any(|c| matches!(c, Command::SubmitTx(d) if d.kind == TxKind::XStockMultiplierSync)),
         "must wait until activation_time before submitting syncMultipliers"
