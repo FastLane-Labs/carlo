@@ -453,6 +453,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.pin_cpu_override,
             self.busy_poll_override,
             self.prepare_shutdown_rx,
+            None,
         )
         .await
     }
@@ -493,6 +494,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.pin_cpu_override,
             self.busy_poll_override,
             self.prepare_shutdown_rx,
+            None,
         )
         .await
     }
@@ -571,6 +573,7 @@ impl<S: Strategy> InProcessApp<S> {
         pin_cpu_override: Option<usize>,
         busy_poll_override: Option<bool>,
         prepare_shutdown_rx: Option<watch::Receiver<bool>>,
+        force_cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<()> {
         let pin_cpu = pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
@@ -663,6 +666,9 @@ impl<S: Strategy> InProcessApp<S> {
                 Ok(())
             });
 
+        if let Some(rx) = force_cancel_rx {
+            builder = builder.with_shutdown_cancellation(rx);
+        }
         if let Some(prep_rx) = prepare_shutdown_rx {
             builder = builder.with_prepare_shutdown(prep_rx);
         }
@@ -875,7 +881,7 @@ impl<S: Strategy> InProcessApp<S> {
             .enable_all()
             .build()?;
         rt.block_on(async move {
-            let (shutdown_rx, prepare_rx) = spawn_process_shutdown_signals();
+            let (shutdown_rx, prepare_rx, force_rx) = spawn_process_shutdown_signals();
             Self::run_validated(
                 cfg,
                 plan,
@@ -891,6 +897,7 @@ impl<S: Strategy> InProcessApp<S> {
                 self.pin_cpu_override,
                 self.busy_poll_override,
                 Some(prepare_rx),
+                Some(force_rx),
             )
             .await
         })

@@ -940,6 +940,7 @@ pub struct RuntimeBuilder<S: Strategy> {
     confirm_maker_disable_on_shutdown_override: Option<bool>,
     confirm_maker_disable_on_startup_override: Option<bool>,
     prepare_shutdown_rx: Option<watch::Receiver<bool>>,
+    force_cancel_rx: Option<watch::Receiver<bool>>,
     updater_signers_override: Option<Vec<LocalSigner>>,
     on_started: Vec<StartupHook>,
 }
@@ -983,6 +984,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             confirm_maker_disable_on_shutdown_override: None,
             confirm_maker_disable_on_startup_override: None,
             prepare_shutdown_rx: None,
+            force_cancel_rx: None,
             updater_signers_override: None,
             on_started: Vec::new(),
         }
@@ -1121,6 +1123,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
         self
     }
 
+    /// A separate, latched stop request can abandon a pending disable confirmation.
+    pub fn with_shutdown_cancellation(mut self, rx: watch::Receiver<bool>) -> Self {
+        self.force_cancel_rx = Some(rx);
+        self
+    }
+
     /// Injects updater [`LocalSigner`] instances directly instead of reading private keys from
     /// `cfg.senders.updater_keys_env` (useful for secrets managers and isolated integration tests).
     pub fn with_updater_signers(mut self, signers: Vec<LocalSigner>) -> Self {
@@ -1198,6 +1206,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let (internal_sd_tx, internal_sd_rx) = watch::channel(*shutdown.borrow());
         let (internal_prepare_tx, mut internal_prepare_rx) = watch::channel(false);
         let mut ext_prepare_rx = self.prepare_shutdown_rx;
+        let force_cancel = self
+            .force_cancel_rx
+            .unwrap_or_else(|| watch::channel(false).1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut stop_guard = RuntimeStopGuard {
             internal_sd_tx: internal_sd_tx.clone(),
@@ -1365,10 +1376,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
         // 2b. Startup unclean-exit recovery: confirm PropAMM Maker quoting is disabled in both
         //     `latest` and `finalized` before starting Strategy / feed warmup.
         if confirm_on_startup && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
-            let confirmed = tokio::select! {
-            _ = wait_for_shutdown(&mut shutdown)=>anyhow::bail!("startup interrupted before maker disable was confirmed"),
-            result=ctrl.confirm_disabled("startup",0)=>result?,
-            };
+            let confirmed = ctrl
+                .confirm_disabled_until_cancelled("startup", 0, force_cancel.clone())
+                .await?;
+            if *shutdown.borrow() {
+                return Ok(());
+            }
             if confirmed.submitted_txs > 0 {
                 // Re-read canonical head and Page 0 snapshot so Core starts at the post-disable
                 // price sequence and refreshed EOA nonces.
@@ -2256,7 +2269,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             &issued_price_seq,
                         )
                         .await;
-                        ctrl.confirm_disabled_until_cancelled("shutdown", issued_through, shutdown.clone()).await.map(|_| ())
+                        ctrl.confirm_disabled_until_cancelled("shutdown", issued_through, force_cancel.clone()).await.map(|_| ())
                     } else {
                         Ok(())
                     };
@@ -2282,10 +2295,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     )
                     .await;
                     if let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
-                        let preparation = tokio::select! {
-                            result = ctrl.confirm_disabled("prepare", issued_through) => result,
-                            _ = wait_for_shutdown(&mut shutdown) => continue,
-                        };
+                        let preparation = ctrl.confirm_disabled_until_cancelled("prepare", issued_through, force_cancel.clone()).await;
                         match preparation {
                             Ok(confirmed) => {
                                 info!(
@@ -2313,7 +2323,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     };
                     let disable_res = if confirm_on_shutdown && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
                         let issued_through = issued_price_seq.load(Ordering::Acquire);
-                        ctrl.confirm_disabled_until_cancelled("core-exit", issued_through, shutdown.clone()).await.map(|_| ())
+                        ctrl.confirm_disabled_until_cancelled("core-exit", issued_through, force_cancel.clone()).await.map(|_| ())
                     } else {
                         Ok(())
                     };

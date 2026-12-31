@@ -208,10 +208,9 @@ impl MakerShutdownController {
         tokio::select! {
             result = self.confirm_disabled(phase, issued_through) => result,
             _ = async {
-                while cancel.changed().await.is_ok() {
-                    if *cancel.borrow_and_update() { return; }
+                if cancel.wait_for(|force| *force).await.is_err() {
+                    std::future::pending::<()>().await;
                 }
-                std::future::pending::<()>().await;
             } => bail!("maker disable cancelled before finalized confirmation (phase={phase}, issued_through={issued_through})"),
         }
     }
@@ -522,7 +521,7 @@ fn updater_rejected(error: &anyhow::Error) -> bool {
             "invalid sender",
             "invalid signature",
             "cannot sign maker disable",
-            "execution reverted",
+            "not updater",
         ]
         .iter()
         .any(|s| reason.contains(s))
@@ -565,18 +564,31 @@ fn bump_wei(prev: u128, pct: u64) -> u128 {
     scaled.max(prev.saturating_add(1))
 }
 
-/// Installs OS process signal handlers returning `(shutdown_rx, prepare_shutdown_rx)`:
+fn request_stop(stop: &watch::Sender<bool>, force: &watch::Sender<bool>) {
+    if stop.send_replace(true) {
+        force.send_replace(true);
+        warn!("repeated shutdown signal cancels the confirmation wait with an error");
+    } else {
+        info!("received shutdown signal, beginning confirmed maker shutdown");
+    }
+}
+
+/// Installs OS process signal handlers returning `(shutdown, prepare, force_cancel)`.
 /// - `SIGINT` and (on Unix) `SIGTERM` / `SIGHUP` trigger graceful shutdown (`shutdown_rx = true`).
 ///   A repeated stop explicitly cancels pending confirmation and exits with an error.
 /// - On Unix, `SIGUSR1` triggers two-phase prepare-shutdown (`prepare_shutdown_rx = true`) on a
 ///   separate channel so a pending `SIGUSR1` can never displace `SIGTERM`.
-pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiver<bool>) {
+pub fn spawn_process_shutdown_signals() -> (
+    watch::Receiver<bool>,
+    watch::Receiver<bool>,
+    watch::Receiver<bool>,
+) {
+    let (force_tx, force_rx) = watch::channel(false);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (prepare_tx, prepare_rx) = watch::channel(false);
 
     #[cfg(unix)]
     {
-        let shutdown_tx_c = shutdown_tx.clone();
         tokio::spawn(async move {
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -584,7 +596,6 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
             let mut sighup =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-            let mut triggered = false;
             loop {
                 tokio::select! {
                     _ = async {
@@ -609,14 +620,7 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                         }
                     } => {}
                 }
-                if !triggered {
-                    triggered = true;
-                    info!("received shutdown signal; beginning confirmed maker shutdown");
-                    let _ = shutdown_tx_c.send(true);
-                } else {
-                    warn!("repeated shutdown signal cancels the confirmation wait with an error");
-                    let _ = shutdown_tx_c.send(true);
-                }
+                request_stop(&shutdown_tx, &force_tx);
             }
         });
 
@@ -636,21 +640,13 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
     {
         let _ = prepare_tx;
         tokio::spawn(async move {
-            let mut triggered = false;
             while tokio::signal::ctrl_c().await.is_ok() {
-                if !triggered {
-                    triggered = true;
-                    info!("received Ctrl-C; beginning confirmed maker shutdown");
-                    let _ = shutdown_tx.send(true);
-                } else {
-                    warn!("repeated interrupt cancels the confirmation wait with an error");
-                    let _ = shutdown_tx.send(true);
-                }
+                request_stop(&shutdown_tx, &force_tx);
             }
         });
     }
 
-    (shutdown_rx, prepare_rx)
+    (shutdown_rx, prepare_rx, force_rx)
 }
 
 #[cfg(test)]
@@ -1101,12 +1097,23 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_rotates_after_an_unfunded_updater_and_reports_exhaustion() {
-        struct FirstUnfunded(MockTransport);
-        impl TxTransport for FirstUnfunded {
+        struct TestTransport(MockTransport, std::sync::atomic::AtomicUsize);
+        impl TxTransport for TestTransport {
             fn name(&self) -> &'static str {
                 "mock-two-updaters"
             }
             fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
+                if self
+                    .1
+                    .fetch_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok()
+                {
+                    return Box::pin(async { anyhow::bail!("execution reverted: stale sequence") });
+                }
                 if env.sender == test_signer().address() {
                     Box::pin(async { anyhow::bail!("insufficient funds for gas * price + value") })
                 } else {
@@ -1114,7 +1121,12 @@ mod tests {
                 }
             }
         }
-        for (first_unfunded, has_funded) in [(false, true), (true, true), (true, false)] {
+        for (first_unfunded, has_funded, stale) in [
+            (false, true, 0),
+            (true, true, 0),
+            (true, false, 0),
+            (true, true, 2),
+        ] {
             let head = MockBlock {
                 number: 100,
                 hash: [0xa0; 32],
@@ -1149,10 +1161,13 @@ mod tests {
             st.record_block(head);
             let state = Arc::new(StdMutex::new(st));
             let (url, server) = spawn_mock_rpc(Arc::clone(&state)).await;
-            let transport = Arc::new(FirstUnfunded(MockTransport {
-                state,
-                sent: Arc::new(StdMutex::new(Vec::new())),
-            }));
+            let transport = Arc::new(TestTransport(
+                MockTransport {
+                    state,
+                    sent: Arc::new(StdMutex::new(Vec::new())),
+                },
+                stale.into(),
+            ));
             let other = LocalSigner::from_hex(&format!("0x{:064x}", 2)).unwrap();
             let ctrl = MakerShutdownController::new(
                 RpcClient::new(vec![url]).unwrap(),
@@ -1208,6 +1223,8 @@ mod tests {
             "RPC timeout",
             "PropAMM control fork mismatch at equal height",
             "nonce too low",
+            "execution reverted: stale sequence",
+            "unknown block",
         ] {
             assert!(!terminal_disable_error(&anyhow::anyhow!(reason)));
         }
@@ -1269,14 +1286,43 @@ mod tests {
                 .expect_err("must fail closed if maker disable never confirms on chain");
             let mut ctrl = ctrl;
             ctrl.cfg.timeout = None;
-            let (cancel, rx) = watch::channel(false);
             let _guard = ctrl.serialize.lock().await;
-            cancel.send(true).unwrap();
-            let err_cancel = ctrl
-                .confirm_disabled_until_cancelled("shutdown", 5, rx)
-                .await
-                .unwrap_err();
-            assert!(err_cancel.to_string().contains("cancelled"));
+            for stop_first in [true, false] {
+                let (stop, _) = watch::channel(false);
+                let (cancel, rx) = watch::channel(false);
+                if stop_first {
+                    request_stop(&stop, &cancel);
+                }
+                let confirmation = ctrl.confirm_disabled_until_cancelled("core-exit", 5, rx);
+                tokio::pin!(confirmation);
+                if !stop_first {
+                    request_stop(&stop, &cancel);
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), &mut confirmation)
+                        .await
+                        .is_err()
+                );
+                request_stop(&stop, &cancel);
+                assert!(
+                    confirmation
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cancelled")
+                );
+            }
+            let (stop, _) = watch::channel(false);
+            let (cancel, rx) = watch::channel(false);
+            request_stop(&stop, &cancel);
+            request_stop(&stop, &cancel);
+            assert!(
+                ctrl.confirm_disabled_until_cancelled("shutdown", 5, rx)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cancelled")
+            );
             srv.abort();
             assert!(err.to_string().contains("timed out"));
             // At most one submission on the same head hash!

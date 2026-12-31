@@ -533,7 +533,7 @@ impl RpcClient {
             }));
         }
         let mut last_err = None;
-        for url in &self.urls {
+        'peers: for (peer, url) in self.urls.iter().enumerate() {
             let safe_url = redact_rpc_url(url);
             match self.http.post(url).json(&batch).send().await {
                 Ok(resp) => {
@@ -556,19 +556,29 @@ impl RpcClient {
                         else {
                             continue;
                         };
-                        let item_res = if let Some(err_obj) =
-                            item.get("error").filter(|v| !v.is_null())
-                        {
-                            let msg = err_obj
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown rpc error");
-                            Err(anyhow!("rpc batch error: {msg}"))
-                        } else if let Some(res) = item.get("result") {
-                            Ok(res.clone())
-                        } else {
-                            Err(anyhow!("missing result in rpc batch item"))
-                        };
+                        let item_res =
+                            if let Some(err_obj) = item.get("error").filter(|v| !v.is_null()) {
+                                let msg = err_obj
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown rpc error");
+                                let code = err_obj.get("code").and_then(Value::as_i64);
+                                // Retry only a pinned, read-only storage batch on another peer.
+                                if peer + 1 < self.urls.len()
+                                    && is_failover_rpc_error(status, code, msg)
+                                    && requests.iter().all(|r| {
+                                        r.method == "eth_getStorageAt"
+                                            && r.params[2]["blockHash"].is_string()
+                                    })
+                                {
+                                    continue 'peers;
+                                }
+                                Err(anyhow!("rpc batch error: {msg}"))
+                            } else if let Some(res) = item.get("result") {
+                                Ok(res.clone())
+                            } else {
+                                Err(anyhow!("missing result in rpc batch item"))
+                            };
                         match by_id.entry(id) {
                             std::collections::hash_map::Entry::Occupied(mut occ) => {
                                 *occ.get_mut() =
@@ -1721,6 +1731,7 @@ pub(crate) fn is_failover_rpc_error(status: reqwest::StatusCode, code: Option<i6
         || lower.contains("overloaded")
         || lower.contains("try again")
         || lower.contains("bad gateway")
+        || lower.contains("unknown block")
         || lower.contains("header not found")
         || lower.contains("block not found")
         || lower.contains("missing trie node")
@@ -2452,5 +2463,40 @@ mod tests {
             "read_prop_amm_name_at must read immutable bytecode via eth_getCode, not eth_call"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_block_retries_same_hash_on_another_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let mut urls = vec![];
+        for result in [
+            json!({"error":{"code":-32602, "message":"unknown block"}}),
+            json!({"result":"0x10"}),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", l.local_addr().unwrap()));
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = c.read(&mut buf).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n]).contains(&format!("0x{}", "02".repeat(32)))
+                );
+                let body = result.to_string();
+                c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            });
+        }
+        let rpc = RpcClient::new(urls).unwrap();
+        let v = rpc
+            .call_inner(
+                "eth_getBalance",
+                json!([format_address(&[1;20]),{"blockHash":format!("0x{}","02".repeat(32))}]),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v, "0x10");
     }
 }

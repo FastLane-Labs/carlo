@@ -287,12 +287,13 @@ async fn async_main() -> Result<()> {
             pin_cpu,
             busy_poll,
         } => {
-            let (shutdown_rx, prepare_rx) = spawn_process_shutdown_signals();
+            let (shutdown_rx, prepare_rx, force_rx) = spawn_process_shutdown_signals();
             let (cfg, ignored) = load_config_for_run_with_diagnostics(&config, shadow_mode)?;
             warn_ignored_config_keys(&config, &ignored);
             let mut builder = RuntimeBuilder::standard(cfg, shadow_mode)
                 .with_pin_cpu(pin_cpu)
-                .with_prepare_shutdown(prepare_rx);
+                .with_prepare_shutdown(prepare_rx)
+                .with_shutdown_cancellation(force_rx);
             if busy_poll {
                 builder = builder.with_busy_poll(Some(true));
             }
