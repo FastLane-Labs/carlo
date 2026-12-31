@@ -432,6 +432,18 @@ pub fn size_taker_swap_local(
     lanes: &[MooseLaneDepth],
     params: &TakerSizingParams,
 ) -> Option<TakerLocalSizing> {
+    size_taker_swap_local_with_limit(snap, live_prices_usd, lanes, params, u128::MAX)
+}
+
+/// Keep the exact raw route limit through final rounding, even when the
+/// notional used to search for an optimum cannot represent every raw unit.
+pub fn size_taker_swap_local_with_limit(
+    snap: &DecodedPoolSnapshot,
+    live_prices_usd: &[Option<f64>],
+    lanes: &[MooseLaneDepth],
+    params: &TakerSizingParams,
+    route_limit_raw: u128,
+) -> Option<TakerLocalSizing> {
     if snap.paused
         || !snap.risk_ready
         || !snap.wrapper_ready
@@ -582,7 +594,10 @@ pub fn size_taker_swap_local(
         return None;
     }
 
-    let hard_max_raw = avail_in_raw.min(lane_cap_sum).min(max_input_override_raw);
+    let hard_max_raw = avail_in_raw
+        .min(lane_cap_sum)
+        .min(max_input_override_raw)
+        .min(route_limit_raw);
 
     // Check TOKEN_CAP / CATEGORY_CAP room for incoming `token_out` (including net growth on same-category swaps).
     let raw_tok_cap = snap.token_cap_raw(params.token_out_idx);
@@ -799,17 +814,22 @@ pub fn size_taker_swap_local(
 
     // Check receipt capacity against modeled output at the optimum. Input leaves the
     // category in a same-category swap. Only a binding cap needs a second search.
-    let fits = |x: f64| {
-        let output = moose_modeled_output_precomputed(params.market_rate, pre_lanes, x);
+    let output_at = |x| moose_modeled_output_precomputed(params.market_rate, pre_lanes, x);
+    let fits = |x: f64, output: f64| {
         output <= max_out_cap_human
-            && (in_cat != out_cat
-                || output * price_out_usd - x * price_in_usd <= output_category_room_usd)
+            && output * price_out_usd
+                - if in_cat == out_cat {
+                    x * price_in_usd
+                } else {
+                    0.
+                }
+                <= output_category_room_usd
     };
-    if !fits(best_x) {
+    if !fits(best_x, output_at(best_x)) {
         let mut low = 0.0;
         for _ in 0..42 {
             let mid = (best_x + low) * 0.5;
-            if fits(mid) {
+            if fits(mid, output_at(mid)) {
                 low = mid;
             } else {
                 best_x = mid;
@@ -818,9 +838,31 @@ pub fn size_taker_swap_local(
         best_x = low;
     }
     let ideal_amount_in_raw = ((best_x * in_scale).floor().clamp(0.0, hard_max_raw as f64)) as u128;
-    let buffered_amount_in_raw = ((best_x * (1.0 - params.volume_buffer) * in_scale)
-        .floor()
-        .clamp(0.0, hard_max_raw as f64)) as u128;
+    let quantize = |raw| {
+        quantize_xstock_representable_amount(raw, tok_in.is_rebasing, tok_in.stored_multiplier)
+    };
+    let buffered = (best_x * (1.0 - params.volume_buffer) * in_scale).floor() as u128;
+    let mut buffered_amount_in_raw = quantize(buffered.min(hard_max_raw));
+    let mut exp_out_human = output_at(buffered_amount_in_raw as f64 / in_scale);
+    // Smaller inputs can increase net exposure. Test the actual proposal
+    // first so a trade that reduces exposure still fits at zero room.
+    if !fits(buffered_amount_in_raw as f64 / in_scale, exp_out_human) {
+        let (mut low, mut high) = (0, buffered_amount_in_raw);
+        buffered_amount_in_raw = 0;
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            let raw = quantize(mid);
+            let x = raw as f64 / in_scale;
+            let output = output_at(x);
+            if fits(x, output) {
+                low = mid;
+                buffered_amount_in_raw = raw;
+                exp_out_human = output;
+            } else {
+                high = mid;
+            }
+        }
+    }
     if buffered_amount_in_raw == 0 {
         return None;
     }
@@ -839,8 +881,9 @@ pub fn size_taker_swap_local(
         .ceil()
         .clamp(0.0, u128::MAX as f64) as u128
         + out_dust_raw;
-    let exp_out_human = moose_modeled_output_precomputed(params.market_rate, pre_lanes, buffered_human);
-    let expected_output_raw = ((exp_out_human * out_scale).floor().clamp(0.0, u128::MAX as f64)) as u128;
+    let expected_output_raw = ((exp_out_human * out_scale)
+        .floor()
+        .clamp(0.0, u128::MAX as f64)) as u128;
     if expected_output_raw <= min_amount_out_raw {
         return None;
     }
@@ -1476,6 +1519,67 @@ mod tests {
             fastlane_auction: [0xaa; 20],
             page_words,
         }
+    }
+
+    #[test]
+    fn final_size_fits_net_category_room_after_buffer_and_rounding() {
+        let mut s = test_snapshot(100_000_000, 100_000_000_000_000_000_000, 0, 0);
+        s.tokens[1].category = 0;
+        s.tokens[1].wrapper_kind = 2;
+        s.tokens[1].wrapper_coeff_wad = 50_000_000_000_000_000;
+        s.tokens[1].wrapper_refund_permille = 1000;
+        s.categories[0].wrapper_target_micro_usd = 100_000_000;
+        let mut cap = Word::zero();
+        cap.or_bits(0, 24, (200_300_000_000_000_000_000u128 >> 52) | (52 << 16))
+            .unwrap();
+        s.page_words[usize::from(SLOT_CATEGORY_CAP)] = cap;
+        let lane = MooseLaneDepth {
+            max_input_raw: 100_000_000_000_000_000_000,
+            start_offset_wad: 0,
+            slope_wad_per_input: 500_000_000_000_000,
+            quad_wad_per_input2: 0,
+        };
+        let prices = [Some(1.), Some(1.)];
+        let lanes = [lane];
+        let mut params = TakerSizingParams {
+            token_in_idx: 1,
+            token_out_idx: 0,
+            market_rate: 1.02,
+            volume_buffer: 0.25,
+            min_trade_usd: 0.,
+            max_trade_usd: 100.,
+            extra_edge_bps: 0.,
+            allow_risk_credit: true,
+            max_risk_credit_bps: 500,
+        };
+        let sz = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
+        assert!((sz.ideal_amount_in_raw as f64 / 1e18 - 69.31).abs() < 0.1);
+        assert!(sz.buffered_notional_usd < 51.98);
+        let growth = sz.expected_output_raw as f64 / 1e6 - sz.buffered_notional_usd;
+        assert!(
+            growth <= sz.output_category_room_usd,
+            "growth {growth} exceeds room, {sz:?}"
+        );
+
+        params.volume_buffer = 0.;
+        let limit = 51_980_000_000_000_000_001;
+        let limited =
+            size_taker_swap_local_with_limit(&s, &prices, &lanes, &params, limit).unwrap();
+        assert!(limited.buffered_amount_in_raw <= limit);
+        assert!(
+            limited.expected_output_raw as f64 / 1e6 - limited.buffered_notional_usd
+                <= limited.output_category_room_usd
+        );
+
+        // With a refund the economic optimum can reduce inventory value.
+        params.market_rate = 0.995;
+        let mut full = Word::zero();
+        full.or_bits(0, 24, (200_000_000_000_000_000_000u128 >> 52) | (52 << 16))
+            .unwrap();
+        s.page_words[usize::from(SLOT_CATEGORY_CAP)] = full;
+        let reducing = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
+        assert_eq!(reducing.output_category_room_usd, 0.);
+        assert!(reducing.expected_output_raw as f64 / 1e6 < reducing.buffered_notional_usd);
     }
 
     #[test]

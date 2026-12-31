@@ -24,7 +24,7 @@ use carlo_core::taker::{
     MONAD_MAX_TX_GAS, MOOSE_MAX_ANCHOR_LAG_BLOCKS, RouteGasModel, TakerFireDecision,
     TakerFireInputs, TakerPayment, TakerSizingParams, estimate_moose_surplus_fee_human,
     evaluate_taker_required_out, moose_modeled_output_human, prague_calldata_floor_gas,
-    quantize_xstock_representable_amount, size_taker_swap_local,
+    size_taker_swap_local_with_limit,
 };
 use carlo_core::wire::{
     encode_moose_taker_swap_calldata, parse_address, patch_moose_taker_swap_min_out_in_place,
@@ -418,7 +418,7 @@ impl MooseTakerPlanner {
         let effective_bps = snap
             .effective_taker_spread_units(extra_spread_units)
             .map_or(overlay.extra_edge_bps, |units| units as f64 / 100.0);
-        let sized = size_taker_swap_local(
+        let sized = size_taker_swap_local_with_limit(
             snap,
             live_prices,
             &depth.depth.lanes,
@@ -433,18 +433,10 @@ impl MooseTakerPlanner {
                 allow_risk_credit: overlay.allow_risk_credit,
                 max_risk_credit_bps: overlay.max_risk_credit_bps,
             },
+            effective_avail_in_raw,
         )?;
-        let capped_raw = direction_max_in_raw
-            .map_or(sized.buffered_amount_in_raw, |cap| {
-                sized.buffered_amount_in_raw.min(cap)
-            })
-            .min(avail_in_raw);
-        let amount_in_raw = quantize_xstock_representable_amount(
-            capped_raw,
-            snap.tokens[in_idx].is_rebasing,
-            snap.tokens[in_idx].stored_multiplier,
-        );
-        if amount_in_raw < 20 || direction_max_in_raw.is_some_and(|cap| amount_in_raw > cap) {
+        let amount_in_raw = sized.buffered_amount_in_raw;
+        if amount_in_raw < 20 {
             return None;
         }
         let in_human = (amount_in_raw as f64) / in_scale;
@@ -927,7 +919,7 @@ impl TakerPlanner for MooseTakerPlanner {
             let amount = (cand.expected_net_out_human * cand.out_scale).ceil() as u128;
             // Reserve only competing claims in this batch. No pair lock survives a planning pass.
             let cat = usize::from(snap.tokens[j].category);
-            if (growth[cat] > 0. && growth[cat] + cand.category_growth_usd > cand.category_room_usd)
+            if growth[cat] + cand.category_growth_usd > cand.category_room_usd
                 || cand.amount_in_raw > snap.tokens[i].physical_balance.saturating_sub(spent[i])
                 || (received[j] > 0
                     && amount
