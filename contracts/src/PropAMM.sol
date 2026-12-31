@@ -1338,13 +1338,12 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         if (pull) {
             require(next >= held, "xstock: transfer shortfall");
             units = next - held;
-            if (expected != 0) require(units != 0, "xstock: zero shares");
         } else {
             require(held >= next, "xstock: transfer direction");
             units = held - next;
         }
-        uint256 diff = units > expected ? units - expected : expected - units;
-        require(diff <= I.shareDust(m), "xstock: multiplier stale");
+        // The conversion to shares already rounded down for this transfer.
+        require(units == expected, "xstock: multiplier stale");
     }
 
     function _makerCheckSetFeeToken(address recipient, address token) private {

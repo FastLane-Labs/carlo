@@ -1479,83 +1479,60 @@ contract PropAMMTest is Test {
         );
     }
 
-    function testXStockTransferDustToleranceExtraAndMissingSharesKeepsExactLedger() public {
+    function testXStockTransferDustRoundsUpOneShareWithTwoUnitMinimum() public pure {
+        assertEq(I.transferDust(0), 0);
+        assertEq(I.transferDust(0.105e18), 2);
+        assertEq(I.transferDust(1e18), 2);
+        assertEq(I.transferDust(1.05e18), 2);
+        assertEq(I.transferDust(2e18), 2);
+        assertEq(I.transferDust(2e18 + 1), 3);
+        assertEq(I.transferDust(2.5e18), 3);
+        assertEq(I.transferDust(10e18), 10);
+    }
+
+    function testFuzz_XStockSettlementDeliversQuotedOutputAndTracksShares(uint64 multiplier, uint32 input) public {
+        uint256 m = bound(multiplier, 0.105e18, 10e18);
+        uint256 amountIn = bound(input, 1e6, 500e6);
+        _bootstrapTwoTokenPool();
+        spyx.setMultiplier(m);
+        _addSpyxAndPublish3Tokens(0);
+
+        (uint256 quoted,) = amm.makerQuoteExactInput(address(usdc), address(spyx), amountIn);
+        uint256 beforeBalance = spyx.balanceOf(trader);
+        vm.prank(trader);
+        uint256 out = amm.makerSwapExactInput(address(usdc), address(spyx), amountIn, quoted, trader, block.number);
+        assertEq(out, quoted);
+        assertGe(spyx.balanceOf(trader) - beforeBalance, quoted);
+        _assertSpyxLedgerMatchesPhysical();
+
+        bytes32 poolId = amm.PROP_AMM_POOL_ID();
+        beforeBalance = spyx.balanceOf(trader);
+        vm.prank(trader);
+        amm.swap(poolId, address(usdc), address(spyx), IERC_LiquidityInterface.OrderSide.Buy, quoted);
+        assertGe(spyx.balanceOf(trader) - beforeBalance, quoted);
+        _assertSpyxLedgerMatchesPhysical();
+
+        uint256 beforeShares = spyx.sharesOf(address(amm));
+        vm.prank(trader);
+        assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), quoted, 1, trader, block.number), 0);
+        assertEq(spyx.sharesOf(address(amm)) - beforeShares, quoted * 1e18 / m);
+        _assertSpyxLedgerMatchesPhysical();
+    }
+
+    function testXStockRejectsOneUnexpectedShareInEitherDirection() public {
         _bootstrapTwoTokenPool();
         _addSpyxAndPublish3Tokens(0);
-        bytes32 poolId = amm.PROP_AMM_POOL_ID();
 
-        // Test extra (+1, +2) and missing (-1, -2) share rounding dust on BOTH makerSwapExactInput
-        // AND ERC-7815 exact-output swap, verifying recipient ALWAYS receives >= promised output!
-        // Disable execution defenses so makerQuoteExactInput == swap amountOut == tightest minAmountOut.
-        S.DefenseConfig memory noDef = amm.getDefenseConfig();
-        noDef.enabled = false;
-        vm.prank(admin);
-        amm.setDefenseConfig(noDef);
-
-        int256[4] memory biases = [int256(1), int256(-1), int256(2), int256(-2)];
-        for (uint256 b; b < biases.length; ++b) {
-            spyx.setShareBias(biases[b]);
-
-            // 1. Exact-input buy of SPYx: recipient nominal balance increase MUST be >= quoted minAmountOut!
-            (uint256 quotedOut,) = amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
-            uint256 balBefore = spyx.balanceOf(trader);
+        for (int256 bias = -1; bias <= 1; bias += 2) {
+            spyx.setShareBias(bias);
+            vm.expectRevert("xstock: multiplier stale");
             vm.prank(trader);
-            uint256 actualOut = amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, quotedOut, trader, block.number);
-            assertGe(spyx.balanceOf(trader) - balBefore, actualOut, "exact-in recipient must receive >= minAmountOut");
-            _assertSpyxLedgerMatchesPhysical();
+            amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
 
-            // 2. ERC-7815 exact-output buy of 1e18 SPYx: recipient nominal balance increase MUST be >= 1e18!
-            balBefore = spyx.balanceOf(trader);
+            vm.expectRevert("xstock: multiplier stale");
             vm.prank(trader);
-            amm.swap(poolId, address(usdc), address(spyx), IERC_LiquidityInterface.OrderSide.Buy, 1e18);
-            assertGe(spyx.balanceOf(trader) - balBefore, 1e18, "ERC-7815 exact-out recipient must receive >= specifiedAmount");
-            _assertSpyxLedgerMatchesPhysical();
-
-            // 3. Exact-input sell of SPYx: succeeds and ledger matches physical shares!
-            vm.prank(trader);
-            assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number), 0);
-            _assertSpyxLedgerMatchesPhysical();
+            amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number);
         }
-
-        // Large unexpected discrepancy (+10 / -10 shares at 1.05x, where shareDust == 2) MUST still revert!
-        spyx.setShareBias(10);
-        vm.prank(trader);
-        vm.expectRevert("xstock: multiplier stale");
-        amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, 1, trader, block.number);
-
-        spyx.setShareBias(-10);
-        vm.prank(trader);
-        vm.expectRevert("xstock: multiplier stale");
-        amm.makerSwapExactInput(address(spyx), address(usdc), 1e18, 1, trader, block.number);
-
-        // At reverse-split multiplier 0.105e18 (shareDust == 20 shares), ±10 shares succeeds AND
-        // recipient still receives >= minAmountOut / exact-out!
-        spyx.setShareBias(0);
-        spyx.setMultiplier(0.105e18);
-        address[] memory syncList = new address[](1);
-        syncList[0] = address(spyx);
-        uint256[] memory expectedList = new uint256[](1);
-        expectedList[0] = 0.105e18;
-        uint64[] memory revPrices = new uint64[](3);
-        revPrices[0] = P.encodePrice(1e18);
-        revPrices[1] = P.encodePrice(2000e18);
-        revPrices[2] = P.encodePrice(5000e18);
-        bytes memory revPayload = _packPrices(++priceSeq, true, 0x3f, revPrices);
-        vm.prank(updater1);
-        amm.syncMultipliersAndPushPrices(syncList, expectedList, revPayload);
-
-        spyx.setShareBias(-10);
-        (uint256 revQuoted,) = amm.makerQuoteExactInput(address(usdc), address(spyx), 500e6);
-        uint256 revBalBefore = spyx.balanceOf(trader);
-        vm.prank(trader);
-        uint256 revOut = amm.makerSwapExactInput(address(usdc), address(spyx), 500e6, revQuoted, trader, block.number);
-        assertGe(spyx.balanceOf(trader) - revBalBefore, revOut, "reverse-split exact-in must deliver >= minAmountOut");
-        _assertSpyxLedgerMatchesPhysical();
-
-        spyx.setShareBias(10);
-        vm.prank(trader);
-        assertGt(amm.makerSwapExactInput(address(spyx), address(usdc), 0.1e18, 1, trader, block.number), 0);
-        _assertSpyxLedgerMatchesPhysical();
     }
 
     function _assertSpyxLedgerMatchesPhysical() internal view {

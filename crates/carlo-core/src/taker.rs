@@ -1356,25 +1356,13 @@ pub fn evaluate_taker_fire(inp: &TakerFireInputs) -> TakerFireDecision {
     }
 }
 
-/// Exact mirror of `PropAMMInventory.transferDust`: returns `0` for non-rebasing tokens, and
-/// `ceil((shareDust(m) + 1) * m / 1e18)` for any rebasing xStock so transfer dust covers `floor`
-/// rounding plus the full tolerated `-shareDust(m)` share shortfall.
+/// Mirrors `PropAMMInventory.transferDust` in raw token units.
 fn transfer_dust(is_rebasing: bool, stored_multiplier: u128) -> u128 {
     const WAD: u128 = 1_000_000_000_000_000_000;
     if !is_rebasing || stored_multiplier == 0 {
         0
     } else {
-        let share_dust = if stored_multiplier >= 2 * WAD {
-            2
-        } else {
-            (2 * WAD).div_ceil(stored_multiplier).max(2)
-        };
-        let factor = share_dust.saturating_add(1);
-        let q = stored_multiplier / WAD;
-        let r = stored_multiplier % WAD;
-        factor
-            .saturating_mul(q)
-            .saturating_add(factor.saturating_mul(r).div_ceil(WAD))
+        stored_multiplier.div_ceil(WAD).max(2)
     }
 }
 
@@ -1817,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn outer_gas_limit_accounts_for_real_proxy_depth_and_dust_at_unit_multiplier() {
+    fn outer_gas_limit_accounts_for_real_proxy_depth() {
         let g_direct = compute_taker_outer_gas_limit(11_461_878, 9_808_197, 650_000, false, true);
         let g_fl = compute_taker_outer_gas_limit(11_461_878, 9_808_197, 650_000, true, true);
         // Must clear MooseAggregator 6-frame (direct) and 10-frame (FastLane) 63/64 checks!
@@ -1826,13 +1814,20 @@ mod tests {
         assert!(g_fl <= MONAD_MAX_TX_GAS);
         let g_huge = compute_taker_outer_gas_limit(40_000_000, 29_000_000, 1_000_000, true, true);
         assert_eq!(g_huge, MONAD_MAX_TX_GAS);
+    }
 
-        // Rebasing dust rule matches PropAMMInventory.transferDust: ceil((shareDust(m) + 1) * m / 1e18)
-        assert_eq!(transfer_dust(false, 1_000_000_000_000_000_000), 0);
-        assert_eq!(transfer_dust(true, 1_000_000_000_000_000_000), 3);
-        assert_eq!(transfer_dust(true, 1_050_000_000_000_000_000), 4);
-        assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 8);
-        assert_eq!(transfer_dust(true, 105_000_000_000_000_000), 3);
+    #[test]
+    fn xstock_transfer_dust_matches_one_share_rounded_up_with_two_unit_minimum() {
+        const WAD: u128 = 1_000_000_000_000_000_000;
+        assert_eq!(transfer_dust(false, WAD), 0);
+        assert_eq!(transfer_dust(true, 0), 0);
+        assert_eq!(transfer_dust(true, 105_000_000_000_000_000), 2);
+        assert_eq!(transfer_dust(true, WAD), 2);
+        assert_eq!(transfer_dust(true, 1_050_000_000_000_000_000), 2);
+        assert_eq!(transfer_dust(true, 2 * WAD), 2);
+        assert_eq!(transfer_dust(true, 2 * WAD + 1), 3);
+        assert_eq!(transfer_dust(true, 2_500_000_000_000_000_000), 3);
+        assert_eq!(transfer_dust(true, 10 * WAD), 10);
     }
 
     #[test]

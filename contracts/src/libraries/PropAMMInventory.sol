@@ -145,25 +145,12 @@ library PropAMMInventory {
         return ok && live == stored;
     }
 
-    function _baseTransferDust(uint256 m) private pure returns (uint256) {
-        uint256 dust = (m - 1) / 1e18 + 1;
-        return dust < 2 ? 2 : dust;
-    }
-
-    /// @notice Maximum share-level rounding tolerance (in shares) around a single xStock transfer:
-    ///         equivalent to `max(2, ceil(m / 1e18))` nominal wei converted to shares, with a 2-share floor.
-    function shareDust(uint256 m) internal pure returns (uint256) {
-        if (m == 0) return 0;
-        uint256 dust = Math.mulDiv(_baseTransferDust(m), 1e18, m, Math.Rounding.Ceil);
-        return dust < 2 ? 2 : dust;
-    }
-
-    /// @notice Nominal wei dust buffer covering transfer `floor` rounding PLUS the full tolerated
-    ///         `-shareDust(m)` share shortfall so `transfer(amountOut + transferDust(m))` always
-    ///         delivers at least `amountOut` (preserving `minAmountOut` and ERC-7815 exact-out).
+    /// @notice A nominal xStock transfer rounds down to whole shares. Reserve the
+    ///         value of one share rounded up, with a minimum of two raw token units.
     function transferDust(uint256 m) internal pure returns (uint256) {
         if (m == 0) return 0;
-        return Math.mulDiv(shareDust(m) + 1, m, 1e18, Math.Rounding.Ceil);
+        uint256 dust = (m - 1) / 1e18 + 1;
+        return dust < 2 ? 2 : dust;
     }
 
     function amountAtMultiplier(uint256 value, uint256 m) internal pure returns (uint256) {
