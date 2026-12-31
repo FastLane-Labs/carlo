@@ -116,8 +116,22 @@ pub fn extract_depth_lane_with_offset(
     let start_offset_wad = ((rel_offset * WAD_F64).round().clamp(0.0, WAD_F64 - 1.0)) as u128;
     let slope_wad_per_input = ((k1 * WAD_F64).round().clamp(0.0, 1e36)) as u128;
     let quad_wad_per_input2 = ((k2 * WAD_F64).round().clamp(-1e36, 1e36)) as i128;
+    // Stop at the turning point of the encoded marginal. The inverse has
+    // no decreasing branch beyond it, even if the pool has more liquidity.
+    let mut max_input_raw = curve.max_input_raw;
+    if quad_wad_per_input2 < 0 {
+        let turn = crate::wire::mul_div_u128(
+            slope_wad_per_input,
+            10u128.checked_pow(u32::from(token_in_decimals))?,
+            quad_wad_per_input2.unsigned_abs(),
+        );
+        max_input_raw = max_input_raw.min(turn);
+        if max_input_raw == 0 {
+            return None;
+        }
+    }
     Some(MooseLaneDepth {
-        max_input_raw: curve.max_input_raw,
+        max_input_raw,
         start_offset_wad,
         slope_wad_per_input,
         quad_wad_per_input2,
@@ -856,7 +870,8 @@ pub fn marginal_allocation(k1: f64, k2: f64, drop: f64, cap: f64) -> f64 {
     if drop < 0.0 {
         return 0.0;
     }
-    if k1 == 0.0 && k2 <= 0.0 {
+    let cap = if k2 < 0.0 { cap.min(k1 / -k2) } else { cap };
+    if k1 == 0.0 && k2 == 0.0 {
         return cap;
     }
     if drop == 0.0 {
@@ -900,15 +915,7 @@ impl PrecomputedLane {
         if self.cap <= 0.0 || self.offset >= 1.0 || delta < self.offset {
             return 0.0;
         }
-        let eff_delta = delta - self.offset;
-        if self.k1 == 0.0 && self.k2 == 0.0 {
-            return self.cap;
-        }
-        if eff_delta <= 0.0 {
-            return 0.0;
-        }
-        let u = marginal_allocation(self.k1, self.k2, eff_delta, self.cap);
-        u.min(self.cap)
+        marginal_allocation(self.k1, self.k2, delta - self.offset, self.cap)
     }
 }
 
@@ -1472,6 +1479,51 @@ mod tests {
     }
 
     #[test]
+    fn signed_allocation_stays_on_the_decreasing_branch() {
+        let curve = MooseCurveRaw {
+            input_scale: 1.,
+            output_scale: None,
+            r0_wad: 1e18,
+            r1_wad: -1e17,
+            r2_wad: 6e17,
+            max_input_raw: 1,
+        };
+        // One raw unit would already be past the turn at 1/6.
+        assert!(extract_depth_lane(&curve, 0).is_none());
+        let scaled = MooseCurveRaw {
+            input_scale: 1e6,
+            max_input_raw: 1_000_000,
+            ..curve
+        };
+        let lane = extract_depth_lane(&scaled, 6).unwrap();
+        assert_eq!(lane.max_input_raw, 166_666);
+        let modeled = moose_modeled_output_human(1e6, 1., std::slice::from_ref(&lane), 1.);
+        assert!(modeled > 0. && modeled <= 1. / 6.);
+        let two = moose_modeled_output_human(1e6, 1., &[lane.clone(), lane], 0.2);
+        let exact = 2. * 0.1 * (1. - 0.05 * 0.1 + 0.1 * 0.1 * 0.1);
+        assert!((two - exact).abs() < 1e-10);
+        for (k1, k2, drop, want) in [
+            (0., 0., 0., 1.),
+            (0., -1., 0.1, 0.),
+            (0., 1., 0., 0.),
+            (1., -2., 0., 0.),
+            (1., -2., 0.25, 0.5),
+            (1., -2., 1., 0.5),
+            (1., -2., 0.1875, 0.25),
+            (0., 2., 0.25, 0.5),
+        ] {
+            let pre = PrecomputedLane {
+                k1,
+                k2,
+                offset: 0.,
+                cap: 1.,
+            };
+            assert_eq!(pre.alloc(drop), want);
+            assert_eq!(marginal_allocation(k1, k2, drop, 1.), want);
+        }
+    }
+
+    #[test]
     fn depth_extraction_strips_stale_r0_and_normalizes_input_scale() {
         // Real Moose curve shape: USDC (6 dec) -> WMON (18 dec), r0 = 123.5689e18, r1 = -1.4419e13
         let c1 = MooseCurveRaw {
@@ -1479,7 +1531,7 @@ mod tests {
             output_scale: None,
             r0_wad: 123.568965587e18,
             r1_wad: -14_419_659_196_258.0,
-            r2_wad: 766_012_670.0, // positive convex r2 -> conservatively clamped to 0
+            r2_wad: 766_012_670.0, // positive curvature retained up to the turning point
             max_input_raw: 3_471_683_793,
         };
         // Identical liquidity depth at a 2x stale r0 (proportional r1): must yield identical k1!

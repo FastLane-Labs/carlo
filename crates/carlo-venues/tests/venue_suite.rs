@@ -172,17 +172,44 @@ fn v2_exact_quote_monotone_fit_sync_and_rpc() {
     let out_human = (q.amount_out_raw as f64) / 1e18;
     assert!((out_human - 19_920.139_661).abs() < 1e-2, "out_human={out_human}");
 
-    for (input, output, scale) in [(TOK_USDC, TOK_WMON, 1e18), (TOK_WMON, TOK_USDC, 1e6)] {
+    let gamma = 0.997;
+    for (input, output, reserve, reserve_h, other_h, out_scale) in [
+        (TOK_USDC, TOK_WMON, 1_000_000_000_000u128, 1e6, 20e6, 1e18),
+        (TOK_WMON, TOK_USDC, 20_000_000 * WAD_U128, 20e6, 1e6, 1e6),
+    ] {
         let c = pool.curve(input, output, &ctx).unwrap();
-        let end = pool
-            .quote(&QuoteRequest::new(input, output, c.max_input_raw, ctx))
-            .unwrap();
-        let x = c.max_input_human;
-        assert!(c.r1 <= 0. && c.r1 + c.r2 * x <= 0.);
-        let integral = x * (c.r0 + x * (c.r1 / 2. + c.r2 * x / 6.));
-        assert!((integral - end.amount_out_raw as f64 / scale).abs() <= 1. / scale + 1e-8);
-        let rate = c.r0 + x * (c.r1 + c.r2 * x / 2.);
-        assert!((rate - end.marginal_rate).abs() < 1e-10);
+        let spot = gamma * other_h / reserve_h;
+        assert!((c.r0 / spot - 1.).abs() < 1e-12);
+        assert!((c.r1 / (-2. * spot * gamma / reserve_h) - 1.).abs() < 1e-12);
+        assert!(c.r1 + c.r2 * c.max_input_human <= 0.);
+        assert_eq!(c.max_input_raw, reserve / 3);
+        assert_eq!(
+            pool.capacity(input, output, &ctx).unwrap().max_input_raw,
+            reserve
+        );
+        for raw in [
+            reserve / 100,
+            reserve / 20,
+            reserve / 10,
+            reserve * 2 / 9,
+            reserve / 3,
+        ] {
+            let q = pool
+                .quote(&QuoteRequest::new(input, output, raw, ctx))
+                .unwrap();
+            let x = raw as f64 / reserve as f64 * reserve_h;
+            let t = gamma * x / reserve_h;
+            let error = c.output_approx_human(x) * out_scale / q.amount_out_raw as f64 - 1.;
+            let rounding = 1. / q.amount_out_raw as f64 + 1e-14;
+            assert!(
+                (-1. / 243. - rounding..=rounding).contains(&error),
+                "{x}: {error}"
+            );
+            assert!((error - t * t * (t - gamma / 3.) / (1. + gamma / 3.)).abs() <= rounding);
+            if raw == c.max_input_raw {
+                assert_eq!(q.amount_out_raw, c.max_output_raw);
+            }
+        }
     }
 
     // Bridge to MooseCurveRaw / MooseLaneDepth and verify modeled output aligns with exact quote.
