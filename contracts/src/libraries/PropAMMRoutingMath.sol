@@ -50,12 +50,12 @@ library PropAMMRoutingMath {
         S.DefenseConfig memory cfg,
         uint256 gasPrice,
         uint256 baseFee,
-        bool fastLaneHot,
+        bool fastLaneActive,
         bool currentBlockPrice
     ) internal pure returns (uint256 friction) {
         if (!cfg.enabled) return 0;
 
-        if (cfg.fastlaneEnabled && fastLaneHot) {
+        if (cfg.fastlaneEnabled && fastLaneActive) {
             friction = cfg.fastlaneFrictionUnits;
         } else if (cfg.priorityFeeEnabled && gasPrice > baseFee) {
             if (baseFee == 0) {

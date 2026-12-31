@@ -136,8 +136,41 @@ contract MockFastLaneAuction {
     event RelayBidFailed(address indexed searcher, bytes reason);
 
     error SubframeFailed(bytes reason);
+    error RelayUnapprovedReentrancy();
+    error RelayTargetBlockNumberExceeded();
+    error RelayBidAmountIsZero();
+
+    bytes32 private constant UNLOCKED = bytes32(uint256(1));
+    bytes32 private lock = UNLOCKED;
+
+    modifier nonReentrant() {
+        if (lock != UNLOCKED) revert RelayUnapprovedReentrancy();
+        lock = bytes32(uint256(uint160(msg.sender)));
+        _;
+        lock = UNLOCKED;
+    }
 
     receive() external payable {}
+
+    /// @dev Initializer for proxy-wrapped test deployments so the proxy's `lock` slot starts UNLOCKED.
+    function initLock() external {
+        lock = UNLOCKED;
+    }
+
+    /// @dev Mirrors `FastLaneAuctionHandler.flashExecutionBid(...)` signature and `nonReentrant` lock.
+    function flashExecutionBid(
+        uint256 bidAmount,
+        bytes32[] calldata,
+        uint256 targetBlockNumber,
+        bool,
+        bool,
+        address searcherToAddress,
+        bytes calldata searcherCallData
+    ) external payable nonReentrant {
+        if (targetBlockNumber < block.number) revert RelayTargetBlockNumberExceeded();
+        if (bidAmount == 0) revert RelayBidAmountIsZero();
+        _executeRelay(searcherToAddress, msg.sender, bidAmount, searcherCallData);
+    }
 
     /// @dev Executes `target.fastLaneCall` inside a reverting sub-frame when the callback returns
     /// `false` or fails to pay `bidAmount`, matching FastLane `AuctionHandler.bidWrapper`.
@@ -167,6 +200,14 @@ contract MockFastLaneAuction {
     function relay(address target, address sender, uint256 bidAmount, bytes calldata data)
         external
         payable
+        nonReentrant
+        returns (bool, bytes memory)
+    {
+        return _executeRelay(target, sender, bidAmount, data);
+    }
+
+    function _executeRelay(address target, address sender, uint256 bidAmount, bytes calldata data)
+        internal
         returns (bool, bytes memory)
     {
         try this._relayInner{value: msg.value}(target, sender, bidAmount, data) returns (bytes memory innerRet) {
@@ -189,7 +230,8 @@ contract MockFastLaneAuction {
         }
     }
 
-    /// @dev Helper that warms this contract address and then calls `target` in the same tx.
+    /// @dev Helper that warms this contract address and then calls `target` in the same tx
+    ///      WITHOUT holding the `nonReentrant` lock (verifies warming alone does not trigger detection).
     function warmAndCall(address target, bytes calldata data) external returns (bytes memory) {
         (bool ok, bytes memory ret) = target.call(data);
         if (!ok) {
