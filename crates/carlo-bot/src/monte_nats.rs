@@ -326,7 +326,9 @@ pub fn spawn_monte_nats_listener(
                 break;
             }
             tokio::select! {
-                _ = shutdown.changed() => if *shutdown.borrow() { break; },
+                biased;
+                // Cancels the entire session, including a full priority-queue send.
+                _ = shutdown.wait_for(|stop| *stop) => break,
                 res = run_nats_session(&cfg.nats_addr, &subjects, &tracker, &event_tx) => {
                     let redacted = redact_nats_addr(&cfg.nats_addr);
                     match res {

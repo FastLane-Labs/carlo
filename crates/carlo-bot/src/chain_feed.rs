@@ -322,12 +322,15 @@ pub struct RpcPollingChainFeed {
 }
 
 impl RpcPollingChainFeed {
-    pub fn new(rpc: RpcClient, head_poll_ms: u64) -> Self {
-        Self {
+    pub fn new(rpc: RpcClient, head_poll_ms: u64) -> Result<Self> {
+        if head_poll_ms == 0 {
+            bail!("active chain.head_poll_ms must be positive");
+        }
+        Ok(Self {
             rpc,
             head_poll_ms,
             prop_amm_bootstrap: true,
-        }
+        })
     }
 
     /// Configures whether this poller fetches `PropAMM.getPoolData(0, 20)` on every new block

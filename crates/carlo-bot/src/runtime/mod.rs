@@ -43,7 +43,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySen
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 use tracing::{error, info, warn};
@@ -236,9 +236,12 @@ impl SignalFence {
     }
 }
 
-// Only used when both ingress queues are full. The single NATS producer
-// coalesces by key within the normal queue budget, handing ownership to
-// Core through a single bounded slot. Transaction outcomes stay independent.
+// Only the current owner may take or republish the single bounded batch.
+// While merging, its invalidation history must survive even though the slot is empty.
+const OVERFLOW_EMPTY: u8 = 0;
+const OVERFLOW_OWNED: u8 = 1;
+const OVERFLOW_READY: u8 = 2;
+
 #[derive(Default)]
 struct SignalOverflow {
     latest: HashMap<(SignalKind, String), (u64, SignalDelta)>,
@@ -341,7 +344,7 @@ pub struct EventSender {
     outcome_tx: Sender<Event>,
     overflow_tx: Sender<SignalOverflow>,
     overflow_rx: Receiver<SignalOverflow>,
-    controls_sent: Arc<AtomicUsize>,
+    overflow_state: Arc<AtomicU8>,
     high_tx: Sender<QueuedEvent>,
     normal_tx: Sender<QueuedEvent>,
     signal_seq: Arc<AtomicU64>,
@@ -368,27 +371,19 @@ impl EventSender {
         }
     }
 
-    /// Reserve retries for explicit controls. Routine samples can promote once
-    /// and coalesce by key if both bounded queues are full.
+    /// Routine samples never take space from chain events or shutdown.
+    /// The listener polls this future inside its shutdown select.
     pub(crate) async fn deliver_signal(&self, delta: SignalDelta) -> bool {
         let urgent = is_urgent_risk_delta(&delta);
         let mut item = self.wrap(Event::SignalDelta(delta));
-        if !urgent {
-            match self.normal_tx.try_send(item) {
-                Ok(()) => {
-                    self.enqueued.fetch_add(1, Ordering::Release);
-                    return true;
-                }
-                Err(TrySendError::Disconnected(_)) => return false,
-                Err(TrySendError::Full(ev)) => item = ev,
-            }
-        }
+        let lane = if urgent {
+            &self.high_tx
+        } else {
+            &self.normal_tx
+        };
         loop {
-            match self.high_tx.try_send(item) {
+            match lane.try_send(item) {
                 Ok(()) => {
-                    if urgent {
-                        self.controls_sent.fetch_add(1, Ordering::Release);
-                    }
                     self.enqueued.fetch_add(1, Ordering::Release);
                     return true;
                 }
@@ -397,20 +392,7 @@ impl EventSender {
                     let Event::SignalDelta(delta) = ev.ev else {
                         unreachable!()
                     };
-                    let prior = self.overflow_rx.try_recv().ok();
-                    let first = prior.is_none();
-                    let mut pending = prior.unwrap_or_default();
-                    if !pending.insert(ev.seq, delta, self.normal_tx.capacity().unwrap()) {
-                        self.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if !pending.latest.is_empty() {
-                        if self.overflow_tx.try_send(pending).is_err() {
-                            self.dropped.fetch_add(1, Ordering::Relaxed);
-                        } else if first {
-                            self.enqueued.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    return true;
+                    return self.coalesce_signal(ev.seq, delta);
                 }
                 Err(TrySendError::Full(ev)) => {
                     item = ev;
@@ -419,15 +401,44 @@ impl EventSender {
             }
         }
     }
+
+    fn coalesce_signal(&self, seq: u64, delta: SignalDelta) -> bool {
+        let previous = self.overflow_state.swap(OVERFLOW_OWNED, Ordering::AcqRel);
+        if previous == OVERFLOW_OWNED {
+            // Another writer or Core already owns the batch. Count just this envelope.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let mut pending = if previous == OVERFLOW_READY {
+            self.overflow_rx
+                .try_recv()
+                .expect("exclusive overflow owner")
+        } else {
+            SignalOverflow::default()
+        };
+        if !pending.insert(seq, delta, self.normal_tx.capacity().unwrap()) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        if pending.latest.is_empty() {
+            self.overflow_state.store(OVERFLOW_EMPTY, Ordering::Release);
+            return true;
+        }
+        if previous == OVERFLOW_EMPTY {
+            self.enqueued.fetch_add(1, Ordering::Release);
+        }
+        assert!(
+            self.overflow_tx.try_send(pending).is_ok(),
+            "exclusive overflow slot"
+        );
+        self.overflow_state.store(OVERFLOW_READY, Ordering::Release);
+        true
+    }
+
     #[inline]
     pub fn try_send_high(&self, ev: Event) -> bool {
-        let control = is_urgent_risk_event(&ev);
         let queued = self.wrap(ev);
         match self.high_tx.try_send(queued) {
             Ok(()) => {
-                if control {
-                    self.controls_sent.fetch_add(1, Ordering::Release);
-                }
                 self.enqueued.fetch_add(1, Ordering::Release);
                 true
             }
@@ -440,12 +451,8 @@ impl EventSender {
 
     #[inline]
     pub fn send_high(&self, ev: Event) -> bool {
-        let control = is_urgent_risk_event(&ev);
         let queued = self.wrap(ev);
         if self.high_tx.send(queued).is_ok() {
-            if control {
-                self.controls_sent.fetch_add(1, Ordering::Release);
-            }
             self.enqueued.fetch_add(1, Ordering::Release);
             true
         } else {
@@ -585,13 +592,13 @@ impl EventSender {
 pub struct EventReceiver {
     outcome_rx: Receiver<Event>,
     overflow_rx: Receiver<SignalOverflow>,
-    controls_sent: Arc<AtomicUsize>,
+    overflow_state: Arc<AtomicU8>,
     high_rx: Receiver<QueuedEvent>,
     normal_rx: Receiver<QueuedEvent>,
     enqueued: Arc<AtomicU64>,
     dequeued: u64,
     consecutive_high: u8,
-    controls_applied: usize,
+    priority_drained: usize,
     deferred_normal: Option<(usize, QueuedEvent)>,
     deferred_overflow: Option<(usize, SignalOverflow)>,
     signal_fence: SignalFence,
@@ -606,7 +613,10 @@ impl EventReceiver {
     fn checkpoint_signals(&mut self) {
         // A sample taken for a fairness turn may still be behind its controls.
         // Queue lengths alone no longer include it until it is delivered.
-        if self.deferred_normal.is_none() && self.deferred_overflow.is_none() {
+        if self.deferred_normal.is_none()
+            && self.deferred_overflow.is_none()
+            && self.overflow_state.load(Ordering::Acquire) == OVERFLOW_EMPTY
+        {
             self.signal_fence.checkpoint(&self.high_rx, &self.normal_rx);
         }
     }
@@ -624,10 +634,10 @@ impl EventReceiver {
             }
         }
         self.checkpoint_signals();
-        if items.is_empty() {
-            Event::Wake
-        } else {
-            Event::SignalDelta(SignalDelta::Batch(items))
+        match items.len() {
+            0 => Event::Wake,
+            1 => Event::SignalDelta(items.pop().unwrap()),
+            _ => Event::SignalDelta(SignalDelta::Batch(items)),
         }
     }
 
@@ -635,12 +645,10 @@ impl EventReceiver {
     fn accept_high(&mut self, q: QueuedEvent) -> Option<Event> {
         self.dequeued = self.dequeued.wrapping_add(1);
         self.consecutive_high = self.consecutive_high.saturating_add(1);
+        self.priority_drained += 1;
         self.signal_fence.advance(true);
         if let Event::SignalDelta(delta) = q.ev {
-            if is_urgent_risk_delta(&delta) {
-                self.controls_applied += 1;
-            }
-            let delta = if q.seq < self.signal_fence.max_seq {
+            let delta = if q.seq < self.signal_fence.max_seq && !is_urgent_risk_delta(&delta) {
                 self.signal_fence.filter_signal(q.seq, delta)?
             } else {
                 delta
@@ -654,12 +662,15 @@ impl EventReceiver {
 
     #[inline]
     fn accept_normal(&mut self, q: QueuedEvent, deferred: bool) -> Option<Event> {
-        // Snapshot the number of controls accepted before this sample. New
-        // arrivals cannot indefinitely postpone a normal fairness turn.
+        // Wait only for the priority prefix already visible at dequeue. This
+        // includes controls even when their producer has not resumed after send.
         if q.seq != 0 && !deferred {
-            let through = self.controls_sent.load(Ordering::Acquire);
-            if through > self.controls_applied {
-                self.deferred_normal = Some((through, q));
+            let ahead = self.high_rx.len();
+            if ahead > 0 {
+                if let Event::SignalDelta(delta) = &q.ev {
+                    self.signal_fence.record_high(q.seq, delta);
+                }
+                self.deferred_normal = Some((self.priority_drained + ahead, q));
                 return None;
             }
         }
@@ -674,12 +685,6 @@ impl EventReceiver {
         };
         if q.seq < self.signal_fence.max_seq {
             delta = self.signal_fence.filter_signal(q.seq, delta)?;
-        }
-        // A fairness yield may also let a newer normal sample overtake an older
-        // promoted one. Only record the reverse fence during a priority backlog.
-        if !self.high_rx.is_empty() {
-            self.signal_fence.record_high(q.seq, &delta);
-            self.checkpoint_signals();
         }
         Some(Event::SignalDelta(delta))
     }
@@ -708,21 +713,37 @@ impl EventReceiver {
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
             if self.deferred_overflow.is_none()
-                && !self.overflow_rx.is_empty()
+                && self.overflow_state.load(Ordering::Acquire) == OVERFLOW_READY
                 && (self.consecutive_high == 0 || self.high_rx.is_empty())
-                && let Ok(pending) = self.overflow_rx.try_recv()
+                && self
+                    .overflow_state
+                    .compare_exchange(
+                        OVERFLOW_READY,
+                        OVERFLOW_OWNED,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
             {
-                self.deferred_overflow =
-                    Some((self.controls_sent.load(Ordering::Acquire), pending));
+                let pending = self.overflow_rx.try_recv().expect("published overflow");
+                self.overflow_state.store(OVERFLOW_EMPTY, Ordering::Release);
+                let ahead = self.high_rx.len();
+                if ahead > 0 {
+                    // Supersede older samples, but always deliver priority controls first.
+                    for (seq, delta) in pending.latest.values() {
+                        self.signal_fence.record_high(*seq, delta);
+                    }
+                }
+                self.deferred_overflow = Some((self.priority_drained + ahead, pending));
             }
             if let Some((through, _)) = &self.deferred_overflow
-                && self.controls_applied >= *through
+                && self.priority_drained >= *through
             {
                 let (_, pending) = self.deferred_overflow.take().unwrap();
                 return Ok((self.accept_overflow(pending), false));
             }
             if let Some((through, _)) = &self.deferred_normal {
-                if self.controls_applied >= *through {
+                if self.priority_drained >= *through {
                     let (_, q) = self.deferred_normal.take().unwrap();
                     if let Some(ev) = self.accept_normal(q, true) {
                         return Ok((ev, false));
@@ -791,7 +812,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let cap = capacity.max(64);
     let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
     let (overflow_tx, overflow_rx) = crossbeam_channel::bounded(1);
-    let controls_sent = Arc::new(AtomicUsize::new(0));
+    let overflow_state = Arc::new(AtomicU8::new(OVERFLOW_EMPTY));
     let (high_tx, high_rx) = crossbeam_channel::bounded(cap.clamp(256, 4096));
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(cap);
     let signal_seq = Arc::new(AtomicU64::new(0));
@@ -802,7 +823,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
             outcome_tx,
             overflow_tx,
             overflow_rx: overflow_rx.clone(),
-            controls_sent: Arc::clone(&controls_sent),
+            overflow_state: Arc::clone(&overflow_state),
             high_tx,
             normal_tx,
             signal_seq,
@@ -812,8 +833,8 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
         EventReceiver {
             outcome_rx,
             overflow_rx,
-            controls_sent,
-            controls_applied: 0,
+            overflow_state,
+            priority_drained: 0,
             deferred_normal: None,
             deferred_overflow: None,
             high_rx,
@@ -1191,6 +1212,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
             .chain_feed
             .as_ref()
             .map_or(!cfg.chain.exec_events.enabled, |feed| feed.is_rpc_primary());
+        let builtin_poll = self.chain_feed.is_none() && primary_rpc;
+        cfg.validate_runtime_settings(builtin_poll || (!synthetic_local && !primary_rpc))?;
         if !synthetic_local && !primary_rpc && cfg.chain.exec_events.fallback_timeout_ms == 0 {
             anyhow::bail!(
                 "active RPC fallback requires a positive chain.exec_events.fallback_timeout_ms"
@@ -1479,7 +1502,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 Box::new(NatsExecEventsFeed::new(nats_addr, ee.subjects.clone(), caps))
             }
             None => Box::new(
-                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms)
+                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms)?
                     .with_prop_amm_bootstrap(prop_amm_bootstrap),
             ),
         };
@@ -2530,4 +2553,158 @@ pub fn pin_current_thread(cpu: usize) -> Result<()> {
 pub fn pin_current_thread(cpu: usize) -> Result<()> {
     warn!(cpu, "CPU pinning is only supported on Linux; continuing unpinned");
     Ok(())
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    fn rate(key: &str, valid: bool) -> SignalDelta {
+        SignalDelta::MarketRate {
+            key: key.into(),
+            rate: 1.,
+            valid,
+            source_timestamp_ns: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_merge_owns_one_pending_batch_until_republication() {
+        for prefix in [false, true] {
+            let (tx, mut rx) = event_channel(64);
+            for _ in 0..64 {
+                assert!(tx.try_send(Event::TimerTick));
+            }
+            assert!(tx.deliver_signal(rate("src:A", true)).await);
+            // Pause the writer after it has claimed the only batch. A second
+            // producer cannot replace it or publish an extra notification.
+            assert_eq!(
+                tx.overflow_state.swap(OVERFLOW_OWNED, Ordering::AcqRel),
+                OVERFLOW_READY
+            );
+            let held = tx.overflow_rx.try_recv().unwrap();
+            assert!(tx.clone().deliver_signal(rate("other", true)).await);
+            assert_eq!(tx.dropped_count(), 1);
+            while rx.try_recv().is_ok() {}
+            assert!(rx.has_pending());
+            let invalidation = if prefix {
+                SignalDelta::InvalidateSourcePrefix {
+                    prefix: "src:".into(),
+                }
+            } else {
+                rate("src:A", false)
+            };
+            assert!(tx.try_send(Event::SignalDelta(invalidation)));
+            assert!(rx.try_recv().is_ok());
+            for i in 0..65 {
+                assert!(tx.try_send(Event::SignalDelta(rate(&format!("k{i}"), false))));
+                assert!(rx.try_recv().is_ok());
+            }
+            assert!(tx.overflow_tx.try_send(held).is_ok());
+            tx.overflow_state.store(OVERFLOW_READY, Ordering::Release);
+            assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+            assert!(!rx.has_pending());
+            assert!(tx.deliver_signal(rate("src:A", true)).await);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Event::SignalDelta(SignalDelta::MarketRate {
+                    valid: true,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_routine_samples_leave_priority_open_for_shutdown() {
+        let (tx, mut rx) = event_channel(64);
+        for _ in 0..64 {
+            assert!(tx.try_send(Event::TimerTick));
+        }
+        assert!(tx.deliver_signal(rate("a", true)).await);
+        assert!(tx.try_send_high(Event::BeginMakerShutdown));
+        for _ in 0..255 {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        assert!(tx.deliver_signal(rate("b", true)).await);
+        assert!(matches!(rx.try_recv(), Ok(Event::BeginMakerShutdown)));
+    }
+
+    #[tokio::test]
+    async fn full_priority_send_can_be_cancelled_by_session_shutdown() {
+        let (tx, mut rx) = event_channel(64);
+        for _ in 0..256 {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        let (stop, mut shutdown) = watch::channel(false);
+        let listener = async {
+            tokio::select! {
+                biased;
+                _=shutdown.wait_for(|value|*value)=>{},
+                _=tx.deliver_signal(rate("halt",false))=>panic!("full priority lane"),
+            }
+        };
+        tokio::join!(listener, async {
+            tokio::task::yield_now().await;
+            stop.send(true).unwrap();
+        });
+        while rx.try_recv().is_ok() {}
+        assert!(!rx.has_pending());
+    }
+
+    #[test]
+    fn priority_order_is_independent_of_post_send_accounting() {
+        let (tx, mut rx) = event_channel(64);
+        let halt = || {
+            Event::SignalDelta(SignalDelta::SideControl {
+                key: "a".into(),
+                bid: false,
+                ask: false,
+                valid: true,
+                source_timestamp_ns: None,
+            })
+        };
+        tx.high_tx.try_send(tx.wrap(halt())).ok().unwrap();
+        assert!(rx.try_recv().is_ok());
+        for _ in 0..31 {
+            assert!(tx.try_send_high(Event::Wake));
+            assert!(rx.try_recv().is_ok());
+        }
+        assert!(tx.try_send_high(halt()));
+        assert!(tx.try_send(Event::SignalDelta(rate("a", true))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::SignalDelta(SignalDelta::SideControl { .. }))
+        ));
+        tx.enqueued.fetch_add(1, Ordering::Release);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::SignalDelta(SignalDelta::MarketRate { .. }))
+        ));
+        assert!(!rx.has_pending());
+    }
+
+    #[tokio::test]
+    async fn invalid_runtime_budgets_fail_before_workers_start() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        for field in ["max_events_per_turn", "head_poll_ms"] {
+            let mut cfg = BotConfig::load_with_options(&path, true).unwrap();
+            if field == "max_events_per_turn" {
+                cfg.runtime.max_events_per_turn = 0;
+            } else {
+                cfg.chain.head_poll_ms = 0;
+            }
+            let (_sender, stop) = watch::channel(false);
+            let err = RuntimeBuilder::standard(cfg, Some(ShadowMode::Off))
+                .run(stop)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+        }
+        assert!(
+            RpcPollingChainFeed::new(RpcClient::new(vec!["http://localhost".into()]).unwrap(), 0)
+                .is_err()
+        );
+    }
 }

@@ -1444,15 +1444,7 @@ impl BotConfig {
         {
             bail!("active shadow probes require a positive finite size");
         }
-        if self.runtime.idle_tick_ms == 0
-            || self.runtime.in_flight_tick_ms == 0
-            || self.chain.head_poll_ms == 0
-            || self.chain.block_time_ms == 0
-            || self.runtime.rpc_timeout_ms == 0
-            || (self.cadence.fastlane.enabled && self.cadence.fastlane.leader_poll_ms == 0)
-        {
-            bail!("active polling and RPC intervals must be positive");
-        }
+        self.validate_runtime_settings(true)?;
         if self.senders.refill.enabled
             && (self.senders.refill.check_interval_secs == 0
                 || self.senders.refill.replacement_fee_multiple == 0)
@@ -1466,6 +1458,32 @@ impl BotConfig {
         }
         if !self.gas.auto_gas_headroom_pct.is_finite() || self.gas.auto_gas_headroom_pct < 0.0 {
             bail!("gas headroom must be finite and nonnegative");
+        }
+        if !self.runtime.maintenance_low_balance_warn_mon.is_finite()
+            || self.runtime.maintenance_low_balance_warn_mon < 0.0
+        {
+            bail!("runtime.maintenance_low_balance_warn_mon must be finite and >= 0");
+        }
+        if self.lending.enabled && self.runtime.lending_max_phases_per_cycle == 0 {
+            bail!("runtime.lending_max_phases_per_cycle must be >= 1");
+        }
+        self.validate_lending()?;
+        self.validate_taker()?;
+        Ok(())
+    }
+
+    /// Check effective worker settings before constructing timers or event queues.
+    pub fn validate_runtime_settings(&self, poll_heads: bool) -> Result<()> {
+        if poll_heads && self.chain.head_poll_ms == 0 {
+            bail!("active chain.head_poll_ms must be positive");
+        }
+        if self.runtime.idle_tick_ms == 0
+            || self.runtime.in_flight_tick_ms == 0
+            || self.chain.block_time_ms == 0
+            || self.runtime.rpc_timeout_ms == 0
+            || (self.cadence.fastlane.enabled && self.cadence.fastlane.leader_poll_ms == 0)
+        {
+            bail!("active polling and RPC intervals must be positive");
         }
         if self.runtime.event_queue_capacity < 64 {
             bail!("runtime.event_queue_capacity must be >= 64");
@@ -1485,16 +1503,6 @@ impl BotConfig {
         if self.runtime.valuation_heartbeat_ms == 0 {
             bail!("runtime.valuation_heartbeat_ms must be >= 1");
         }
-        if !self.runtime.maintenance_low_balance_warn_mon.is_finite()
-            || self.runtime.maintenance_low_balance_warn_mon < 0.0
-        {
-            bail!("runtime.maintenance_low_balance_warn_mon must be finite and >= 0");
-        }
-        if self.lending.enabled && self.runtime.lending_max_phases_per_cycle == 0 {
-            bail!("runtime.lending_max_phases_per_cycle must be >= 1");
-        }
-        self.validate_lending()?;
-        self.validate_taker()?;
         Ok(())
     }
 
@@ -1969,6 +1977,30 @@ fn default_metrics_bind_addr() -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn file_settings_reject_zero_active_polling_and_drain_budgets() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        for (section, field) in [
+            ("chain", "head_poll_ms"),
+            ("runtime", "max_events_per_turn"),
+        ] {
+            let mut table: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            table
+                .get_mut(section)
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert(field.into(), toml::Value::Integer(0));
+            assert!(
+                BotConfig::from_toml_table_with_diagnostics(table, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+    }
 
     #[test]
     fn omitted_rate_subjects_require_a_consumer() {
