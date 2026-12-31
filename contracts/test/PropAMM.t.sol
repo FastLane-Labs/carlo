@@ -612,6 +612,57 @@ contract PropAMMTest is Test {
     // 4. Configurable Defenses (Storage Slot 3) + Block-Age Widening
     // -------------------------------------------------------------------------
 
+    function testCachedAndUncachedTokenCapAfterTrade() public {
+        _checkCapAfterTrade(false);
+    }
+
+    function testCachedAndUncachedCategoryCapAfterTrade() public {
+        _checkCapAfterTrade(true);
+    }
+
+    function _checkCapAfterTrade(bool byCategory) private {
+        _bootstrapTwoTokenPool();
+        vm.startPrank(admin);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+        uint256[] memory limits = new uint256[](1);
+        uint256 maxRaw;
+        if (byCategory) {
+            // The fixture's category 0 contains only the 6-decimal, $1 input.
+            limits[0] = uint256(57_000) << 63;
+            maxRaw = limits[0] / 1e12;
+            amm.setInventoryCaps(new address[](0), new uint256[](0), new uint8[](1), limits);
+        } else {
+            address[] memory tokens = new address[](1);
+            tokens[0] = address(usdc);
+            limits[0] = 1 << 39;
+            maxRaw = limits[0];
+            amm.setInventoryCaps(tokens, limits, new uint8[](0), new uint256[](0));
+        }
+        vm.stopPrank();
+        uint256 room = maxRaw - usdc.balanceOf(address(amm));
+        amm.preheatMakerQuote(address(usdc), address(weth));
+        _checkRemainingRoom(room);
+        vm.prank(trader);
+        amm.makerSwapExactInput(address(usdc), address(weth), 1000e6, 1, trader, block.number);
+        _checkRemainingRoom(room - 1000e6);
+        vm.prank(trader);
+        amm.makerSwapExactInput(address(usdc), address(weth), room - 1000e6, 1, trader, block.number);
+        assertEq(usdc.balanceOf(address(amm)), maxRaw);
+    }
+
+    function _checkRemainingRoom(uint256 room) private {
+        (uint256 quoted,) = amm.makerQuoteExactInput(address(usdc), address(weth), room);
+        assertGt(quoted, 0);
+        (uint256 cached,) = amm.makerQuoteExactInputCached(address(usdc), address(weth), room);
+        assertEq(cached, quoted);
+        vm.expectRevert("maker: balance");
+        amm.makerQuoteExactInputCached(address(usdc), address(weth), room + 1);
+        vm.expectRevert("maker: balance");
+        amm.makerQuoteExactInput(address(usdc), address(weth), room + 1);
+    }
+
     function testQuoteCapsMatchSettlementLimit() public {
         _bootstrapTwoTokenPool();
         vm.startPrank(admin);
