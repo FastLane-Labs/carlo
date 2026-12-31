@@ -812,30 +812,33 @@ pub fn size_taker_swap_local_with_limit(
         return None;
     }
 
-    // Check receipt capacity against modeled output at the optimum. Input leaves the
-    // category in a same-category swap. Only a binding cap needs a second search.
     let output_at = |x| moose_modeled_output_precomputed(params.market_rate, pre_lanes, x);
-    let fits = |x: f64, output: f64| {
-        output <= max_out_cap_human
-            && output * price_out_usd
-                - if in_cat == out_cat {
-                    x * price_in_usd
-                } else {
-                    0.
-                }
-                <= output_category_room_usd
-    };
-    if !fits(best_x, output_at(best_x)) {
-        let mut low = 0.0;
+    // Bound the increasing token output first, then check category growth in USD.
+    // Within one category a larger trade can fit where a smaller one fails,
+    // because the input leaves inventory. Only bisect a binding constraint.
+    let input_credit = if in_cat == out_cat { price_in_usd } else { 0.0 };
+    let limits = [
+        (1.0, 0.0, max_out_cap_human),
+        (price_out_usd, input_credit, output_category_room_usd),
+    ];
+    let mut best_output = output_at(best_x);
+    for (value, credit, room) in limits {
+        if best_output * value - best_x * credit <= room {
+            continue;
+        }
+        let mut high = best_x;
+        best_x = 0.0;
+        best_output = 0.0;
         for _ in 0..42 {
-            let mid = (best_x + low) * 0.5;
-            if fits(mid, output_at(mid)) {
-                low = mid;
-            } else {
+            let mid = (high + best_x) * 0.5;
+            let output = output_at(mid);
+            if output * value - mid * credit <= room {
                 best_x = mid;
+                best_output = output;
+            } else {
+                high = mid;
             }
         }
-        best_x = low;
     }
     let ideal_amount_in_raw = ((best_x * in_scale).floor().clamp(0.0, hard_max_raw as f64)) as u128;
     let quantize = |raw| {
@@ -844,9 +847,13 @@ pub fn size_taker_swap_local_with_limit(
     let buffered = (best_x * (1.0 - params.volume_buffer) * in_scale).floor() as u128;
     let mut buffered_amount_in_raw = quantize(buffered.min(hard_max_raw));
     let mut exp_out_human = output_at(buffered_amount_in_raw as f64 / in_scale);
-    // Smaller inputs can increase net exposure. Test the actual proposal
-    // first so a trade that reduces exposure still fits at zero room.
-    if !fits(buffered_amount_in_raw as f64 / in_scale, exp_out_human) {
+    // Check the actual representable proposal in the same order. Buffering
+    // and rounding can move it back into an interval of higher net exposure.
+    for (value, credit, room) in limits {
+        let x = buffered_amount_in_raw as f64 / in_scale;
+        if exp_out_human * value - x * credit <= room {
+            continue;
+        }
         let (mut low, mut high) = (0, buffered_amount_in_raw);
         buffered_amount_in_raw = 0;
         while high - low > 1 {
@@ -854,7 +861,7 @@ pub fn size_taker_swap_local_with_limit(
             let raw = quantize(mid);
             let x = raw as f64 / in_scale;
             let output = output_at(x);
-            if fits(x, output) {
+            if output * value - x * credit <= room {
                 low = mid;
                 buffered_amount_in_raw = raw;
                 exp_out_human = output;
@@ -1580,6 +1587,26 @@ mod tests {
         let reducing = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
         assert_eq!(reducing.output_category_room_usd, 0.);
         assert!(reducing.expected_output_raw as f64 / 1e6 < reducing.buffered_notional_usd);
+
+        // The token cap permits about 52 units. At this rate the midpoint
+        // increases category exposure, but a 50-unit trade reduces it.
+        let mut token_cap = Word::zero();
+        token_cap
+            .or_bits(0, 24, (152_000_000u128 >> 12) | (12 << 16))
+            .unwrap();
+        token_cap.or_bits(24, 24, 0x00ff_ffff).unwrap();
+        s.page_words[usize::from(SLOT_TOKEN_CAP)] = token_cap;
+        let room = s.token_cap_raw(0) - s.tokens[0].physical_balance;
+        params.market_rate = 1.01;
+        for max in [50., 100.] {
+            params.max_trade_usd = max;
+            let trade = size_taker_swap_local(&s, &prices, &lanes, &params).unwrap();
+            assert_eq!(trade.output_category_room_usd, 0.);
+            assert!(trade.buffered_notional_usd >= 50.);
+            assert!(trade.expected_output_raw <= room);
+            assert!(trade.expected_output_raw as f64 / 1e6 < trade.buffered_notional_usd);
+            assert!(trade.expected_output_raw > trade.min_amount_out_raw);
+        }
     }
 
     #[test]
