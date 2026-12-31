@@ -537,7 +537,7 @@ contract PropAMMFactoryTest is Test {
         factory.setLatestImplementation(address(implV1));
         vm.stopPrank();
 
-        // 1. Validation: empty name and >128-byte name MUST revert.
+        // 1. Validation: empty, >128-byte, invalid UTF-8, and control-character names MUST revert.
         vm.expectRevert("proxy: empty name");
         factory.deployPropAMM(admin1, "");
 
@@ -548,7 +548,24 @@ contract PropAMMFactoryTest is Test {
         vm.expectRevert("proxy: name too long");
         factory.deployPropAMM(admin1, string(tooLong));
 
-        // 2. Boundary lengths: 1 byte, normal ASCII, exact 32 bytes, multi-word UTF-8, exact 128 bytes.
+        bytes[10] memory badNames = [
+            bytes(hex"ff"), // invalid leading byte
+            hex"c0af", // overlong 2-byte ASCII '/'
+            hex"eda080", // UTF-16 high surrogate U+D800
+            hex"e280", // truncated 3-byte sequence
+            hex"f4908080", // above U+10FFFF
+            hex"80", // lone continuation byte
+            hex"410a42", // embedded newline '\n'
+            hex"411b5b33316d", // ANSI ESC control byte
+            hex"410042", // embedded NUL byte
+            hex"c29b" // C1 control character (CSI U+009B)
+        ];
+        for (uint256 i; i < badNames.length; ++i) {
+            vm.expectRevert("proxy: invalid name");
+            factory.deployPropAMM(admin1, string(badNames[i]));
+        }
+
+        // 2. Boundary lengths: 1 byte, normal ASCII, exact 32 bytes, multi-byte UTF-8 (2/3/4 B), exact 128 bytes.
         bytes memory max128 = new bytes(128);
         for (uint256 i; i < 128; ++i) {
             max128[i] = bytes1(uint8(0x41 + (i % 26)));
@@ -557,7 +574,7 @@ contract PropAMMFactoryTest is Test {
             "X",
             "Alpha Monad PropAMM",
             "0123456789abcdef0123456789abcdef",
-            unicode"PropAMM — Mainnet #01 (MON/USDC)",
+            unicode"Café PropAMM — 東京 #01 🚀",
             string(max128)
         ];
 

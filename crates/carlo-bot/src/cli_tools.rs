@@ -474,7 +474,7 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         if let Ok(pool_name) = rpc.read_prop_amm_name_at(prop_amm, &tag).await
             && !pool_name.is_empty()
         {
-            rep.pass(format!("PropAMM onchain name (in bytecode): \"{pool_name}\""));
+            rep.pass(format!("PropAMM onchain name (in bytecode): {pool_name:?}"));
         }
 
         match rpc.read_prop_amm_state_at(prop_amm, &tag).await {
@@ -1760,7 +1760,7 @@ pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> 
     println!("Factory:        {}", format_address(&factory));
     println!("PropAMM Proxy:  {}", format_address(&prop_amm));
     if let Some(name) = pool_name {
-        println!("PropAMM Name:   {name}");
+        println!("PropAMM Name:   {name:?}");
     }
     println!("Beacon:         {}", format_address(&fs.beacon));
     println!("Deployed Impl:  {}", format_address(&fs.deployed_impl));

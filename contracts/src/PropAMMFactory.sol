@@ -106,8 +106,7 @@ contract PropAMMProxy {
         require(beacon_.code.length > 0, "proxy: invalid beacon");
         require(implementation_.code.length > 0 && implementation_ != address(this), "proxy: invalid implementation");
         bytes memory nameBytes = bytes(name_);
-        require(nameBytes.length > 0, "proxy: empty name");
-        require(nameBytes.length <= PropAMMBytecodeName.MAX_NAME_BYTES, "proxy: name too long");
+        PropAMMBytecodeName.validateName(nameBytes);
         assembly ("memory-safe") {
             sstore(IMPLEMENTATION_SLOT, implementation_)
             sstore(ERC1967_BEACON_SLOT, beacon_)

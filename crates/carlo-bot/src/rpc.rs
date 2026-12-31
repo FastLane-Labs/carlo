@@ -616,6 +616,13 @@ impl RpcClient {
         parse_hex_u128(res.as_str().ok_or_else(|| anyhow!("bad balance result"))?)
     }
 
+    /// Reads deployed runtime bytecode at `address` pinned to `block_tag` via `eth_getCode`.
+    pub async fn get_code_at(&self, address: [u8; 20], block_tag: &str) -> Result<Vec<u8>> {
+        let hex_addr = format_address(&address);
+        let res = self.call("eth_getCode", json!([hex_addr, block_tag])).await?;
+        parse_hex_data_bytes(res.as_str().ok_or_else(|| anyhow!("bad eth_getCode result"))?)
+    }
+
     pub async fn get_nonce(&self, address: [u8; 20], tag: &str) -> Result<u64> {
         let hex_addr = format_address(&address);
         let res = self.call("eth_getTransactionCount", json!([hex_addr, tag])).await?;
@@ -1640,16 +1647,16 @@ impl RpcClient {
         })
     }
 
-    /// Reads the immutable UTF-8 pool name from `PropAMM.name()` (`0x06fdde03`), which reads the
-    /// `PropAMMProxy`'s runtime bytecode footer without touching contract storage.
+    /// Reads the immutable UTF-8 pool name directly from `prop_amm`'s deployed runtime bytecode
+    /// via `eth_getCode` (independent of the proxy's current implementation or upgrades; returns
+    /// `""` when no `PROP_AMM_NAME_V1` bytecode footer is present).
     pub async fn read_prop_amm_name_at(
         &self,
         prop_amm: [u8; 20],
         block_tag: &str,
     ) -> Result<String> {
-        let sel = function_selector("name()");
-        let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
-        carlo_core::wire::decode_abi_string_return(&ret)
+        let code = self.get_code_at(prop_amm, block_tag).await?;
+        Ok(carlo_core::wire::decode_prop_amm_bytecode_name(&code).unwrap_or_default())
     }
 }
 
@@ -2294,5 +2301,89 @@ mod tests {
             redact_rpc_url("https://rpc.example.com?key=secret"),
             "https://rpc.example.com/<redacted>"
         );
+    }
+
+    #[tokio::test]
+    async fn read_prop_amm_name_at_decodes_eth_get_code_without_eth_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let prop_amm = [0x33u8; 20];
+        let legacy_amm = [0x44u8; 20];
+        let beacon = [0x55u8; 20];
+        let expected_name = "Alpha Monad PropAMM";
+
+        let mut runtime = vec![0x60, 0x80, 0x60, 0x40, 0x52];
+        runtime.extend_from_slice(expected_name.as_bytes());
+        runtime.extend_from_slice(&(expected_name.len() as u16).to_be_bytes());
+        runtime.extend_from_slice(&*carlo_core::wire::PROP_AMM_BYTECODE_NAME_MAGIC);
+        runtime.extend_from_slice(&beacon);
+        let named_hex = format!("0x{}", hex::encode(&runtime));
+        let legacy_hex = "0x6080604052".to_owned();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let eth_call_hits = Arc::new(AtomicUsize::new(0));
+        let eth_call_hits_s = Arc::clone(&eth_call_hits);
+        let named_addr_hex = format_address(&prop_amm).to_ascii_lowercase();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let named_hex = named_hex.clone();
+                let legacy_hex = legacy_hex.clone();
+                let named_addr_hex = named_addr_hex.clone();
+                let eth_call_hits_s = Arc::clone(&eth_call_hits_s);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let id = v.get("id").cloned().unwrap_or(json!(1));
+                    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let result = match method {
+                        "eth_getCode" => {
+                            let target = v["params"][0]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if target == named_addr_hex {
+                                json!(named_hex)
+                            } else {
+                                json!(legacy_hex)
+                            }
+                        }
+                        "eth_call" => {
+                            eth_call_hits_s.fetch_add(1, Ordering::SeqCst);
+                            json!("0x")
+                        }
+                        _ => json!(null),
+                    };
+                    let resp_body =
+                        json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        let name = client.read_prop_amm_name_at(prop_amm, "latest").await.unwrap();
+        assert_eq!(name, expected_name);
+        let empty = client.read_prop_amm_name_at(legacy_amm, "latest").await.unwrap();
+        assert_eq!(empty, "");
+        assert_eq!(
+            eth_call_hits.load(Ordering::SeqCst),
+            0,
+            "read_prop_amm_name_at must read immutable bytecode via eth_getCode, not eth_call"
+        );
+        server.abort();
     }
 }
