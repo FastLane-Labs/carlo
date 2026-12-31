@@ -209,7 +209,43 @@ async fn read_lending_snapshot(
         Vec::new()
     };
 
-    Ok(LendingSnapshot { neverland, euler })
+    let mut state = LendingSnapshot { neverland, euler };
+    isolate_invalid_targets(&cfg.lending, &mut state);
+    Ok(state)
+}
+
+// Validate routine requests against the actual reserves and vaults. Keep the
+// pinned positions available to independently authorized protective actions.
+fn isolate_invalid_targets(cfg: &carlo_core::config::LendingConfig, state: &mut LendingSnapshot) {
+    if cfg.neverland.enabled
+        && let Some(key) = cfg.neverland.target_borrows_usd.keys().find(|key| {
+            !state.neverland.as_ref().is_some_and(|nv| {
+                nv.reserves
+                    .iter()
+                    .any(|r| r.symbol.eq_ignore_ascii_case(key) || addr_matches_hex(&r.asset, key))
+            })
+        })
+    {
+        error!(target = %key, "unknown Neverland reserve, skipping routine Neverland targets");
+        if let Some(nv) = &mut state.neverland {
+            for reserve in &mut nv.reserves {
+                reserve.target_borrow_usd = None;
+            }
+        }
+    }
+    if cfg.euler.enabled
+        && let Some(key) = cfg.euler.target_borrows_usd.keys().find(|key| {
+            !state
+                .euler
+                .iter()
+                .any(|vault| addr_matches_hex(&vault.liability_vault, key))
+        })
+    {
+        error!(target = %key, "unknown Euler vault, skipping routine Euler targets");
+        for vault in &mut state.euler {
+            vault.target_borrow_usd = None;
+        }
+    }
 }
 
 async fn read_neverland_state(
@@ -258,16 +294,6 @@ async fn read_neverland_state(
     let supply_cap_raw = col_caps.supply_cap_whole.saturating_mul(col_scale);
 
     // Read every Neverland-listed reserve in parallel pinned to `block_tag`.
-    for key in cfg.lending.neverland.target_borrows_usd.keys() {
-        if !snap.tokens.iter().any(|t| {
-            addr_matches_hex(&t.address, key)
-                || cfg
-                    .find_token_by_address(&t.address)
-                    .is_some_and(|c| c.symbol.eq_ignore_ascii_case(key))
-        }) {
-            anyhow::bail!("unknown Neverland target {key}");
-        }
-    }
     let mut set: JoinSet<Result<Option<NeverlandReserveState>>> = JoinSet::new();
     for tok in &snap.tokens {
         let borrow_allowed = ((snap.neverland_borrow_mask >> tok.index) & 1) != 0;
@@ -287,9 +313,6 @@ async fn read_neverland_state(
                 .read_neverland_reserve_tokens_at(provider, tok_addr, &tag)
                 .await?;
             if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
-                if target_usd.is_some() {
-                    anyhow::bail!("configured Neverland target {sym} has no reserve at {tag}");
-                }
                 return Ok(None);
             }
             let (pos, price_base, r_cfg, r_caps, wallet, avail_liq, v_sup, s_sup) = tokio::try_join!(
@@ -326,7 +349,7 @@ async fn read_neverland_state(
                     r_cfg.decimals
                 );
             }
-            if !borrow_allowed && pos.current_variable_debt == 0 && target_usd.unwrap_or_default() <= 0.0 {
+            if !borrow_allowed && pos.current_variable_debt == 0 && target_usd.is_none() {
                 return Ok(None);
             }
             let scale = 10u128.pow(u32::from(tok_dec));
@@ -391,11 +414,6 @@ async fn read_euler_states(
     block_tag: &str,
 ) -> Result<Vec<EulerVaultState>> {
     let vaults = rpc.read_euler_vaults_at(prop_amm, block_tag).await?;
-    for key in cfg.lending.euler.target_borrows_usd.keys() {
-        if !vaults.iter().any(|v| addr_matches_hex(v, key)) {
-            anyhow::bail!("unknown Euler target {key}");
-        }
-    }
     let mut set: JoinSet<Result<EulerVaultState>> = JoinSet::new();
     for vault in vaults {
         let rpc_c = rpc.clone();
@@ -650,4 +668,118 @@ fn lookup_euler_target_usd(cfg: &BotConfig, vault: &[u8; 20]) -> Option<f64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carlo_core::{config::LendingConfig, lending::BASE_UNIT_8};
+    fn base_neverland() -> NeverlandState {
+        NeverlandState {
+            total_collateral_base: 0,
+            total_debt_base: 0,
+            available_borrows_base: 0,
+            current_lt_bps: 0, // cold-start account: 0 until first deposit!
+            account_ltv_bps: 0,
+            health_factor_wad: u128::MAX,
+            collateral: NeverlandCollateralState {
+                asset: [0x01; 20],
+                decimals: 6,
+                price_base: BASE_UNIT_8, // $1 USDC
+                a_token_balance: 0,
+                usage_as_collateral: true,
+                wallet_balance: 100_000_000_000, // $100k USDC idle
+                ltv_bps: 8000,
+                liquidation_threshold_bps: 8500,
+                is_active: true,
+                is_frozen: false,
+                supply_cap_raw: 0,
+                total_a_token_supply: 0,
+            },
+            reserves: vec![NeverlandReserveState {
+                asset: [0x02; 20],
+                symbol: "WETH".into(),
+                decimals: 18,
+                borrow_allowed_onchain: true,
+                is_active: true,
+                is_frozen: false,
+                borrowing_enabled: true,
+                price_base: 2_000 * BASE_UNIT_8, // $2000 WETH
+                current_variable_debt: 0,
+                wallet_balance: 0,
+                available_liquidity: 1_000 * WAD_18,
+                total_protocol_debt: 0,
+                borrow_cap_raw: 0,
+                target_borrow_usd: Some(10_000.0),
+            }],
+        }
+    }
+
+    #[test]
+    fn stale_routine_targets_leave_emergency_repays_available() {
+        let mut cfg = LendingConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.neverland.enabled = true;
+        cfg.euler.enabled = true;
+        let euler = EulerVaultState {
+            borrow_ltv_bps: 7000,
+            liability_vault: [0xaa; 20],
+            collateral_vault: [0xbb; 20],
+            collateral_asset: [0x01; 20], // SAME USDC collateral asset!
+            collateral_decimals: 6,
+            collateral_price_usd: 1.0,
+            collateral_wallet_balance: 5_000_000_000, // 0 spendable idle above $5k floor
+            debt_asset: [0x02; 20],
+            debt_decimals: 18,
+            debt_price_usd: 2_000.0,
+            debt_wallet_balance: 0,
+            vault_cash_available: 100 * WAD_18,
+            borrow_paused: false,
+            collateral_assets: 0,
+            collateral_shares: 0,
+            debt_assets: 0,
+            collateral_value: 0,
+            liability_value: 0,
+            target_borrow_usd: Some(10_000.0),
+        };
+        let mut nv = base_neverland();
+        nv.reserves[0].current_variable_debt = WAD_18;
+        nv.reserves[0].wallet_balance = WAD_18;
+        nv.total_debt_base = 2_000 * BASE_UNIT_8;
+        nv.health_factor_wad = WAD_18;
+        cfg.euler
+            .target_borrows_usd
+            .insert(format_address(&[0xdd; 20]), 1.0);
+        let mut snap = LendingSnapshot {
+            neverland: Some(nv),
+            euler: vec![euler],
+        };
+        isolate_invalid_targets(&cfg, &mut snap);
+        assert_eq!(snap.euler[0].target_borrow_usd, None);
+        assert!(matches!(
+            plan_lending_step(&cfg, &snap).actions.first(),
+            Some(LendingAction::NeverlandRepayMany { .. })
+        ));
+        cfg.euler.target_borrows_usd.clear();
+        cfg.neverland
+            .target_borrows_usd
+            .insert("missing".into(), 0.);
+        snap.neverland = Some(base_neverland());
+        let v = &mut snap.euler[0];
+        v.debt_assets = WAD_18;
+        v.debt_wallet_balance = WAD_18;
+        v.liability_value = WAD_18;
+        v.collateral_value = WAD_18;
+        isolate_invalid_targets(&cfg, &mut snap);
+        assert_eq!(
+            snap.neverland.as_ref().unwrap().reserves[0].target_borrow_usd,
+            None
+        );
+        assert!(matches!(
+            plan_lending_step(&cfg, &snap).actions.first(),
+            Some(LendingAction::EulerRepay { .. })
+        ));
+    }
 }
