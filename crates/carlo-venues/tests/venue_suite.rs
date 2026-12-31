@@ -1954,13 +1954,13 @@ fn knuth_d_mul_div_matches_bit_by_bit_reference() {
     fn sub256(a: U256, b: U256) -> U256 {
         let mut out = [0u64; 4];
         let mut borrow = 0i128;
-        for i in 0..4 {
+        for (i, limb) in out.iter_mut().enumerate() {
             let diff = (a.0[i] as i128) - (b.0[i] as i128) - borrow;
             if diff < 0 {
-                out[i] = (diff + (1i128 << 64)) as u64;
+                *limb = (diff + (1i128 << 64)) as u64;
                 borrow = 1;
             } else {
-                out[i] = diff as u64;
+                *limb = diff as u64;
                 borrow = 0;
             }
         }

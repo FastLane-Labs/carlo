@@ -1004,10 +1004,10 @@ impl MonteSignalProcessor {
     }
 
     fn drain_due_live_clocks(&mut self, world: &mut WorldState, now_ns: u64) -> usize {
-        if !self
+        if self
             .event_loop
             .next_live_clock_ns()
-            .is_some_and(|next| next <= now_ns)
+            .is_none_or(|next| next > now_ns)
         {
             return 0;
         }

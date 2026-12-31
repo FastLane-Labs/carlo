@@ -1596,7 +1596,7 @@ impl BotConfig {
                 .and_then(|tok| tok.fixed_price_usd)
                 .is_some();
             let has_price_pair =
-                (has_in_key || has_out_key) && (has_in_key || in_has_fixed) && (has_out_key || out_has_fixed);
+                (has_in_key || (has_out_key && in_has_fixed)) && (has_out_key || out_has_fixed);
             if !has_direct_rate && !has_price_pair {
                 bail!(
                     "taker pair {}->{} must set monte_market_rate_key, or monte_onchain_price_in_key & monte_onchain_price_out_key (one side may be omitted if that token sets fixed_price_usd in [[monte.tokens]])",

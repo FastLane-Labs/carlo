@@ -555,11 +555,11 @@ impl<S: Strategy> EngineCore<S> {
         let Some(entry) = self.world.moose_depths.get_mut(&upd.pair) else {
             return;
         };
-        if !entry
+        if entry
             .depth
             .stream
             .as_ref()
-            .is_some_and(|s| s.material_id == upd.material_id)
+            .is_none_or(|s| s.material_id != upd.material_id)
         {
             return;
         }

@@ -126,9 +126,9 @@ impl U256 {
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         let mut out = [0u64; 4];
         let mut carry = 0u128;
-        for i in 0..4 {
+        for (i, limb) in out.iter_mut().enumerate() {
             let sum = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
-            out[i] = sum as u64;
+            *limb = sum as u64;
             carry = sum >> 64;
         }
         if carry != 0 { None } else { Some(Self(out)) }
@@ -143,13 +143,13 @@ impl U256 {
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
         let mut out = [0u64; 4];
         let mut borrow = 0i128;
-        for i in 0..4 {
+        for (i, limb) in out.iter_mut().enumerate() {
             let diff = (self.0[i] as i128) - (rhs.0[i] as i128) - borrow;
             if diff < 0 {
-                out[i] = (diff + (1i128 << 64)) as u64;
+                *limb = (diff + (1i128 << 64)) as u64;
                 borrow = 1;
             } else {
-                out[i] = diff as u64;
+                *limb = diff as u64;
                 borrow = 0;
             }
         }
