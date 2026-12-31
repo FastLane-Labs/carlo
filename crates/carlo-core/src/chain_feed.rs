@@ -300,6 +300,26 @@ pub enum PoolDeltaOutcome {
     NeedsResnapshot(&'static str),
 }
 
+pub(crate) fn apply_taker_policy_log(
+    taker: [u8; 20],
+    spread: &mut Option<u64>,
+    log: &ChainLog,
+) -> bool {
+    if log.address == taker
+        && log.address != [0; 20]
+        && log.topics.first() == Some(&*topics::TAKER_RISK_POLICY_UPDATED)
+    {
+        *spread = log
+            .data
+            .get(64..96)
+            .filter(|word| word[..24].iter().all(|&b| b == 0))
+            .map(|word| u64::from_be_bytes(word[24..].try_into().unwrap()))
+            .filter(|&units| units < 1_000_000);
+        return true;
+    }
+    false
+}
+
 /// Applies a single `PropAMM` log to `snap` in O(1) across all routine publication lanes
 /// (Lane 1 prices, Lane 2 risk/covariance/spreads, Lane 4 wrappers, Lane 8 inventory caps),
 /// `MakerLendingExposureUpdated`, inventory/multiplier/native/WMON checkpoints, and admin flags,
@@ -309,16 +329,11 @@ pub fn apply_prop_amm_log(
     prop_amm: [u8; 20],
     log: &ChainLog,
 ) -> PoolDeltaOutcome {
-    if log.address == snap.taker_contract
-        && log.address != [0; 20]
-        && log.topics.first() == Some(&*topics::TAKER_RISK_POLICY_UPDATED)
-    {
-        snap.taker_default_spread_units = log
-            .data
-            .get(64..96)
-            .filter(|word| word[..24].iter().all(|&b| b == 0))
-            .map(|word| u64::from_be_bytes(word[24..].try_into().unwrap()))
-            .filter(|&units| units < 1_000_000);
+    if apply_taker_policy_log(
+        snap.taker_contract,
+        &mut snap.taker_default_spread_units,
+        log,
+    ) {
         return PoolDeltaOutcome::Applied;
     }
     if log.address != prop_amm || log.topics.is_empty() {

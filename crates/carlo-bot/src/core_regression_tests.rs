@@ -12231,3 +12231,303 @@ fn priority_fairness_cannot_replay_an_older_promoted_rate() {
     }
     assert_eq!(seen, vec![2.0]);
 }
+
+#[tokio::test]
+async fn overflow_respects_preceding_side_control() {
+    use carlo_core::execution::TxKind;
+    // Normal delivery, a fairness turn and saturation must preserve control order.
+    for (saturated, prior_wakes) in [(false, 0), (false, 32), (true, 0), (true, 255)] {
+        let mut world = bundle_fixture(false);
+        Arc::make_mut(&mut world.cfg).runtime.taker_side_controls = true;
+        let (now, ns) = (world.now, world.now_unix_ns);
+        let strategy = StandardStrategy::defaults(&world.cfg);
+        let mut core = EngineCore::new(world, strategy);
+        let (tx, mut rx) = event_channel(64);
+        if saturated {
+            for _ in 0..64 {
+                assert!(tx.try_send(Event::TimerTick));
+            }
+        }
+        for _ in 0..prior_wakes {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        assert!(
+            tx.deliver_signal(SignalDelta::SideControl {
+                key: "mon_fair_usd".into(),
+                bid: false,
+                ask: false,
+                valid: true,
+                source_timestamp_ns: Some(ns)
+            })
+            .await
+        );
+        if saturated {
+            for _ in prior_wakes..255 {
+                assert!(tx.try_send_high(Event::Wake));
+            }
+        }
+        assert!(
+            tx.deliver_signal(SignalDelta::MarketRate {
+                key: "usdc_wmon_rate".into(),
+                rate: 23.,
+                valid: true,
+                source_timestamp_ns: Some(ns)
+            })
+            .await
+        );
+        let mut seen = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if !matches!(ev, Event::SignalDelta(_)) {
+                continue;
+            }
+            seen += 1;
+            for cmd in core.step(ev, now, ns) {
+                if let Command::SubmitTx(t) = cmd {
+                    assert_ne!(
+                        t.kind,
+                        TxKind::TakerSwap,
+                        "order sent after side restriction, saturated={saturated}, signal number={seen}"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen, 2);
+        assert!(!rx.has_pending());
+    }
+}
+
+#[test]
+fn full_pool_snapshot_preserves_known_taker_spread() {
+    let mut world = bundle_fixture(false);
+    let mut initial = two_token_snap(100, 1);
+    initial.taker_default_spread_units = Some(100);
+    world
+        .chain
+        .seed_canonical(
+            head_id(100, 0x10, 0x09, world.now),
+            Arc::new(initial),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        world.pool().unwrap().effective_taker_spread_units(0),
+        Some(100)
+    );
+    // A getPoolData snapshot omits the separate taker contract's policy.
+    let next = two_token_snap(101, 1);
+    assert!(next.taker_default_spread_units.is_none());
+    assert_eq!(next.taker_contract, world.pool().unwrap().taker_contract);
+    let (now, ns) = (world.now, world.now_unix_ns);
+    let strategy = StandardStrategy::defaults(&world.cfg);
+    let mut core = EngineCore::new(world, strategy);
+    core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, now),
+                logs: vec![],
+                snapshot: Some(Box::new(next)),
+            },
+            from_fallback: false,
+        },
+        now,
+        ns,
+    );
+    let after = core.world.pool().unwrap();
+    assert_eq!(after.block_number, 101);
+    assert_eq!(after.effective_taker_spread_units(0), Some(100));
+}
+
+#[test]
+fn full_snapshot_for_inactive_proposal_replays_inclusions() {
+    use carlo_core::proposal_tree::ProposalKey;
+    let mut w = bundle_fixture(false);
+    let a = head_id(101, 0x11, 0x10, w.now);
+    let key = ProposalKey::from_head(&a);
+    let b = head_id(101, 0x12, 0x10, w.now);
+    let amm = w.prop_amm;
+    let sibling = ProposalKey::from_head(&b);
+    for head in [a.clone(), b] {
+        w.chain
+            .apply_block(amm, head, &[], Some(Arc::new(two_token_snap(101, 1))));
+    }
+    assert_ne!(w.chain.active_key(), Some(key));
+    w.chain.defer_inclusion(
+        key,
+        ChainTxInclusion {
+            proposal_id: a.proposal_id,
+            block_number: 101,
+            status: true,
+            ..Default::default()
+        },
+    );
+    assert!(w.chain.has_deferred_inclusions(&key));
+    assert!(!w.chain.has_deferred_inclusions(&sibling));
+    w.chain
+        .apply_block(amm, a, &[], Some(Arc::new(two_token_snap(101, 1))));
+    assert_eq!(w.chain.active_key(), Some(key));
+    assert_eq!(
+        w.chain
+            .take_deferred_inclusions(&key)
+            .unwrap_or_default()
+            .len(),
+        1
+    );
+    assert!(w.chain.take_deferred_inclusions(&key).is_none());
+}
+
+#[tokio::test]
+async fn older_prefix_invalidation_does_not_cancel_new_recovery() {
+    let (tx, mut rx) = event_channel(64);
+    for _ in 0..64 {
+        assert!(tx.try_send(Event::TimerTick));
+    }
+    assert!(
+        tx.deliver_signal(SignalDelta::InvalidateSourcePrefix {
+            prefix: "src:".into()
+        })
+        .await
+    );
+    for _ in 0..255 {
+        assert!(tx.try_send_high(Event::Wake));
+    }
+    let mut w = bundle_fixture(false);
+    w.signals
+        .set_valuation("src:B", 7., true, w.now, Some(w.now_unix_ns));
+    assert!(
+        tx.deliver_signal(SignalDelta::Valuation {
+            key: "src:A".into(),
+            price_usd: 9.,
+            valid: true,
+            source_timestamp_ns: Some(w.now_unix_ns)
+        })
+        .await
+    );
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SignalDelta(d) = ev {
+            w.signals.apply_delta(d, w.now);
+        }
+    }
+    assert_eq!(
+        w.signals
+            .get_valuation_scoped(None, "src:A", w.now, Duration::from_secs(1)),
+        Some(9.)
+    );
+    assert!(
+        w.signals
+            .get_valuation_scoped(None, "src:B", w.now, Duration::from_secs(1))
+            .is_none()
+    );
+}
+
+#[test]
+fn full_snapshot_applies_attached_taker_policy_log() {
+    for with_snapshot in [false, true] {
+        let mut w = bundle_fixture(false);
+        let snap = two_token_snap(101, 1);
+        let mut data = vec![0; 96];
+        data[88..].copy_from_slice(&175u64.to_be_bytes());
+        let log = ChainLog {
+            address: snap.taker_contract,
+            topics: vec![*topics::TAKER_RISK_POLICY_UPDATED],
+            data,
+        };
+        w.chain.apply_block(
+            w.prop_amm,
+            head_id(101, 0x11, 0x10, w.now),
+            &[log],
+            with_snapshot.then(|| Arc::new(snap)),
+        );
+        assert_eq!(
+            w.pool().unwrap().effective_taker_spread_units(0),
+            Some(175),
+            "snapshot={with_snapshot}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_inherits_only_its_own_branch_and_taker_policy() {
+    let mut w = bundle_fixture(false);
+    let mut root = two_token_snap(100, 1);
+    root.taker_default_spread_units = Some(100);
+    w.chain
+        .seed_canonical(head_id(100, 0x10, 0x09, w.now), Arc::new(root), None, true)
+        .unwrap();
+    let mut apply = |id, parent, height, taker, spread| {
+        let mut snap = two_token_snap(height, 1);
+        snap.taker_contract = [taker; 20];
+        snap.taker_default_spread_units = spread;
+        w.chain.apply_block(
+            w.prop_amm,
+            head_id(height, id, parent, w.now),
+            &[],
+            Some(Arc::new(snap)),
+        );
+        w.pool().unwrap().taker_default_spread_units
+    };
+    assert_eq!(apply(0x11, 0x10, 101, 0x33, Some(200)), Some(200));
+    assert_eq!(apply(0x11, 0x10, 101, 0x33, None), Some(200));
+    assert_eq!(apply(0x12, 0x10, 101, 0x33, None), Some(100));
+    assert_eq!(apply(0x13, 0x12, 102, 0x44, None), None);
+    assert_eq!(apply(0x14, 0x13, 103, 0x44, Some(300)), Some(300));
+    assert_eq!(apply(0x15, 0xee, 104, 0x44, None), None);
+}
+
+#[tokio::test]
+async fn overflow_uses_queue_budget_and_leaves_outcome_delivery_independent() {
+    let (tx, mut rx) = event_channel(64);
+    for _ in 0..64 {
+        assert!(tx.try_send(Event::TimerTick));
+    }
+    for _ in 0..256 {
+        assert!(tx.try_send_high(Event::Wake));
+    }
+    let sample = |i, rate| SignalDelta::MarketRate {
+        key: format!("r{i}"),
+        rate,
+        valid: true,
+        source_timestamp_ns: None,
+    };
+    for i in 0..65 {
+        assert!(tx.deliver_signal(sample(i, 1.)).await);
+    }
+    assert!(tx.deliver_signal(sample(0, 2.)).await);
+    assert_eq!(tx.dropped_count(), 1);
+    // Updating an existing key together with a new one must remain atomic.
+    assert!(
+        tx.deliver_signal(SignalDelta::Batch(vec![sample(0, 3.), sample(65, 3.)]))
+            .await
+    );
+    assert_eq!(tx.dropped_count(), 2);
+    let now = Instant::now();
+    tx.send_outcome(Event::TxBroadcast {
+        dispatch_id: 7,
+        client_tag: 0,
+        sender: [1; 20],
+        nonce: 0,
+        tx_hash: [2; 32],
+        sent_at: now,
+        returned_at: now,
+        effective_fee_cap: 1,
+        effective_tip_cap: 1,
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::TxBroadcast { dispatch_id: 7, .. })
+    ));
+    let mut delivered = 0;
+    while let Ok(event) = rx.try_recv() {
+        if let Event::SignalDelta(SignalDelta::Batch(items)) = event {
+            for item in items {
+                let SignalDelta::MarketRate { key, rate, .. } = item else {
+                    panic!()
+                };
+                assert_eq!(rate, if key == "r0" { 2. } else { 1. });
+                delivered += 1;
+            }
+        }
+    }
+    assert_eq!(delivered, 64);
+    assert!(!rx.has_pending());
+}

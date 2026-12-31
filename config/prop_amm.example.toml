@@ -233,11 +233,10 @@ offchain_short_subjects = ["prop_amm.shorts.*"]
 #   (drawdown monitor, inventory limiter), e.g. reduce-only while long:
 #   `{"sides":{"weth_usd":{"bid":false,"ask":true}},"valid":true,"timestamp_ns":...}`.
 #   Keys are token `monte_valuation_key` values. `bid:false` stops the pool buying the token,
-#   `ask:false` stops it selling; the Moose taker obeys the same sides. A control only closes
-#   sides (a missing valuation or compromised category still closes both). `null` removes a
-#   control. Accepted in `carlo-inprocess` mode too.
-#   Depends on: per-token `monte_valuation_key`; risk.stale_valuation_ms (freshness window).
-#   Applies to pushPrices. Set runtime.taker_side_controls to apply it to taking too.
+#   `ask:false` stops it selling. Controls restrict maker quotes by default. Set
+#   `runtime.taker_side_controls = true` to apply them to taking too. A control can
+#   only close sides. `null` removes it. Accepted in `carlo-inprocess` mode too.
+#   Depends on per-token `monte_valuation_key` and risk.stale_valuation_ms (freshness window).
 #   Default: [] (off; no behaviour change).
 #   Range: 0 or more NATS subject patterns.
 #   Invalid controls disable the affected sides. Valid permissions persist across age
@@ -1713,7 +1712,8 @@ stale_market_rate_ms = 5000
 #   as well as direct JSON payloads (`{"pair": "...", "rate": 123.45, "valid": true}` or
 #   `{"rates": {...}}`). Keep disjoint from `[monte].valuation_subjects`. Signals published via
 #   `carlo-inprocess` SignalGraph are also resolved automatically!
-#   Default: ["prop_amm.taker_rate.*"] (template also includes the quickstart DEX rate outputs).
+#   Omission selects ["prop_amm.taker_rate.*"] only when pairs are configured.
+#   An explicit list works without pairs. Use [] to disable rate subscriptions.
 rate_subjects = [
   "signal.carlo_quickstart.wmon_dex_bid_usd",
   "signal.carlo_quickstart.wmon_dex_ask_usd",

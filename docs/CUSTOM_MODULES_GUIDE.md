@@ -128,7 +128,7 @@ Defined in [`crates/carlo-bot/src/strategy/planner.rs`](../crates/carlo-bot/src/
 - `on_depth_updated(&mut self, world, pair, risk, pricer, scheduler, out: &mut ActionBuf)` — O(1) per-pair hook triggered on `Event::MooseDepthUpdated`.
 - Lifecycle hooks: `on_attempt_dispatched`, `on_dispatch_error`, `on_tx_confirmed`, `on_action_rejected`.
 
-An embedded subscriber can consume configured `taker.rate_subjects` without registering a trading pair when the taker and NATS valuations are enabled. `with_moose_depth_pairs` activates the same depth client validation as configured pairs.
+An embedded subscriber can consume explicit `taker.rate_subjects` without a trading pair when the taker and NATS valuations are enabled. In Rust, `TakerConfig::rate_subjects` is optional. Use `None` for the pair-dependent default, `Some(subjects)` for explicit subscriptions or `Some(vec![])` to disable them. `with_moose_depth_pairs` activates the same depth client validation as configured pairs.
 
 The reference planner can submit the same pair again on any eligible event, including from another sender while a previous attempt is pending. It shares available balances and capacity across candidates in a single batch. Use the planner hooks for any desired retry or duplicate policy. Maker scheduling remains independent. A maker action can specify `fallback_for_bundle` to defer an identical price publication only when that taker tag secured a price sequence in the same action batch. Optional bundles carry a complete `UnbundledTakerQuote` for late fallback, including payment, sender tier, minimum, expiry and gas limit. Required price legs cannot be dropped.
 

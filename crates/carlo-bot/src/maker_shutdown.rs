@@ -222,6 +222,7 @@ impl MakerShutdownController {
     ) -> Result<ConfirmedMakerDisable> {
         let _guard = self.serialize.lock().await;
         let mut progress = DisableProgress::default();
+        let mut rejected_updaters = 0;
         let mut next_report = Instant::now() + Duration::from_secs(5);
         let poll_interval = self.cfg.poll_interval.max(Duration::from_millis(10));
 
@@ -233,7 +234,22 @@ impl MakerShutdownController {
         );
 
         loop {
-            match self.check_or_submit_once(phase, &mut progress, issued_through).await {
+            let before = progress.next_signer_idx;
+            match self
+                .check_or_submit_once(phase, &mut progress, issued_through)
+                .await
+            {
+                // Only a rejection after selecting an updater consumes its turn.
+                // Rotate immediately, even at the same head.
+                Err(err) if progress.next_signer_idx != before && updater_rejected(&err) => {
+                    rejected_updaters += 1;
+                    if rejected_updaters == self.signers.len() {
+                        return Err(err.context(format!(
+                            "maker disable unconfirmed during {phase}, all updaters rejected"
+                        )));
+                    }
+                    continue;
+                }
                 Ok(Some(confirmed)) => {
                     info!(
                         phase,
@@ -278,6 +294,7 @@ impl MakerShutdownController {
                     }
                 }
             }
+            rejected_updaters = 0;
             tokio::time::sleep(poll_interval).await;
         }
     }
@@ -497,8 +514,23 @@ impl std::fmt::Display for PermanentDisableError {
 }
 impl std::error::Error for PermanentDisableError {}
 
+fn updater_rejected(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let reason = cause.to_string().to_ascii_lowercase();
+        [
+            "insufficient funds",
+            "invalid sender",
+            "invalid signature",
+            "cannot sign maker disable",
+            "execution reverted",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+    })
+}
+
 fn terminal_disable_error(error: &anyhow::Error) -> bool {
-    if error.is::<PermanentDisableError>() {
+    if error.is::<PermanentDisableError>() || updater_rejected(error) {
         return true;
     }
     // RPC and transport adapters may wrap provider rejections. Connectivity, fork
@@ -509,8 +541,6 @@ fn terminal_disable_error(error: &anyhow::Error) -> bool {
             "unexpected propamm layout version",
             "invalid chain id",
             "chain id mismatch",
-            "invalid sender",
-            "invalid signature",
             "method not found",
             "invalid params",
             "unauthorized",
@@ -520,8 +550,6 @@ fn terminal_disable_error(error: &anyhow::Error) -> bool {
             "invalid api key",
             "unsupported transaction type",
             "intrinsic gas too low",
-            "insufficient funds",
-            "execution reverted",
             "invalid argument",
             "rpc request rejected permanently",
         ]
@@ -1069,6 +1097,102 @@ mod tests {
             assert!(confirmed.paused, "admin pause bit must never be cleared");
             assert_eq!(confirmed.submitted_txs, 2);
         });
+    }
+
+    #[tokio::test]
+    async fn shutdown_rotates_after_an_unfunded_updater_and_reports_exhaustion() {
+        struct FirstUnfunded(MockTransport);
+        impl TxTransport for FirstUnfunded {
+            fn name(&self) -> &'static str {
+                "mock-two-updaters"
+            }
+            fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
+                if env.sender == test_signer().address() {
+                    Box::pin(async { anyhow::bail!("insufficient funds for gas * price + value") })
+                } else {
+                    self.0.send_raw_tx(env)
+                }
+            }
+        }
+        for (first_unfunded, has_funded) in [(false, true), (true, true), (true, false)] {
+            let head = MockBlock {
+                number: 100,
+                hash: [0xa0; 32],
+                base_fee_wei: 50_000_000_000,
+                control: build_control_word(2, 2, 5, 100, 0x0f, false, true),
+                metadata: build_metadata_word(3),
+                price_words: vec![build_price_word(
+                    encode_price_usd(1.).unwrap(),
+                    encode_price_usd(0.05).unwrap(),
+                )],
+            };
+            let mut st = MockChainState {
+                latest: head.clone(),
+                finalized: head.clone(),
+                by_hash: HashMap::new(),
+                by_number: HashMap::new(),
+                nonce: 7,
+                on_send_advance: Some(Box::new(|st, env| {
+                    let (seq, enabled, sides, _, _) = decode_push_prices_from_raw_tx(&env.raw_tx);
+                    assert!(!enabled);
+                    let next = MockBlock {
+                        number: 101,
+                        hash: [0xa1; 32],
+                        control: build_control_word(2, 2, seq, 101, sides, false, enabled),
+                        ..st.latest.clone()
+                    };
+                    st.record_block(next.clone());
+                    st.latest = next.clone();
+                    st.finalized = next;
+                })),
+            };
+            st.record_block(head);
+            let state = Arc::new(StdMutex::new(st));
+            let (url, server) = spawn_mock_rpc(Arc::clone(&state)).await;
+            let transport = Arc::new(FirstUnfunded(MockTransport {
+                state,
+                sent: Arc::new(StdMutex::new(Vec::new())),
+            }));
+            let other = LocalSigner::from_hex(&format!("0x{:064x}", 2)).unwrap();
+            let ctrl = MakerShutdownController::new(
+                RpcClient::new(vec![url]).unwrap(),
+                transport,
+                if !has_funded {
+                    vec![test_signer()]
+                } else if first_unfunded {
+                    vec![test_signer(), other]
+                } else {
+                    vec![other]
+                },
+                MakerShutdownConfig {
+                    chain_id: 143,
+                    prop_amm: [0x42; 20],
+                    gas: GasConfig::default(),
+                    replacement_bump_pct: 15,
+                    validity_blocks: 16,
+                    fastlane_gas_overhead: 285_000,
+                    timeout: None,
+                    poll_interval: Duration::from_millis(20),
+                },
+            );
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), ctrl.confirm_disabled("shutdown", 8))
+                    .await
+                    .expect("shutdown must finish after exhausting updaters");
+            server.abort();
+            if !has_funded {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("all updaters rejected"));
+                assert!(err.root_cause().to_string().contains("insufficient funds"));
+                continue;
+            }
+            assert_eq!(
+                result
+                    .expect("an available updater should confirm shutdown")
+                    .sequence,
+                9
+            );
+        }
     }
 
     #[test]

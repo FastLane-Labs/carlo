@@ -21,6 +21,7 @@
 
 use crate::chain_feed::{
     ChainBlockHead, ChainLog, ChainTxInclusion, PoolDeltaOutcome, apply_prop_amm_log,
+    apply_taker_policy_log,
 };
 use crate::sender_pool::SenderAccountSnapshot;
 use crate::snapshot::DecodedPoolSnapshot;
@@ -401,12 +402,43 @@ impl ProposalTree {
             || (block_hash != [0u8; 32] && self.rejected_keys.contains(&ProposalKey(block_hash)))
     }
 
+    // getPoolData excludes the separate taker policy. Only this proposal or its
+    // own parent can supply that observation. Never copy it from an active sibling.
+    fn restore_taker_spread(
+        &self,
+        key: ProposalKey,
+        parent: Option<ProposalKey>,
+        pool: &mut Arc<DecodedPoolSnapshot>,
+        logs: &[ChainLog],
+    ) {
+        let taker = pool.taker_contract;
+        if taker == [0; 20] {
+            return;
+        }
+        let mut spread = pool.taker_default_spread_units.or_else(|| {
+            self.nodes
+                .get(&key)
+                .or_else(|| parent.and_then(|p| self.nodes.get(&p)))
+                .filter(|node| node.pool.taker_contract == taker)
+                .and_then(|node| node.pool.taker_default_spread_units)
+        });
+        // The last matching update wins. The snapshot already includes all pool logs.
+        for log in logs.iter().rev() {
+            if apply_taker_policy_log(taker, &mut spread, log) {
+                break;
+            }
+        }
+        if pool.taker_default_spread_units != spread {
+            Arc::make_mut(pool).taker_default_spread_units = spread;
+        }
+    }
+
     /// Seeds or replaces the active tip from an authoritative canonical snapshot (startup, RPC
     /// polling block, or completed background recovery resnapshot).
     pub fn seed_canonical(
         &mut self,
         head: ChainBlockHead,
-        pool: Arc<DecodedPoolSnapshot>,
+        mut pool: Arc<DecodedPoolSnapshot>,
         sender_overlays: Option<BTreeMap<[u8; 20], SenderProposalOverlay>>,
         allow_lower_height: bool,
     ) -> Result<ProposalKey, &'static str> {
@@ -437,6 +469,7 @@ impl ProposalTree {
             // never prune the new canonical head and rewind state backwards.
             self.clear_cached_nodes_except(key);
         }
+        self.restore_taker_spread(key, parent_key, &mut pool, &[]);
         let highest_seq = pool.price_sequence;
         let seq = self.alloc_seq();
         let mut node = ProposalNode {
@@ -446,7 +479,7 @@ impl ProposalTree {
             pool,
             senders,
             dirty_senders: BTreeSet::new(),
-            deferred_inclusions: Vec::new(),
+            deferred_inclusions: self.take_deferred_inclusions(&key).unwrap_or_default(),
             highest_applied_price_seq: highest_seq,
             block_ended: true,
             seq,
@@ -478,7 +511,7 @@ impl ProposalTree {
         }
 
         // Complete snapshot (RPC polling or full-snapshot ChainFeed): install directly.
-        if let Some(snap) = snapshot {
+        if let Some(mut snap) = snapshot {
             let reorg_detected = self.detect_reorg(&head, key);
             if reorg_detected {
                 self.bump_epoch();
@@ -494,6 +527,7 @@ impl ProposalTree {
             if parent_key.is_none() {
                 self.clear_cached_nodes_except(key);
             }
+            self.restore_taker_spread(key, parent_key, &mut snap, logs);
             let highest_seq = snap.price_sequence;
             let seq = self.alloc_seq();
             let mut node = ProposalNode {
@@ -503,7 +537,7 @@ impl ProposalTree {
                 pool: snap,
                 senders,
                 dirty_senders: BTreeSet::new(),
-                deferred_inclusions: Vec::new(),
+                deferred_inclusions: self.take_deferred_inclusions(&key).unwrap_or_default(),
                 highest_applied_price_seq: highest_seq,
                 block_ended: true,
                 seq,

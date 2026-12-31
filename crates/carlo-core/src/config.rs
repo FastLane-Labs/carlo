@@ -994,12 +994,27 @@ pub struct TakerConfig {
     /// Optional explicit Monte valuation key for native MON USD price (defaults to configured WMON token).
     #[serde(default)]
     pub mon_valuation_key: Option<String>,
-    /// Direct NATS JSON subjects supplying onchain market rates (default: ["prop_amm.taker_rate.*"]).
-    #[serde(default = "default_taker_rate_subjects")]
-    pub rate_subjects: Vec<String>,
+    /// Direct NATS market rates. Omission selects the wildcard only for configured
+    /// pairs. An explicit list (including an empty list) always takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_subjects: Option<Vec<String>>,
     /// Directed pairs eligible for taker execution.
     #[serde(default)]
     pub pairs: Vec<TakerPairConfig>,
+}
+
+impl TakerConfig {
+    /// Resolve NATS subscriptions for the selected consumers at startup.
+    pub fn rate_subjects(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        match &self.rate_subjects {
+            Some(subjects) => subjects.clone(),
+            None if self.pairs.is_empty() => Vec::new(),
+            None => vec!["prop_amm.taker_rate.*".to_owned()],
+        }
+    }
 }
 
 impl Default for TakerConfig {
@@ -1028,7 +1043,7 @@ impl Default for TakerConfig {
             max_trade_usd: default_taker_max_trade_usd(),
             stale_market_rate_ms: default_stale_valuation_ms(),
             mon_valuation_key: None,
-            rate_subjects: default_taker_rate_subjects(),
+            rate_subjects: None,
             pairs: Vec::new(),
         }
     }
@@ -1937,9 +1952,6 @@ fn default_taker_min_trade_usd() -> f64 {
 fn default_taker_max_trade_usd() -> f64 {
     f64::MAX
 }
-fn default_taker_rate_subjects() -> Vec<String> {
-    vec!["prop_amm.taker_rate.*".to_owned()]
-}
 fn default_reuse_after_blocks() -> u64 {
     5
 }
@@ -1957,6 +1969,23 @@ fn default_metrics_bind_addr() -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn omitted_rate_subjects_require_a_consumer() {
+        let mut taker: TakerConfig = toml::from_str("").unwrap();
+        assert!(taker.rate_subjects().is_empty());
+        let explicit: TakerConfig =
+            toml::from_str(r#"rate_subjects = ["prop_amm.taker_rate.*"]"#).unwrap();
+        assert_eq!(explicit.rate_subjects(), ["prop_amm.taker_rate.*"]);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/quickstart.toml");
+        taker.pairs = BotConfig::load_with_options(&path, true)
+            .unwrap()
+            .taker
+            .pairs;
+        assert_eq!(taker.rate_subjects(), ["prop_amm.taker_rate.*"]);
+        taker.rate_subjects = Some(vec![]);
+        assert!(taker.rate_subjects().is_empty());
+    }
 
     #[test]
     fn selected_depth_client_and_broadcaster_validate_their_own_settings() {

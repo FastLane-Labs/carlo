@@ -901,11 +901,7 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
             valuation_subjects: cfg.monte.valuation_subjects.clone(),
             offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
             side_control_subjects: cfg.monte.side_control_subjects.clone(),
-            taker_rate_subjects: if cfg.taker.enabled && !cfg.taker.pairs.is_empty() {
-                cfg.taker.rate_subjects.clone()
-            } else {
-                Vec::new()
-            },
+            taker_rate_subjects: cfg.taker.rate_subjects(),
             allowed_strategy_ids: cfg.monte.allowed_strategy_ids.clone(),
             known_valuation_keys: cfg
                 .monte

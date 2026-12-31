@@ -1309,13 +1309,13 @@ mod tests {
         );
         assert!(
             cfg.taker
-                .rate_subjects
+                .rate_subjects()
                 .iter()
                 .any(|s| s == "signal.carlo_quickstart.wmon_dex_bid_usd")
         );
         assert!(
             cfg.taker
-                .rate_subjects
+                .rate_subjects()
                 .iter()
                 .any(|s| s == "signal.carlo_quickstart.wmon_dex_ask_usd")
         );
