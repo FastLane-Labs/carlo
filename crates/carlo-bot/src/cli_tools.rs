@@ -1240,21 +1240,35 @@ pub struct SetupPlanOptions {
 // Work with the supplied decimal values. Rounding to whole tokens first can
 // exceed a requested cap by orders of magnitude for high-value tokens.
 fn setup_cap_raw(usd: f64, price: f64, decimals: u8) -> Option<u128> {
-    fn ratio(v: f64) -> Option<(u128, u32)> {
+    fn ratio(v: f64) -> Option<(u128, i32)> {
         if !v.is_finite() || v <= 0.0 {
             return None;
         }
         let s = v.to_string();
-        let precision = s.split_once('.').map_or(0, |(_, f)| f.len() as u32);
-        Some((s.replace('.', "").parse().ok()?, precision))
+        let precision = s.split_once('.').map_or(0, |(_, f)| f.len());
+        let digits = s.replace('.', "");
+        let significant = digits.trim_end_matches('0');
+        let zeros = digits.len() - significant.len();
+        Some((significant.parse().ok()?, precision as i32 - zeros as i32))
     }
     let (amount, a) = ratio(usd)?;
     let (price, p) = ratio(price)?;
-    let d = u32::from(decimals) + p;
-    let denom = price.checked_mul(10u128.checked_pow(a.saturating_sub(d))?)?;
-    let raw =
-        carlo_core::wire::mul_div_u128(amount, 10u128.checked_pow(d.saturating_sub(a))?, denom);
-    (raw > 0 && raw < u128::MAX).then_some(raw)
+    let scale = i32::from(decimals) + p - a;
+    let mut raw = amount / price;
+    if scale < 0 {
+        raw /= 10u128.checked_pow(scale.unsigned_abs())?;
+    } else {
+        // Append one decimal digit of the quotient at a time. The
+        // remainder is smaller than the price significand, even when
+        // the unreduced power of ten would overflow.
+        let mut remainder = amount % price;
+        for _ in 0..scale {
+            remainder *= 10;
+            raw = raw.checked_mul(10)?.checked_add(remainder / price)?;
+            remainder %= price;
+        }
+    }
+    (raw > 0).then_some(raw)
 }
 pub async fn cmd_plan_setup(config: &Path, opts: SetupPlanOptions) -> Result<()> {
     let (cfg, ignored) = BotConfig::load_with_diagnostics(config, opts.allow_template)?;
@@ -2065,6 +2079,42 @@ mod tests {
         assert_eq!(setup_cap_raw(1.0, 3.0, 6), Some(333333));
         assert_eq!(setup_cap_raw(0.125, 1.0, 18), Some(125000000000000000));
         assert_eq!(setup_cap_raw(0.0001, 100000.0, 8), None);
+        assert_eq!(setup_cap_raw(12.56, 1., 0), Some(12));
+        assert_eq!(setup_cap_raw(1e100, 1e100, 18), Some(10u128.pow(18)));
+        assert_eq!(setup_cap_raw(1e100, 1., 18), None);
+        for invalid in [0., -1., f64::NAN, f64::INFINITY] {
+            assert_eq!(setup_cap_raw(invalid, 1., 6), None);
+            assert_eq!(setup_cap_raw(1., invalid, 6), None);
+        }
+    }
+
+    #[test]
+    fn setup_emits_representable_cap_for_small_decimal_price() {
+        let price = 0.000_012_345_678_901_234_568;
+        let expected = 810_000_007_290_000_059_130_000_473u128;
+        assert_eq!(setup_cap_raw(10_000., price, 18), Some(expected));
+        let example =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let cfg = BotConfig::load_with_options(&example, true).unwrap();
+        let opts = SetupPlanOptions {
+            enable_tokens: vec![],
+            enable_pairs: vec![],
+            enable_shadow_first: true,
+            token_cap_usd: 10_000.,
+            category_cap_usd: 10_000.,
+            taker_address: None,
+            ref_prices_usd: std::collections::BTreeMap::from([("WMON".to_owned(), price)]),
+            allow_template: true,
+            offline: true,
+        };
+        let script =
+            render_setup_plan(&cfg, None, &[], &BTreeSet::new(), None, None, None, &opts).unwrap();
+        assert!(
+            script
+                .lines()
+                .any(|line| line.contains("setInventoryCaps(")
+                    && line.contains(&expected.to_string()))
+        );
     }
     #[test]
     fn init_keys_writes_dotenv_without_overwriting_unless_forced() {
