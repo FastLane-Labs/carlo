@@ -24,7 +24,7 @@ use carlo_bot::signals::unix_now_ns;
 use carlo_bot::strategy::{
     DefaultExecutionPricer, DefaultRiskPolicy, DefaultSendScheduler, ExecutionPricer,
     MakerCadenceBaseline, MakerScheduleDecision, RiskPolicy, SendScheduler, StandardStrategy,
-    Strategy, TakerScheduleDecision,
+    Strategy, TakerPolicyOverlay, TakerScheduleDecision,
 };
 use carlo_bot::world::WorldState;
 use carlo_core::cadence::UpdateRoute;
@@ -50,6 +50,16 @@ struct VolatilityHaltRiskPolicy {
     max_abs_vol: f64,
 }
 
+impl VolatilityHaltRiskPolicy {
+    fn high_volatility(&self, world: &WorldState) -> bool {
+        let max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
+        world
+            .signals
+            .get_aux(&self.aux_key, world.now, max_age)
+            .is_some_and(|v| v.abs() > self.max_abs_vol)
+    }
+}
+
 impl RiskPolicy for VolatilityHaltRiskPolicy {
     fn name(&self) -> &'static str {
         "volatility-halt-risk-policy"
@@ -57,14 +67,21 @@ impl RiskPolicy for VolatilityHaltRiskPolicy {
 
     fn compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool> {
         let mut compromised = self.inner.compute_compromised_categories(world);
-        let max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
-        if let Some(v) = world.signals.get_aux(&self.aux_key, world.now, max_age)
-            && v.abs() > self.max_abs_vol
+        if self.high_volatility(world)
             && let Some(cat0) = compromised.first_mut()
         {
-            *cat0 = true; // halt category 0 across BOTH Maker and Taker
+            *cat0 = true; // Maker quotes only
         }
         compromised
+    }
+
+    // Omit this override to keep the Taker policy independent of the Maker halt.
+    fn evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay {
+        let mut policy = self.inner.evaluate_taker_policy(world);
+        if self.high_volatility(world) {
+            policy.blocked_categories = vec![true]; // category 0
+        }
+        policy
     }
 }
 

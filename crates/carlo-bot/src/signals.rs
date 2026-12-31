@@ -857,8 +857,11 @@ impl SignalState {
     }
 
     /// Returns allowed side bits (`SIDE_BID | SIDE_ASK`) for `(strategy_id, key)`.
-    /// Unconfigured keys allow both sides; configured side controls fail closed (`0`) if invalid,
-    /// older than `max_age` (monotonic OR source wall-clock), or excessively future-skewed.
+    /// Unconfigured keys allow both sides. Invalid controls allow neither.
+    /// Grants and restrictions persist until changed or cleared. With
+    /// `runtime.expire_side_permissions`, stale or future-skewed controls allow
+    /// neither side. Maker uses these bits by default. Taker opts in with
+    /// `runtime.taker_side_controls`.
     #[inline]
     pub fn allowed_sides_scoped(
         &self,

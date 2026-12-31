@@ -53,7 +53,7 @@ Carlo separates **pure trading decisions** from **async network I/O** so you can
 | --- | --- | --- |
 | **Full Control (1 Trait)** | `Strategy` (`&mut self`) | Bespoke HFT/arb engines wanting direct control over all `Event`s and `Action`s |
 | **Modular Default** | `StandardStrategy` (4 sub-traits) | Keeping Carlo's Maker + Moose Taker defaults while replacing only one piece: |
-| ↳ Risk & Wrappers | `RiskPolicy` (`DefaultRiskPolicy`) | Category halts (Maker + Taker), Maker pricing/sides, Lane 2 risk & Lane 4 wrapper triggers, Taker overlays |
+| ↳ Risk & Wrappers | `RiskPolicy` (`DefaultRiskPolicy`) | Maker quotes via `compute_compromised_categories`, independent Taker restrictions via `evaluate_taker_policy`, Lane 2 risk and Lane 4 wrapper triggers |
 | ↳ Execution Pricing | `ExecutionPricer` (`DefaultExecutionPricer`) | FastLane bids, PGA priority tips, EIP-1559 caps, Taker surplus-vs-gas economics |
 | ↳ Send Scheduling | `SendScheduler` (`DefaultSendScheduler`) | Maker cadence, Taker timing, `send_at` deadlines, wake timers, quiet windows |
 | ↳ Taker Planning | `TakerPlanner` (`MooseTakerPlanner` / `NoopTakerPlanner`) | Custom Taker sizing, batching, or non-Moose venues |

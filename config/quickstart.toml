@@ -108,6 +108,7 @@ spread_move_pct = 30.0
 
 [cadence.fastlane]
 enabled = true
+# Maker bid. Taker auction and priority payments are configured separately.
 bid_mon = 0.01
 
 [cadence.fastlane.triggers]
@@ -127,6 +128,10 @@ moose_api_url = "https://api.moose.trade"
 moose_aggregator_address = "0xD1B844a2443704BCB2f737A7434513437438B65e"
 taker_volume_buffer = 0.25
 required_surplus_gas_multiplier = 1.20
+# These are spending caps. Omitted fastlane_bid_pct and pga_tip_pct both
+# default to zero. The configured gas priority fee still applies to PGA.
+# Required price refreshes bundle even with optional bundle_fresh_prices off.
+# A custom ExecutionPricer can opt into bid recovery via taker_min_out.
 max_fastlane_bid_mon = 10.0
 max_pga_tip_mon = 2.0
 min_trade_usd = 50.0

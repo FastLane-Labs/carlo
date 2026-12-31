@@ -1052,8 +1052,7 @@ min_priority_fee_gwei = 0.0
 #   Depends on: live `baseFee`, `min_pga_priority_fee_gwei`, and competing searcher PGA tips on
 #   non-FastLane Monad validators.
 #   Depended on by: inclusion ordering vs. arbitrageurs on non-FastLane blocks (~50% of leaders!).
-#   Default: 55.0 (places tx well above normal 10% flow without blindly paying multi-x tips;
-#   note that onchain `DEFENSE_CONFIG` tier1 starts taxing *swappers* above 50% baseFee!).
+#   Default: 55.0. Onchain execution friction starts disabled on new pools.
 #   Range: min 0.0% | max unbounded (practical: 50.0-200.0% depending on TVL & competition).
 #   Increase (e.g. 150.0%): beats more competing arbitrageurs on non-FastLane leaders during
 #   sharp jumps (critical for high-TVL pools), at higher MON cost per urgent non-FastLane tx.
@@ -1177,6 +1176,14 @@ reuse_after_blocks = 5
 #   Increase (e.g. 100): slightly fewer RPC calls, slower detection of manual EOA top-ups.
 #   Decrease (e.g. 3): faster idle balance discovery; slightly higher RPC calls per EOA.
 idle_poll_interval_blocks = 15
+
+# SenderTier::HighBalance prefers these updater addresses. Standard prefers
+# the other updaters. Each can fall back to the other tier. Specific is exact.
+# The default taker pricer requests Any.
+# high_balance_senders = []
+
+# Minimum replacement percentage. Zero keeps only the minimum tx increment.
+# replacement_bump_pct = 15
 
 # proportional_replacement_tip — When replacing an unmined nonce whose bumped maxFeePerGas exceeds
 #   the desired fee cap, proportionally scale the desired priority tip as well (default: true; set
@@ -1659,7 +1666,7 @@ min_net_surplus_usd = 0.0
 # extra_edge_bps — Optional extra spread/edge (in bps) enforced onchain inside `minAmountOut`.
 #   The default 0.0 inherits the contract's defaultExtraSpreadUnits. Local sizing uses
 #   the observed default when available. An explicit nonzero value overrides it.
-#   Rounded hundredths of a basis point must be in 0..999999.
+#   Rounded hundredths of a basis point must be in 0..=999999 (inclusive).
 extra_edge_bps = 0.0
 
 # allow_risk_credit / max_risk_credit_bps — Mirror of `PropAMMMooseTaker` risk policy.
@@ -1692,8 +1699,10 @@ wrapper_gas_overhead = 650000
 
 # execution_gas_headroom_pct / min_execution_gas / max_execution_gas — Tuning knobs for the
 #   `Trade.executionGas` engine budget selected from Moose's streamed `gasBands` (automatically
-#   bounded to Moose `DirectSwapPolicy`'s [500_000, 20_000_000] limits; orders triggering Moose's
-#   shared direct+multi-hop corridor receive a 12,500,000 engine gas floor up to `max_execution_gas`).
+#   bounded to Moose DirectSwapPolicy's [500_000, 20_000_000] limits).
+#   The shared-route 12,500,000 estimate is opt-in via RouteGasModel.shared_depth
+#   in Rust. This percentage pads the engine estimate. gas.auto_gas_headroom_pct
+#   applies separately to modeled Maker and estimated maintenance gas.
 #   Defaults: execution_gas_headroom_pct = 0.0, min_execution_gas = 500000, max_execution_gas = 20000000.
 execution_gas_headroom_pct = 0.0
 min_execution_gas = 500000
@@ -1775,7 +1784,7 @@ enabled = true
 bind_addr = "127.0.0.1:9108"
 
 # =============================================================================
-# [runtime] — Deterministic Core, Threading, Queue, Backoff & Timing Knobs
+# [runtime] — Deterministic Core, Threading, Queue & Timing Knobs
 # =============================================================================
 # Runtime settings
 [runtime]
@@ -1785,7 +1794,7 @@ rpc_timeout_ms = 5000
 # checks source age and future skew independently of time since arrival.
 source_future_skew_ms = 5000
 leader_max_age_ms = 2000
-# Retain the last declared side restrictions unless live permission is required.
+# Retain the last declared side grants and restrictions unless fresh permission is required.
 # Set taker_side_controls to apply those permissions to taking as well.
 expire_side_permissions = false
 taker_side_controls = false

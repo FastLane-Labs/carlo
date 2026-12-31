@@ -133,7 +133,9 @@ Tune related parameters together so you don't accidentally over-defend (zero fil
 
 ## 7. Onchain Execution Defenses (`DEFENSE_CONFIG`, Slot 3)
 
-All fields start at zero on new deployments. The example below is opt-in. Defenses are configured by `admin` via `PropAMM.setDefenseConfig(...)` and applied **only on swap settlement** (never on `makerQuoteExactInput` quotes):
+New pools start with execution friction disabled and all fields zero. Existing pools retain their settings. The admin calls `PropAMM.setDefenseConfig(...)` with the complete configuration. To charge friction, set `enabled` and enable the desired checks. Set FastLane friction in 0.01 bp units. For priority fees, supply three nondecreasing ratio thresholds in bps, the friction for each tier and the zero-base-fee amount. A same-block discount requires a positive divisor and an amount to subtract after division, which can be zero.
+
+These example values are opt-in. They affect swap settlement only. Displayed quotes exclude execution friction.
 
 | Field | Example | Effect |
 | --- | --- | --- |

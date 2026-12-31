@@ -102,7 +102,7 @@ All four sub-traits take `&mut self` (no `Mutex` needed) and `&WorldState`:
 
 ### `RiskPolicy`
 Defined in [`crates/carlo-bot/src/strategy/risk.rs`](../crates/carlo-bot/src/strategy/risk.rs):
-- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` identifies affected maker categories. Set `blocked_categories` in the taker overlay independently.
+- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` identifies affected maker categories. To apply a restriction to taking as well, override `evaluate_taker_policy` and set the corresponding `blocked_categories` bit. The [custom strategy example](../crates/carlo-bot/examples/custom_strategy.rs) uses both hooks for category 0.
 - `evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan>` — Maker prices, spreads, and `sides_mask`.
 - `evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay` — `halt_all_taking`, `blocked_categories`, `extra_edge_bps`, `allow_risk_credit`, side overrides, and valuation overlays.
 - `should_push_risk`, `needs_rpc_lending_for_risk`, `build_risk_input_sync` — Lane 2 (`pushRiskParams`) control (return `false` from `needs_rpc_lending_for_risk` for zero-RPC synchronous builds).
@@ -113,12 +113,14 @@ Defined in [`crates/carlo-bot/src/strategy/risk.rs`](../crates/carlo-bot/src/str
 Defined in [`crates/carlo-bot/src/strategy/pricer.rs`](../crates/carlo-bot/src/strategy/pricer.rs):
 - `price_maker(...) -> MakerExecutionPrice`, `price_maintenance(...) -> TxFeeQuote`, `price_taker(...) -> TakerFireDecision`.
 - `price_taker_route(...)` prices the chosen route using its transaction gas limit. A direct send uses its own gas budget even when the first choice was a bundle or an auction.
-- `taker_min_out(...)` returns the settlement floor by default. An optional increase applies to both the inner trade and the wrapper. Use `auction_options(...)` and `taker_bid_funded_by_contract(...)` to control auction execution and funding.
+- `taker_min_out(...)` returns the settlement floor by default. To recover a contingent FastLane bid, override `ExecutionPricer::taker_min_out` and add the bid in raw output units (`bid_wei / 1e18 × raw_per_mon`, rounded up) to the floor for that payment. The result applies to both the inner trade and the wrapper. Use `auction_options(...)` and `taker_bid_funded_by_contract(...)` to control auction execution and funding.
+
+The default `taker_sender_tier` returns `SenderTier::Any`. The `HighBalance` and `Standard` tiers prefer the configured `senders.high_balance_senders` subset and its complement, respectively. Either can use the other tier when the preferred senders are unavailable. `Specific(address)` requires that sender.
 
 ### `SendScheduler`
 Defined in [`crates/carlo-bot/src/strategy/scheduler.rs`](../crates/carlo-bot/src/strategy/scheduler.rs):
 - `decide_maker(...) -> MakerScheduleDecision` supports release at `send_at: Option<Instant>`.
-- `decide_taker(world, pair_label, expected_surplus_usd, window: RangeInclusive<u64>)` selects the target and expiry within the executable window before pricing and ranking.
+- `decide_taker(world, pair_label, expected_surplus_usd, window: RangeInclusive<u64>)` selects the target and expiry before pricing and ranking. The inclusive window runs from the later of `head + 1` and `anchor + 1` through `anchor + MOOSE_MAX_ANCHOR_LAG_BLOCKS`. The default scheduler clamps `head + max(1, lookahead_blocks)` to that window and sets expiry to the selected block.
 - `next_wake_at(&self, world)`, `is_quiet_window(&self, world)` (defers background RPC maintenance), `is_fastlane_enabled(&self, world, target_block)`.
 - Sync lifecycle hooks: `on_block`, `on_proposal_rejected`, `on_tx_broadcast` (pre-send `sent_at`), `on_tx_included`.
 

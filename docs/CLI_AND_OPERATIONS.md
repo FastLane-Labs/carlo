@@ -43,9 +43,12 @@ The two binaries run **different** readiness checks:
 
 Run `check-config --strict` after removing `cadence.eval_interval_ms`, `senders.rpc_poll_interval_ms`, `taker.cooldown_ms` and the six `runtime` keys matching `{price,lane,taker}_backoff_{base,max}_ms`.
 
-- Omitted taker settings now give zero volume haircut, a 1× gas cost hurdle, no notional band and zero surplus shares for auction bids and PGA tips. Configured tip floors and spending caps still apply. The sample profiles explicitly select some different values.
+- Both side grants and restrictions persist until changed or cleared. Set `runtime.expire_side_permissions = true` to require fresh permissions. Set `runtime.taker_side_controls = true` separately to apply controls to Taker as well as Maker.
+- Omitted taker settings now give zero volume haircut, a 1× gas cost hurdle, no notional band and zero surplus shares for auction bids and PGA tips. A zero `pga_tip_pct` leaves the configured priority fee in effect, subject to the total spending cap. The quickstart explicitly selects a trade band, volume buffer, gas hurdle and spending caps. To recover a bid through the output floor, override [`ExecutionPricer::taker_min_out`](./CUSTOM_MODULES_GUIDE.md#executionpricer).
 - Required price refreshes still bundle. Set `taker.bundle_fresh_prices = true` to bundle optional refreshes. Both Moose fee fields must be known to price a route. A zero fee is valid when explicitly reported.
-- Zero base fee headroom blocks apply no multiplier. A zero execution gas headroom percentage adds no padding.
+- Zero base fee headroom blocks apply no multiplier. `taker.execution_gas_headroom_pct` pads the Moose engine estimate. The 12.5M shared-route estimate requires `RouteGasModel.shared_depth`. `gas.auto_gas_headroom_pct` pads modeled or estimated transaction gas for Maker and maintenance operations. Both accept zero.
+- `senders.replacement_bump_pct` defaults to 15. Zero removes the percentage increase while retaining the minimum transaction increment. `senders.proportional_replacement_tip` controls whether the desired tip scales with a raised replacement fee cap. See [sender selection and scheduling](./CUSTOM_MODULES_GUIDE.md#executionpricer).
+- Rust hosts should handle the `Result` from `RpcPollingChainFeed::new`. `spawn_process_shutdown_signals()` returns `(shutdown, prepare, force_cancel)`. Pass the third receiver to `RuntimeBuilder::with_shutdown_cancellation` so the initial stop can finish Maker confirmation. A repeated stop explicitly cancels the wait.
 - A zero encoded taker spread inherits `defaultExtraSpreadUnits`. The planner uses the observed value at bootstrap and resnapshot and applies policy events when provided by the feed. If unavailable, the local estimate omits the unknown spread. The contract still applies it on settlement. `doctor` reports the effective spread and the MON fee valuation source.
 - An explicit `taker.mon_valuation_key` selects that source exclusively. With no explicit key, the planner uses the live WMON valuation.
 - `senders.refill.enabled` and `runtime.confirm_maker_disable_on_startup` default to false. Managed shutdown confirmation defaults to true. Omitting a lending debt target leaves it unmanaged during routine rebalancing. Set a zero target to request repayment.
@@ -253,7 +256,7 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 
 - `bid: false` stops buying the token; `ask: false` stops selling it; `null` clears the override.
 - Side controls normally apply to maker quotes. Set `runtime.taker_side_controls = true` to apply them to taking.
-- Invalid controls close both sides for the affected token. The last valid permissions persist across age expiry by default. Set `runtime.expire_side_permissions = true` to close both sides after `risk.stale_valuation_ms`.
+- Invalid controls close both sides for the affected token. The last valid grants and restrictions both persist until changed or cleared by default. Set `runtime.expire_side_permissions = true` to close both sides after `risk.stale_valuation_ms`.
 - Without a source timestamp, freshness uses time since arrival. With a timestamp, the source must also be within the age budget and no more than `runtime.source_future_skew_ms` ahead of the local clock.
 - `runtime.feed_gap_hold_ms = 0` gives the in-process feed guard a one-nanosecond hold.
 
