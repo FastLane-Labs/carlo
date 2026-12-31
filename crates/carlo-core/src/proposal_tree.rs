@@ -44,12 +44,13 @@ pub struct ProposalKey(pub [u8; 32]);
 /// Recent rejection identities in insertion order. Eviction drops one marker at a time.
 #[derive(Clone, Debug, Default)]
 pub struct RecentProposals {
-    keys: HashSet<ProposalKey>,
+    // Each rejected ID has a history slot. Several slots can refer to the same hash.
+    keys: HashMap<ProposalKey, usize>,
     order: std::collections::VecDeque<(ProposalKey, Option<ProposalKey>)>,
 }
 impl RecentProposals {
     pub fn contains(&self, key: &ProposalKey) -> bool {
-        self.keys.contains(key)
+        self.keys.contains_key(key)
     }
     pub fn clear(&mut self) {
         self.keys.clear();
@@ -60,32 +61,43 @@ impl RecentProposals {
     }
     pub fn record_with_hash(&mut self, key: ProposalKey, hash: [u8; 32], capacity: usize) {
         let alias = (hash != [0; 32] && hash != key.0).then_some(ProposalKey(hash));
-        if self.keys.contains(&key) || alias.is_some_and(|k| self.keys.contains(&k)) {
-            if let Some(alias) = alias {
-                let missing = if self.keys.contains(&key) { alias } else { key };
-                if !self.keys.contains(&missing)
-                    && let Some(entry) = self
-                        .order
-                        .iter_mut()
-                        .find(|(id, h)| (*id == key || *id == alias) && h.is_none())
-                {
-                    entry.1 = Some(missing);
-                    self.keys.insert(missing);
-                }
+        if self.contains(&key) {
+            // An ID-only rejection can acquire its hash later.
+            if let Some(hash) = alias
+                && let Some((_, slot)) = self.order.iter_mut().find(|(id, _)| *id == key)
+                && slot.is_none()
+            {
+                *slot = Some(hash);
+                *self.keys.entry(hash).or_default() += 1;
             }
             return;
         }
-        self.keys.insert(key);
-        if let Some(alias) = alias {
-            self.keys.insert(alias);
+        self.keys.insert(key, 1);
+        if let Some(hash) = alias {
+            // Complete a hash-only rejection in place. A different ID already paired
+            // with this hash keeps its own slot.
+            if self.contains(&hash)
+                && let Some(entry) = self
+                    .order
+                    .iter_mut()
+                    .find(|(id, h)| *id == hash && h.is_none())
+            {
+                *entry = (key, Some(hash));
+                return;
+            }
+            *self.keys.entry(hash).or_default() += 1;
         }
         self.order.push_back((key, alias));
         if self.order.len() > capacity.saturating_mul(8)
             && let Some((old, alias)) = self.order.pop_front()
         {
-            self.keys.remove(&old);
-            if let Some(alias) = alias {
-                self.keys.remove(&alias);
+            for k in [Some(old), alias].into_iter().flatten() {
+                if let Some(count) = self.keys.get_mut(&k) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.keys.remove(&k);
+                    }
+                }
             }
         }
     }
@@ -1625,6 +1637,32 @@ mod tests {
             assert_eq!((pending.receipts.len(), pending.inclusions.len()), (1, 1));
         }
         assert_eq!(tree.pending.remove(&key(1)).unwrap().accounts.len(), 1);
+    }
+
+    #[test]
+    fn rejected_ids_share_a_hash_until_the_last_id_is_evicted() {
+        let key = |n| ProposalKey([n; 32]);
+        let mut rejected = RecentProposals::default();
+        let hash = key(42);
+        // A hash-only rejection can be completed later without consuming another slot.
+        rejected.record(hash, 1);
+        rejected.record_with_hash(key(1), hash.0, 1);
+        rejected.record_with_hash(key(2), hash.0, 1);
+        rejected.record_with_hash(key(1), hash.0, 1);
+        for id in 3..=8 {
+            rejected.record(key(id), 1);
+        }
+        assert!(rejected.contains(&key(1)));
+        assert!(rejected.contains(&key(2)));
+        assert!(rejected.contains(&hash));
+
+        rejected.record(key(9), 1);
+        assert!(!rejected.contains(&key(1)));
+        assert!(rejected.contains(&key(2)));
+        assert!(rejected.contains(&hash));
+        rejected.record(key(10), 1);
+        assert!(!rejected.contains(&key(2)));
+        assert!(!rejected.contains(&hash));
     }
 
     #[test]

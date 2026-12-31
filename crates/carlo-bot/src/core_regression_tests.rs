@@ -5687,39 +5687,38 @@ fn tx_observed_separates_speculative_feed_order_from_reconciled_tx_included() {
     );
     assert_eq!(core.buffered_inclusions_len(), 1);
 
-    // 2. Late third-party inclusion tagged with an already-rejected proposal is ignored.
-    let _ = core.step(
-        Event::Chain {
-            event: ChainEvent::ProposalRejected {
-                block_number: 101,
-                block_hash: [0x21; 32],
-                proposal_id: Some([0x21; 32]),
-                reason: "timeout".to_owned(),
+    // 2. Both rejected IDs must suppress late receipts even when they share a block hash.
+    for id in [0x21, 0x22] {
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::ProposalRejected {
+                    block_number: 101,
+                    block_hash: [0x23; 32],
+                    proposal_id: Some([id; 32]),
+                    reason: "timeout".to_owned(),
+                },
+                from_fallback: false,
             },
-            from_fallback: false,
-        },
-        t0 + Duration::from_millis(3),
-        now_ns + 3_000_000,
-    );
-    let _ = core.step(
-        Event::Chain {
-            event: ChainEvent::TxIncluded(ChainTxInclusion {
-                tx_hash: [0x12; 32],
-                sender: external_sender,
-                nonce: 100,
-                status: true,
-                block_number: 101,
-                proposal_id: Some([0x21; 32]),
-                gas_used: 21_000,
-                effective_gas_price: 50_000_000_000,
-                ..Default::default()
-            }),
-            from_fallback: false,
-        },
-        t0 + Duration::from_millis(4),
-        now_ns + 4_000_000,
-    );
+            t0 + Duration::from_millis(3),
+            now_ns + 3_000_000,
+        );
+    }
+    for (id, inc) in [(0x21, external_inc), (0x22, tracked_inc)] {
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::TxIncluded(ChainTxInclusion {
+                    tx_hash: [id; 32],
+                    proposal_id: Some([id; 32]),
+                    ..inc
+                }),
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(4),
+            now_ns + 4_000_000,
+        );
+    }
     assert_eq!(core.strategy.observed.len(), 2);
+    assert_eq!(core.buffered_inclusions_len(), 1);
 
     // 3. Activating proposal 0x20 replays the buffered tracked receipt BEFORE the zero-cost
     //    fallback: nonce advances 4 -> 5, EXACT gas_limit * effective_gas_price is deducted, and
