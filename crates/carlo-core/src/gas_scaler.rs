@@ -1,8 +1,9 @@
 //! Automatic gas limit scaling for PropAMM update transactions.
 //!
-//! Computes conservative gas limits automatically from the active `(token_count, category_count)`
-//! and optionally tightens or raises them against live `eth_estimateGas` observations whenever
-//! `registry_generation` changes (no manual gas-limit editing when tokens are added or retired).
+//! Computes deterministic gas limits from the active `(token_count, category_count)` plus
+//! `auto_gas_headroom_pct` (no manual gas-limit editing when tokens are added or retired), and
+//! exposes `observe_*` hooks so custom hosts that choose to run `eth_estimateGas` calibration
+//! can tighten or raise limits per `registry_generation`.
 
 use crate::wire::{COVARIANCE_PER_WORD, MAX_TOKENS, PAIR_SPREAD_PER_WORD};
 
@@ -49,9 +50,10 @@ impl GasScaler {
         }
     }
 
-    /// Record a live `eth_estimateGas` (or mined `gasUsed`) observation for `pushPrices(bytes)`.
-    /// Tracks access-list and non-access-list observations separately so `PAGE0_ACCESS_LIST_GAS`
-    /// is never double-counted when calibrating with `use_access_list = true`.
+    /// Record an `eth_estimateGas` observation for `pushPrices(bytes)` (note: Monad receipts report
+    /// `gasUsed == gasLimit`, so only `eth_estimateGas` observations should be fed here, never
+    /// mined receipt `gasUsed`). Tracks access-list and non-access-list observations separately so
+    /// `PAGE0_ACCESS_LIST_GAS` is never double-counted when calibrating with `use_access_list = true`.
     pub fn observe_price_gas(&mut self, generation: u32, gas: u64, with_access_list: bool) {
         let slot = if with_access_list {
             &mut self.observed_price_with_al

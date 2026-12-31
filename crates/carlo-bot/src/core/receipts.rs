@@ -179,8 +179,13 @@ impl<S: Strategy> EngineCore<S> {
                 self.pre_broadcast_timed_out.remove(&meta.dispatch_id);
                 self.world.publications.remove_dispatch(meta.dispatch_id);
                 if let Some((pair_key, _)) = meta.taker_pair {
-                    self.strategy
-                        .on_taker_confirmed(pair_key, false, self.world.now);
+                    self.strategy.on_taker_confirmed_at_block(
+                        pair_key,
+                        false,
+                        None,
+                        self.world.chain.chain_epoch(),
+                        self.world.now,
+                    );
                 }
                 if let Some(head) = self.world.head() {
                     cmds.push(Command::PollSenders {
@@ -556,15 +561,21 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(lane) = meta.publication_lane
             && let Some(snap) = self.world.pool().cloned()
         {
-            let (applied, risk_meta, confirmed_seq) = self.world.publications.on_lane_inclusion(
-                lane,
-                meta.dispatch_id,
-                meta.publication_seq,
-                &self.world.prop_amm,
-                &snap,
-                inc,
-                self.world.now,
-            );
+            let allow_price_revert_backoff = !meta.is_fastlane
+                && meta
+                    .publication_valid_until_block
+                    .is_none_or(|v| inc.block_number <= v);
+            let (applied, risk_meta, confirmed_seq) =
+                self.world.publications.on_lane_inclusion_routed(
+                    lane,
+                    meta.dispatch_id,
+                    meta.publication_seq,
+                    &self.world.prop_amm,
+                    &snap,
+                    inc,
+                    allow_price_revert_backoff,
+                    self.world.now,
+                );
             self.world.telemetry.on_maker_tx_outcome(
                 lane,
                 applied,
@@ -597,8 +608,13 @@ impl<S: Strategy> EngineCore<S> {
             let filled = inc.status
                 && !inc.has_fastlane_call_failed(&self.world.prop_amm)
                 && inc.has_taker_execution_completed(&self.world.prop_amm);
-            self.strategy
-                .on_taker_confirmed(pair_key, filled, self.world.now);
+            self.strategy.on_taker_confirmed_at_block(
+                pair_key,
+                filled,
+                Some(inc.block_number),
+                self.world.chain.chain_epoch(),
+                self.world.now,
+            );
             self.world.telemetry.on_taker_outcome(
                 &pair_label,
                 filled,

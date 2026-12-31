@@ -98,6 +98,18 @@ pub trait Strategy: 'static {
     fn on_taker_dispatched(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_taker_dispatch_error(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_taker_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), _succeeded: bool, _now: Instant) {}
+    /// Block- and epoch-aware taker confirmation callback (`block_number = Some(blk)` on inclusion,
+    /// `None` on receipt timeout). Defaults to [`Self::on_taker_confirmed`] for backwards compatibility.
+    fn on_taker_confirmed_at_block(
+        &mut self,
+        pair_key: ([u8; 20], [u8; 20]),
+        succeeded: bool,
+        _block_number: Option<u64>,
+        _chain_epoch: u64,
+        now: Instant,
+    ) {
+        self.on_taker_confirmed(pair_key, succeeded, now);
+    }
     fn on_risk_confirmed(&mut self, _risk_seq: u32, _block_number: u64) {}
     fn on_wrappers_confirmed(&mut self, _wrapper_seq: u32, _block_number: u64) {}
     /// Invoked synchronously by Core whenever an emitted `Action` is rejected before broadcast
@@ -328,15 +340,7 @@ impl StandardStrategy {
             }
         };
         risk::apply_xstock_holds_to_plan(world, snap, &mut plan);
-        // Urgent side pulls (closing currently active onchain sides) MUST bypass ordinary Lane 1
-        // failure backoff so stale or halted quotes are always withdrawn immediately!
         let is_urgent_side_pull = (snap.sides_mask & !plan.sides_mask) != 0;
-        if world.shadow_mode != ShadowMode::Local
-            && !is_urgent_side_pull
-            && world.publications.is_backed_off(LANE_PRICES, world.now)
-        {
-            return;
-        }
         let (last_sent_block, last_sent_prices, last_sides_mask) =
             if world.shadow_mode == ShadowMode::Local {
                 (
@@ -366,6 +370,16 @@ impl StandardStrategy {
         );
         let mut route = sched.route;
         if route == UpdateRoute::Skip {
+            return;
+        }
+        // Lane 1 failure backoff throttles only routine heartbeats / regular refreshes; urgent
+        // price moves (`UrgentFastLane` / `UrgentPgaFallback`) and active side pulls MUST always
+        // bypass backoff so stale or hazardous quotes are updated immediately!
+        if world.shadow_mode != ShadowMode::Local
+            && !is_urgent_side_pull
+            && matches!(route, UpdateRoute::RegularDirect { .. })
+            && world.publications.is_backed_off(LANE_PRICES, world.now)
+        {
             return;
         }
         let actual_fl = if sched.target_block == lookahead_target {
@@ -704,6 +718,18 @@ impl Strategy for StandardStrategy {
 
     fn on_taker_confirmed(&mut self, pair_key: ([u8; 20], [u8; 20]), succeeded: bool, now: Instant) {
         self.taker.on_tx_confirmed(pair_key, succeeded, now);
+    }
+
+    fn on_taker_confirmed_at_block(
+        &mut self,
+        pair_key: ([u8; 20], [u8; 20]),
+        succeeded: bool,
+        block_number: Option<u64>,
+        chain_epoch: u64,
+        now: Instant,
+    ) {
+        self.taker
+            .on_tx_confirmed_at_block(pair_key, succeeded, block_number, chain_epoch, now);
     }
 
     fn on_risk_confirmed(&mut self, risk_seq: u32, block_number: u64) {

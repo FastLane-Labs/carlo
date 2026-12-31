@@ -1847,6 +1847,29 @@ pub fn patch_moose_taker_swap_calldata(
     out
 }
 
+/// Updates both `minAmountOutFloor` and the inner `MooseAggregator.swapDirect(Trade, bytes)`
+/// `Trade.minAmountOut` word **in place** (zero allocations) inside calldata produced by
+/// [`encode_moose_taker_swap_calldata`] wrapping [`encode_moose_swap_direct_from_preencoded`].
+///
+/// Returns `true` when the expected canonical ABI layout was verified and patched.
+#[inline]
+pub fn patch_moose_taker_swap_min_out_in_place(calldata: &mut [u8], min_amount_out: u128) -> bool {
+    const INNER_START: usize = 132;
+    const TRADE_MIN_OUT_START: usize = INNER_START + 164; // 4 (sel) + 64 (trade off) + 96 (word 3)
+    if calldata.len() < TRADE_MIN_OUT_START + 32
+        || calldata[..4] != *SEL_EXECUTE_MOOSE_SWAP
+        || calldata[4..36] != Word::from_u64(96).0
+        || calldata[INNER_START..INNER_START + 4] != *SEL_MOOSE_SWAP_DIRECT
+        || calldata[INNER_START + 4..INNER_START + 36] != Word::from_u64(64).0
+    {
+        return false;
+    }
+    let word = Word::from_u128(min_amount_out).0;
+    calldata[68..100].copy_from_slice(&word);
+    calldata[TRADE_MIN_OUT_START..TRADE_MIN_OUT_START + 32].copy_from_slice(&word);
+    true
+}
+
 /// ABI-encode `PropAMMMooseTaker.estimateIdealVolume(address,address,uint256,(uint256,uint256,uint256,uint256)[],uint16,uint256,uint256)`.
 pub fn encode_moose_taker_estimate_volume_call(
     token_in: [u8; 20],
@@ -3086,5 +3109,26 @@ mod tests {
             recover_moose_direct_plan_signer(&plan_hash, &sig97).unwrap(),
             signer.address()
         );
+
+        // In-place `minAmountOut` patching must match full re-encoding bit-for-bit.
+        let mut patched = encode_moose_taker_swap_calldata(&swap_direct, 50, 120_000_000_000_000_000_000);
+        let new_min_out = 123_456_789_012_345_678_901_234u128;
+        assert!(patch_moose_taker_swap_min_out_in_place(&mut patched, new_min_out));
+        let fresh_swap_direct = encode_moose_swap_direct_from_preencoded(
+            usdc,
+            wmon,
+            1_000_000_000,
+            new_min_out,
+            &quote_id,
+            1_750_000_020,
+            100,
+            &block_hash,
+            1_500_000,
+            &routes_tail,
+            &xstocks_tail,
+            &sig97,
+        );
+        let fresh_wrapped = encode_moose_taker_swap_calldata(&fresh_swap_direct, 50, new_min_out);
+        assert_eq!(patched, fresh_wrapped);
     }
 }

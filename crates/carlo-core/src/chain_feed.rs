@@ -199,6 +199,13 @@ impl ChainTxInclusion {
         })
     }
 
+    /// Returns `true` if `prop_amm` emitted `FastLaneCallFailed`.
+    ///
+    /// Note that on mainnet FastLane (`AuctionHandler.bidWrapper` with `payBidOnFail = false`),
+    /// returning `false` from `fastLaneCall` reverts the callback sub-frame, discarding
+    /// `FastLaneCallFailed` in favor of `AuctionHandler`'s `RelayBidFailed`. Prefer positive
+    /// completion logs ([`Self::has_maker_page_updated`] / [`Self::has_taker_execution_completed`])
+    /// to determine whether an update or taker swap actually applied.
     pub fn has_fastlane_call_failed(&self, prop_amm: &[u8; 20]) -> bool {
         let topic0 = *topics::FASTLANE_CALL_FAILED;
         self.logs

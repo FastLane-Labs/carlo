@@ -2465,4 +2465,57 @@ contract PropAMMTest is Test {
         (uint256 liveOutAfter,) = amm.makerQuoteExactInput(address(usdc), address(weth), 1_000e6);
         assertEq(liveOutAfter, shadowOut, "live quote must match shadowSimulateSwap bit-for-bit");
     }
+
+    function testMockFastLaneAuctionRevertsSubframeAndEmitsRelayBidFailedOnFalse() public {
+        _bootstrapTwoTokenPool();
+
+        // Build an expired pushPrices call that causes `fastLaneCall` to return `(false, reason)`.
+        uint64[] memory prices = new uint64[](2);
+        prices[0] = P.encodePrice(1e18);
+        prices[1] = P.encodePrice(2_100e18);
+        bytes memory expiredPayload =
+            _packPricesWithExpiry(++priceSeq, true, 0x0f, uint32(block.number - 1), prices);
+        bytes memory pushCall = abi.encodeCall(PropAMM.pushPrices, (expiredPayload));
+
+        vm.deal(updater1, 5 ether);
+        uint256 callerBefore = updater1.balance;
+        uint256 auctionBefore = address(auction).balance;
+        uint256 ammBefore = address(amm).balance;
+
+        // Mainnet `AuctionHandler.bidWrapper` reverts its sub-frame when `fastLaneCall` returns
+        // `false`, rolling back state/logs emitted inside the callback and emitting `RelayBidFailed`.
+        vm.expectEmit(true, false, false, false, address(auction));
+        emit MockFastLaneAuction.RelayBidFailed(address(amm), "");
+        vm.prank(updater1);
+        (bool ok, bytes memory reason) = auction.relay{value: 1 ether}(address(amm), updater1, 1 ether, pushCall);
+
+        assertFalse(ok, "expired FastLane pushPrices must fail");
+        assertGt(reason.length, 0, "failure reason must be surfaced");
+        assertEq(updater1.balance, callerBefore, "failed FastLane relay must refund msg.value");
+        assertEq(address(auction).balance, auctionBefore, "auction must retain 0 MON on failure");
+        assertEq(address(amm).balance, ammBefore, "AMM balance must be unchanged on failure");
+
+        // Prove the sub-frame itself actually reverted (not just PropAMM's inner self-call):
+        // a target that mutates storage before returning `(false, ...)` MUST have its storage write
+        // rolled back by `MockFastLaneAuction.relay`.
+        MockStatefulFastLaneFalseTarget statefulTarget = new MockStatefulFastLaneFalseTarget();
+        vm.expectEmit(true, false, false, true, address(auction));
+        emit MockFastLaneAuction.RelayBidFailed(address(statefulTarget), bytes("aborted"));
+        vm.prank(updater1);
+        (bool ok2, bytes memory reason2) =
+            auction.relay{value: 1 ether}(address(statefulTarget), updater1, 1 ether, "");
+        assertFalse(ok2);
+        assertEq(reason2, bytes("aborted"));
+        assertEq(statefulTarget.touched(), 0, "reverting sub-frame must roll back callback storage/logs");
+        assertEq(updater1.balance, callerBefore, "failed relay must refund msg.value");
+    }
+}
+
+contract MockStatefulFastLaneFalseTarget {
+    uint256 public touched;
+
+    function fastLaneCall(address, uint256, bytes calldata) external payable returns (bool, bytes memory) {
+        touched = 1;
+        return (false, bytes("aborted"));
+    }
 }
