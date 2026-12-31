@@ -531,21 +531,12 @@ impl<S: Strategy> EngineCore<S> {
             return;
         };
         if meta.kind == carlo_core::execution::TxKind::XStockMultiplierSync && inc.status {
-            for log in &inc.logs {
-                if log.address == self.world.prop_amm
-                    && log.topics.first()
-                        == Some(&*carlo_core::wire::topics::MAKER_MULTIPLIER_UPDATED)
-                    && let Some(topic) = log.topics.get(1)
-                    && let Some(word) = log.data.get(..32)
+            // A successful no-op emits no log. Keep the exact request until
+            // canonical pool state covers the inclusion, even for header receipts.
+            for (_, _, state) in self.world.multiplier_syncs.values_mut() {
+                if matches!(*state, crate::world::SyncProgress::Pending(id) if id == meta.dispatch_id)
                 {
-                    let token = topic[12..].try_into().unwrap();
-                    let mult = u128::from_be_bytes(word[16..].try_into().unwrap());
-                    // An older receipt must not displace a newer, different request.
-                    if !self.world.multiplier_syncs.get(&token).is_some_and(|&(_, _, state)| {
-                        matches!(state, crate::world::SyncProgress::Pending(id) if id != meta.dispatch_id && self.world.in_flight.get_by_id(id).is_some())
-                    }) {
-                        self.world.multiplier_syncs.insert(token, (self.world.chain.chain_epoch(), mult, crate::world::SyncProgress::Included(inc.block_number)));
-                    }
+                    *state = crate::world::SyncProgress::Included(inc.block_number);
                 }
             }
         }

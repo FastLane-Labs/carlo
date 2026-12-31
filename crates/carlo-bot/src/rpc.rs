@@ -1075,10 +1075,7 @@ impl RpcClient {
     pub async fn read_xstock_issuer_multiplier_at(&self, token: [u8; 20], block_tag: &str) -> Result<u128> {
         let sel = *SEL_GET_CURRENT_MULTIPLIER;
         let ret = self.eth_call_at(token, &sel, block_tag).await?;
-        if ret.len() < 32 {
-            bail!("short getCurrentMultiplier response ({} bytes)", ret.len());
-        }
-        Ok(u128_from_word(&ret[0..32]))
+        decode_multiplier(&ret).context("invalid getCurrentMultiplier tuple")
     }
 
     /// Reads initial Backed xStock multiplier schedules (`getCurrentMultiplier()` + raw slots
@@ -1127,13 +1124,18 @@ impl RpcClient {
                     .and_then(|s| parse_hex_word(s).ok())
                     .map(|w| w.0)
             };
-            let (Some(live), Some(last), Some(new), Some(activation)) =
-                (word(0), word(1), word(2), word(3))
+            let live = results
+                .get(base)
+                .and_then(|r| r.as_ref().ok())
+                .and_then(Value::as_str)
+                .and_then(|s| parse_hex_bytes(s).ok())
+                .and_then(|data| decode_multiplier(&data));
+            let (Some(live_mult), Some(last), Some(new), Some(activation)) =
+                (live, word(1), word(2), word(3))
             else {
                 out.unavailable.push(tok);
                 continue;
             };
-            let live_mult = u128_from_word(&live);
             let last_mult = u128_from_word(&last);
             let new_mult = u128_from_word(&new);
             let act_time = u64::from_be_bytes(activation[24..].try_into().unwrap());
@@ -1835,6 +1837,12 @@ fn parse_rpc_chain_logs(val: &Value) -> Result<Vec<ChainLog>> {
     Ok(out)
 }
 
+// IXStock.getCurrentMultiplier returns three uint256 words. Only the first
+// enters the local schedule, whose multiplier is represented as u128.
+fn decode_multiplier(data: &[u8]) -> Option<u128> {
+    (data.len() == 96 && data[..16] == [0; 16]).then(|| u128_from_word(&data[..32]))
+}
+
 fn parse_hex_word(s: &str) -> Result<Word> {
     let raw = parse_hex_bytes(s)?;
     if raw.is_empty() {
@@ -2266,7 +2274,12 @@ mod tests {
                                 }
                                 let method = it["method"].as_str().unwrap_or("");
                                 let result = if method == "eth_call" {
-                                    format!("0x{}", hex::encode(Word::from_u128(m_old).0))
+                                    let mut tuple = hex::encode(Word::from_u128(m_old).0);
+                                    if it["params"][0]["to"] != format_address(&[0x97; 20]) {
+                                        tuple.push_str(&hex::encode(Word::from_u128(m_new).0));
+                                        tuple.push_str(&hex::encode(Word::from_u64(act_ts).0));
+                                    }
+                                    format!("0x{tuple}")
                                 } else {
                                     let slot = it["params"][1].as_str().unwrap_or("");
                                     match slot {
@@ -2313,10 +2326,10 @@ mod tests {
 
         // 1. Cold-start batched schedule read captures pending future split from slots 0x106/0x10b/0x10c.
         let seeded = client
-            .read_xstock_schedules_at(&[spyx, [0x98; 20]], "0x64", Some(act_ts - 60))
+            .read_xstock_schedules_at(&[spyx, [0x97; 20], [0x98; 20]], "0x64", Some(act_ts - 60))
             .await
             .unwrap();
-        assert_eq!(seeded.unavailable, vec![[0x98; 20]]);
+        assert_eq!(seeded.unavailable, vec![[0x97; 20], [0x98; 20]]);
         let seeded = seeded.observed;
         assert_eq!(seeded.len(), 1);
         assert_eq!(seeded[0].0, spyx);

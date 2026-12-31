@@ -12531,3 +12531,123 @@ async fn overflow_uses_queue_budget_and_leaves_outcome_delivery_independent() {
     assert_eq!(delivered, 64);
     assert!(!rx.has_pending());
 }
+
+#[test]
+fn multiplier_receipts_reconcile_without_logs() {
+    use carlo_core::xstock::XStockTokenSchedule;
+    for success in [true, false] {
+        let mut world = bundle_fixture(false);
+        let (now, ns) = (world.now, world.now_unix_ns);
+        let mut snap = two_token_snap(100, 1);
+        for token in &mut snap.tokens {
+            token.is_rebasing = true;
+            token.stored_multiplier = 1_000_000_000_000_000_000;
+        }
+        let token = snap.tokens[0].address;
+        let schedule = XStockTokenSchedule {
+            last_multiplier: 2_000_000_000_000_000_000,
+            scheduled_multiplier: 2_000_000_000_000_000_000,
+            observed_event: true,
+            ..Default::default()
+        };
+        world
+            .chain
+            .seed_canonical(head_id(100, 0x10, 0x09, now), Arc::new(snap), None, true)
+            .unwrap();
+        world.senders = Some(sender_pool(6, 0, 100).0);
+        let strategy = StandardStrategy::defaults(&world.cfg);
+        let mut core = EngineCore::new(world, strategy);
+
+        core.world
+            .xstock_multipliers
+            .seed_rpc_schedules(&[(token, schedule)]);
+        assert_eq!(
+            core.world.pending_xstock_syncs(),
+            vec![(token, schedule.last_multiplier)]
+        );
+        let cmds = core.step(Event::TimerTick, now, ns);
+        assert!(cmds.iter().any(|cmd|matches!(cmd,Command::SubmitTx(tx) if tx.kind == carlo_core::execution::TxKind::XStockMultiplierSync)));
+        assert!(core.world.pending_xstock_syncs().is_empty());
+
+        let dispatch = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d)
+                    if d.kind == carlo_core::execution::TxKind::XStockMultiplierSync =>
+                {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let hash = [0x77; 32];
+        let _ = core.step(
+            Event::TxBroadcast {
+                dispatch_id: dispatch.dispatch_id,
+                client_tag: dispatch.client_tag,
+                sender: dispatch.assignment.address,
+                nonce: dispatch.assignment.nonce,
+                tx_hash: hash,
+                sent_at: now,
+                returned_at: now,
+                effective_fee_cap: dispatch.assignment.effective_fee_cap,
+                effective_tip_cap: dispatch.assignment.effective_tip_cap,
+            },
+            now,
+            ns,
+        );
+        let cmds = core.step(
+            Event::Chain {
+                event: ChainEvent::TxIncluded(ChainTxInclusion {
+                    tx_hash: hash,
+                    sender: dispatch.assignment.address,
+                    nonce: dispatch.assignment.nonce,
+                    status: success,
+                    block_number: 101,
+                    ..Default::default()
+                }),
+                from_fallback: false,
+            },
+            now,
+            ns,
+        );
+        let more = core.step(Event::TimerTick, now, ns);
+        let retried = cmds.iter().chain(&more).any(|cmd| {
+            matches!(cmd,Command::SubmitTx(tx)
+            if tx.kind==carlo_core::execution::TxKind::XStockMultiplierSync)
+        });
+        assert_eq!(retried, !success);
+        if !success {
+            continue;
+        }
+        // A new issuer value is independent of the completed request.
+        let newer = XStockTokenSchedule {
+            last_multiplier: 3,
+            scheduled_multiplier: 3,
+            ..schedule
+        };
+        core.world
+            .xstock_multipliers
+            .seed_rpc_schedules(&[(token, newer)]);
+        assert_eq!(core.world.pending_xstock_syncs(), vec![(token, 3)]);
+        core.world
+            .xstock_multipliers
+            .seed_rpc_schedules(&[(token, schedule)]);
+        assert!(core.world.pending_xstock_syncs().is_empty());
+        core.world.chain.bump_epoch();
+        assert_eq!(
+            core.world.pending_xstock_syncs(),
+            vec![(token, schedule.last_multiplier)]
+        );
+        let mut applied = core.world.pool().unwrap().as_ref().clone();
+        applied.block_number = 101;
+        applied.tokens[0].stored_multiplier = schedule.last_multiplier;
+        core.world.chain.apply_block(
+            core.world.prop_amm,
+            head_id(101, 0x11, 0x10, now),
+            &[],
+            Some(Arc::new(applied)),
+        );
+        assert!(core.world.pending_xstock_syncs().is_empty());
+    }
+}
