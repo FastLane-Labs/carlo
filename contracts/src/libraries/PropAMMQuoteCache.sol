@@ -181,9 +181,7 @@ library PropAMMQuoteCache {
             _buildContextView(tokenIn, tokenOut, true, false, ctx, ep);
             uint256 maxAmount = I.amountAtMultiplier(type(uint128).max, ctx.inputMultiplier);
             uint256 rawTokenCap = Caps.decode(uint24(S.field(S.TOKEN_CAP, ctx.tokenIn.index, 24, 10)));
-            uint256 quoteTokenCap =
-                rawTokenCap == 0 ? 0 : Math.mulDiv(rawTokenCap, Caps.QUOTE_PERCENT, 100, Math.Rounding.Ceil) - 1;
-            tokenLimit = Math.min(maxAmount, quoteTokenCap);
+            tokenLimit = Math.min(maxAmount, rawTokenCap);
         }
         buyLimit = ctx.outputBalance > ctx.curve.outputDust ? ctx.outputBalance - ctx.curve.outputDust : 0;
         if (ctx.outputBalance != 0 && ctx.inputBalance < tokenLimit) {
@@ -1183,14 +1181,10 @@ library PropAMMQuoteCache {
         uint256 rawCatCap = Caps.decode(uint24(S.field(S.CATEGORY_CAP, ctx.tokenIn.category, 24, 10)));
 
         if (needQuote) {
-            uint256 quoteTokenCap =
-                rawTokenCap == 0 ? 0 : Math.mulDiv(rawTokenCap, Caps.QUOTE_PERCENT, 100, Math.Rounding.Ceil) - 1;
-            uint256 quoteCatCap =
-                rawCatCap == 0 ? 0 : Math.mulDiv(rawCatCap, Caps.QUOTE_PERCENT, 100, Math.Rounding.Ceil) - 1;
             ctx.quoteCaps = _copyCapsWithLimits(
                 base,
-                Math.min(maxAmount, Math.max(base.inputBalance, quoteTokenCap)),
-                Math.max(quoteCatCap, baseCatUsd)
+                Math.min(maxAmount, Math.max(base.inputBalance, rawTokenCap)),
+                Math.max(rawCatCap, baseCatUsd)
             );
         }
 

@@ -612,6 +612,29 @@ contract PropAMMTest is Test {
     // 4. Configurable Defenses (Storage Slot 3) + Block-Age Widening
     // -------------------------------------------------------------------------
 
+    function testQuoteCapsMatchSettlementLimit() public {
+        _bootstrapTwoTokenPool();
+        vm.startPrank(admin);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(usdc);
+        uint256[] memory caps = new uint256[](1);
+        caps[0] = 1 << 39; // exactly representable
+        amm.setInventoryCaps(tokens, caps, new uint8[](0), new uint256[](0));
+        vm.stopPrank();
+        uint256 room = caps[0] - usdc.balanceOf(address(amm));
+        (uint256 quoted,) = amm.makerQuoteExactInput(address(usdc), address(weth), room);
+        assertGt(quoted, 0);
+        amm.preheatMakerQuote(address(usdc), address(weth));
+        (uint256 cached,) = amm.makerQuoteExactInputCached(address(usdc), address(weth), room);
+        assertEq(cached, quoted);
+        vm.expectRevert("maker: balance");
+        amm.makerQuoteExactInputCached(address(usdc), address(weth), room + 1);
+        vm.expectRevert("maker: balance");
+        amm.makerQuoteExactInput(address(usdc), address(weth), room + 1);
+    }
     function testConfigurableDefensesAndAgeWidening() public {
         _bootstrapTwoTokenPool();
         vm.startPrank(admin);
@@ -633,6 +656,15 @@ contract PropAMMTest is Test {
         (uint256 quoteAge2,) = amm.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
         assertEq(quoteAge2, (((2000e18 * (1_000_000 - 900)) / 1_000_000) * 1e18) / upperEthPrice);
 
+        S.DefenseConfig memory profile = amm.getDefenseConfig();
+        assertFalse(profile.enabled || profile.fastlaneEnabled || profile.priorityFeeEnabled || profile.sameBlockDiscountEnabled);
+        profile.enabled = true;
+        profile.fastlaneEnabled = true;
+        profile.priorityFeeEnabled = true;
+        profile.tier3RatioBps = 15000;
+        profile.tier3FrictionUnits = 1200;
+        vm.prank(admin);
+        amm.setDefenseConfig(profile);
         // Priority fee defense WITH FastLane enabled (FastLane is inactive, so priority-fee tier3 governs
         // cleanly without requiring fastlaneEnabled = false or Monad-specific cold-access heuristics):
         // gasPrice = 3 * baseFee (priorityFee = 2 * baseFee > 1.5x tier3) -> 12 bp raw penalty.

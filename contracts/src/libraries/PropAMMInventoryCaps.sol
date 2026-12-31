@@ -8,9 +8,8 @@ import {PropAMMPoolData as P} from "./PropAMMPoolData.sol";
 import {PropAMMRoutingMath as M} from "./PropAMMRoutingMath.sol";
 import {IERC_LiquidityInterface} from "../interfaces/IERC7815.sol";
 
-/// @notice Gross token and category inventory caps (90% on quote, 100% on settle).
+/// @notice Gross token and category inventory caps for quotes and settlement.
 library PropAMMInventoryCaps {
-    uint8 internal constant QUOTE_PERCENT = 90;
     uint24 internal constant INFINITY = type(uint24).max;
 
     event MakerPageUpdated(uint8 indexed lane, bytes payload, uint256 control);
@@ -41,9 +40,8 @@ library PropAMMInventoryCaps {
         return uint24(amount >> shift) | uint24(shift << 16);
     }
 
-    function limit(uint16 first, uint8 index, bool quote) private view returns (uint256 value) {
+    function limit(uint16 first, uint8 index) private view returns (uint256 value) {
         value = decode(uint24(S.field(first, index, 24, 10)));
-        if (quote && value != 0) value = Math.mulDiv(value, QUOTE_PERCENT, 100, Math.Rounding.Ceil) - 1;
     }
 
     function setInventoryCaps(
@@ -93,7 +91,7 @@ library PropAMMInventoryCaps {
         view
         returns (uint256 sellLimit, uint256 buyLimit)
     {
-        uint256 tokenLimit = Math.min(I.amountByIndex(inIndex, type(uint128).max), limit(S.TOKEN_CAP, inIndex, true));
+        uint256 tokenLimit = Math.min(I.amountByIndex(inIndex, type(uint128).max), limit(S.TOKEN_CAP, inIndex));
         buyLimit = outputBalance > curve.outputDust ? outputBalance - curve.outputDust : 0;
         if (outputBalance != 0 && inputBalance < tokenLimit) {
             sellLimit = Math.min(curve.inputLimit, tokenLimit - inputBalance);

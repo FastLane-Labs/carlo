@@ -16,7 +16,7 @@ Every time a trader swaps `tokenIn` → `tokenOut` against your `PropAMM`, the c
 3. **Inventory skew (Kelly risk):** Charge extra when a swap increases your net exposure (counting onchain balances, target holdings, lending borrows, and offchain CEX shorts). Never subsidize below fair value (`penalty >= 0`).
 4. **Size & wrapper fees:** Charge a smooth quadratic fee on large swaps (`volume_rate_bps_per_1000_usd`), plus optional wrapper fees/rebates if you list multiple variants of the same asset (e.g., `aUSD` alongside `USDC`).
 5. **Execution defenses (swaps only):** Add extra friction on high-tip / FastLane-auction searchers without worsening displayed retail quotes.
-6. **Hard physical caps:** Reject any trade that would push gross pool holdings above `TOKEN_CAP` or `CATEGORY_CAP` (90% on quotes, 100% on settlement).
+6. **Hard physical caps:** Reject any trade that would push gross pool holdings above `TOKEN_CAP` or `CATEGORY_CAP` (same cap on quotes and settlement).
 
 ---
 
@@ -57,7 +57,7 @@ For an exact-input swap of `amountIn` of `tokenIn` (category $c_{\text{in}}$) fo
    $\text{budget} = \text{available}_3 - \text{entryCost}(\text{notionalUsd})$; `outputForBudget(budget)` solves `outputUsd`, then $\text{amountOut} = \lfloor \text{outputUsd} \cdot 10^{\text{decOut}} / \text{priceOut} \rfloor$.
 7. **Onchain Execution Defenses** *(swaps only; NOT applied to `makerQuoteExactInput`)*:
    $$\text{amountOut}_{\text{final}} = \text{amountOut} \cdot (1 - \text{executionFriction}) - \text{outputDust}$$
-8. **Gross Inventory Caps:** Enforced at **90%** on quotes and **100%** on settlement (Section 6).
+8. **Gross Inventory Caps:** Enforced at **100%** on quotes and **100%** on settlement (Section 6).
 
 ---
 
@@ -124,7 +124,7 @@ Tune related parameters together so you don't accidentally over-defend (zero fil
 ## 6. Inventory Caps & Rebasing xStocks
 
 - **Gross physical ceilings:** `TOKEN_CAP` (raw token units) and `CATEGORY_CAP` (USD WAD) count **physical holdings inside `PropAMM`** — they never subtract hedges or target holdings.
-- **90% quote / 100% settle:** Quotes cap at 90% of the limit to prevent reverts from minor drift before settlement.
+- Quoting and settlement use the same packed caps. Settlement can still fail if inventory changes after the quote.
 - **Native MON + WMON:** Native MON counts toward WMON's `CATEGORY_CAP` and Kelly exposure, not WMON's ERC-20 `TOKEN_CAP`.
 - **Always fund with `depositToken` (or call `syncInventory`):** Non-endpoint category members read Page 0's `INVENTORY` ledger; raw transfers without `syncInventory` are invisible to shared-category caps and Kelly math.
 - **Rebasing xStocks (`is_rebasing = true`):** Tracked in immutable shares (`S.INVENTORY`) × `S.MULTIPLIER` in MIP-8 Page 0. Swaps, quotes, and `takerPricingContext` verify the live `getCurrentMultiplier()` for any traded xStock (cached once per token per transaction in EIP-1153 transient storage; non-traded xStocks trust Page 0 storage with zero external calls) and fail closed with `"xstock: multiplier stale"` if the issuer rebased. `carlo-bot` tracks issuer multipliers strictly via events — execution-events storage writes (`0x106`/`0x10b`/`0x10c`) and `MultiplierScheduled`/`MultiplierUpdated` logs (or an RPC `eth_newFilter` log filter, seeded once at boot/resync with zero periodic polling) — pulling sides proactively ahead of activation and submitting `syncMultipliers(tokens, expectedMultipliers)` (or atomic `syncMultipliersAndPushPrices`), which is restricted to `onlyUpdater`, verifies `expectedMultiplier == getCurrentMultiplier()` onchain (reverting on mismatch so the token stays disabled), clears changed tokens' bid/ask side bits, proportionally rescales stored `S.PRICE` by `oldMultiplier / newMultiplier` (keeping taker reservation floors, shared-category caps, and Kelly covariance consistent), and jumps `CONTROL.sequence` by `+16` so already-pending pre-rebase `pushPrices` txs cannot reopen stale quotes. `carlo-bot` also invalidates cached pre-rebase valuations on multiplier changes so a fresh post-rebase valuation is required before reopening sides. Share settlement records exact physical `sharesOf` deltas with `±shareDust(m)` rounding tolerance and pads outgoing transfers by `transferDust(m) = ceil((shareDust(m) + 1) * m / 1e18)` so delivered output always satisfies `minAmountOut` and ERC-7815 exact-output guarantees.
@@ -133,9 +133,9 @@ Tune related parameters together so you don't accidentally over-defend (zero fil
 
 ## 7. Onchain Execution Defenses (`DEFENSE_CONFIG`, Slot 3)
 
-Configured by `admin` via `PropAMM.setDefenseConfig(...)` and applied **only on swap settlement** (never on `makerQuoteExactInput` quotes):
+All fields start at zero on new deployments. The example below is opt-in. Defenses are configured by `admin` via `PropAMM.setDefenseConfig(...)` and applied **only on swap settlement** (never on `makerQuoteExactInput` quotes):
 
-| Field | Default | Effect |
+| Field | Example | Effect |
 | --- | --- | --- |
 | `enabled` | `true` | Master toggle |
 | `fastlaneEnabled` / `fastlaneFrictionUnits` | `true` / `1200` (`12 bp`) | Charges `12 bp` when a gas-bounded `STATICCALL` probe to `FastLaneAuctionHandler.flashExecutionBid` reverts with `RelayUnapprovedReentrancy()` (confirming FastLane is active on the current call stack without cross-pool warm-address false positives) |

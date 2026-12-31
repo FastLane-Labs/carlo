@@ -151,23 +151,6 @@ library PropAMMStorage {
         uint256 proxyImplementation; // 127 (owned exclusively by PropAMMProxy)
     }
 
-    function defaultDefenseConfig() internal pure returns (DefenseConfig memory cfg) {
-        cfg.enabled = true;
-        cfg.fastlaneEnabled = true;
-        cfg.priorityFeeEnabled = true;
-        cfg.sameBlockDiscountEnabled = true;
-        cfg.fastlaneFrictionUnits = 1200; // 12 bp
-        cfg.tier1RatioBps = 5000; // priorityFee > 0.5 * baseFee (gasPrice > 1.5x baseFee)
-        cfg.tier1FrictionUnits = 600; // 6 bp
-        cfg.tier2RatioBps = 10000; // priorityFee > 1.0 * baseFee (gasPrice > 2.0x baseFee)
-        cfg.tier2FrictionUnits = 800; // 8 bp
-        cfg.tier3RatioBps = 15000; // priorityFee > 1.5 * baseFee (gasPrice > 2.5x baseFee)
-        cfg.tier3FrictionUnits = 1200; // 12 bp
-        cfg.sameBlockDivisor = 4;
-        cfg.sameBlockSubtractUnits = 100; // 1 bp
-        cfg.zeroBaseFeeFrictionUnits = 1200; // 12 bp
-    }
-
     function packDefenseConfig(DefenseConfig memory cfg) internal pure returns (uint256 packed) {
         require(
             cfg.fastlaneFrictionUnits < 1_000_000
@@ -398,7 +381,7 @@ library PropAMMStorage {
             }
         }
         write(METADATA, INITIAL_METADATA);
-        write(DEFENSE_CONFIG, packDefenseConfig(defaultDefenseConfig()));
+        write(DEFENSE_CONFIG, 0); // Execution defenses require explicit admin configuration.
     }
 
     function requireInitialized() internal view {

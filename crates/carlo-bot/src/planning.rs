@@ -68,22 +68,7 @@ pub fn token_symbol_for_addr<'a>(cfg: &'a BotConfig, addr: [u8; 20]) -> Cow<'a, 
 }
 
 pub fn default_defense_config() -> DefenseConfig {
-    DefenseConfig {
-        enabled: true,
-        fastlane_enabled: true,
-        priority_fee_enabled: true,
-        same_block_discount_enabled: true,
-        fastlane_friction_units: 1200,
-        tier1_ratio_bps: 5000,
-        tier1_friction_units: 600,
-        tier2_ratio_bps: 10000,
-        tier2_friction_units: 800,
-        tier3_ratio_bps: 15000,
-        tier3_friction_units: 1200,
-        same_block_divisor: 4,
-        same_block_subtract_units: 100,
-        zero_base_fee_friction_units: 1200,
-    }
+    DefenseConfig::unpack(&Word::zero())
 }
 
 #[inline]
