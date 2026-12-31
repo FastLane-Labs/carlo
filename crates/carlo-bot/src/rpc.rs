@@ -1639,6 +1639,18 @@ impl RpcClient {
             is_current_latest,
         })
     }
+
+    /// Reads the immutable UTF-8 pool name from `PropAMM.name()` (`0x06fdde03`), which reads the
+    /// `PropAMMProxy`'s runtime bytecode footer without touching contract storage.
+    pub async fn read_prop_amm_name_at(
+        &self,
+        prop_amm: [u8; 20],
+        block_tag: &str,
+    ) -> Result<String> {
+        let sel = function_selector("name()");
+        let ret = self.eth_call_at(prop_amm, &sel, block_tag).await?;
+        carlo_core::wire::decode_abi_string_return(&ret)
+    }
 }
 
 /// Returns true if an HTTP/JSON-RPC error indicates rate-limiting, node overload, or a

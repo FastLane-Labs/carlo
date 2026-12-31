@@ -197,7 +197,7 @@ contract PropAMMSecurityTest is Test {
         );
         factory = PropAMMFactory(address(factoryProxy));
 
-        (address proxyAddr, address beaconAddr) = factory.deployPropAMM(admin);
+        (address proxyAddr, address beaconAddr) = factory.deployPropAMM(admin, "Security Test PropAMM");
         amm = PropAMM(payable(proxyAddr));
         beacon = PropAMMBeacon(beaconAddr);
 

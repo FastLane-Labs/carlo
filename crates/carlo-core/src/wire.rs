@@ -1313,6 +1313,69 @@ fn encode_vault_word_call(signature: &str, vault: [u8; 20], amount: Word) -> Vec
     out
 }
 
+/// Trailing fixed footer length in `PropAMMProxy` runtime bytecode:
+/// `uint16 nameLen (2)` + `bytes4 MAGIC (4)` + `address beacon (20)`.
+pub const PROP_AMM_BYTECODE_NAME_FOOTER_LEN: usize = 26;
+
+/// Maximum UTF-8 byte length of a bytecode-embedded `PropAMMProxy` name (`PropAMMBytecodeName.MAX_NAME_BYTES`).
+pub const MAX_PROP_AMM_NAME_BYTES: usize = 128;
+
+/// 4-byte sentinel tagging `PropAMMProxy`'s bytecode-embedded name footer (`bytes4(keccak256("PROP_AMM_NAME_V1"))`).
+pub static PROP_AMM_BYTECODE_NAME_MAGIC: LazyLock<[u8; 4]> =
+    LazyLock::new(|| function_selector("PROP_AMM_NAME_V1"));
+
+/// Extracts the immutable UTF-8 pool name directly from a `PropAMMProxy`'s raw runtime bytecode
+/// (`eth_getCode`), verifying the `PROP_AMM_NAME_V1` sentinel and byte length bounds.
+///
+/// Returns `None` if `runtime_code` has no valid bytecode name footer or invalid UTF-8.
+pub fn decode_prop_amm_bytecode_name(runtime_code: &[u8]) -> Option<String> {
+    if runtime_code.len() < PROP_AMM_BYTECODE_NAME_FOOTER_LEN {
+        return None;
+    }
+    let footer_start = runtime_code.len() - PROP_AMM_BYTECODE_NAME_FOOTER_LEN;
+    let footer = &runtime_code[footer_start..];
+    if footer[2..6] != *PROP_AMM_BYTECODE_NAME_MAGIC {
+        return None;
+    }
+    let name_len = usize::from(u16::from_be_bytes([footer[0], footer[1]]));
+    if name_len > MAX_PROP_AMM_NAME_BYTES || name_len > footer_start {
+        return None;
+    }
+    let name_bytes = &runtime_code[footer_start - name_len..footer_start];
+    std::str::from_utf8(name_bytes).ok().map(str::to_owned)
+}
+
+/// Decodes a standard ABI-encoded `string` return payload (e.g. `PropAMM.name()` or
+/// `PropAMMFactory.propAMMName(address)`).
+pub fn decode_abi_string_return(ret: &[u8]) -> Result<String> {
+    if ret.len() < 64 {
+        bail!("short ABI string return ({} bytes)", ret.len());
+    }
+    if ret[0..24].iter().any(|&b| b != 0) {
+        bail!("ABI string offset overflows u64");
+    }
+    let offset = u64::from_be_bytes(ret[24..32].try_into().unwrap()) as usize;
+    if !offset.is_multiple_of(32) || offset.saturating_add(32) > ret.len() {
+        bail!("invalid ABI string offset {offset}");
+    }
+    if ret[offset..offset + 24].iter().any(|&b| b != 0) {
+        bail!("ABI string length overflows u64");
+    }
+    let len = u64::from_be_bytes(ret[offset + 24..offset + 32].try_into().unwrap()) as usize;
+    let data_start = offset + 32;
+    let data_end = data_start
+        .checked_add(len)
+        .filter(|&end| end <= ret.len())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "ABI string length {len} exceeds return buffer ({} bytes)",
+                ret.len()
+            )
+        })?;
+    String::from_utf8(ret[data_start..data_end].to_vec())
+        .map_err(|e| anyhow::anyhow!("invalid UTF-8 in ABI string return: {e}"))
+}
+
 /// ABI-encode `PropAMM.executeTaker(address[],bytes)`.
 pub fn encode_execute_taker_call(tokens_touched: &[[u8; 20]], taker_calldata: &[u8]) -> Vec<u8> {
     let sel = *SEL_EXECUTE_TAKER;
@@ -3130,5 +3193,57 @@ mod tests {
         );
         let fresh_wrapped = encode_moose_taker_swap_calldata(&fresh_swap_direct, 50, new_min_out);
         assert_eq!(patched, fresh_wrapped);
+    }
+
+    #[test]
+    fn prop_amm_bytecode_name_and_abi_string_decoders_match_solidity_layout() {
+        assert_eq!(*PROP_AMM_BYTECODE_NAME_MAGIC, [0x03, 0x19, 0x2b, 0xa8]);
+
+        let beacon = [0x42u8; 20];
+        for name in [
+            "X",
+            "Alpha Monad PropAMM",
+            "0123456789abcdef0123456789abcdef",
+            "PropAMM — Mainnet #01 (MON/USDC)",
+            &"A".repeat(MAX_PROP_AMM_NAME_BYTES),
+        ] {
+            let mut runtime = vec![0x60, 0x80, 0x60, 0x40, 0x52];
+            runtime.extend_from_slice(name.as_bytes());
+            runtime.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            runtime.extend_from_slice(&*PROP_AMM_BYTECODE_NAME_MAGIC);
+            runtime.extend_from_slice(&beacon);
+            assert_eq!(
+                decode_prop_amm_bytecode_name(&runtime).as_deref(),
+                Some(name)
+            );
+        }
+
+        // Reject missing magic, truncated code, and oversized names.
+        assert_eq!(decode_prop_amm_bytecode_name(&[0u8; 10]), None);
+        let mut bad_magic = vec![0u8; 40];
+        bad_magic[14..16].copy_from_slice(&4u16.to_be_bytes());
+        assert_eq!(decode_prop_amm_bytecode_name(&bad_magic), None);
+
+        let mut too_long = vec![0x41u8; 200];
+        let mut footer = Vec::new();
+        footer.extend_from_slice(&((MAX_PROP_AMM_NAME_BYTES + 1) as u16).to_be_bytes());
+        footer.extend_from_slice(&*PROP_AMM_BYTECODE_NAME_MAGIC);
+        footer.extend_from_slice(&beacon);
+        too_long.extend_from_slice(&footer);
+        assert_eq!(decode_prop_amm_bytecode_name(&too_long), None);
+
+        // ABI string return round-trip (empty + UTF-8).
+        let mut abi_empty = Vec::new();
+        abi_empty.extend_from_slice(&Word::from_u64(32).0);
+        abi_empty.extend_from_slice(&Word::from_u64(0).0);
+        assert_eq!(decode_abi_string_return(&abi_empty).unwrap(), "");
+
+        let sample = "Alpha Monad PropAMM";
+        let mut abi = Vec::new();
+        abi.extend_from_slice(&Word::from_u64(32).0);
+        abi.extend_from_slice(&Word::from_u64(sample.len() as u64).0);
+        abi.extend_from_slice(sample.as_bytes());
+        abi.resize(64 + sample.len().div_ceil(32) * 32, 0);
+        assert_eq!(decode_abi_string_return(&abi).unwrap(), sample);
     }
 }

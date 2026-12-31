@@ -10,6 +10,7 @@ import {PropAMMMooseTaker} from "../src/PropAMMMooseTaker.sol";
 ///         `PropAMMMooseTaker` bound to that proxy in the same broadcast.
 /// @dev Env vars:
 ///      - FACTORY_ADDRESS    (required)
+///      - PROP_AMM_NAME      (required — immutable UTF-8 name, 1..=128 bytes, embedded in proxy bytecode)
 ///      - PROP_AMM_ADMIN     (optional, defaults to msg.sender — owns PropAMM, Beacon, and MooseTaker)
 ///      - DEPLOY_MOOSE_TAKER (optional bool, default false)
 ///      - MOOSE_AGGREGATOR   (optional, defaults to Monad mainnet 0xD1B844a2443704BCB2f737A7434513437438B65e)
@@ -18,12 +19,13 @@ contract DeployPropAMMScript is Script {
 
     function run() external {
         address factoryAddr = vm.envAddress("FACTORY_ADDRESS");
+        string memory poolName = vm.envString("PROP_AMM_NAME");
         address admin = vm.envOr("PROP_AMM_ADMIN", msg.sender);
         bool deployMooseTaker = vm.envOr("DEPLOY_MOOSE_TAKER", false);
         address moose = vm.envOr("MOOSE_AGGREGATOR", MONAD_MOOSE_AGGREGATOR);
 
         vm.startBroadcast();
-        (address propAMM, address beacon) = PropAMMFactory(factoryAddr).deployPropAMM(admin);
+        (address propAMM, address beacon) = PropAMMFactory(factoryAddr).deployPropAMM(admin, poolName);
         address mooseTaker;
         if (deployMooseTaker) {
             mooseTaker = address(new PropAMMMooseTaker(propAMM, moose, admin));
@@ -31,6 +33,7 @@ contract DeployPropAMMScript is Script {
         vm.stopBroadcast();
 
         console.log("Deployed PropAMM (PropAMMProxy):", propAMM);
+        console.log("PropAMM Name (in bytecode):     ", poolName);
         console.log("Dedicated PropAMMBeacon:        ", beacon);
         console.log("Admin (AMM + Beacon owner):    ", admin);
         if (mooseTaker != address(0)) {

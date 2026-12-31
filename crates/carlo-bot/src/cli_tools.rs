@@ -471,6 +471,12 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
             rep.warn("contract.factory_address not set; skipping canonical factory & upgrade check");
         }
 
+        if let Ok(pool_name) = rpc.read_prop_amm_name_at(prop_amm, &tag).await
+            && !pool_name.is_empty()
+        {
+            rep.pass(format!("PropAMM onchain name (in bytecode): \"{pool_name}\""));
+        }
+
         match rpc.read_prop_amm_state_at(prop_amm, &tag).await {
             Ok(snap) => {
                 if snap.paused {
@@ -1297,14 +1303,15 @@ pub fn render_setup_plan(
             .as_deref()
             .unwrap_or("<DEPLOYED_PROP_AMM_FACTORY>");
         writeln!(out, "# 1. Deploy your own isolated Page-0 PropAMMProxy + PropAMMBeacon from the singleton factory")?;
-        writeln!(out, "#    (Factory has ZERO post-deploy authority over your pool or beacon.)")?;
+        writeln!(out, "#    (Factory has ZERO post-deploy authority over your pool or beacon; name is embedded in proxy bytecode.)")?;
+        writeln!(out, "PROP_AMM_NAME=\"${{PROP_AMM_NAME:-My PropAMM}}\"")?;
         writeln!(
             out,
-            "cast send {factory} \"deployPropAMM(address)\" \"$ADMIN_ADDRESS\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\""
+            "cast send {factory} \"deployPropAMM(address,string)\" \"$ADMIN_ADDRESS\" \"$PROP_AMM_NAME\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\""
         )?;
         writeln!(
             out,
-            "#    (Or with custom WMON/FastLane/CREATE2 salt: `cast send {factory} \"deployPropAMMWithConfig(address,address,address,bytes32)\" \"$ADMIN_ADDRESS\" {} {} \"$(cast keccak 'my-prop-amm-v1')\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"`)",
+            "#    (Or with custom WMON/FastLane/CREATE2 salt: `cast send {factory} \"deployPropAMMWithConfig(address,string,address,address,bytes32)\" \"$ADMIN_ADDRESS\" \"$PROP_AMM_NAME\" {} {} \"$(cast keccak 'my-prop-amm-v1')\" --rpc-url \"$RPC_URL\" --private-key \"$ADMIN_KEY\"`)",
             cfg.contract.wmon_address, cfg.contract.fastlane_auction_address
         )?;
         writeln!(
@@ -1743,9 +1750,18 @@ pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> 
         .read_factory_pool_status_at(factory, prop_amm, &head.block_tag())
         .await?;
 
+    let pool_name = rpc
+        .read_prop_amm_name_at(prop_amm, &head.block_tag())
+        .await
+        .ok()
+        .filter(|n| !n.is_empty());
+
     println!("=== PropAMM Beacon Upgrade Check ===");
     println!("Factory:        {}", format_address(&factory));
     println!("PropAMM Proxy:  {}", format_address(&prop_amm));
+    if let Some(name) = pool_name {
+        println!("PropAMM Name:   {name}");
+    }
     println!("Beacon:         {}", format_address(&fs.beacon));
     println!("Deployed Impl:  {}", format_address(&fs.deployed_impl));
     println!(
@@ -1925,7 +1941,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(script.contains("deployPropAMM(address)\" \"$ADMIN_ADDRESS\""));
+        assert!(script.contains("deployPropAMM(address,string)\" \"$ADMIN_ADDRESS\" \"$PROP_AMM_NAME\""));
         assert!(!script.contains("deployPropAMM(address,bytes32)"));
         assert!(script.contains("--constructor-args \"$PROP_AMM\" 0xD1B844a2443704BCB2f737A7434513437438B65e \"$ADMIN_ADDRESS\""));
         // At $0.05 WMON, $100k cap = 2,000,000 WMON = 2000000e18 raw units (NOT 100000e18!)

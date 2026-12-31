@@ -9,6 +9,7 @@ import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.s
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {PropAMM} from "./PropAMM.sol";
+import {PropAMMBytecodeName} from "./libraries/PropAMMBytecodeName.sol";
 
 interface IPropAMMFactoryUpgradeHook {
     function onPropAMMUpgrade(address propAMM, address previousImplementation, address newImplementation) external;
@@ -22,58 +23,31 @@ interface IPropAMMBeaconStatus {
     function hasUsedUnsupportedImpl() external view returns (bool);
 }
 
-/// @title PropAMMProxy
-/// @notice MIP-8 Page-0-optimized upgradable proxy deployed by `PropAMMFactory`.
-/// @dev Stores the live implementation address directly in storage slot 127 (the 128th slot,
-///      0-indexed `0..127`, inside MIP-8 Page 0). Every quote, swap, price update, taker call, and
-///      native transfer resolves the implementation with a single `SLOAD(127)` on the exact same
-///      storage page already read by `PropAMM` — eliminating the external `STATICCALL` and cold
-///      beacon account/storage load of a standard `BeaconProxy` on the hot path.
-///      Slot 127 can ONLY be updated by the immutable per-pool `PropAMMBeacon` (via
-///      `syncImplementation`), which enforces 2-step `admin` ownership and mandatory atomic
-///      factory upgrade attestation before updating the proxy.
-contract PropAMMProxy {
+/// @title PropAMMProxyCore
+/// @notice Runtime bytecode template deployed by `PropAMMProxy` with a trailing immutable footer:
+///         `[runtimeCode][nameBytes (1..=128 B)][uint16 nameLen][bytes4 MAGIC][address beacon]`.
+/// @dev Stores the live implementation address in MIP-8 Page 0 slot 127 (`0..127`) and reads its
+///      immutable `PropAMMBeacon` address from the last 20 bytes of its own runtime bytecode via
+///      `CODECOPY` — zero storage reads for the beacon and zero selector branching on hot calls.
+contract PropAMMProxyCore {
     /// @dev MIP-8 Page 0 slot 127 (the 128th storage slot, 0-indexed `0..127`).
     uint256 internal constant IMPLEMENTATION_SLOT = 127;
 
-    /// @dev Standard EIP-1967 beacon slot, written ONCE in the constructor for block-explorer
-    ///      discovery and NEVER read on the hot path.
-    bytes32 internal constant ERC1967_BEACON_SLOT =
-        0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50;
-
-    /// @dev Selector for `syncImplementation(address)`, honored ONLY when `msg.sender == _BEACON`.
+    /// @dev Selector for `syncImplementation(address)`, honored ONLY when `msg.sender == beacon`.
     bytes4 internal constant SYNC_IMPLEMENTATION_SELECTOR = bytes4(keccak256("syncImplementation(address)"));
 
-    address internal immutable _BEACON;
-
     event Upgraded(address indexed implementation);
-    event BeaconUpgraded(address indexed beacon);
-
-    constructor(address beacon_, address implementation_, bytes memory data_) payable {
-        require(beacon_.code.length > 0, "proxy: invalid beacon");
-        require(implementation_.code.length > 0 && implementation_ != address(this), "proxy: invalid implementation");
-        _BEACON = beacon_;
-        assembly ("memory-safe") {
-            sstore(IMPLEMENTATION_SLOT, implementation_)
-            sstore(ERC1967_BEACON_SLOT, beacon_)
-        }
-        emit BeaconUpgraded(beacon_);
-        emit Upgraded(implementation_);
-        if (data_.length > 0) {
-            (bool ok, bytes memory ret) = implementation_.delegatecall(data_);
-            if (!ok) {
-                assembly ("memory-safe") {
-                    revert(add(ret, 32), mload(ret))
-                }
-            }
-        }
-    }
 
     /// @dev Dispatches all non-beacon calls (including empty-calldata native ETH/MON receives)
-    ///      directly via `SLOAD(127)` -> `DELEGATECALL`. Only `_BEACON` can invoke
-    ///      `syncImplementation(address)` to update Page 0 slot 127.
+    ///      directly via `SLOAD(127)` -> `DELEGATECALL`. Only the immutable beacon embedded in the
+    ///      final 20 bytes of runtime bytecode can invoke `syncImplementation(address)`.
     fallback() external payable {
-        address beacon = _BEACON;
+        address beacon;
+        assembly ("memory-safe") {
+            let size := codesize()
+            codecopy(0, sub(size, 20), 20)
+            beacon := shr(96, mload(0))
+        }
         if (msg.sender == beacon) {
             require(msg.value == 0, "proxy: nonzero value");
             require(msg.data.length == 36, "proxy: bad sync calldata");
@@ -101,6 +75,63 @@ contract PropAMMProxy {
             switch result
             case 0 { revert(0, returndatasize()) }
             default { return(0, returndatasize()) }
+        }
+    }
+}
+
+/// @title PropAMMProxy
+/// @notice MIP-8 Page-0-optimized upgradable proxy deployed by `PropAMMFactory` with an immutable
+///         UTF-8 name and beacon address embedded directly in its runtime bytecode (zero storage).
+/// @dev Stores the live implementation address directly in storage slot 127 (the 128th slot,
+///      0-indexed `0..127`, inside MIP-8 Page 0). Every quote, swap, price update, taker call, and
+///      native transfer resolves the implementation with a single `SLOAD(127)` on the exact same
+///      storage page already read by `PropAMM` — eliminating the external `STATICCALL` and cold
+///      beacon account/storage load of a standard `BeaconProxy` on the hot path.
+///      Slot 127 can ONLY be updated by the immutable per-pool `PropAMMBeacon` (via
+///      `syncImplementation`), which enforces 2-step `admin` ownership and mandatory atomic
+///      factory upgrade attestation before updating the proxy.
+contract PropAMMProxy {
+    /// @dev MIP-8 Page 0 slot 127 (the 128th storage slot, 0-indexed `0..127`).
+    uint256 internal constant IMPLEMENTATION_SLOT = 127;
+
+    /// @dev Standard EIP-1967 beacon slot, written ONCE in the constructor for block-explorer
+    ///      discovery and NEVER read on the hot path.
+    bytes32 internal constant ERC1967_BEACON_SLOT =
+        0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50;
+
+    event Upgraded(address indexed implementation);
+    event BeaconUpgraded(address indexed beacon);
+
+    constructor(address beacon_, address implementation_, string memory name_, bytes memory data_) payable {
+        require(beacon_.code.length > 0, "proxy: invalid beacon");
+        require(implementation_.code.length > 0 && implementation_ != address(this), "proxy: invalid implementation");
+        bytes memory nameBytes = bytes(name_);
+        require(nameBytes.length > 0, "proxy: empty name");
+        require(nameBytes.length <= PropAMMBytecodeName.MAX_NAME_BYTES, "proxy: name too long");
+        assembly ("memory-safe") {
+            sstore(IMPLEMENTATION_SLOT, implementation_)
+            sstore(ERC1967_BEACON_SLOT, beacon_)
+        }
+        emit BeaconUpgraded(beacon_);
+        emit Upgraded(implementation_);
+        if (data_.length > 0) {
+            (bool ok, bytes memory ret) = implementation_.delegatecall(data_);
+            if (!ok) {
+                assembly ("memory-safe") {
+                    revert(add(ret, 32), mload(ret))
+                }
+            }
+        }
+        // Embed `[nameBytes][uint16 nameLen][bytes4 MAGIC][address beacon]` directly into deployed
+        // runtime bytecode so `PropAMM.name()` / `PropAMMFactory.propAMMName()` read the name with
+        // zero storage slots and `PropAMMProxyCore.fallback()` reads `beacon` via `CODECOPY`.
+        bytes memory runtime = bytes.concat(
+            type(PropAMMProxyCore).runtimeCode,
+            nameBytes,
+            abi.encodePacked(uint16(nameBytes.length), PropAMMBytecodeName.MAGIC, beacon_)
+        );
+        assembly ("memory-safe") {
+            return(add(runtime, 32), mload(runtime))
         }
     }
 }
@@ -270,7 +301,8 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
         address wmon,
         address fastlaneAuction,
         bytes32 poolId,
-        uint256 index
+        uint256 index,
+        string name
     );
 
     /// @notice Emitted when a factory-deployed PropAMM completes a valid (supported, non-downgrade) upgrade.
@@ -451,52 +483,82 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
     // Permissionless PropAMM Deployment & Mandatory Upgrade Attestation
     // -------------------------------------------------------------------------
 
-    /// @notice Deploys a new PropAMM (dedicated `PropAMMBeacon` + Page-0-backed `PropAMMProxy`)
-    ///         using `latestImplementation` and factory default WMON / FastLane addresses.
-    /// @param admin The user-chosen admin who will own both the PropAMM and its `PropAMMBeacon`.
-    function deployPropAMM(address admin) external returns (address propAMM, address beacon) {
-        return _deploy(admin, latestImplementation, defaultWmon, defaultFastlaneAuction, bytes32(0));
+    struct DeployParams {
+        address admin;
+        string name;
+        address wmon;
+        address fastlaneAuction;
+        bytes32 salt;
     }
 
-    /// @notice Deploys a new PropAMM using `latestImplementation` with custom WMON, FastLane auction,
-    ///         or optional CREATE2 salt.
+    /// @notice Deploys a new PropAMM (dedicated `PropAMMBeacon` + Page-0-backed `PropAMMProxy`)
+    ///         using `latestImplementation` and factory default WMON / FastLane addresses, with `name`
+    ///         embedded directly in the proxy's runtime bytecode (zero storage slots).
     /// @param admin The user-chosen admin who will own both the PropAMM and its `PropAMMBeacon`.
-    /// @param wmon Wrapped native token address (or `address(0)` if unused).
-    /// @param fastlaneAuction FastLane AuctionHandler address (or `address(0)` if unused).
-    /// @param salt Optional CREATE2 salt (`bytes32(0)` for standard CREATE).
-    function deployPropAMMWithConfig(address admin, address wmon, address fastlaneAuction, bytes32 salt)
+    /// @param name Non-empty UTF-8 display name (1..=128 bytes) embedded in the proxy bytecode.
+    function deployPropAMM(address admin, string calldata name)
         external
         returns (address propAMM, address beacon)
     {
-        return _deploy(admin, latestImplementation, wmon, fastlaneAuction, salt);
+        return _deploy(
+            DeployParams({
+                admin: admin,
+                name: name,
+                wmon: defaultWmon,
+                fastlaneAuction: defaultFastlaneAuction,
+                salt: bytes32(0)
+            })
+        );
     }
 
-    function _deploy(address admin, address implementation, address wmon, address fastlaneAuction, bytes32 salt)
-        private
-        nonReentrant
-        returns (address propAMM, address beacon)
-    {
-        require(admin != address(0), "factory: zero admin");
+    /// @notice Deploys a new PropAMM using `latestImplementation` with a bytecode-embedded `name`,
+    ///         custom WMON, FastLane auction, or optional CREATE2 salt.
+    /// @param admin The user-chosen admin who will own both the PropAMM and its `PropAMMBeacon`.
+    /// @param name Non-empty UTF-8 display name (1..=128 bytes) embedded in the proxy bytecode.
+    /// @param wmon Wrapped native token address (or `address(0)` if unused).
+    /// @param fastlaneAuction FastLane AuctionHandler address (or `address(0)` if unused).
+    /// @param salt Optional CREATE2 salt (`bytes32(0)` for standard CREATE).
+    function deployPropAMMWithConfig(
+        address admin,
+        string calldata name,
+        address wmon,
+        address fastlaneAuction,
+        bytes32 salt
+    ) external returns (address propAMM, address beacon) {
+        return _deploy(
+            DeployParams({admin: admin, name: name, wmon: wmon, fastlaneAuction: fastlaneAuction, salt: salt})
+        );
+    }
+
+    function _deploy(DeployParams memory p) private nonReentrant returns (address propAMM, address beacon) {
+        require(p.admin != address(0), "factory: zero admin");
+        address implementation = latestImplementation;
         require(
             implementationStatus[implementation] == ImplementationStatus.Supported,
             "factory: latest not supported"
         );
 
-        // Scope caller-supplied CREATE2 salt with msg.sender so salts cannot be front-run.
-        bytes32 scopedSalt = salt == bytes32(0) ? bytes32(0) : keccak256(abi.encode(msg.sender, salt));
+        {
+            // Scope caller-supplied CREATE2 salt with msg.sender so salts cannot be front-run.
+            bytes32 scopedSalt = p.salt == bytes32(0) ? bytes32(0) : keccak256(abi.encode(msg.sender, p.salt));
 
-        // Deploy a dedicated 2-step-ownable PropAMMBeacon owned DIRECTLY by `admin`.
-        // The factory is never the owner, even transiently.
-        PropAMMBeacon deployedBeacon = scopedSalt == bytes32(0)
-            ? new PropAMMBeacon(implementation, admin, address(this))
-            : new PropAMMBeacon{salt: scopedSalt}(implementation, admin, address(this));
-        beacon = address(deployedBeacon);
+            // Deploy a dedicated 2-step-ownable PropAMMBeacon owned DIRECTLY by `p.admin`.
+            // The factory is never the owner, even transiently.
+            PropAMMBeacon deployedBeacon = scopedSalt == bytes32(0)
+                ? new PropAMMBeacon(implementation, p.admin, address(this))
+                : new PropAMMBeacon{salt: scopedSalt}(implementation, p.admin, address(this));
+            beacon = address(deployedBeacon);
 
-        bytes memory initData = abi.encodeCall(PropAMM.initialize, (admin, wmon, fastlaneAuction));
-        PropAMMProxy deployedProxy = scopedSalt == bytes32(0)
-            ? new PropAMMProxy(beacon, implementation, initData)
-            : new PropAMMProxy{salt: scopedSalt}(beacon, implementation, initData);
-        propAMM = address(deployedProxy);
+            bytes memory initData = abi.encodeCall(PropAMM.initialize, (p.admin, p.wmon, p.fastlaneAuction));
+            PropAMMProxy deployedProxy = scopedSalt == bytes32(0)
+                ? new PropAMMProxy(beacon, implementation, p.name, initData)
+                : new PropAMMProxy{salt: scopedSalt}(beacon, implementation, p.name, initData);
+            propAMM = address(deployedProxy);
+
+            // Atomically bind beacon -> proxy before returning so every future upgrade notifies
+            // this factory and updates slot 127 on the proxy in the same transaction.
+            deployedBeacon.bindProxy(propAMM);
+        }
 
         uint256 index = propAMMCount++;
         beaconOf[propAMM] = beacon;
@@ -504,12 +566,17 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
         currentImplementationOf[propAMM] = implementation;
         highestOfficialVersionOf[propAMM] = implementationVersion[implementation];
 
-        // Atomically bind beacon -> proxy before returning so every future upgrade notifies this factory
-        // and updates slot 127 on the proxy in the same transaction.
-        deployedBeacon.bindProxy(propAMM);
-
-        bytes32 poolId = PropAMM(payable(propAMM)).PROP_AMM_POOL_ID();
-        emit PropAMMDeployed(propAMM, beacon, admin, implementation, wmon, fastlaneAuction, poolId, index);
+        emit PropAMMDeployed(
+            propAMM,
+            beacon,
+            p.admin,
+            implementation,
+            p.wmon,
+            p.fastlaneAuction,
+            PropAMM(payable(propAMM)).PROP_AMM_POOL_ID(),
+            index,
+            p.name
+        );
     }
 
     /// @notice Mandatory upgrade hook invoked atomically by a canonical `PropAMMBeacon` on every
@@ -582,6 +649,12 @@ contract PropAMMFactory is Initializable, UUPSUpgradeable, ReentrancyGuardTransi
     /// @notice Returns true iff `propAMMAddress` was canonically deployed by this factory.
     function isDeployedPropAMM(address propAMMAddress) external view returns (bool) {
         return deployedImplementationOf[propAMMAddress] != address(0);
+    }
+
+    /// @notice Reads the immutable UTF-8 name directly from `propAMMAddress`'s runtime bytecode
+    ///         (zero storage reads, works without calling into `propAMMAddress`).
+    function propAMMName(address propAMMAddress) external view returns (string memory) {
+        return PropAMMBytecodeName.readName(propAMMAddress);
     }
 
     /// @notice Reads the live implementation currently pointed to by `propAMMAddress`'s beacon

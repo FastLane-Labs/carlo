@@ -118,13 +118,13 @@ Deploy your self-owned `PropAMM`:
 ```sh
 # Option A: Pure cast send (no Solidity compilation needed)
 cast send "$FACTORY_ADDRESS" \
-  "deployPropAMM(address)" "$ADMIN_ADDRESS" \
+  "deployPropAMM(address,string)" "$ADMIN_ADDRESS" "My PropAMM" \
   --rpc-url "$MONAD_RPC_URL" --private-key "$ADMIN_KEY"
 
 # Option B: Foundry script deploying PropAMM + dedicated PropAMMMooseTaker together
 (
   cd contracts
-  FACTORY_ADDRESS=0x... PROP_AMM_ADMIN=0xYOUR_ADMIN DEPLOY_MOOSE_TAKER=true \
+  FACTORY_ADDRESS=0x... PROP_AMM_NAME="My PropAMM" PROP_AMM_ADMIN=0xYOUR_ADMIN DEPLOY_MOOSE_TAKER=true \
     forge script script/DeployPropAMM.s.sol \
     --rpc-url "$MONAD_RPC_URL" --private-key "$DEPLOYER_PRIVATE_KEY" --broadcast
 )

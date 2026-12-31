@@ -21,6 +21,7 @@ import {PropAMMInventoryCaps as Caps} from "./libraries/PropAMMInventoryCaps.sol
 import {PropAMMQuoteCache as Cache} from "./libraries/PropAMMQuoteCache.sol";
 import {PropAMMRiskPublication as Publication} from "./libraries/PropAMMRiskPublication.sol";
 import {PropAMMLending as Lending} from "./libraries/PropAMMLending.sol";
+import {PropAMMBytecodeName} from "./libraries/PropAMMBytecodeName.sol";
 
 /// @title PropAMM
 /// @notice Configurable, Monte-fed Proprietary AMM implementation deployed behind a
@@ -1056,6 +1057,12 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         returns (uint256 amountOut, uint256 lastPostedBlock)
     {
         return Cache.quoteExactInputCached(tokenIn, tokenOut, amountIn);
+    }
+
+    /// @notice Immutable UTF-8 name embedded in this PropAMM proxy's runtime bytecode (zero storage).
+    ///         Returns `""` when invoked on an implementation or proxy without a bytecode name footer.
+    function name() external view override returns (string memory) {
+        return PropAMMBytecodeName.readName(address(this));
     }
 
     /// @notice Globally unique deterministic pool identifier per (chainId, proxy address).

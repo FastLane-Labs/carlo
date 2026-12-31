@@ -10,6 +10,9 @@ interface IPropAMM is IERC_LiquidityInterface {
     /// @notice Absolute post-operation WMON balance for event-driven mirrors.
     event MakerWmonBalanceCheckpoint(uint256 balance);
 
+    /// @notice Immutable UTF-8 name embedded in this PropAMM proxy's runtime bytecode (zero storage).
+    function name() external view returns (string memory);
+
     function PROP_AMM_POOL_ID() external view returns (bytes32);
 
     function getPoolIds() external view returns (bytes32[] memory poolIds);

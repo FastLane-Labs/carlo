@@ -18,15 +18,15 @@ For exact storage slots see [`STORAGE_LAYOUT.md`](./STORAGE_LAYOUT.md). For pric
                     │  • Records permanent upgrade history   │
                     │  • ZERO authority over deployed pools  │
                     └───────────────────┬────────────────────┘
-                                        │ deployPropAMM(admin)
+                                        │ deployPropAMM(admin, name)
                    ┌────────────────────┴────────────────────┐
                    ▼                                         ▼
   ┌──────────────────────────────────┐     ┌──────────────────────────────────┐
   │  PropAMMBeacon (Dedicated)       │     │  PropAMMProxy (Your PropAMM)     │
   │  • Owned directly by your admin  │────►│  • Live `impl` in Page 0 slot 127│
   │  • 2-step Ownable2Step           │sync │    (zero beacon call on hot path)│
-  │  • renounceOwnership disabled    │     │  • Immutable `_BEACON` binding   │
-  │  • Notifies Factory on upgradeTo │     │  • Unique deterministic `poolId` │
+  │  • renounceOwnership disabled    │     │  • Immutable `name` + `beacon`   │
+  │  • Notifies Factory on upgradeTo │     │    footer in runtime bytecode    │
   └────────────────┬─────────────────┘     └─────────────────┬────────────────┘
                    │ delegatecall via SLOAD(127)             │ optional setTakerContract
                    ▼                                         ▼
@@ -88,7 +88,7 @@ All contracts use OpenZeppelin's EIP-1153 `ReentrancyGuardTransient` (zero persi
 
 | Interface | Key Entrypoints | Purpose |
 | --- | --- | --- |
-| **`IPropAMM`** | `makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`, `isPairReady` | Direct aggregator & searcher quoting/swapping |
+| **`IPropAMM`** | `name`, `PROP_AMM_POOL_ID`, `makerQuoteExactInput`, `makerQuoteExactInputCached`, `preheatMakerQuote`, `makerSwapExactInput`, `swapWithExtraFees`, `isPairReady` | Direct aggregator & searcher metadata, quoting, and swapping |
 | **`IERC7815`** | `price`, `swap`, `getLimits`, `getCapabilities`, `getTokens`, `getPoolIds` | Standard ERC-7815 pool interface |
 | **`IPropAMMRegistry`** | `getPoolData(0, 20)`, `addNewToken*`, `retireToken`, `replaceToken` | Atomic Page 0 snapshot & dynamic 20-token registry |
 | **Shadow Mode** | `setShadowMode`, `shadowMode`, `shadowQuoteExactInput`, `shadowSimulateSwap` | Live onchain quote/cap testing while blocking all real trades |

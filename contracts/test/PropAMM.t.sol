@@ -119,7 +119,7 @@ contract PropAMMTest is Test {
         );
         factory = PropAMMFactory(address(factoryProxy));
 
-        (address proxyAddr, address beaconAddr) = factory.deployPropAMM(admin);
+        (address proxyAddr, address beaconAddr) = factory.deployPropAMM(admin, "Test PropAMM");
         amm = PropAMM(payable(proxyAddr));
         beacon = UpgradeableBeacon(beaconAddr);
 
@@ -407,7 +407,7 @@ contract PropAMMTest is Test {
         assertTrue(factory.isValidPropAMM(address(amm))); // v1 is still supported!
 
         (address secondProxy, address secondBeacon) = factory.deployPropAMMWithConfig(
-            updater2, address(wmon), address(auction), keccak256("salt-1")
+            updater2, "Second PropAMM", address(wmon), address(auction), keccak256("salt-1")
         );
         assertEq(UpgradeableBeacon(secondBeacon).implementation(), address(implV2));
         assertEq(UpgradeableBeacon(secondBeacon).owner(), updater2);
@@ -2012,7 +2012,7 @@ contract PropAMMTest is Test {
 
     function testSparseHighBitPairSpreadNoZeroCollisionAndUniquePoolIds() public {
         // Two proxies from the same factory must have distinct poolIds!
-        (address secondProxy,) = factory.deployPropAMM(updater2);
+        (address secondProxy,) = factory.deployPropAMM(updater2, "Sparse Test PropAMM");
         assertTrue(amm.PROP_AMM_POOL_ID() != PropAMM(payable(secondProxy)).PROP_AMM_POOL_ID());
 
         // List 7 tokens with zero premiums except pair (0, 6) = 32768 (0x8000 = 327.68 bps).
@@ -2366,9 +2366,11 @@ contract PropAMMTest is Test {
     function testFactoryCreate2SaltScopedToSender() public {
         bytes32 salt = keccak256("same-salt");
         vm.prank(updater1);
-        (address p1,) = factory.deployPropAMMWithConfig(updater1, address(wmon), address(auction), salt);
+        (address p1,) =
+            factory.deployPropAMMWithConfig(updater1, "Pool One", address(wmon), address(auction), salt);
         vm.prank(updater2);
-        (address p2,) = factory.deployPropAMMWithConfig(updater2, address(wmon), address(auction), salt);
+        (address p2,) =
+            factory.deployPropAMMWithConfig(updater2, "Pool Two", address(wmon), address(auction), salt);
         assertTrue(p1 != p2 && p1 != address(0) && p2 != address(0));
     }
 

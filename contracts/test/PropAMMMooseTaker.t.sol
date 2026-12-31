@@ -229,7 +229,7 @@ contract PropAMMMooseTakerTest is Test {
             abi.encodeCall(PropAMMFactory.initialize, (address(impl), address(wmon), address(auction), factoryOwner))
         );
         factory = PropAMMFactory(address(factoryProxy));
-        (address proxyAddr,) = factory.deployPropAMM(admin);
+        (address proxyAddr,) = factory.deployPropAMM(admin, "Moose Taker PropAMM");
         amm = PropAMM(payable(proxyAddr));
         mooseTaker = new PropAMMMooseTaker(address(amm), address(moose), admin);
 
@@ -869,7 +869,7 @@ contract PropAMMMooseTakerTest is Test {
 
     function testFastLaneBidExcludedFromWmonCap() public {
         // FastLane temporarily held 3 MON bid MUST NOT trip WMON's category cap!
-        (address proxy2,) = factory.deployPropAMM(admin);
+        (address proxy2,) = factory.deployPropAMM(admin, "FastLane WMON Cap PropAMM");
         PropAMM amm2 = PropAMM(payable(proxy2));
         PropAMMMooseTaker taker2 = new PropAMMMooseTaker(address(amm2), address(moose), admin);
         usdc.mint(address(amm2), 100_000e6);
