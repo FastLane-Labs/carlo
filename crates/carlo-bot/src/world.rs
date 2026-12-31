@@ -14,7 +14,7 @@ use carlo_core::proposal_tree::ProposalTree;
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::snapshot::DecodedPoolSnapshot;
 use carlo_core::wire::parse_address;
-use carlo_core::xstock::{XSTOCK_MULTIPLIER_LEAD_SECS, XStockMultiplierTracker};
+use carlo_core::xstock::XStockMultiplierTracker;
 use carlo_venues::{VenueStore, VenueTriggerEvent};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -806,6 +806,8 @@ pub struct WorldState {
     /// (cleared automatically at the start of every step; zero allocations when no hooks fire).
     pub venue_triggers: Vec<VenueTriggerEvent>,
     pub xstock_multipliers: XStockMultiplierTracker,
+    /// Confirmed issuer updates not yet reflected in this branch's pool snapshot.
+    pub(crate) included_syncs: HashMap<[u8; 20], (u64, u64, u128)>,
     pub extensions: Extensions,
     pub telemetry: Arc<dyn TelemetrySink>,
 }
@@ -829,6 +831,7 @@ impl WorldState {
         let chain = ProposalTree::new(cfg.runtime.proposal_tree_capacity);
         let publications = PublicationTracker::from_tuning(&cfg.runtime);
         let mut signals = SignalState::new();
+        signals.configure_freshness(&cfg.runtime);
         signals.set_clock_unix_ns(now_unix_ns);
         let signal_bindings = SignalBindings::build(&cfg, &mut signals);
         Ok(Self {
@@ -854,6 +857,7 @@ impl WorldState {
             venues: None,
             venue_triggers: Vec::new(),
             xstock_multipliers: XStockMultiplierTracker::new(),
+            included_syncs: HashMap::new(),
             extensions: Extensions::default(),
             telemetry: telemetry.unwrap_or_else(|| Arc::new(NoopTelemetry)),
         })
@@ -899,7 +903,7 @@ impl WorldState {
     }
 
     /// Returns `true` if rebasing token `idx` is held out because an observed xStock issuer
-    /// multiplier change is active (not yet synced) or imminent within [`XSTOCK_MULTIPLIER_LEAD_SECS`].
+    /// multiplier change is active and not yet synced, or a block update is incomplete.
     #[inline]
     pub fn is_xstock_held(&self, snap: &DecodedPoolSnapshot, idx: usize) -> bool {
         let Some(tok) = snap.tokens.get(idx) else {
@@ -912,7 +916,6 @@ impl WorldState {
             &tok.address,
             tok.stored_multiplier,
             self.current_block_timestamp_secs(),
-            XSTOCK_MULTIPLIER_LEAD_SECS,
         )
     }
 
@@ -922,8 +925,18 @@ impl WorldState {
         let Some(snap) = self.pool() else {
             return Vec::new();
         };
-        self.xstock_multipliers
-            .pending_syncs(snap, self.current_block_timestamp_secs())
+        let mut updates = self
+            .xstock_multipliers
+            .pending_syncs(snap, self.current_block_timestamp_secs());
+        updates.retain(|(token, mult)| {
+            !self
+                .included_syncs
+                .get(token)
+                .is_some_and(|&(epoch, block, value)| {
+                    epoch == self.chain.chain_epoch() && block > snap.block_number && value == *mult
+                })
+        });
+        updates
     }
 
     /// Invalidates any pre-rebase valuation cached in `self.signals` for `token` after an
@@ -957,14 +970,7 @@ impl WorldState {
         if !self.cfg.cadence.fastlane.enabled {
             return Some(false);
         }
-        let max_stale = Duration::from_millis(
-            self.cfg
-                .cadence
-                .fastlane
-                .leader_poll_ms
-                .saturating_mul(6)
-                .max(2_000),
-        );
+        let max_stale = Duration::from_millis(self.cfg.runtime.leader_max_age_ms);
         self.leader
             .is_fastlane_enabled(target_block, self.now, max_stale)
     }
@@ -1119,6 +1125,15 @@ impl WorldState {
                 .filter(|k| !k.trim().is_empty())
                 .and_then(|k| self.signals.get_valuation_scoped(None, k, self.now, max_age))
         };
+        if self
+            .cfg
+            .taker
+            .mon_valuation_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            return mon_usd;
+        }
         mon_usd
             .or_else(|| {
                 snap.tokens

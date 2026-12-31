@@ -39,6 +39,16 @@ The two binaries run **different** readiness checks:
 | **`carlo-inprocess --config ... --doctor --listen-secs 5`** | Verifies your **inline** Monte `SignalGraph`, raw `md.*` feeds (or direct feeds), `@root` / configured token valuations, taker rates, and required auxiliary signals. Use this whenever you run `carlo-inprocess`. |
 | **`carlo-bot doctor --config ... --listen-secs 5`** | Verifies Monad RPC, `PropAMMFactory`, onchain Page 0 parity, `.env` updater balances, FastLane API, Moose `/v1/config`, and **externally published** Monte NATS subjects (`signal.<group>.*` from `monte_signal_runner`, `strategy.*.status`, or `prop_amm.valuation.*`). Do **not** expect external valuations here if you only run `carlo-inprocess`. |
 
+### Migrating an existing configuration
+
+Run `check-config --strict` after removing `cadence.eval_interval_ms`, `senders.rpc_poll_interval_ms`, `taker.cooldown_ms` and the six `runtime` keys matching `{price,lane,taker}_backoff_{base,max}_ms`.
+
+- Omitted taker settings now give zero volume haircut, a 1× gas cost hurdle, no notional band and zero surplus shares for auction bids and PGA tips. Configured tip floors and spending caps still apply. The sample profiles explicitly select some different values.
+- Required price refreshes still bundle. Set `taker.bundle_fresh_prices = true` to bundle optional refreshes. Both Moose fee fields must be known to price a route. A zero fee is valid when explicitly reported.
+- Zero base fee headroom blocks apply no multiplier. A zero execution gas headroom percentage adds no padding.
+- `senders.refill.enabled` and `runtime.confirm_maker_disable_on_startup` default to false. Managed shutdown confirmation defaults to true. Omitting a lending debt target leaves it unmanaged during routine rebalancing. Set a zero target to request repayment.
+- Local shadow mode uses a simulated head and synthetic balances of about $100,000 per token. It seeds prices from `fixed_price_usd` or a $1 placeholder. Local probe outputs are estimates. Onchain shadow probes call the deployed contract.
+
 ### Offline Validation & Local Sandbox Commands
 
 ```sh
@@ -142,10 +152,13 @@ From the repository root, run `plan-setup` (pass `--taker-address 0xYOUR_MOOSE_T
 cargo run --release -p carlo-bot -- plan-setup \
   --config config/my_pool.toml \
   --price WMON=0.05 \
+  --enable-token USDC --enable-token WMON \
+  --enable-pair USDC/WMON \
   --token-cap-usd 100000 \
   --category-cap-usd 100000 \
   --taker-address 0xYOUR_MOOSE_TAKER
 ```
+Registration leaves trading permissions unchanged. Repeat `--enable-token` for each token and `--enable-pair IN/OUT` for each direction you want. The example enables only USDC to WMON. Missing reference prices skip the dependent setup steps. The planner rounds token and category limits down to raw units.
 
 Run the printed commands from your offline/hardware admin shell, fund each updater EOA with MON (e.g., 50 MON), and deposit initial token inventory via `PropAMM.depositToken(token, amount)`.
 
@@ -242,7 +255,7 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 
 ### Confirmed Maker Shutdown (Preventing Stale Quotes During Stops & Restarts)
 
-By default (`[runtime] confirm_maker_disable_on_shutdown = true` and `confirm_maker_disable_on_startup = true`), `carlo-bot` and `carlo-inprocess` enforce an on-chain disable barrier before exiting any live or onchain-shadow `PropAMM` session:
+Managed maker sessions confirm shutdown by default (`runtime.confirm_maker_disable_on_shutdown = true`). Set `runtime.confirm_maker_disable_on_startup = true` to clear unconfirmed quotes from an earlier run. Startup recovery defaults to off. A shutdown request can interrupt startup recovery and reports an unconfirmed result.
 
 1. **Halt & Fence:** On `SIGTERM` / `SIGINT` (or `SIGUSR1` prepare), `EngineCore` irreversibly rejects new trading/publication actions (`ActionRejectReason::ShuttingDown`), cancels pending `send_at` tokens, bumps `TxBroadcaster`'s epoch, and freezes the highest issued Lane-1 `price_sequence`.
 2. **Disable Past Issued Sequence:** Using configured updater keys (never requiring the cold `admin` key and never clearing an existing admin `paused` bit), `MakerShutdownController` submits direct EIP-1559 `pushPrices(enabled=false, sides=0)` transactions advancing `CONTROL.sequence` at or beyond every sequence issued by this process—permanently invalidating any older in-flight `pushPrices` or `executeTakerWithPrices` transactions.

@@ -40,7 +40,7 @@ pub struct GasScaler {
 impl GasScaler {
     pub fn new(headroom_pct: f64, fastlane_overhead: u64) -> Self {
         Self {
-            headroom_pct: headroom_pct.clamp(5.0, 200.0),
+            headroom_pct,
             fastlane_overhead,
             observed_price_direct: None,
             observed_price_with_al: None,

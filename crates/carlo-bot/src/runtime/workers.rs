@@ -18,7 +18,7 @@ use carlo_core::chain_feed::{ChainBlockHead, ChainLog, ChainTxInclusion};
 use carlo_core::config::{BorrowsMode, BotConfig, ShadowMode};
 use carlo_core::signer::LocalSigner;
 use carlo_core::snapshot::DecodedPoolSnapshot;
-use carlo_core::wire::{format_address, pack_risk_params_payload_with_rounding, parse_address};
+use carlo_core::wire::{format_address, pack_risk_params_payload_with_rounding};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -204,40 +204,35 @@ impl AsyncWorkers {
                 reason,
             } => {
                 self.rt_handle.spawn(async move {
-                    let res = async {
-                        let head = match target_head {
-                            Some(h) => h,
-                            None => w.rpc.latest_block_head().await?.into(),
-                        };
-                        if !w.prop_amm_bootstrap {
-                            let placeholder =
-                                DecodedPoolSnapshot::empty_placeholder(head.block_number);
-                            return Ok::<_, anyhow::Error>((head, placeholder, Vec::new()));
-                        }
-                        let snap = w
-                            .rpc
-                            .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
-                            .await?;
-                        let rebasing: Vec<[u8; 20]> = snap
-                            .tokens
-                            .iter()
-                            .filter(|t| t.is_rebasing)
-                            .map(|t| t.address)
-                            .collect();
-                        let xstock_schedules = if rebasing.is_empty() {
-                            Vec::new()
-                        } else {
-                            w.rpc
-                                .read_xstock_schedules_at(
-                                    &rebasing,
-                                    &head.block_tag(),
-                                    head.timestamp,
-                                )
+                    let res =
+                        async {
+                            let head = match target_head {
+                                Some(h) => h,
+                                None => w.rpc.latest_block_head().await?.into(),
+                            };
+                            if !w.prop_amm_bootstrap {
+                                let placeholder =
+                                    DecodedPoolSnapshot::empty_placeholder(head.block_number);
+                                return Ok::<_, anyhow::Error>((head, placeholder, None));
+                            }
+                            let snap = w
+                                .rpc
+                                .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
+                                .await?;
+                            let rebasing: Vec<[u8; 20]> = snap
+                                .tokens
+                                .iter()
+                                .filter(|t| t.is_rebasing)
+                                .map(|t| t.address)
+                                .collect();
+                            let xstock_schedules = w.rpc
+                                .read_xstock_schedules_at(&rebasing, &head.block_tag(), head.timestamp)
                                 .await
-                        };
-                        Ok::<_, anyhow::Error>((head, snap, xstock_schedules))
-                    }
-                    .await;
+                                .inspect_err(|err| tracing::warn!(error=%err, "preserving known issuer schedules during recovery"))
+                                .ok();
+                            Ok::<_, anyhow::Error>((head, snap, xstock_schedules))
+                        }
+                        .await;
                     match res {
                         Ok((head, snap, xstock_schedules)) => {
                             let _ = w.event_tx.send_high(Event::ResnapshotLoaded {
@@ -248,7 +243,7 @@ impl AsyncWorkers {
                                 refresh_senders,
                                 allow_lower_height,
                             });
-                            if !xstock_schedules.is_empty() {
+                            if let Some(xstock_schedules) = xstock_schedules.filter(|updates| !updates.is_empty()) {
                                 let _ = w.event_tx.send_high(Event::XStockSchedulesSeeded {
                                     epoch,
                                     schedules: xstock_schedules,
@@ -660,33 +655,8 @@ async fn run_onchain_shadow_probes(
     snap: &DecodedPoolSnapshot,
     telemetry: &Arc<dyn TelemetrySink>,
 ) {
-    let max_pairs = cfg.runtime.shadow_max_probe_pairs.max(1);
+    let pairs = crate::planning::probe_pairs(cfg, snap);
     let probe_usd = cfg.shadow.probe_usd;
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for tp in &cfg.taker.pairs {
-        let i_opt = cfg
-            .find_token_config(&tp.token_in)
-            .and_then(|t| parse_address(&t.address).ok())
-            .and_then(|a| snap.tokens.iter().position(|st| st.address == a));
-        let o_opt = cfg
-            .find_token_config(&tp.token_out)
-            .and_then(|t| parse_address(&t.address).ok())
-            .and_then(|a| snap.tokens.iter().position(|st| st.address == a));
-        if let (Some(i), Some(o)) = (i_opt, o_opt)
-            && i != o
-            && !pairs.contains(&(i, o))
-        {
-            pairs.push((i, o));
-        }
-    }
-    if pairs.is_empty() && snap.token_count >= 2 {
-        for j in 1..snap.token_count.min(4) {
-            pairs.push((0, j));
-            pairs.push((j, 0));
-        }
-    }
-    pairs.truncate(max_pairs);
-
     let block_tag = head.block_tag();
     for (in_idx, out_idx) in pairs {
         let tok_in = &snap.tokens[in_idx];

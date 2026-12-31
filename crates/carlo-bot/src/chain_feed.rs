@@ -68,6 +68,9 @@ pub trait ChainFeed: Send + 'static {
     /// Declares which event classes this feed emits natively.
     /// Any `false` field is automatically handled via HTTP JSON-RPC.
     fn capabilities(&self) -> ChainFeedCapabilities;
+    fn is_rpc_primary(&self) -> bool {
+        false
+    }
 
     /// Spawns the feed's background producer and returns an `mpsc::Receiver<ChainEvent>`.
     fn spawn(
@@ -92,7 +95,7 @@ pub trait ChainFeed: Send + 'static {
         primary_disconnected: Arc<std::sync::atomic::AtomicBool>,
         shutdown: watch::Receiver<bool>,
     ) {
-        let is_rpc_primary = self.name() == "rpc-polling";
+        let is_rpc_primary = self.is_rpc_primary();
         let mut rx = self.spawn(ctx, shutdown.clone());
         let mut sd = shutdown;
         let epoch_origin = Instant::now();
@@ -340,6 +343,9 @@ impl ChainFeed for RpcPollingChainFeed {
         "rpc-polling"
     }
 
+    fn is_rpc_primary(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> ChainFeedCapabilities {
         ChainFeedCapabilities::rpc_polling()
     }
@@ -351,14 +357,14 @@ impl ChainFeed for RpcPollingChainFeed {
     ) -> mpsc::Receiver<ChainEvent> {
         let (tx, rx) = mpsc::channel(64);
         let rpc = self.rpc;
-        let poll_ms = self.head_poll_ms.max(25);
+        let poll_ms = self.head_poll_ms;
         let prop_amm_bootstrap = self.prop_amm_bootstrap;
 
         tokio::spawn(async move {
             let mut last_block = ctx.initial_head.block_number;
             let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
             let mut synthetic_last = Instant::now();
-            let block_time = Duration::from_millis(ctx.block_time_ms.max(100));
+            let block_time = Duration::from_millis(ctx.block_time_ms);
             let mut xstock_filter = XStockRpcLogFilter::new(ctx.tracked_xstocks.clone());
 
             loop {

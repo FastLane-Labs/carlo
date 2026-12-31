@@ -138,14 +138,10 @@ impl<S: Strategy> EngineCore<S> {
         self.world.publications.remove_dispatch(dispatch_id);
         if let Some(meta) = removed
             && !aborted_by_epoch
+            && let Some((pair_key, _)) = meta.taker_pair
         {
-            if let Some((pair_key, _)) = meta.taker_pair {
-                self.strategy
-                    .on_taker_dispatch_error(pair_key, self.world.now);
-            }
-            if let Some(lane) = meta.publication_lane {
-                self.world.publications.record_failure(lane, self.world.now);
-            }
+            self.strategy
+                .on_taker_dispatch_error(pair_key, self.world.now);
         }
         true
     }
@@ -241,14 +237,11 @@ impl<S: Strategy> EngineCore<S> {
                     self.active_assignments.remove(&dispatch_id);
                     if let Some(meta) = self.world.in_flight.remove_by_id(dispatch_id) {
                         self.world.publications.remove_dispatch(dispatch_id);
-                        if snap.latest_nonce <= meta.nonce {
-                            if let Some((pair_key, _)) = meta.taker_pair {
-                                self.strategy
-                                    .on_taker_dispatch_error(pair_key, self.world.now);
-                            }
-                            if let Some(lane) = meta.publication_lane {
-                                self.world.publications.record_failure(lane, self.world.now);
-                            }
+                        if snap.latest_nonce <= meta.nonce
+                            && let Some((pair_key, _)) = meta.taker_pair
+                        {
+                            self.strategy
+                                .on_taker_dispatch_error(pair_key, self.world.now);
                         }
                     }
                 }
@@ -355,6 +348,9 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(pkey) = non_zero_proposal
             && self.world.chain.active_key() != Some(pkey)
         {
+            if self.world.chain.is_rejected(pkey, [0; 32]) {
+                return;
+            }
             let _ = self.world.chain.record_tx_inclusion(
                 inc.proposal_id,
                 inc.sender,
@@ -362,15 +358,8 @@ impl<S: Strategy> EngineCore<S> {
                 None,
                 None,
             );
-            if self.buffered_inclusions.len() >= 64
-                && !self.buffered_inclusions.contains_key(&pkey)
-                && let Some(first_key) = self.buffered_inclusions.keys().next().copied()
-            {
-                self.buffered_inclusions.remove(&first_key);
-            }
             self.buffered_inclusions
-                .entry(pkey)
-                .or_default()
+                .get_or_insert(pkey, self.world.cfg.runtime.proposal_tree_capacity)
                 .push(inc.clone());
             return;
         }
@@ -543,6 +532,23 @@ impl<S: Strategy> EngineCore<S> {
             }
             return;
         };
+        if meta.kind == carlo_core::execution::TxKind::XStockMultiplierSync && inc.status {
+            for log in &inc.logs {
+                if log.address == self.world.prop_amm
+                    && log.topics.first()
+                        == Some(&*carlo_core::wire::topics::MAKER_MULTIPLIER_UPDATED)
+                    && let Some(topic) = log.topics.get(1)
+                    && let Some(word) = log.data.get(..32)
+                {
+                    let token = topic[12..].try_into().unwrap();
+                    let mult = u128::from_be_bytes(word[16..].try_into().unwrap());
+                    self.world.included_syncs.insert(
+                        token,
+                        (self.world.chain.chain_epoch(), inc.block_number, mult),
+                    );
+                }
+            }
+        }
         let (telemetry_gas, telemetry_price) = match meta.early_booking {
             Some(b) => (
                 b.billed_gas,
@@ -561,25 +567,23 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(lane) = meta.publication_lane
             && let Some(snap) = self.world.pool().cloned()
         {
-            let allow_price_revert_backoff = !meta.is_fastlane
-                && meta
-                    .publication_valid_until_block
-                    .is_none_or(|v| inc.block_number <= v);
-            let (applied, risk_meta, confirmed_seq) =
-                self.world.publications.on_lane_inclusion_routed(
-                    lane,
-                    meta.dispatch_id,
-                    meta.publication_seq,
-                    &self.world.prop_amm,
-                    &snap,
-                    inc,
-                    allow_price_revert_backoff,
-                    self.world.now,
-                );
+            let (applied, risk_meta, confirmed_seq) = self.world.publications.on_lane_inclusion(
+                lane,
+                meta.dispatch_id,
+                meta.publication_seq,
+                &self.world.prop_amm,
+                &snap,
+                inc,
+                self.world.now,
+            );
             self.world.telemetry.on_maker_tx_outcome(
                 lane,
                 applied,
-                telemetry_gas,
+                if meta.taker_pair.is_some() {
+                    0
+                } else {
+                    telemetry_gas
+                },
                 telemetry_price,
             );
             if applied {

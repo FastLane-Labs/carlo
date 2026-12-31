@@ -6,8 +6,8 @@
 
 use crate::planning::{
     PricePlan, allowed_side_bits, build_price_plan_bound, build_price_plan_bound_with_spreads,
-    build_risk_input, build_wrapper_input, compute_compromised_categories_bound,
-    compute_effective_spreads_bps, wrappers_need_publish,
+    build_risk_input_from_slices, build_wrapper_input, compute_compromised_categories_bound,
+    compute_effective_spreads_bps, snapshot_offchain_shorts, wrappers_need_publish,
 };
 use crate::signals::{SIDE_ASK, SIDE_BID, SIDES_BOTH};
 use crate::world::WorldState;
@@ -64,13 +64,21 @@ impl TakerPolicyOverlay {
             return 0;
         }
         let max_age = Duration::from_millis(world.cfg.risk.stale_valuation_ms);
-        let base = allowed_side_bits(
-            world.cfg.find_token_by_address(&snap.tokens[idx].address),
-            &world.signals,
-            world.now,
-            max_age,
-        );
-        match self.allowed_sides_override.as_ref().and_then(|v| v.get(idx)) {
+        let base = if world.cfg.runtime.taker_side_controls {
+            allowed_side_bits(
+                world.cfg.find_token_by_address(&snap.tokens[idx].address),
+                &world.signals,
+                world.now,
+                max_age,
+            )
+        } else {
+            SIDES_BOTH
+        };
+        match self
+            .allowed_sides_override
+            .as_ref()
+            .and_then(|v| v.get(idx))
+        {
             Some(&override_bits) => base & (override_bits & SIDES_BOTH),
             None => base,
         }
@@ -101,7 +109,7 @@ pub enum RiskPushDecision {
 pub trait RiskPolicy: 'static {
     fn name(&self) -> &'static str;
 
-    /// Computes compromised category flags (propagated across nonzero Kelly covariance entries).
+    /// Returns the maker categories with missing exposure inputs.
     fn compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool> {
         let Some(snap) = world.pool() else {
             return Vec::new();
@@ -117,7 +125,7 @@ pub trait RiskPolicy: 'static {
 
     /// Evaluates Maker Lane 1 prices, active flags, effective spreads, and side-enable bitmask.
     /// Automatically honors [`Self::compute_compromised_categories`] so custom category halts
-    /// govern BOTH Maker quotes and Taker execution.
+    /// apply to maker quotes. Takers use the independent overlay below.
     fn evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan> {
         let snap = world
             .pool()
@@ -159,6 +167,14 @@ pub trait RiskPolicy: 'static {
             || (world.cfg.risk.euler_enabled && snap.euler_evc != [0u8; 20]))
     }
 
+    /// Select the marks used to value auxiliary exposures in both risk builders.
+    fn exposure_marks(&self, world: &WorldState, snap: &DecodedPoolSnapshot) -> Vec<Option<f64>> {
+        let mut prices = world.live_token_prices_usd(snap);
+        for (mark, tok) in prices.iter_mut().zip(&snap.tokens) {
+            *mark = mark.or(tok.price_usd);
+        }
+        prices
+    }
     /// Synchronous Lane 2 `RiskParamsInput` builder used when `needs_rpc_lending_for_risk` is false.
     fn build_risk_input_sync(
         &mut self,
@@ -169,11 +185,12 @@ pub trait RiskPolicy: 'static {
             .pool()
             .ok_or_else(|| anyhow::anyhow!("pool snapshot unavailable"))?;
         let empty = HashMap::new();
-        build_risk_input(
+        let shorts = snapshot_offchain_shorts(&world.cfg, snap, &world.signals, world.now)?;
+        build_risk_input_from_slices(
             &world.cfg,
             snap,
-            &world.signals,
-            world.now,
+            &self.exposure_marks(world, snap),
+            &shorts,
             &empty,
             &empty,
             risk_sequence,
@@ -260,11 +277,7 @@ pub fn default_should_push_risk(world: &WorldState, periodic_due: bool) -> RiskP
         BorrowsMode::Offchain | BorrowsMode::Both
     ) {
         let cur_rev = world.signals.shorts_rev();
-        let cooldown_ok = world
-            .publications
-            .last_hedge_risk_attempt
-            .is_none_or(|t| world.now.saturating_duration_since(t) >= Duration::from_secs(1));
-        if cur_rev != world.publications.last_risk_shorts_rev && cooldown_ok {
+        if cur_rev != world.publications.last_risk_shorts_rev {
             return RiskPushDecision::Push {
                 reason: "offchain_hedge_change",
             };

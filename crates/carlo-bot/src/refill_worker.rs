@@ -131,26 +131,11 @@ pub async fn run_refill_cycle(
     let mut recipient_amts = Vec::with_capacity(plan.recipients.len());
     for r in &plan.recipients {
         recipient_addrs.push(parse_address(&r.to_hex)?);
-        recipient_amts.push(r.amount_wei.parse::<u128>().unwrap_or(0));
+        recipient_amts.push(r.amount_wei.parse::<u128>()?);
     }
-    let msg_value_wei: u128 = plan.msg_value_wei.parse().unwrap_or(0);
-    let unwrap_wmon_wei: u128 = plan.unwrap_wmon_wei.parse().unwrap_or(0);
+    let msg_value_wei: u128 = plan.msg_value_wei.parse()?;
+    let unwrap_wmon_wei: u128 = plan.unwrap_wmon_wei.parse()?;
     let calldata = encode_refill_updaters_call(&recipient_addrs, &recipient_amts, unwrap_wmon_wei)?;
-
-    let fallback_gas =
-        140_000u64.saturating_add((recipient_addrs.len() as u64).saturating_mul(35_000));
-    let gas_limit = match rpc
-        .estimate_gas(refiller.address(), prop_amm, &calldata, msg_value_wei, &[])
-        .await
-    {
-        Ok(est) => (((est as f64) * 1.25).ceil() as u64).max(120_000),
-        Err(err) => {
-            if plan.pending_tx.is_none() {
-                bail!("refillUpdaters preflight estimate_gas failed before broadcast: {err}");
-            }
-            fallback_gas
-        }
-    };
 
     let acct = rpc
         .get_account_snapshot(refiller.address(), head.block_number)
@@ -175,7 +160,15 @@ pub async fn run_refill_cycle(
         }
     }
 
-    let bump_pct = u128::from(cfg.senders.replacement_bump_pct.max(15));
+    let gas_limit = match rpc
+        .estimate_gas(refiller.address(), prop_amm, &calldata, msg_value_wei, &[])
+        .await
+    {
+        Ok(est) => ((est as f64) * (1. + cfg.gas.auto_gas_headroom_pct / 100.)).ceil() as u64,
+        Err(err) => anyhow::bail!("refill estimate unavailable: {err}"),
+    };
+
+    let bump_pct = u128::from(cfg.senders.replacement_bump_pct);
     let base_tip = compute_priority_fee(
         head.base_fee_wei,
         cfg.gas.priority_fee_pct_of_base_fee,
@@ -188,6 +181,7 @@ pub async fn run_refill_cycle(
         base_tip,
         base_fee,
         bump_pct,
+        cfg.senders.refill.replacement_fee_multiple,
     );
 
     let signed = refiller.sign_eip1559(&Eip1559Tx {
@@ -233,7 +227,13 @@ pub async fn run_refill_cycle(
         plan.save(&state_path)?;
     }
 
-    match wait_for_refill_receipt(rpc, signed.tx_hash, Duration::from_secs(15)).await {
+    match wait_for_refill_receipt(
+        rpc,
+        signed.tx_hash,
+        Duration::from_secs(cfg.runtime.receipt_timeout_secs),
+    )
+    .await
+    {
         RefillReceiptOutcome::Confirmed => {
             plan.completed = true;
             plan.save(&state_path)?;
@@ -265,8 +265,8 @@ async fn maybe_maintain_native_reserve(
         .estimate_gas(refiller.address(), prop_amm, &calldata, 0, &[])
         .await
     {
-        Ok(est) => (((est as f64) * 1.25).ceil() as u64).max(100_000),
-        Err(_) => return Ok(()),
+        Ok(est) => ((est as f64) * (1. + cfg.gas.auto_gas_headroom_pct / 100.)).ceil() as u64,
+        Err(err) => anyhow::bail!("reserve estimate unavailable: {err}"),
     };
     let acct = rpc
         .get_account_snapshot(refiller.address(), head.block_number)
@@ -289,7 +289,12 @@ async fn maybe_maintain_native_reserve(
         access_list: Vec::new(),
     })?;
     let _ = rpc.send_raw_transaction(&signed.raw_tx).await?;
-    let _ = wait_for_refill_receipt(rpc, signed.tx_hash, Duration::from_secs(12)).await;
+    let _ = wait_for_refill_receipt(
+        rpc,
+        signed.tx_hash,
+        Duration::from_secs(cfg.runtime.receipt_timeout_secs),
+    )
+    .await;
     Ok(())
 }
 
@@ -329,11 +334,11 @@ fn select_refill_nonce_and_fees(
     base_tip: u128,
     base_fee: u128,
     bump_pct: u128,
+    fee_multiple: u64,
 ) -> (u64, u128, u128) {
-    const MAX_REFILL_FEE_MULTIPLIER: u128 = 20;
-    let max_tip_cap = base_tip.saturating_mul(MAX_REFILL_FEE_MULTIPLIER).max(base_tip);
+    let max_tip_cap = base_tip.saturating_mul(u128::from(fee_multiple));
     let max_fee_cap = base_fee
-        .saturating_mul(MAX_REFILL_FEE_MULTIPLIER)
+        .saturating_mul(u128::from(fee_multiple))
         .max(max_tip_cap);
 
     if let Some(pending) = pending {
@@ -384,7 +389,7 @@ mod tests {
             broadcast_accepted: false,
         };
         let (nonce, tip, fee) =
-            select_refill_nonce_and_fees(Some(&rejected_pending), 7, base_tip, base_fee, 15);
+            select_refill_nonce_and_fees(Some(&rejected_pending), 7, base_tip, base_fee, 15, 20);
         assert_eq!(nonce, 7);
         assert_eq!(tip, base_tip);
         assert_eq!(fee, base_fee);
@@ -398,7 +403,7 @@ mod tests {
         };
         for _ in 0..50 {
             let (n, t, f) =
-                select_refill_nonce_and_fees(Some(&accepted), 7, base_tip, base_fee, 15);
+                select_refill_nonce_and_fees(Some(&accepted), 7, base_tip, base_fee, 15, 20);
             assert_eq!(n, 7);
             assert!(t <= base_tip * 20);
             assert!(f <= base_fee * 20);

@@ -103,6 +103,7 @@ fn source_timestamp_is_fresh(
     source_timestamp_ns: Option<u64>,
     now_unix_ns: u64,
     max_age: Duration,
+    future_skew_ns: u64,
 ) -> bool {
     let Some(src_ts) = source_timestamp_ns else {
         return true;
@@ -114,7 +115,7 @@ fn source_timestamp_is_fresh(
     if src_ts <= now_unix_ns {
         now_unix_ns - src_ts <= max_age_ns
     } else {
-        src_ts - now_unix_ns <= MAX_SOURCE_FUTURE_SKEW_NS
+        src_ts - now_unix_ns <= future_skew_ns
     }
 }
 
@@ -126,6 +127,15 @@ impl SignalEntry {
 
     #[inline]
     pub fn fresh_value_at(&self, now: Instant, now_unix_ns: u64, max_age: Duration) -> Option<f64> {
+        self.fresh_with_skew(now, now_unix_ns, max_age, MAX_SOURCE_FUTURE_SKEW_NS)
+    }
+    fn fresh_with_skew(
+        &self,
+        now: Instant,
+        now_unix_ns: u64,
+        max_age: Duration,
+        future_skew_ns: u64,
+    ) -> Option<f64> {
         if !self.valid || !self.value.is_finite() {
             return None;
         }
@@ -133,7 +143,12 @@ impl SignalEntry {
         if now.saturating_duration_since(updated) > max_age {
             return None;
         }
-        if !source_timestamp_is_fresh(self.source_timestamp_ns, now_unix_ns, max_age) {
+        if !source_timestamp_is_fresh(
+            self.source_timestamp_ns,
+            now_unix_ns,
+            max_age,
+            future_skew_ns,
+        ) {
             return None;
         }
         Some(self.value)
@@ -201,6 +216,8 @@ pub enum SignalDelta {
 /// Single-owner, zero-lock signal repository owned by [`crate::world::WorldState`].
 #[derive(Debug)]
 pub struct SignalState {
+    future_skew_ns: u64,
+    expire_side_permissions: bool,
     /// Monotonic identity assigned per `SignalState` instance so cached [`ValSlot`] / [`RateSlot`]
     /// / [`AuxSlot`] bindings can never silently alias across store replacements.
     store_id: u64,
@@ -239,6 +256,8 @@ impl Default for SignalState {
 impl SignalState {
     pub fn new() -> Self {
         Self {
+            future_skew_ns: MAX_SOURCE_FUTURE_SKEW_NS,
+            expire_side_permissions: false,
             store_id: NEXT_SIGNAL_STORE_ID.fetch_add(1, Ordering::Relaxed),
             valuations: Vec::new(),
             val_awaiting_fresh: Vec::new(),
@@ -256,6 +275,10 @@ impl SignalState {
     }
 
     /// Monotonic unique identity for this `SignalState` instance (guards cached slot bindings).
+    pub fn configure_freshness(&mut self, cfg: &carlo_core::config::RuntimeTuningConfig) {
+        self.future_skew_ns = cfg.source_future_skew_ms.saturating_mul(1_000_000);
+        self.expire_side_permissions = cfg.expire_side_permissions;
+    }
     #[inline]
     pub fn store_id(&self) -> u64 {
         self.store_id
@@ -500,12 +523,15 @@ impl SignalState {
     ) -> Option<f64> {
         let entry = self.rates.get(scoped_slot.0)?;
         if entry.updated_at.is_some() {
-            return entry.fresh_value_at(now, self.clock_unix_ns, max_age);
+            return entry.fresh_with_skew(now, self.clock_unix_ns, max_age, self.future_skew_ns);
         }
         let bare = bare_slot?;
-        self.rates
-            .get(bare.0)?
-            .fresh_value_at(now, self.clock_unix_ns, max_age)
+        self.rates.get(bare.0)?.fresh_with_skew(
+            now,
+            self.clock_unix_ns,
+            max_age,
+            self.future_skew_ns,
+        )
     }
 
     #[inline]
@@ -605,24 +631,35 @@ impl SignalState {
     }
 
     #[inline]
-    pub fn get_valuation_slot(&self, slot: ValSlot, now: Instant, max_age: Duration) -> Option<f64> {
-        self.valuations
-            .get(slot.0)?
-            .fresh_value_at(now, self.clock_unix_ns, max_age)
+    pub fn get_valuation_slot(
+        &self,
+        slot: ValSlot,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        self.valuations.get(slot.0)?.fresh_with_skew(
+            now,
+            self.clock_unix_ns,
+            max_age,
+            self.future_skew_ns,
+        )
     }
 
     #[inline]
     pub fn get_aux_slot(&self, slot: AuxSlot, now: Instant, max_age: Duration) -> Option<f64> {
         self.aux
             .get(slot.0)?
-            .fresh_value_at(now, self.clock_unix_ns, max_age)
+            .fresh_with_skew(now, self.clock_unix_ns, max_age, self.future_skew_ns)
     }
 
     #[inline]
     pub fn get_rate_slot(&self, slot: RateSlot, now: Instant, max_age: Duration) -> Option<f64> {
-        self.rates
-            .get(slot.0)?
-            .fresh_value_at(now, self.clock_unix_ns, max_age)
+        self.rates.get(slot.0)?.fresh_with_skew(
+            now,
+            self.clock_unix_ns,
+            max_age,
+            self.future_skew_ns,
+        )
     }
 
     // ── Key-Based Writes & Scoped Lookups ─────────────────────────────────────────────────────────
@@ -743,19 +780,24 @@ impl SignalState {
         max_age: Duration,
     ) -> Option<f64> {
         let slot = with_scoped_key(strategy_id, key, |k| self.val_index.get(k).copied())?;
-        self.valuations[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
+        self.valuations[slot.0].fresh_with_skew(
+            now,
+            self.clock_unix_ns,
+            max_age,
+            self.future_skew_ns,
+        )
     }
 
     #[inline]
     pub fn get_aux(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
         let slot = self.aux_index.get(key)?;
-        self.aux[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
+        self.aux[slot.0].fresh_with_skew(now, self.clock_unix_ns, max_age, self.future_skew_ns)
     }
 
     #[inline]
     pub fn get_market_rate(&self, key: &str, now: Instant, max_age: Duration) -> Option<f64> {
         let slot = self.rate_index.get(key)?;
-        self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age)
+        self.rates[slot.0].fresh_with_skew(now, self.clock_unix_ns, max_age, self.future_skew_ns)
     }
 
     #[inline]
@@ -769,14 +811,29 @@ impl SignalState {
         let scoped_slot = with_scoped_key(strategy_id, key, |k| self.rate_index.get(k).copied());
         if let Some(slot) = scoped_slot {
             let entry = &self.rates[slot.0];
-            if entry.updated_at.is_some() || strategy_id.map(str::trim).filter(|s| !s.is_empty()).is_none() {
-                return entry.fresh_value_at(now, self.clock_unix_ns, max_age);
+            if entry.updated_at.is_some()
+                || strategy_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return entry.fresh_with_skew(
+                    now,
+                    self.clock_unix_ns,
+                    max_age,
+                    self.future_skew_ns,
+                );
             }
         }
         if strategy_id.map(str::trim).filter(|s| !s.is_empty()).is_some()
             && let Some(slot) = self.rate_index.get(key)
         {
-            return self.rates[slot.0].fresh_value_at(now, self.clock_unix_ns, max_age);
+            return self.rates[slot.0].fresh_with_skew(
+                now,
+                self.clock_unix_ns,
+                max_age,
+                self.future_skew_ns,
+            );
         }
         None
     }
@@ -790,9 +847,12 @@ impl SignalState {
         max_age: Duration,
     ) -> Option<f64> {
         with_scoped_key(strategy_id, instrument, |k| {
-            self.shorts
-                .get(k)?
-                .fresh_value_at(now, self.clock_unix_ns, max_age)
+            self.shorts.get(k)?.fresh_with_skew(
+                now,
+                self.clock_unix_ns,
+                max_age,
+                self.future_skew_ns,
+            )
         })
     }
 
@@ -813,8 +873,14 @@ impl SignalState {
         let check = |k: &str| -> Option<u64> {
             let entry = self.side_controls.get(k)?;
             if !entry.valid
-                || now.saturating_duration_since(entry.updated_at) > max_age
-                || !source_timestamp_is_fresh(entry.source_timestamp_ns, self.clock_unix_ns, max_age)
+                || (self.expire_side_permissions
+                    && (now.saturating_duration_since(entry.updated_at) > max_age
+                        || !source_timestamp_is_fresh(
+                            entry.source_timestamp_ns,
+                            self.clock_unix_ns,
+                            max_age,
+                            self.future_skew_ns,
+                        )))
             {
                 Some(0)
             } else {

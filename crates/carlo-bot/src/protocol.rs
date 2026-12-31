@@ -241,6 +241,7 @@ pub enum Action {
     CancelDispatch(CancelSelector),
     /// Ask the async maintenance worker to read Neverland/Euler lending exposures and build Lane 2.
     RequestLendingRiskBuild {
+        token_prices_usd: Vec<Option<f64>>,
         risk_sequence: u32,
         shorts_rev: u64,
         clears_capital_refresh: bool,
@@ -370,6 +371,8 @@ pub struct TakerAction {
     pub expected_surplus_usd: f64,
     pub decision: TakerFireDecision,
     pub outer_gas_limit: u64,
+    pub unbundled_gas_limit: Option<u64>,
+    pub auction_options: carlo_core::execution::AuctionOptions,
     /// Optional inner gas forwarded to `takerContract` inside `executeTakerWithPrices` (`0` = all).
     pub taker_gas_limit: u64,
     pub access_list: Vec<AccessListEntry>,
@@ -507,7 +510,6 @@ pub enum Command {
     RunRefillCycle {
         head: ChainBlockHead,
         snap: Arc<DecodedPoolSnapshot>,
-        updater_balances: Vec<([u8; 20], u128)>,
     },
     /// Execute onchain shadow swap probes (`PropAMM.shadowSimulateSwap`) off-loop.
     RunShadowProbes {

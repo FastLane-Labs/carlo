@@ -86,7 +86,7 @@ Whenever rebasing xStock tokens (`is_rebasing = true`) are listed on `PropAMM` o
 
 - **Execution-events feeds:** Forward `ChainEvent::StorageUpdated` for Backed storage slots `0x106` (`lastMultiplier`), `0x10b` (`newMultiplier`), and `0x10c` (`newMultiplierActivationTime`) on `ctx.tracked_xstocks` (covering both event-emitting and silent Backed implementations) and/or include `MultiplierScheduled(uint256,uint256)` / `MultiplierUpdated(uint256)` logs in `ChainEvent::Block { logs }`.
 - **RPC polling / RPC fallback:** Automatically installs an EVM log filter (`eth_newFilter` + `eth_getFilterChanges`, falling back to ranged `eth_getLogs`) for `MultiplierScheduled` / `MultiplierUpdated` across all tracked rebasing xStocks.
-- **Fail-closed hold & verified sync:** Carlo pulls Maker sides and halts Taker routes ahead of activation and submits `PropAMM.syncMultipliers(tokens, expectedMultipliers)`, which verifies `expectedMultiplier == getCurrentMultiplier()` onchain before syncing and allowing the token to re-enable.
+- **Multiplier synchronization** starts when the live multiplier differs from the stored value. The default policy excludes the affected asset while the update is incomplete or the values disagree. A scheduled future change alone leaves both sides available. A confirmed sync is reconciled against the applied snapshot and a fresh valuation is needed after a rebase.
 
 ---
 

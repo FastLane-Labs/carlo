@@ -115,6 +115,7 @@ price_move_bps = 10.0
 spread_move_pct = 50.0
 
 [senders.refill]
+# This profile opts into delegated refills. Set false to run without gasRefiller.
 enabled = true
 trigger_mon = 24.0
 target_mon = 44.0

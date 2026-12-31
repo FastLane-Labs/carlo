@@ -149,18 +149,10 @@ impl SendScheduler for BlockQuietScheduler {
         world: &WorldState,
         pair_label: &str,
         expected_surplus_usd: f64,
-        net_surplus_usd: f64,
-        in_cooldown: bool,
-        is_backed_off: bool,
+        window: std::ops::RangeInclusive<u64>,
     ) -> TakerScheduleDecision {
-        self.inner.decide_taker(
-            world,
-            pair_label,
-            expected_surplus_usd,
-            net_surplus_usd,
-            in_cooldown,
-            is_backed_off,
-        )
+        self.inner
+            .decide_taker(world, pair_label, expected_surplus_usd, window)
     }
 
     fn is_quiet_window(&self, world: &WorldState) -> bool {

@@ -19,10 +19,7 @@ pub use scheduler::{
     TakerScheduleDecision,
 };
 
-use crate::protocol::{
-    Action, ActionBuf, Event, MakerPriceAction, RiskAction, WrapperAction,
-};
-use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS};
+use crate::protocol::{Action, ActionBuf, Event, MakerPriceAction, RiskAction, WrapperAction};
 use crate::world::WorldState;
 use carlo_core::cadence::UpdateRoute;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
@@ -36,10 +33,6 @@ use carlo_core::wire::{
 use carlo_core::xstock::is_xstock_multiplier_slot;
 use std::time::{Duration, Instant};
 use tracing::warn;
-
-/// Minimum block spacing between consecutive `syncMultipliers(tokens, expectedMultipliers)`
-/// attempts if a previous attempt reverted (e.g., transient backend/onchain mismatch).
-const XSTOCK_SYNC_RETRY_BLOCKS: u64 = 8;
 
 /// The single authoritative trading brain plugged into [`crate::core::EngineCore`].
 ///
@@ -180,23 +173,18 @@ pub struct StandardStrategy {
     pub taker: Box<dyn TakerPlanner>,
     last_risk_periodic_check: Option<Instant>,
     risk_build_in_flight: bool,
-    last_xstock_sync_attempt_block: Option<u64>,
     last_price_plan_err: Option<(String, Instant)>,
 }
 
 impl StandardStrategy {
-    pub fn defaults(cfg: &BotConfig) -> Self {
+    pub fn defaults(_cfg: &BotConfig) -> Self {
         Self {
             risk: Box::new(DefaultRiskPolicy::new()),
             pricer: Box::new(DefaultExecutionPricer::new()),
             scheduler: Box::new(DefaultSendScheduler::new()),
-            taker: Box::new(MooseTakerPlanner::new(
-                cfg.runtime.taker_backoff_base_ms,
-                cfg.runtime.taker_backoff_max_ms,
-            )),
+            taker: Box::new(MooseTakerPlanner::new()),
             last_risk_periodic_check: None,
             risk_build_in_flight: false,
-            last_xstock_sync_attempt_block: None,
             last_price_plan_err: None,
         }
     }
@@ -235,9 +223,6 @@ impl StandardStrategy {
             return;
         }
 
-        // 1. Evaluate Taker first when enabled (so a price-bundled Taker swap suppresses a
-        //    duplicate standalone Maker price push in the same pass!).
-        let prev_len = out.len();
         if self.taker.is_enabled(world) {
             self.taker.plan(
                 world,
@@ -247,52 +232,29 @@ impl StandardStrategy {
                 out,
             );
         }
-        let taker_bundled_prices = out.as_slice()[prev_len..].iter().any(|a| match a {
-            Action::ExecuteTaker(t) => t.bundled_price_plan.is_some(),
-            Action::ExecuteTakerBatch(batch) => {
-                batch.iter().any(|t| t.bundled_price_plan.is_some())
-            }
-            _ => false,
-        });
-
-        // 2. Evaluate Maker Lane 1 (`pushPrices`) unless suppressed by a bundled Taker swap.
-        if !taker_bundled_prices {
-            self.evaluate_maker_prices(world, head, out);
-        }
+        self.evaluate_maker_prices(world, head, out);
 
         // 3. Evaluate Maker Lane 2 (`pushRiskParams`), Lane 4 (`pushWrapperParams`), and
         //    event-driven xStock multiplier syncs in live / onchain-shadow modes.
         if world.shadow_mode != ShadowMode::Local {
-            self.evaluate_xstock_sync(world, head, out);
+            self.evaluate_xstock_sync(world, out);
             self.evaluate_risk_lane(world, out);
             self.evaluate_wrapper_lane(world, out);
         }
     }
 
-    fn evaluate_xstock_sync(
-        &mut self,
-        world: &WorldState,
-        head: &ChainBlockHead,
-        out: &mut ActionBuf,
-    ) {
+    fn evaluate_xstock_sync(&mut self, world: &WorldState, out: &mut ActionBuf) {
         let Some(snap) = world.pool() else {
             return;
         };
         let updates = world.pending_xstock_syncs();
         if updates.is_empty() {
-            self.last_xstock_sync_attempt_block = None;
             return;
         }
         if world
             .in_flight
             .values()
             .any(|tx| tx.kind == TxKind::XStockMultiplierSync)
-        {
-            return;
-        }
-        if self
-            .last_xstock_sync_attempt_block
-            .is_some_and(|b| head.block_number < b.saturating_add(XSTOCK_SYNC_RETRY_BLOCKS))
         {
             return;
         }
@@ -305,7 +267,6 @@ impl StandardStrategy {
             MaintenanceTxKind::XStockMultiplierSync,
             gas_limit,
         );
-        self.last_xstock_sync_attempt_block = Some(head.block_number);
         out.push(Action::SyncXStocks {
             updates,
             fee,
@@ -322,7 +283,7 @@ impl StandardStrategy {
         let Some(snap) = world.pool() else {
             return;
         };
-        let mut plan = match self.risk.evaluate_maker_prices(world) {
+        let plan = match self.risk.evaluate_maker_prices(world) {
             Ok(p) => {
                 self.last_price_plan_err = None;
                 p
@@ -339,8 +300,6 @@ impl StandardStrategy {
                 return;
             }
         };
-        risk::apply_xstock_holds_to_plan(world, snap, &mut plan);
-        let is_urgent_side_pull = (snap.sides_mask & !plan.sides_mask) != 0;
         let (last_sent_block, last_sent_prices, last_sides_mask) =
             if world.shadow_mode == ShadowMode::Local {
                 (
@@ -368,18 +327,8 @@ impl StandardStrategy {
                 target_fastlane,
             },
         );
-        let mut route = sched.route;
+        let route = sched.route;
         if route == UpdateRoute::Skip {
-            return;
-        }
-        // Lane 1 failure backoff throttles only routine heartbeats / regular refreshes; urgent
-        // price moves (`UrgentFastLane` / `UrgentPgaFallback`) and active side pulls MUST always
-        // bypass backoff so stale or hazardous quotes are updated immediately!
-        if world.shadow_mode != ShadowMode::Local
-            && !is_urgent_side_pull
-            && matches!(route, UpdateRoute::RegularDirect { .. })
-            && world.publications.is_backed_off(LANE_PRICES, world.now)
-        {
             return;
         }
         let actual_fl = if sched.target_block == lookahead_target {
@@ -389,14 +338,6 @@ impl StandardStrategy {
                 .is_fastlane_enabled(world, sched.target_block)
                 .or_else(|| world.is_fastlane_enabled(sched.target_block))
         };
-        if let UpdateRoute::UrgentFastLane { reason } = &route
-            && actual_fl != Some(true)
-        {
-            route = UpdateRoute::UrgentPgaFallback {
-                reason: reason.clone(),
-            };
-        }
-
         let scaled = world.gas_scaler.compute(
             snap.registry_generation,
             snap.token_count,
@@ -417,7 +358,7 @@ impl StandardStrategy {
             pick_gas(initial_fl),
             actual_fl,
         );
-        let use_fl = priced.use_fastlane && actual_fl == Some(true) && priced.fastlane_bid_wei > 0;
+        let use_fl = priced.use_fastlane;
         let gas_limit = pick_gas(use_fl);
         let lane_name = if use_fl {
             "fastlane"
@@ -427,11 +368,12 @@ impl StandardStrategy {
             "regular"
         };
         let tx_route = if use_fl {
-            TxRouteIntent::fastlane_bid(
+            let options = self.pricer.auction_options(world, false);
+            options.route(
                 snap.fastlane_auction,
                 priced.fastlane_bid_wei,
                 sched.target_block,
-                false,
+                options.maker_contract_funding,
             )
         } else {
             TxRouteIntent::DirectPga
@@ -463,16 +405,13 @@ impl StandardStrategy {
     }
 
     fn evaluate_risk_lane(&mut self, world: &WorldState, out: &mut ActionBuf) {
-        if self.risk_build_in_flight
-            || world.publications.pending_risk.is_some()
-            || world.publications.is_backed_off(LANE_RISK, world.now)
-        {
+        if self.risk_build_in_flight || world.publications.pending_risk.is_some() {
             return;
         }
         let Some(snap) = world.pool() else {
             return;
         };
-        let interval = Duration::from_secs(world.cfg.risk.risk_push_interval_secs.max(1));
+        let interval = Duration::from_secs(world.cfg.risk.risk_push_interval_secs);
         let periodic_due = self
             .last_risk_periodic_check
             .is_none_or(|t| world.now.saturating_duration_since(t) >= interval);
@@ -490,6 +429,7 @@ impl StandardStrategy {
         if self.risk.needs_rpc_lending_for_risk(world) {
             self.risk_build_in_flight = true;
             out.push(Action::RequestLendingRiskBuild {
+                token_prices_usd: self.risk.exposure_marks(world, snap),
                 risk_sequence: risk_seq,
                 shorts_rev,
                 clears_capital_refresh: clears_cap,
@@ -530,9 +470,7 @@ impl StandardStrategy {
     }
 
     fn evaluate_wrapper_lane(&mut self, world: &WorldState, out: &mut ActionBuf) {
-        if world.publications.pending_wrapper.is_some()
-            || world.publications.is_backed_off(LANE_WRAPPERS, world.now)
-        {
+        if world.publications.pending_wrapper.is_some() {
             return;
         }
         let Some(snap) = world.pool() else {
@@ -742,9 +680,6 @@ impl Strategy for StandardStrategy {
 
     fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
         self.scheduler.on_action_rejected(client_tag, reason);
-        if reason == ActionRejectReason::SenderUnavailable {
-            self.last_xstock_sync_attempt_block = None;
-        }
     }
 
     fn on_action_rejected_with_actions(

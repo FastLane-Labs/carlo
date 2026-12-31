@@ -137,7 +137,7 @@ impl TxBroadcaster {
         event_tx: EventSender,
         rt_handle: tokio::runtime::Handle,
     ) -> Self {
-        let count = worker_count.clamp(1, 32);
+        let count = worker_count.max(1);
         let queue_cap = count.saturating_mul(128).max(128);
         let (queue_tx, queue_rx): (Sender<TxDispatch>, Receiver<TxDispatch>) =
             crossbeam_channel::bounded(queue_cap);

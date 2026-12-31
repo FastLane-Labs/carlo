@@ -240,12 +240,12 @@ pub fn base_fee_cap(base_fee_wei: u128, headroom_blocks: u64) -> u128 {
     if base_fee_wei == 0 {
         return 0;
     }
-    if headroom_blocks == 0 {
-        return base_fee_wei.saturating_mul(2);
-    }
     let mut cap = base_fee_wei;
     for _ in 0..headroom_blocks {
-        cap = cap.saturating_mul(9).saturating_add(7) / 8;
+        cap = cap.saturating_add(cap.div_ceil(8));
+        if cap == u128::MAX {
+            break;
+        }
     }
     cap
 }
@@ -254,6 +254,12 @@ pub fn base_fee_cap(base_fee_wei: u128, headroom_blocks: u64) -> u128 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn headroom_counts_only_requested_blocks() {
+        assert_eq!(base_fee_cap(100, 0), 100);
+        assert_eq!(base_fee_cap(100, 1), 113);
+        assert_eq!(base_fee_cap(u128::MAX, 1), u128::MAX);
+    }
     #[test]
     fn signs_eip1559_deterministically_with_access_list() {
         // Hardhat/Anvil default test key #0

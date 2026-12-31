@@ -4,6 +4,7 @@
 //! Preserves Monte source identity, session/sequence monotonicity, source timestamps,
 //! wildcard collision protection, and explicit fail-closed invalidation on `null` / invalid marks.
 
+#[cfg(test)]
 use crate::protocol::Event;
 use crate::runtime::EventSender;
 use crate::signals::{SignalDelta, SignalState, scoped_key};
@@ -284,7 +285,7 @@ pub enum SubjectKind {
     DirectSideControl,
 }
 
-/// Spawns the async Monte NATS edge task pushing [`Event::SignalDelta`] directly into Core's
+/// Spawns the async Monte NATS edge task pushing [`crate::protocol::Event::SignalDelta`] directly into Core's
 /// ingress [`EventSender`].
 pub fn spawn_monte_nats_listener(
     cfg: MonteNatsConfig,
@@ -509,19 +510,8 @@ async fn run_nats_session_loop(
 
             if let Some(&kind) = sid_kinds.get(&sid) {
                 for delta in parse_nats_payload(kind, &subject, &payload, tracker) {
-                    let urgent = matches!(kind, SubjectKind::DirectSideControl);
-                    let pushed = if urgent {
-                        event_tx.try_send_high(Event::SignalDelta(delta))
-                    } else {
-                        event_tx.try_send(Event::SignalDelta(delta))
-                    };
-                    if !pushed {
-                        warn!(
-                            subject = %subject,
-                            "Core event queue saturated dropping Monte NATS envelope; invalidating NATS signals"
-                        );
-                        let _ =
-                            event_tx.send_high(Event::SignalDelta(SignalDelta::InvalidateAllNats));
+                    if !event_tx.deliver_signal(delta).await {
+                        return Ok(());
                     }
                 }
             }

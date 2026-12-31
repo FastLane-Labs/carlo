@@ -102,20 +102,23 @@ All four sub-traits take `&mut self` (no `Mutex` needed) and `&WorldState`:
 
 ### `RiskPolicy`
 Defined in [`crates/carlo-bot/src/strategy/risk.rs`](../crates/carlo-bot/src/strategy/risk.rs):
-- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` — Authoritative category-halt mask honored by **both** Maker quotes (closes sides to `0`) and Taker planning.
+- `compute_compromised_categories(&mut self, world: &WorldState) -> Vec<bool>` identifies affected maker categories. Set `blocked_categories` in the taker overlay independently.
 - `evaluate_maker_prices(&mut self, world: &WorldState) -> Result<PricePlan>` — Maker prices, spreads, and `sides_mask`.
 - `evaluate_taker_policy(&mut self, world: &WorldState) -> TakerPolicyOverlay` — `halt_all_taking`, `blocked_categories`, `extra_edge_bps`, `allow_risk_credit`, side overrides, and valuation overlays.
 - `should_push_risk`, `needs_rpc_lending_for_risk`, `build_risk_input_sync` — Lane 2 (`pushRiskParams`) control (return `false` from `needs_rpc_lending_for_risk` for zero-RPC synchronous builds).
+- `exposure_marks(...)` supplies category valuation inputs for both synchronous and asynchronous risk builds. The reference policy prefers live marks and uses stored auxiliary marks when available.
 - `should_push_wrappers`, `build_wrapper_input` — Lane 4 (`pushWrapperParams`) control (proposal-keyed caching in `DefaultRiskPolicy`).
 
 ### `ExecutionPricer`
 Defined in [`crates/carlo-bot/src/strategy/pricer.rs`](../crates/carlo-bot/src/strategy/pricer.rs):
 - `price_maker(...) -> MakerExecutionPrice`, `price_maintenance(...) -> TxFeeQuote`, `price_taker(...) -> TakerFireDecision`.
-- **Monad gas rule:** Monad bills `gas_limit`, **not** `gas_used`. Always price gas against exact `gas_limit` and respect `max_effective_tip_cap`.
+- `price_taker_route(...)` prices the chosen route using its transaction gas limit. A direct send uses its own gas budget even when the first choice was a bundle or an auction.
+- `taker_min_out(...)` returns the settlement floor by default. An optional increase applies to both the inner trade and the wrapper. Use `auction_options(...)` and `taker_bid_funded_by_contract(...)` to control auction execution and funding.
 
 ### `SendScheduler`
 Defined in [`crates/carlo-bot/src/strategy/scheduler.rs`](../crates/carlo-bot/src/strategy/scheduler.rs):
-- `decide_maker(...) -> MakerScheduleDecision` (supports `send_at: Option<Instant>` precision release), `decide_taker(...) -> TakerScheduleDecision`.
+- `decide_maker(...) -> MakerScheduleDecision` supports release at `send_at: Option<Instant>`.
+- `decide_taker(world, pair_label, expected_surplus_usd, window: RangeInclusive<u64>)` selects the target and expiry within the executable window before pricing and ranking.
 - `next_wake_at(&self, world)`, `is_quiet_window(&self, world)` (defers background RPC maintenance), `is_fastlane_enabled(&self, world, target_block)`.
 - Sync lifecycle hooks: `on_block`, `on_proposal_rejected`, `on_tx_broadcast` (pre-send `sent_at`), `on_tx_included`.
 
@@ -124,6 +127,10 @@ Defined in [`crates/carlo-bot/src/strategy/planner.rs`](../crates/carlo-bot/src/
 - `plan(&mut self, world, risk, pricer, scheduler, out: &mut ActionBuf)` — Synchronously sizes and emits `Action::ExecuteTaker` or `Action::ExecuteTakerBatch` directly from cached executable Moose depth plans (`world.moose_depths`) or custom venues.
 - `on_depth_updated(&mut self, world, pair, risk, pricer, scheduler, out: &mut ActionBuf)` — O(1) per-pair hook triggered on `Event::MooseDepthUpdated`.
 - Lifecycle hooks: `on_attempt_dispatched`, `on_dispatch_error`, `on_tx_confirmed`, `on_action_rejected`.
+
+The reference planner can submit the same pair again on any eligible event, including from another sender while a previous attempt is pending. It shares available balances and capacity across candidates in a single batch. Use the planner hooks for any desired retry or duplicate policy. Maker scheduling remains independent.
+
+`MooseTakerPlanner::with_gas_model(RouteGasModel)` sets per-hop estimates and padding. Enable `shared_depth` for routes that need a shared execution budget.
 
 ---
 

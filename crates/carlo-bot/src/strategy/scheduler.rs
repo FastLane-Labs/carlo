@@ -55,9 +55,7 @@ pub trait SendScheduler: 'static {
         world: &WorldState,
         pair_label: &str,
         expected_surplus_usd: f64,
-        net_surplus_usd: f64,
-        in_cooldown: bool,
-        is_backed_off: bool,
+        window: std::ops::RangeInclusive<u64>,
     ) -> TakerScheduleDecision;
 
     /// Next monotonic wakeup deadline requested by this scheduler (e.g. target prepare time).
@@ -147,43 +145,15 @@ impl SendScheduler for DefaultSendScheduler {
         &mut self,
         world: &WorldState,
         _pair_label: &str,
-        expected_surplus_usd: f64,
-        net_surplus_usd: f64,
-        in_cooldown: bool,
-        is_backed_off: bool,
+        _expected_surplus_usd: f64,
+        window: std::ops::RangeInclusive<u64>,
     ) -> TakerScheduleDecision {
         let head_block = world.head().map(|h| h.block_number).unwrap_or(0);
         let lookahead = world.cfg.cadence.fastlane.lookahead_blocks.max(1);
-        let target_block = head_block.saturating_add(lookahead);
-        let valid_until_block =
-            head_block.saturating_add(u64::from(world.cfg.cadence.max_price_tx_age_blocks));
-        if is_backed_off {
-            return TakerScheduleDecision {
-                allow_send: false,
-                target_block,
-                valid_until_block,
-                send_at: None,
-                reason: "backed_off",
-            };
-        }
-        if in_cooldown {
-            return TakerScheduleDecision {
-                allow_send: false,
-                target_block,
-                valid_until_block,
-                send_at: None,
-                reason: "pair_cooldown",
-            };
-        }
-        if expected_surplus_usd <= 0.0 || net_surplus_usd <= 0.0 {
-            return TakerScheduleDecision {
-                allow_send: false,
-                target_block,
-                valid_until_block,
-                send_at: None,
-                reason: "non_positive_surplus",
-            };
-        }
+        let target_block = head_block
+            .saturating_add(lookahead)
+            .clamp(*window.start(), *window.end());
+        let valid_until_block = target_block;
         TakerScheduleDecision {
             allow_send: true,
             target_block,

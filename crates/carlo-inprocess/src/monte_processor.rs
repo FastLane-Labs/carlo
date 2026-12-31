@@ -738,7 +738,7 @@ impl MonteSignalProcessor {
         let default_stale_secs = cfg
             .default_stale_age_secs
             .unwrap_or(cfg.default_silence_secs);
-        let default_stale_ns = ((default_stale_secs.max(1.0) * 1e9).round() as u64).max(1);
+        let default_stale_ns = ((default_stale_secs * 1e9).round() as u64).max(1);
         let per_feed_stale_secs: BTreeMap<InstrumentId, f64> = cfg
             .feed_overrides
             .iter()
@@ -762,7 +762,7 @@ impl MonteSignalProcessor {
             silence,
             feed_instruments: cfg.feed_instruments,
             feed_health_indices,
-            heartbeat_interval: cfg.heartbeat_interval.max(Duration::from_millis(10)),
+            heartbeat_interval: cfg.heartbeat_interval,
             last_full_refresh: world.now,
             outputs,
             outputs_by_sig_idx,

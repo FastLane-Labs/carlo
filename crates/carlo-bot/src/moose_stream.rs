@@ -731,7 +731,7 @@ pub struct MooseDepthStreamConfig {
     pub wmon: [u8; 20],
     /// Operator's own `PropAMM` address excluded from external depth lane extraction.
     pub exclude_pool: [u8; 20],
-    /// Known token decimals keyed by address (missing tokens fall back to `route.curve.input_scale`).
+    /// Explicit input-token decimals by address. Missing metadata affects only this pair.
     pub token_decimals: HashMap<[u8; 20], u8>,
     /// Stream silence deadline before fail-closed reset & reconnect (default: 30s).
     pub silence_timeout: Duration,
@@ -1060,7 +1060,7 @@ fn spawn_moose_depth_stream_with_sink(
             }
 
             let expected_signer = client.quote_signer();
-            let (surplus_fee_bps, surplus_fee_cap_bps) = client.surplus_fee_params();
+            let surplus_fees = client.surplus_fee_params();
 
             let open_res = tokio::select! {
                 _ = wait_shutdown(&mut shutdown) => break,
@@ -1194,8 +1194,7 @@ fn spawn_moose_depth_stream_with_sink(
                             seen_in_snapshot[idx] = true;
                             seen_count += 1;
                         }
-                        book.executable_plan.surplus_fee_bps = surplus_fee_bps;
-                        book.executable_plan.surplus_fee_cap_bps = surplus_fee_cap_bps;
+                        book.executable_plan.surplus_fees = surplus_fees;
                         if let Some(signer) = expected_signer
                             && let Err(err) = book.executable_plan.verify_signer(
                                 client.expected_chain_id(),
@@ -1212,12 +1211,12 @@ fn spawn_moose_depth_stream_with_sink(
                         }
                         let max_input_be = book.executable_plan.max_input_be;
                         let plan_deadline = book.executable_plan.deadline;
-                        let in_dec = resolve_token_in_decimals(
-                            pair.0,
-                            &cfg.token_decimals,
-                            &book.routes,
-                        );
-                        let lanes = extract_depth_lanes(&book.routes, in_dec, cfg.exclude_pool);
+                        let lanes = if let Some(&dec) = cfg.token_decimals.get(&pair.0) {
+                            extract_depth_lanes(&book.routes, dec, cfg.exclude_pool)
+                        } else {
+                            warn!("Moose depth lacks input token decimals");
+                            Vec::new()
+                        };
                         if lanes.is_empty() {
                             // All liquidity on this direction was locally excluded (e.g. own
                             // PropAMM only). Preserve Moose's wire `material_id` so valid anchors
@@ -1437,22 +1436,6 @@ fn spawn_moose_depth_stream_with_sink(
             }
         }
     })
-}
-
-fn resolve_token_in_decimals(
-    token_in: [u8; 20],
-    known: &HashMap<[u8; 20], u8>,
-    routes: &[MooseRoute],
-) -> u8 {
-    if let Some(&dec) = known.get(&token_in) {
-        return dec;
-    }
-    routes
-        .first()
-        .map(|r| r.curve.input_scale)
-        .filter(|s| s.is_finite() && *s >= 1.0)
-        .map(|s| s.log10().round().clamp(0.0, 36.0) as u8)
-        .unwrap_or(18)
 }
 
 fn jittered_delay(base: Duration) -> Duration {
@@ -1799,6 +1782,7 @@ mod tests {
                 Duration::from_secs(2),
             )
             .unwrap();
+            client.set_surplus_fee_params(0,0);
             let (tx, mut rx) = event_channel(64);
             let (sd_tx, sd_rx) = watch::channel(false);
             let decimals = HashMap::from([(USDC, 6), (WMON, 18), (WETH, 18)]);
@@ -1912,6 +1896,7 @@ mod tests {
                 Duration::from_secs(2),
             )
             .unwrap();
+            client.set_surplus_fee_params(0,0);
             let (tx, mut rx) = event_channel(64);
             let (sd_tx, sd_rx) = watch::channel(false);
             let handle = spawn_moose_depth_stream(
@@ -1978,8 +1963,7 @@ mod tests {
                 xstocks_hash: keccak256_abi_dynamic_tail(&encode_moose_xstocks_abi_tail(&[])),
                 pre_engine_buffer_gas: 925_000,
                 shared_depth_trigger_raw: None,
-                surplus_fee_bps: 0,
-                surplus_fee_cap_bps: 0,
+                surplus_fees: Some((0, 0)),
             };
             Arc::new(MooseDepthSnapshot {
                 lanes: vec![],
@@ -2077,6 +2061,7 @@ mod tests {
                 Duration::from_secs(2),
             )
             .unwrap();
+            client.set_surplus_fee_params(0,0);
             let (tx, mut rx) = event_channel(32);
             let (sd_tx, sd_rx) = watch::channel(false);
             let handle = spawn_moose_depth_stream(

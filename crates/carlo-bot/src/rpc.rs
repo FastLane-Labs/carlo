@@ -588,16 +588,22 @@ impl RpcClient {
             .get("number")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("missing block number for tag {tag}"))?;
-        let hash_hex = blk.get("hash").and_then(|v| v.as_str()).unwrap_or("0x");
+        let hash_hex = blk
+            .get("hash")
+            .and_then(Value::as_str)
+            .context("missing block hash")?;
         let base_hex = blk
             .get("baseFeePerGas")
             .and_then(|v| v.as_str())
-            .unwrap_or("0x0");
+            .context("missing base fee")?;
         let timestamp = blk
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(|s| parse_hex_u64(s).ok());
-        let block_hash = parse_hex_word(hash_hex).map(|w| w.0).unwrap_or([0u8; 32]);
+            .map(parse_hex_u64)
+            .transpose()?;
+        let block_hash: [u8; 32] = parse_hex_data_bytes(hash_hex)?
+            .try_into()
+            .map_err(|_| anyhow!("invalid block hash length"))?;
         Ok(BlockHead {
             block_number: parse_hex_u64(num_hex)?,
             block_hash,
@@ -629,24 +635,21 @@ impl RpcClient {
         parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad nonce result"))?)
     }
 
-    /// Reads canonical nonce and native MON balance pinned to `head_block` (falling back to
-    /// `"latest"` only if an RPC endpoint rejects historical block tags), plus `"pending"` nonce.
-    pub async fn get_account_snapshot(&self, address: [u8; 20], head_block: u64) -> Result<SenderAccountSnapshot> {
+    /// Resolve confirmed nonce and balance at the requested height, plus the pending nonce.
+    pub async fn get_account_snapshot(
+        &self,
+        address: [u8; 20],
+        head_block: u64,
+    ) -> Result<SenderAccountSnapshot> {
         let block_tag = format!("0x{head_block:x}");
         let (latest_res, pending_res, bal_res) = tokio::join!(
             self.get_nonce(address, &block_tag),
             self.get_nonce(address, "pending"),
             self.get_balance_at(address, &block_tag),
         );
-        let latest_nonce = match latest_res {
-            Ok(n) => n,
-            Err(_) => self.get_nonce(address, "latest").await?,
-        };
-        let pending_nonce = pending_res.unwrap_or(latest_nonce);
-        let balance_wei = match bal_res {
-            Ok(b) => b,
-            Err(_) => self.get_balance_at(address, "latest").await?,
-        };
+        let latest_nonce = latest_res?;
+        let pending_nonce = pending_res?;
+        let balance_wei = bal_res?;
         Ok(SenderAccountSnapshot {
             address,
             latest_nonce,
@@ -958,47 +961,35 @@ impl RpcClient {
         if res.is_null() {
             return Ok(None);
         }
-        let status = parse_hex_u64(res.get("status").and_then(|v| v.as_str()).unwrap_or("0x0"))? == 1;
-        let block_number = parse_hex_u64(res.get("blockNumber").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
+        let field = |name: &str| {
+            res.get(name)
+                .and_then(Value::as_str)
+                .with_context(|| format!("missing receipt {name}"))
+        };
+        let status = match parse_hex_u64(field("status")?)? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid receipt status"),
+        };
+        let block_number = parse_hex_u64(field("blockNumber")?)?;
         let tx_index = res
             .get("transactionIndex")
-            .and_then(|v| v.as_str())
-            .and_then(|s| parse_hex_u64(s).ok())
-            .and_then(|n| u32::try_from(n).ok());
-        let gas_used = parse_hex_u64(res.get("gasUsed").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
-        let effective_gas_price = parse_hex_u128(
-            res.get("effectiveGasPrice")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0x0"),
-        )?;
-        let mut logs = Vec::new();
-        if let Some(arr) = res.get("logs").and_then(|v| v.as_array()) {
-            for item in arr {
-                let addr_str = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
-                let Ok(addr) = carlo_core::wire::parse_address(addr_str) else {
-                    continue;
-                };
-                let mut topics = Vec::new();
-                if let Some(ts) = item.get("topics").and_then(|v| v.as_array()) {
-                    for t in ts {
-                        if let Some(ts_str) = t.as_str()
-                            && let Ok(w) = parse_hex_word(ts_str) {
-                                topics.push(w.0);
-                            }
-                    }
-                }
-                let data = item
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_hex_bytes(s).ok())
-                    .unwrap_or_default();
-                logs.push(ReceiptLog {
-                    address: addr,
-                    topics,
-                    data,
-                });
-            }
-        }
+            .and_then(Value::as_str)
+            .map(parse_hex_u64)
+            .transpose()?
+            .map(u32::try_from)
+            .transpose()?;
+        // Used for sender balance reconciliation, so a missing cost is not a zero-cost inclusion.
+        let gas_used = parse_hex_u64(field("gasUsed")?)?;
+        let effective_gas_price = parse_hex_u128(field("effectiveGasPrice")?)?;
+        let logs = parse_rpc_chain_logs(res.get("logs").context("receipt missing logs")?)?
+            .into_iter()
+            .map(|l| ReceiptLog {
+                address: l.address,
+                topics: l.topics,
+                data: l.data,
+            })
+            .collect();
         Ok(Some(TxReceipt {
             status,
             block_number,
@@ -1050,9 +1041,9 @@ impl RpcClient {
         tokens: &[[u8; 20]],
         block_tag: &str,
         block_timestamp: Option<u64>,
-    ) -> Vec<([u8; 20], XStockTokenSchedule)> {
+    ) -> Result<Vec<([u8; 20], XStockTokenSchedule)>> {
         if tokens.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let call_data = format!("0x{}", hex::encode(*SEL_GET_CURRENT_MULTIPLIER));
         let mut reqs = Vec::with_capacity(tokens.len() * 4);
@@ -1075,48 +1066,29 @@ impl RpcClient {
                 json!([addr_hex, "0x10c", block_tag]),
             ));
         }
-        let Ok(results) = self.call_batch(&reqs).await else {
-            return Vec::new();
-        };
+        let results = self.call_batch(&reqs).await?;
         let mut out = Vec::with_capacity(tokens.len());
         for (i, &tok) in tokens.iter().enumerate() {
             let base = i * 4;
-            if base + 3 >= results.len() {
-                break;
-            }
-            let live_mult = results[base]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_bytes(s).ok())
-                .filter(|b| b.len() >= 32)
-                .map(|b| u128_from_word(&b[0..32]))
-                .unwrap_or(0);
-            let last_mult = results[base + 1]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_word(s).ok())
-                .map(|w| u128_from_word(&w.0))
-                .unwrap_or(0);
-            let new_mult = results[base + 2]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_word(s).ok())
-                .map(|w| u128_from_word(&w.0))
-                .unwrap_or(0);
-            let act_time = results[base + 3]
-                .as_ref()
-                .ok()
-                .and_then(Value::as_str)
-                .and_then(|s| parse_hex_word(s).ok())
-                .map(|w| {
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&w.0[24..32]);
-                    u64::from_be_bytes(b)
-                })
-                .unwrap_or(0);
+            let word = |idx: usize| {
+                results
+                    .get(base + idx)?
+                    .as_ref()
+                    .ok()?
+                    .as_str()
+                    .and_then(|s| parse_hex_word(s).ok())
+                    .map(|w| w.0)
+            };
+            let (Some(live), Some(last), Some(new), Some(activation)) =
+                (word(0), word(1), word(2), word(3))
+            else {
+                tracing::warn!(token=%format_address(&tok),"multiplier schedule unavailable for this asset");
+                continue;
+            };
+            let live_mult = u128_from_word(&live);
+            let last_mult = u128_from_word(&last);
+            let new_mult = u128_from_word(&new);
+            let act_time = u64::from_be_bytes(activation[24..].try_into().unwrap());
 
             let sched = if new_mult != 0 && last_mult != 0 {
                 let consistent = if live_mult == 0 {
@@ -1161,7 +1133,7 @@ impl RpcClient {
                 out.push((tok, s));
             }
         }
-        out
+        Ok(out)
     }
 
     /// Installs a stateful EVM log filter (`eth_newFilter`) matching `addresses` and any topic0 in `topics0`.
@@ -1723,7 +1695,7 @@ fn u128_from_word(word: &[u8]) -> u128 {
 fn parse_hex_u64(s: &str) -> Result<u64> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if stripped.is_empty() {
-        return Ok(0);
+        bail!("empty RPC quantity");
     }
     u64::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u64: {s}"))
 }
@@ -1731,7 +1703,7 @@ fn parse_hex_u64(s: &str) -> Result<u64> {
 fn parse_hex_u128(s: &str) -> Result<u128> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if stripped.is_empty() {
-        return Ok(0);
+        bail!("empty RPC quantity");
     }
     u128::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u128: {s}"))
 }
@@ -1772,27 +1744,28 @@ fn parse_rpc_chain_logs(val: &Value) -> Result<Vec<ChainLog>> {
         if item.get("removed").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        let Some(addr_str) = item.get("address").and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(address) = parse_address(addr_str) else {
-            continue;
-        };
-        let mut topics = Vec::new();
-        if let Some(ts) = item.get("topics").and_then(Value::as_array) {
-            for t in ts {
-                if let Some(ts_str) = t.as_str()
-                    && let Ok(w) = parse_hex_word(ts_str)
-                {
-                    topics.push(w.0);
-                }
-            }
-        }
-        let data = item
-            .get("data")
-            .and_then(Value::as_str)
-            .and_then(|s| parse_hex_bytes(s).ok())
-            .unwrap_or_default();
+        let address = parse_address(
+            item.get("address")
+                .and_then(Value::as_str)
+                .context("missing log address")?,
+        )?;
+        let topics = item
+            .get("topics")
+            .and_then(Value::as_array)
+            .context("missing log topics")?
+            .iter()
+            .map(|t| {
+                let bytes = parse_hex_data_bytes(t.as_str().context("invalid log topic")?)?;
+                bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("expected 32-byte log topic"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let data = parse_hex_data_bytes(
+            item.get("data")
+                .and_then(Value::as_str)
+                .context("missing log data")?,
+        )?;
         out.push(ChainLog {
             address,
             topics,
@@ -1804,6 +1777,9 @@ fn parse_rpc_chain_logs(val: &Value) -> Result<Vec<ChainLog>> {
 
 fn parse_hex_word(s: &str) -> Result<Word> {
     let raw = parse_hex_bytes(s)?;
+    if raw.is_empty() {
+        bail!("missing RPC word");
+    }
     if raw.len() > 32 {
         bail!("storage word longer than 32 bytes");
     }
@@ -1816,6 +1792,18 @@ fn parse_hex_word(s: &str) -> Result<Word> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn missing_rpc_values_are_not_zeroes() {
+        assert!(parse_hex_u64("0x").is_err());
+        assert!(parse_hex_u128("").is_err());
+        assert_eq!(parse_hex_u128("0x0").unwrap(), 0);
+        let mut logs = json!([{"address":format_address(&[1;20]),"topics":[]}]);
+        assert!(parse_rpc_chain_logs(&logs).is_err());
+        logs[0]["data"] = json!("0x");
+        assert!(parse_rpc_chain_logs(&logs).is_ok());
+        logs[0]["topics"] = json!(["0x01"]);
+        assert!(parse_rpc_chain_logs(&logs).is_err());
+    }
     #[test]
     fn failover_classifies_rate_limits_and_preserves_deterministic_reverts() {
         assert!(is_failover_rpc_error(
@@ -2263,7 +2251,8 @@ mod tests {
         // 1. Cold-start batched schedule read captures pending future split from slots 0x106/0x10b/0x10c.
         let seeded = client
             .read_xstock_schedules_at(&[spyx], "0x64", Some(act_ts - 60))
-            .await;
+            .await
+            .unwrap();
         assert_eq!(seeded.len(), 1);
         assert_eq!(seeded[0].0, spyx);
         assert_eq!(seeded[0].1.last_multiplier, m_old);

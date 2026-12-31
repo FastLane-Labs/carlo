@@ -16,8 +16,7 @@ use crate::protocol::{ActionBuf, Command, Event};
 use crate::strategy::Strategy;
 use crate::world::{CachedPairDepth, WorldState};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
-use carlo_core::proposal_tree::ProposalKey;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -55,7 +54,7 @@ pub struct EngineCore<S: Strategy> {
     pre_broadcast_timed_out: HashSet<u64>,
     /// Pre-`BlockEnd` `TxnEnd` inclusions that arrived for an unseen or inactive `proposal_id`,
     /// replayed cleanly once that proposal becomes active (or discarded on rejection/finality).
-    buffered_inclusions: BTreeMap<ProposalKey, Vec<ChainTxInclusion>>,
+    buffered_inclusions: carlo_core::proposal_tree::ProposalBuffer<ChainTxInclusion>,
     resnap_in_flight: bool,
     active_resnap: Option<QueuedResnap>,
     queued_resnap: Option<QueuedResnap>,
@@ -112,7 +111,7 @@ impl<S: Strategy> EngineCore<S> {
             active_assignments: HashMap::new(),
             scheduled_send_at: HashMap::new(),
             pre_broadcast_timed_out: HashSet::new(),
-            buffered_inclusions: BTreeMap::new(),
+            buffered_inclusions: Default::default(),
             resnap_in_flight: false,
             active_resnap: None,
             queued_resnap: None,
@@ -206,7 +205,7 @@ impl<S: Strategy> EngineCore<S> {
         }
         // If any tx is pending, wake on the anchored in-flight tick cadence.
         if !self.world.in_flight.is_empty() {
-            let poll_wait = Duration::from_millis(self.world.cfg.runtime.in_flight_tick_ms.max(1));
+            let poll_wait = Duration::from_millis(self.world.cfg.runtime.in_flight_tick_ms);
             let anchor = self.in_flight_tick_anchor.unwrap_or(self.world.now);
             let candidate = anchor + poll_wait;
             earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));

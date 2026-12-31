@@ -34,8 +34,6 @@ use tracing::{info, warn};
 
 /// Default polling interval while waiting for onchain disable inclusion and finalization.
 pub const DEFAULT_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Validity window in blocks stamped on direct shutdown disable `pushPrices` transactions.
-const DISABLE_TX_VALID_UNTIL_BLOCKS: u64 = 16;
 
 /// Paired, block-hash-verified `finalized` and `latest` `PropAMM` Maker control readings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +74,7 @@ pub struct MakerShutdownConfig {
     pub prop_amm: [u8; 20],
     pub gas: GasConfig,
     pub replacement_bump_pct: u64,
+    pub validity_blocks: u32,
     pub fastlane_gas_overhead: u64,
     /// Optional confirmation deadline (`None` = wait until finalized confirmation across transient
     /// RPC gaps and reorgs).
@@ -92,6 +91,7 @@ impl MakerShutdownConfig {
             prop_amm,
             gas: cfg.gas.clone(),
             replacement_bump_pct: cfg.senders.replacement_bump_pct,
+            validity_blocks: cfg.cadence.max_price_tx_age_blocks,
             fastlane_gas_overhead: cfg.cadence.fastlane.gas_overhead,
             timeout,
             poll_interval: DEFAULT_SHUTDOWN_POLL_INTERVAL,
@@ -185,8 +185,24 @@ impl MakerShutdownController {
         phase: &str,
         issued_through: u16,
     ) -> Result<ConfirmedMakerDisable> {
+        let wait = self.confirm_loop(phase, issued_through);
+        if let Some(duration) = self.cfg.timeout {
+            tokio::time::timeout(duration, wait).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out after {duration:?} waiting for finalized PropAMM maker disable (phase={phase}, issued_through={issued_through})"
+                )
+            })?
+        } else {
+            wait.await
+        }
+    }
+
+    async fn confirm_loop(
+        &self,
+        phase: &str,
+        issued_through: u16,
+    ) -> Result<ConfirmedMakerDisable> {
         let _guard = self.serialize.lock().await;
-        let started_at = Instant::now();
         let mut progress = DisableProgress::default();
         let mut next_report = Instant::now() + Duration::from_secs(5);
         let poll_interval = self.cfg.poll_interval.max(Duration::from_millis(10));
@@ -214,16 +230,6 @@ impl MakerShutdownController {
                     return Ok(confirmed);
                 }
                 Ok(None) => {
-                    if let Some(limit) = self.cfg.timeout
-                        && started_at.elapsed() >= limit
-                    {
-                        bail!(
-                            "timed out after {}s waiting for finalized PropAMM maker disable (phase={phase}, issued_through={issued_through}, confirm_from={}, submitted_txs={})",
-                            limit.as_secs(),
-                            progress.confirm_from,
-                            progress.submitted_txs
-                        );
-                    }
                     if Instant::now() >= next_report {
                         warn!(
                             phase,
@@ -238,14 +244,6 @@ impl MakerShutdownController {
                 Err(err) => {
                     if self.signers.is_empty() && err.to_string().contains("no updater signers") {
                         return Err(err);
-                    }
-                    if let Some(limit) = self.cfg.timeout
-                        && started_at.elapsed() >= limit
-                    {
-                        bail!(
-                            "timed out after {}s waiting for finalized PropAMM maker disable (phase={phase}, issued_through={issued_through}): {err}",
-                            limit.as_secs()
-                        );
                     }
                     if Instant::now() >= next_report {
                         warn!(
@@ -303,7 +301,7 @@ impl MakerShutdownController {
                 .await?;
             let disable_seq = next_disable_price_sequence(live.price_sequence, issued_through);
             let valid_until_block = height
-                .saturating_add(DISABLE_TX_VALID_UNTIL_BLOCKS)
+                .saturating_add(u64::from(self.cfg.validity_blocks))
                 .min(u64::from(u32::MAX)) as u32;
             let packed = pack_disable_prices_payload(
                 disable_seq,
@@ -323,14 +321,13 @@ impl MakerShutdownController {
                 head.base_fee_wei,
                 self.cfg.gas.priority_fee_pct_of_base_fee,
                 self.cfg.gas.min_priority_fee_gwei,
-            )
-            .max(1);
+            );
             let mut max_fee_wei = compute_fee_cap(
                 head.base_fee_wei,
-                self.cfg.gas.base_fee_headroom_blocks.max(2),
+                self.cfg.gas.base_fee_headroom_blocks,
                 tip_wei,
             );
-            let bump_pct = self.cfg.replacement_bump_pct.max(15);
+            let bump_pct = self.cfg.replacement_bump_pct;
             if let Some(&(prev_max, prev_tip)) =
                 progress.last_fee_by_signer_nonce.get(&(sender, nonce))
             {
@@ -345,16 +342,24 @@ impl MakerShutdownController {
                 self.cfg.fastlane_gas_overhead,
             )
             .compute(reg_gen, live.token_count, live.category_count.max(1));
-            let access_list = vec![AccessListEntry {
-                address: self.cfg.prop_amm,
-                storage_keys: price_push_access_list_keys(live.token_count),
-            }];
+            let access_list = if self.cfg.gas.use_access_list {
+                vec![AccessListEntry {
+                    address: self.cfg.prop_amm,
+                    storage_keys: price_push_access_list_keys(live.token_count),
+                }]
+            } else {
+                Vec::new()
+            };
             let tx = Eip1559Tx {
                 chain_id: self.cfg.chain_id,
                 nonce,
                 max_priority_fee_per_gas: tip_wei,
                 max_fee_per_gas: max_fee_wei,
-                gas_limit: scaled.price_push_access_list,
+                gas_limit: if self.cfg.gas.use_access_list {
+                    scaled.price_push_access_list
+                } else {
+                    scaled.price_push_direct
+                },
                 to: self.cfg.prop_amm,
                 value: 0,
                 data: calldata,
@@ -879,6 +884,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_secs(3)),
                     poll_interval: Duration::from_millis(20),
@@ -984,6 +990,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_secs(3)),
                     poll_interval: Duration::from_millis(15),
@@ -1043,6 +1050,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_millis(120)),
                     poll_interval: Duration::from_millis(20),
@@ -1130,6 +1138,7 @@ mod tests {
                     prop_amm: [0x42; 20],
                     gas: GasConfig::default(),
                     replacement_bump_pct: 15,
+                    validity_blocks: 16,
                     fastlane_gas_overhead: 285_000,
                     timeout: Some(Duration::from_secs(3)),
                     poll_interval: Duration::from_millis(15),

@@ -258,6 +258,16 @@ async fn read_neverland_state(
     let supply_cap_raw = col_caps.supply_cap_whole.saturating_mul(col_scale);
 
     // Read every Neverland-listed reserve in parallel pinned to `block_tag`.
+    for key in cfg.lending.neverland.target_borrows_usd.keys() {
+        if !snap.tokens.iter().any(|t| {
+            addr_matches_hex(&t.address, key)
+                || cfg
+                    .find_token_by_address(&t.address)
+                    .is_some_and(|c| c.symbol.eq_ignore_ascii_case(key))
+        }) {
+            anyhow::bail!("unknown Neverland target {key}");
+        }
+    }
     let mut set: JoinSet<Result<Option<NeverlandReserveState>>> = JoinSet::new();
     for tok in &snap.tokens {
         let borrow_allowed = ((snap.neverland_borrow_mask >> tok.index) & 1) != 0;
@@ -313,7 +323,7 @@ async fn read_neverland_state(
                     r_cfg.decimals
                 );
             }
-            if !borrow_allowed && pos.current_variable_debt == 0 && target_usd <= 0.0 {
+            if !borrow_allowed && pos.current_variable_debt == 0 && target_usd.unwrap_or_default() <= 0.0 {
                 return Ok(None);
             }
             let scale = 10u128.pow(u32::from(tok_dec));
@@ -378,7 +388,11 @@ async fn read_euler_states(
     block_tag: &str,
 ) -> Result<Vec<EulerVaultState>> {
     let vaults = rpc.read_euler_vaults_at(prop_amm, block_tag).await?;
-
+    for key in cfg.lending.euler.target_borrows_usd.keys() {
+        if !vaults.iter().any(|v| addr_matches_hex(v, key)) {
+            anyhow::bail!("unknown Euler target {key}");
+        }
+    }
     let mut set: JoinSet<Result<EulerVaultState>> = JoinSet::new();
     for vault in vaults {
         let rpc_c = rpc.clone();
@@ -392,7 +406,27 @@ async fn read_euler_states(
                 rpc_c.read_euler_vault_position_at(prop_amm, vault, &tag),
                 rpc_c.read_euler_vault_borrow_paused_at(prop_amm, vault, &tag),
             )?;
-            let (vault_cash, debt_wallet, col_wallet) = tokio::try_join!(
+            let (borrow_ltv_bps, vault_cash, debt_wallet, col_wallet) = tokio::try_join!(
+                async {
+                    // With live coverage, sizing already uses the vault's observed ratio.
+                    if (pos.debt_assets > 0
+                        && pos.liability_value > 0
+                        && pos.collateral_assets > 0
+                        && pos.collateral_value > 0)
+                        || (target_usd.unwrap_or_default() <= 0.0 && pos.debt_assets == 0)
+                    {
+                        return Ok(0u16);
+                    }
+                    let data = carlo_core::wire::encode_address_arg_call(
+                        "LTVBorrow(address)",
+                        pos.collateral_vault,
+                    );
+                    let result = rpc_c.eth_call_at(vault, &data, &tag).await?;
+                    if result.len() < 32 || result[..30].iter().any(|b| *b != 0) {
+                        anyhow::bail!("invalid Euler LTVBorrow result");
+                    }
+                    Ok(u16::from_be_bytes([result[30], result[31]]))
+                },
                 rpc_c.read_erc20_balance_at(pos.debt_asset, vault, &tag),
                 rpc_c.read_erc20_balance_at(pos.debt_asset, prop_amm, &tag),
                 rpc_c.read_erc20_balance_at(pos.collateral_asset, prop_amm, &tag),
@@ -429,6 +463,7 @@ async fn read_euler_states(
             let (debt_dec, debt_px) = resolve_dec_px(pos.debt_asset)?;
 
             Ok(EulerVaultState {
+                borrow_ltv_bps,
                 liability_vault: vault,
                 collateral_vault: pos.collateral_vault,
                 collateral_asset: pos.collateral_asset,
@@ -478,8 +513,8 @@ async fn execute_lending_action(
             return Ok(false);
         }
     };
-    let factor = 1.0 + cfg.gas.auto_gas_headroom_pct.clamp(15.0, 100.0) / 100.0;
-    let gas_limit = (((est_gas as f64) * factor).ceil() as u64).max(120_000);
+    let factor = 1.0 + cfg.gas.auto_gas_headroom_pct / 100.0;
+    let gas_limit = ((est_gas as f64) * factor).ceil() as u64;
     if let Err(err) = rpc
         .eth_call_from_at(from, prop_amm, &calldata, 0, Some(gas_limit), "latest")
         .await
@@ -493,7 +528,7 @@ async fn execute_lending_action(
     let tip = compute_priority_fee(
         head.base_fee_wei,
         cfg.gas.priority_fee_pct_of_base_fee,
-        1.0,
+        cfg.gas.min_priority_fee_gwei,
     );
     let fee_cap = base_fee_cap(head.base_fee_wei, cfg.gas.base_fee_headroom_blocks)
         .saturating_add(tip)
@@ -520,7 +555,7 @@ async fn execute_lending_action(
     );
 
     // 3. Wait for receipt before continuing to next phase!
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(cfg.runtime.receipt_timeout_secs);
     while Instant::now() < deadline {
         if let Some(rcpt) = rpc.get_receipt(tx_hash).await? {
             if rcpt.status {
@@ -596,20 +631,20 @@ fn encode_lending_action(action: &LendingAction) -> Result<(Vec<u8>, &'static st
     }
 }
 
-fn lookup_neverland_target_usd(cfg: &BotConfig, symbol: &str, addr: &[u8; 20]) -> f64 {
+fn lookup_neverland_target_usd(cfg: &BotConfig, symbol: &str, addr: &[u8; 20]) -> Option<f64> {
     for (k, &v) in &cfg.lending.neverland.target_borrows_usd {
         if k.eq_ignore_ascii_case(symbol) || addr_matches_hex(addr, k) {
-            return v.max(0.0);
+            return Some(v);
         }
     }
-    0.0
+    None
 }
 
-fn lookup_euler_target_usd(cfg: &BotConfig, vault: &[u8; 20]) -> f64 {
+fn lookup_euler_target_usd(cfg: &BotConfig, vault: &[u8; 20]) -> Option<f64> {
     for (k, &v) in &cfg.lending.euler.target_borrows_usd {
         if addr_matches_hex(vault, k) {
-            return v.max(0.0);
+            return Some(v);
         }
     }
-    0.0
+    None
 }

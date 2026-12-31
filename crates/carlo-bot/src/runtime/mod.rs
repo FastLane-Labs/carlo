@@ -94,6 +94,7 @@ enum SignalKind {
 /// integer comparison with zero hash lookups and zero allocations.
 #[derive(Default)]
 struct SignalFence {
+    retention: usize,
     max_seq: u64,
     global_seq: u64,
     prefix_seqs: Vec<(String, u64)>,
@@ -111,8 +112,8 @@ impl SignalFence {
             }
             return;
         }
-        if self.by_key.len() >= 4096 {
-            let floor = self.max_seq.saturating_sub(4096);
+        if self.by_key.len() >= self.retention {
+            let floor = self.max_seq.saturating_sub(self.retention as u64);
             self.by_key.retain(|_, arr| arr.iter().any(|&s| s >= floor));
         }
         let mut arr = [0u64; 5];
@@ -136,9 +137,12 @@ impl SignalFence {
                 {
                     *existing = (*existing).max(seq);
                 } else {
-                    if self.prefix_seqs.len() >= 64
-                        && let Some((min_idx, _)) =
-                            self.prefix_seqs.iter().enumerate().min_by_key(|(_, (_, s))| *s)
+                    if self.prefix_seqs.len() >= self.retention
+                        && let Some((min_idx, _)) = self
+                            .prefix_seqs
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, (_, s))| *s)
                     {
                         self.prefix_seqs.swap_remove(min_idx);
                     }
@@ -280,6 +284,33 @@ impl EventSender {
         }
     }
 
+    /// Keep the original envelope and sequence on saturation. Promote only that
+    /// envelope, preserving atomic batches and explicit controls.
+    pub(crate) async fn deliver_signal(&self, delta: SignalDelta) -> bool {
+        let urgent = is_urgent_risk_delta(&delta);
+        let mut item = self.wrap(Event::SignalDelta(delta));
+        let mut lane = if urgent {
+            &self.high_tx
+        } else {
+            &self.normal_tx
+        };
+        loop {
+            match lane.try_send(item) {
+                Ok(()) => {
+                    self.enqueued.fetch_add(1, Ordering::Release);
+                    return true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(ev)) => {
+                    item = ev;
+                    if std::ptr::eq(lane, &self.high_tx) {
+                        tokio::task::yield_now().await;
+                    }
+                    lane = &self.high_tx;
+                }
+            }
+        }
+    }
     #[inline]
     pub fn try_send_high(&self, ev: Event) -> bool {
         let queued = self.wrap(ev);
@@ -606,7 +637,10 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
             enqueued,
             dequeued: 0,
             consecutive_high: 0,
-            signal_fence: SignalFence::default(),
+            signal_fence: SignalFence {
+                retention: cap,
+                ..Default::default()
+            },
         },
     )
 }
@@ -977,7 +1011,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             cfg.chain.rpc_urls.clone(),
             RpcClientConfig {
                 tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
-                timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(cfg.runtime.rpc_timeout_ms),
                 max_concurrent_calls: cfg.chain.max_concurrent_rpc_calls,
                 max_concurrent_high_gas_calls: cfg.chain.max_concurrent_high_gas_calls,
                 high_gas_threshold: cfg.chain.high_gas_eth_call_threshold,
@@ -997,7 +1031,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             submit_urls,
             RpcClientConfig {
                 tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
-                timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(cfg.runtime.rpc_timeout_ms),
                 max_concurrent_calls: 0,
                 max_concurrent_high_gas_calls: 0,
                 high_gas_threshold: u64::MAX,
@@ -1032,7 +1066,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     }
                     pool = pool.with_high_balance_senders(&hb);
                 }
-                let refiller = if cfg.senders.refill.enabled {
+                let refiller = if prop_amm_bootstrap && cfg.senders.refill.enabled {
                     let raw = std::env::var(&cfg.senders.gas_refiller_key_env)
                         .ok()
                         .map(|s| s.trim().to_owned())
@@ -1073,7 +1107,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 cfg.chain.rpc_urls.clone(),
                 RpcClientConfig {
                     tcp_nodelay: cfg.chain.rpc_tcp_nodelay,
-                    timeout: Duration::from_secs(5),
+                    timeout: Duration::from_millis(cfg.runtime.rpc_timeout_ms),
                     max_concurrent_calls: 0,
                     max_concurrent_high_gas_calls: 0,
                     high_gas_threshold: u64::MAX,
@@ -1132,7 +1166,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
         // 2b. Startup unclean-exit recovery: confirm PropAMM Maker quoting is disabled in both
         //     `latest` and `finalized` before starting Strategy / feed warmup.
         if confirm_on_startup && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
-            let confirmed = ctrl.confirm_disabled("startup", 0).await?;
+            let confirmed = tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown)=>anyhow::bail!("startup interrupted before maker disable was confirmed"),
+            result=ctrl.confirm_disabled("startup",0)=>result?,
+            };
             if confirmed.submitted_txs > 0 {
                 // Re-read canonical head and Page 0 snapshot so Core starts at the post-disable
                 // price sequence and refreshed EOA nonces.
@@ -1178,13 +1215,18 @@ impl<S: Strategy> RuntimeBuilder<S> {
             self.journal.unwrap_or_else(|| Arc::new(NoopJournalSink));
         let capital: Arc<dyn CapitalManager> = match self.capital {
             Some(c) => c,
-            None => Arc::new(DefaultLendingCapitalManager::from_config(&cfg, shadow_mode)?),
+            None if !prop_amm_bootstrap => Arc::new(NoopCapitalManager),
+            None => Arc::new(DefaultLendingCapitalManager::from_config(
+                &cfg,
+                shadow_mode,
+            )?),
         };
         let custom_effects: Arc<dyn EffectHandler> = self
             .custom_effects
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
         let extra_moose_depth_pairs = self.extra_moose_depth_pairs;
         let moose = if cfg.taker.enabled
+            && !synthetic_local
             && (!cfg.taker.pairs.is_empty() || !extra_moose_depth_pairs.is_empty())
         {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
@@ -1192,11 +1234,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 cfg.taker.moose_api_url.clone(),
                 agg,
                 cfg.chain.chain_id,
-                Duration::from_millis(cfg.taker.moose_timeout_ms.max(50)),
+                Duration::from_millis(cfg.taker.moose_timeout_ms),
             )?;
-            if !synthetic_local
-                && let Err(err) = client.verify_config().await
-            {
+            if let Err(err) = client.verify_config().await {
                 warn!(
                     error = %err,
                     "Moose /v1/config check failed at startup; depth stream supervisor will retry before publishing executable plans"
@@ -1226,11 +1266,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 Box::new(NatsExecEventsFeed::new(nats_addr, ee.subjects.clone(), caps))
             }
             None => Box::new(
-                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms.max(20))
+                RpcPollingChainFeed::new(rpc.clone(), cfg.chain.head_poll_ms)
                     .with_prop_amm_bootstrap(prop_amm_bootstrap),
             ),
         };
         let feed_name = chain_feed.name();
+        let is_rpc_primary = chain_feed.is_rpc_primary();
         let feed_caps = chain_feed.capabilities();
 
         // 4. Create Core's two-lane lock-free ingress, work-stealing TxBroadcaster, and AsyncWorkers.
@@ -1281,7 +1322,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         // 5. Spawn FastLane leader schedule poller (pushes full LeaderBlockInfo into Core).
         if cfg.cadence.fastlane.enabled {
             let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
-            let poll_ms = cfg.cadence.fastlane.leader_poll_ms.max(100);
+            let poll_ms = cfg.cadence.fastlane.leader_poll_ms;
             let tx_c = event_tx.clone();
             let mut sd = internal_sd_rx.clone();
             tokio::spawn(async move {
@@ -1306,10 +1347,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         //     Uses a bounded latest-state `MooseDepthMailbox` so Tokio workers never block on
         //     event-queue backpressure and withdrawals supersede obsolete books immediately.
         let mut moose_depth_mailbox: Option<MooseDepthMailbox> = None;
-        if cfg.taker.enabled
-            && !synthetic_local
-            && let Some(moose_client) = moose
-        {
+        if let Some(moose_client) = moose {
             let mut raw_pairs: Vec<([u8; 20], [u8; 20])> =
                 Vec::with_capacity(cfg.taker.pairs.len() + extra_moose_depth_pairs.len());
             let mut token_decimals: HashMap<[u8; 20], u8> = HashMap::new();
@@ -1359,10 +1397,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 6. Spawn optional Monte NATS listener (valuations, offchain shorts, taker rates, side controls).
+        let accept_rates =
+            self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.pairs.is_empty();
         let has_nats_subjects = !cfg.monte.strategy_status_subjects.is_empty()
             || (self.accept_nats_valuations && !cfg.monte.valuation_subjects.is_empty())
             || !cfg.monte.offchain_short_subjects.is_empty()
-            || (self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.rate_subjects.is_empty())
+            || (accept_rates && !cfg.taker.rate_subjects.is_empty())
             || !cfg.monte.side_control_subjects.is_empty();
         if !self.disable_nats_listener && has_nats_subjects {
             let known_keys: HashSet<String> = cfg
@@ -1376,7 +1416,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 strategy_status_subjects: cfg.monte.strategy_status_subjects.clone(),
                 valuation_subjects: cfg.monte.valuation_subjects.clone(),
                 offchain_short_subjects: cfg.monte.offchain_short_subjects.clone(),
-                taker_rate_subjects: if self.accept_nats_valuations && cfg.taker.enabled {
+                taker_rate_subjects: if accept_rates {
                     cfg.taker.rate_subjects.clone()
                 } else {
                     Vec::new()
@@ -1409,21 +1449,24 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 tracked_xstocks.push(addr);
             }
         }
-        let initial_xstock_schedules =
-            if prop_amm_bootstrap && !synthetic_local && !tracked_xstocks.is_empty() {
+        let initial_xstock_schedules = if prop_amm_bootstrap
+            && !synthetic_local
+            && !tracked_xstocks.is_empty()
+        {
             rpc.read_xstock_schedules_at(
                 &tracked_xstocks,
                 &initial_head.block_tag(),
                 initial_head.timestamp,
             )
             .await
+            .inspect_err(|err| tracing::warn!(error=%err, "initial issuer schedules unavailable"))
+            .ok()
         } else {
-            Vec::new()
+            None
         };
 
         let last_block_ms = Arc::new(AtomicU64::new(0));
         let primary_disconnected = Arc::new(AtomicBool::new(false));
-        let is_rpc_primary = feed_name == "rpc-polling";
         chain_feed.spawn_direct(
             ChainFeedContext {
                 chain_id: cfg.chain.chain_id,
@@ -1443,8 +1486,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
         if !is_rpc_primary && !synthetic_local {
             let tx_c = event_tx.clone();
             let rpc_c = rpc.clone();
-            let fallback_timeout_ms = cfg.chain.exec_events.fallback_timeout_ms.max(500);
-            let poll_interval = Duration::from_millis(cfg.chain.head_poll_ms.max(50));
+            let fallback_timeout_ms = cfg.chain.exec_events.fallback_timeout_ms;
+            let poll_interval = Duration::from_millis(cfg.chain.head_poll_ms);
             let mut sd = internal_sd_rx.clone();
             let origin = Instant::now();
             tokio::spawn(async move {
@@ -1503,7 +1546,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let stop_flag_c = Arc::clone(&stop_flag);
         let pin_cpu = self.pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = self.busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
-        let max_drain = cfg.runtime.max_events_per_turn.max(1);
+        let max_drain = cfg.runtime.max_events_per_turn;
         let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
         let spin_before_timer = Duration::from_micros(cfg.runtime.spin_before_timer_us);
         let strategy_factory = self.strategy_factory;
@@ -1573,10 +1616,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     }
                     core.seed_initial_state(initial_head, initial_snap)
                         .map_err(|e| anyhow!(e))?;
-                    if !initial_xstock_schedules.is_empty() {
+                    if let Some(schedules) = initial_xstock_schedules {
                         core.world
                             .xstock_multipliers
-                            .seed_rpc_schedules(&initial_xstock_schedules);
+                            .seed_rpc_schedules(&schedules);
                     }
                     quiet_core.store(core.is_quiet_window(), Ordering::Release);
                     Ok((core, inline_proc))
@@ -1608,7 +1651,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 let mut cmds_buf: Vec<Command> = Vec::with_capacity(16);
                 let mut depth_events_buf: Vec<Event> = Vec::new();
                 let mut last_timer = Instant::now();
-                let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms.max(1));
+                let fallback_tick = Duration::from_millis(cfg_core.runtime.idle_tick_ms);
 
                 while !stop_flag_c.load(Ordering::Acquire) {
                     // 1. Drain up to `max_drain` queued events (outcomes -> high -> normal),

@@ -34,7 +34,7 @@ pub struct ChainFeedCapabilities {
     /// `getPoolData(0, 20)` RPC polling can be skipped on ordinary hot-path blocks.
     pub provides_pool_events: bool,
     /// Emits `ChainEvent::TxIncluded` when transactions sent by tracked EOAs land onchain,
-    /// releasing EOA nonces and updating `PublicationTracker` / taker backoff immediately.
+    /// releasing EOA nonces and updating `PublicationTracker` immediately.
     pub provides_tx_receipts: bool,
     /// Emits `ChainEvent::AccountUpdated` for tracked EOAs (otherwise periodic RPC balance/nonce
     /// sweeps keep balances in sync).

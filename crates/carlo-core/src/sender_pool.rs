@@ -1251,14 +1251,10 @@ impl SenderPool {
             slot.needs_resync = true;
             return RpcErrorAction::NeedsNonceResync;
         }
-        if lower.contains("replacement transaction underpriced")
-            || lower.contains("underpriced")
+        if lower.contains("underpriced")
             || lower.contains("fee too low")
-            || lower.contains("max fee per gas")
-            || lower.contains("priority fee")
+            || lower.contains("max fee per gas less than block base fee")
             || lower.contains("gas price too low")
-            || lower.contains("existing tx")
-            || lower.contains("tx fee")
         {
             slot.in_use = false;
             if was_timed_out {
@@ -1303,6 +1299,36 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn rpc_spending_limit_errors_do_not_escalate_fees() {
+        for (message, expected) in [
+            (
+                "tx fee exceeds the configured cap",
+                RpcErrorAction::TransientRelease,
+            ),
+            (
+                "priority fee higher than max fee per gas",
+                RpcErrorAction::TransientRelease,
+            ),
+            (
+                "replacement transaction underpriced",
+                RpcErrorAction::NeedsHigherFee,
+            ),
+        ] {
+            let signers = test_signers();
+            let address = signers[0].address();
+            let mut pool = SenderPool::new(signers, 5).unwrap();
+            pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+                address,
+                latest_nonce: 0,
+                pending_nonce: 0,
+                balance_wei: 100_000_000,
+                block_number: 100,
+            });
+            let a = pool.acquire_for_tx(10_000, 100, 10, 0).unwrap();
+            assert_eq!(pool.on_rpc_send_error(&a, message, 100, 10), expected);
+        }
+    }
     #[test]
     fn rotates_eoas_and_recovers_from_nonce_desync() {
         let signers = test_signers();

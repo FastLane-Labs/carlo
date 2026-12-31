@@ -128,18 +128,21 @@ impl<S: Strategy> EngineCore<S> {
             TxRouteIntent::DirectPga => 0,
         };
 
-        self.world.publications.register_price_dispatch(PendingPriceTx {
-            dispatch_id,
-            tx_hash: None,
-            sender: assignment.address,
-            nonce: assignment.nonce,
-            sequence: seq,
-            registry_generation: snap.registry_generation,
-            valid_until_block: act.valid_until_block,
-            submitted_block: head.block_number,
-            sides_mask: act.plan.sides_mask,
-            prices_usd: act.plan.prices_usd,
-        });
+        self.world
+            .publications
+            .register_price_dispatch(PendingPriceTx {
+                conditional: false,
+                dispatch_id,
+                tx_hash: None,
+                sender: assignment.address,
+                nonce: assignment.nonce,
+                sequence: seq,
+                registry_generation: snap.registry_generation,
+                valid_until_block: act.valid_until_block,
+                submitted_block: head.block_number,
+                sides_mask: act.plan.sides_mask,
+                prices_usd: act.plan.prices_usd,
+            });
         self.sync_issued_price_seq_atomic();
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
@@ -254,7 +257,7 @@ impl<S: Strategy> EngineCore<S> {
             shorts_rev: act.shorts_rev,
             clears_capital_refresh: act.clears_capital_refresh,
         };
-        self.world.publications.last_hedge_risk_attempt = Some(self.world.now);
+
         self.world.publications.pending_risk = Some(PendingLaneTx {
             dispatch_id,
             tx_hash: None,

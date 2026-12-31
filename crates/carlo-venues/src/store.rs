@@ -23,7 +23,7 @@ use anyhow::{Result, anyhow, bail};
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog};
 use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::taker::MooseLaneDepth;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -714,7 +714,7 @@ pub struct VenueStore {
 
     /// Copy-on-Write proposal DAG.
     nodes: HashMap<ProposalKey, VenueProposalNode>,
-    rejected_keys: HashSet<ProposalKey>,
+    rejected_keys: carlo_core::proposal_tree::RecentProposals,
     active_key: Option<ProposalKey>,
     finalized_block: u64,
     /// Active pool vector (always synchronized with `active_key` or standalone baseline before
@@ -729,7 +729,7 @@ pub struct VenueStore {
     generation: u64,
 
     /// Pre-`Block` buffered storage updates keyed by unseen `ProposalKey`.
-    buffered_storage: BTreeMap<ProposalKey, Vec<(u64, StorageUpdate)>>,
+    buffered_storage: carlo_core::proposal_tree::ProposalBuffer<(u64, StorageUpdate)>,
 
     /// Optional `BlockStart` anchors and speculative mid-block `apply_tx_logs` overlays keyed by
     /// in-progress `ProposalKey`. Empty when unused (zero hot-path cost).
@@ -761,7 +761,7 @@ impl VenueStore {
             pair_to_pools: Arc::new(HashMap::new()),
             poll_states: Vec::new(),
             nodes: HashMap::new(),
-            rejected_keys: HashSet::new(),
+            rejected_keys: Default::default(),
             active_key: None,
             finalized_block: 0,
             active_pools: Arc::new(Vec::new()),
@@ -770,7 +770,7 @@ impl VenueStore {
             active_timestamp: 0,
             node_seq: 0,
             generation: 0,
-            buffered_storage: BTreeMap::new(),
+            buffered_storage: Default::default(),
             mid_block_anchors: HashMap::new(),
             mid_block: HashMap::new(),
             mid_block_seq: 0,
@@ -2290,13 +2290,9 @@ impl VenueStore {
                 return VenueBlockApplyOutcome::default();
             }
             if !self.nodes.contains_key(&pk) {
-                if self.buffered_storage.len() >= self.cfg.max_buffered_proposals
-                    && !self.buffered_storage.contains_key(&pk)
-                    && let Some(oldest) = self.buffered_storage.keys().next().copied()
-                {
-                    self.buffered_storage.remove(&oldest);
-                }
-                let buf = self.buffered_storage.entry(pk).or_default();
+                let buf = self
+                    .buffered_storage
+                    .get_or_insert(pk, self.cfg.max_buffered_proposals);
                 if buf.len() < self.cfg.max_buffered_storage_per_proposal {
                     buf.push((block_number, update));
                 }
@@ -2817,10 +2813,12 @@ impl VenueStore {
             if let Some(pid) = proposal_id
                 && pid != [0u8; 32]
             {
-                self.rejected_keys.insert(ProposalKey(pid));
+                self.rejected_keys
+                    .record(ProposalKey(pid), self.cfg.max_proposals);
             }
             if block_hash != [0u8; 32] {
-                self.rejected_keys.insert(ProposalKey(block_hash));
+                self.rejected_keys
+                    .record(ProposalKey(block_hash), self.cfg.max_proposals);
             }
             return self.reject_proposal(resolved);
         }
@@ -2839,11 +2837,7 @@ impl VenueStore {
     /// state atomically via an O(1) `Arc` swap to the nearest surviving ancestor if the active
     /// branch was affected while leaving valid sibling branches untouched.
     pub fn reject_proposal(&mut self, key: ProposalKey) -> VenueRollbackOutcome {
-        let cap = self.cfg.max_proposals.saturating_mul(8).max(64);
-        if self.rejected_keys.len() >= cap {
-            self.rejected_keys.clear();
-        }
-        self.rejected_keys.insert(key);
+        self.rejected_keys.record(key, self.cfg.max_proposals);
         self.buffered_storage.remove(&key);
         if !self.mid_block.is_empty() {
             self.mid_block.remove(&key);
@@ -2879,7 +2873,7 @@ impl VenueStore {
         let prev_active = Arc::clone(&self.active_pools);
         let pruned_count = to_prune.len();
         for &k in &to_prune {
-            self.rejected_keys.insert(k);
+            self.rejected_keys.record(k, self.cfg.max_proposals);
             self.nodes.remove(&k);
             self.buffered_storage.remove(&k);
         }

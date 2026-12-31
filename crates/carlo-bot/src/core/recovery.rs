@@ -84,20 +84,23 @@ impl<S: Strategy> EngineCore<S> {
             match tx.publication_lane {
                 Some(LANE_PRICES) => {
                     if let Some(seq) = tx.publication_seq {
-                        self.world.publications.register_price_dispatch(PendingPriceTx {
-                            dispatch_id: tx.dispatch_id,
-                            tx_hash: tx.tx_hash,
-                            sender: tx.sender,
-                            nonce: tx.nonce,
-                            sequence: seq,
-                            registry_generation: reg_gen,
-                            valid_until_block: tx
-                                .publication_valid_until_block
-                                .unwrap_or_else(|| tx.target_block.max(1)),
-                            submitted_block: tx.target_block.saturating_sub(1),
-                            sides_mask: tx.publication_sides_mask.unwrap_or(0),
-                            prices_usd: Vec::new(),
-                        });
+                        self.world
+                            .publications
+                            .register_price_dispatch(PendingPriceTx {
+                                conditional: tx.taker_pair.is_some(),
+                                dispatch_id: tx.dispatch_id,
+                                tx_hash: tx.tx_hash,
+                                sender: tx.sender,
+                                nonce: tx.nonce,
+                                sequence: seq,
+                                registry_generation: reg_gen,
+                                valid_until_block: tx
+                                    .publication_valid_until_block
+                                    .unwrap_or_else(|| tx.target_block.max(1)),
+                                submitted_block: tx.target_block.saturating_sub(1),
+                                sides_mask: tx.publication_sides_mask.unwrap_or(0),
+                                prices_usd: Vec::new(),
+                            });
                     }
                 }
                 Some(LANE_RISK) => {
