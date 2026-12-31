@@ -193,8 +193,8 @@ pub struct MooseExecutablePlan {
     pub xstocks_hash: [u8; 32],
     /// Precomputed Moose `preEngineBuffer(routes)` covering proxy/policy/custody/`_quotedOutput`/settlement.
     pub pre_engine_buffer_gas: u64,
-    /// Optional `(via_max_input, direct_maker_max_input)` threshold above which Moose's
-    /// `sharedDepthFits` heuristic requires the 12,500,000 engine gas floor.
+    /// Optional `(via_max_input, direct_maker_max_input)` threshold for the
+    /// 12,500,000 engine gas estimate when `RouteGasModel.shared_depth` is enabled.
     pub shared_depth_trigger_raw: Option<(u128, u128)>,
     /// Verified (surplus fee, cap) in basis points. Zero is a valid explicit value.
     pub surplus_fees: Option<(u16, u16)>,
@@ -346,8 +346,7 @@ impl MooseExecutablePlan {
         Ok(())
     }
 
-    /// Returns `true` when `amount_in_raw` satisfies Moose's `sharedDepthFits` heuristic
-    /// requiring the 12,500,000 engine gas floor.
+    /// Returns whether the opt-in shared-depth estimate applies at this size.
     #[inline]
     pub fn requires_shared_depth_gas(&self, amount_in_raw: u128) -> bool {
         self.shared_depth_trigger_raw

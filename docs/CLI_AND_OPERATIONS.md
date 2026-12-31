@@ -262,7 +262,7 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 
 ### Confirmed Maker Shutdown (Preventing Stale Quotes During Stops & Restarts)
 
-Managed maker sessions confirm shutdown by default (`runtime.confirm_maker_disable_on_shutdown = true`). Set `runtime.confirm_maker_disable_on_startup = true` to clear unconfirmed quotes from an earlier run. Startup recovery defaults to off. A shutdown request can interrupt startup recovery and reports an unconfirmed result.
+Managed maker sessions confirm shutdown by default (`runtime.confirm_maker_disable_on_shutdown = true`). Set `runtime.confirm_maker_disable_on_startup = true` to clear unconfirmed quotes from an earlier run. Startup recovery defaults to off. An initial stop during recovery lets confirmation finish and exits before starting the strategy. A repeated stop cancels confirmation and returns an error.
 
 1. **Halt & Fence:** On `SIGTERM` / `SIGINT` (or `SIGUSR1` prepare), `EngineCore` irreversibly rejects new trading/publication actions (`ActionRejectReason::ShuttingDown`), cancels pending `send_at` tokens, bumps `TxBroadcaster`'s epoch, and freezes the highest issued Lane-1 `price_sequence`.
 2. **Disable Past Issued Sequence:** Using configured updater keys (never requiring the cold `admin` key and never clearing an existing admin `paused` bit), `MakerShutdownController` submits direct EIP-1559 `pushPrices(enabled=false, sides=0)` transactions advancing `CONTROL.sequence` at or beyond every sequence issued by this process—permanently invalidating any older in-flight `pushPrices` or `executeTakerWithPrices` transactions.

@@ -439,9 +439,10 @@ pub struct MonteConfig {
     /// Optional side-control subjects (e.g. ["prop_amm.sides.*"]) from an external risk process.
     /// Payload: `{"sides": {"<monte_valuation_key>": {"bid": bool, "ask": bool} | null},
     /// "valid": bool, "timestamp_ns": u64}`. `bid: false` stops the pool buying the token and
-    /// `ask: false` stops it selling (e.g. reduce-only). Controls close sides, never open them;
-    /// `null` removes a control; an invalid control, or one older than `risk.stale_valuation_ms`,
-    /// closes both sides, so the publisher must republish within that window. Default: [] (off).
+    /// `ask: false` stops it selling. Maker honors these controls by default. Taker opts in
+    /// with `runtime.taker_side_controls`. Invalid controls close both sides and `null`
+    /// clears the override. Grants and restrictions persist unless
+    /// `runtime.expire_side_permissions` requires renewal within `risk.stale_valuation_ms`.
     #[serde(default)]
     pub side_control_subjects: Vec<String>,
     /// Optional strategy ID allowlist for `strategy.*.status` NATS messages.
