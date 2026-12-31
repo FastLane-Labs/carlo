@@ -1182,7 +1182,8 @@ idle_poll_interval_blocks = 15
 # The default taker pricer requests Any.
 # high_balance_senders = []
 
-# Minimum replacement percentage. Zero keeps only the minimum tx increment.
+# Minimum replacement percentage. At zero the sender pool still raises the
+# fee cap and tip by at least one wei. Refill replacements can reuse both values.
 # replacement_bump_pct = 15
 
 # proportional_replacement_tip — When replacing an unmined nonce whose bumped maxFeePerGas exceeds
