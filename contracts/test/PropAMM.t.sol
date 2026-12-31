@@ -622,75 +622,104 @@ contract PropAMMTest is Test {
 
         // Same block (age = 0), base spread = 1 + 2 + 5 = 8 bp
         uint256 upperEthPrice = P.decodePrice(P.encodePrice(2000e18), true);
-        (uint256 quoteAge0,) = amm.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
-        uint256 expectedAge0 = (((2000e18 * (1_000_000 - 800)) / 1_000_000) * 1e18) / upperEthPrice;
-        assertEq(quoteAge0, expectedAge0);
+        {
+            (uint256 quoteAge0,) = amm.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
+            uint256 expectedAge0 = (((2000e18 * (1_000_000 - 800)) / 1_000_000) * 1e18) / upperEthPrice;
+            assertEq(quoteAge0, expectedAge0);
+        }
 
         // Advance 2 blocks -> +1.00 bp age widening (50 units/block * 2 = 100 units)
         vm.roll(block.number + 2);
         (uint256 quoteAge2,) = amm.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
-        uint256 expectedAge2 = (((2000e18 * (1_000_000 - 900)) / 1_000_000) * 1e18) / upperEthPrice;
-        assertEq(quoteAge2, expectedAge2);
+        assertEq(quoteAge2, (((2000e18 * (1_000_000 - 900)) / 1_000_000) * 1e18) / upperEthPrice);
 
-        // Priority fee defense with FastLane disabled (verifies exact priority-fee tier3 independent of EVM cold cost):
+        // Priority fee defense WITH FastLane enabled (FastLane is inactive, so priority-fee tier3 governs
+        // cleanly without requiring fastlaneEnabled = false or Monad-specific cold-access heuristics):
         // gasPrice = 3 * baseFee (priorityFee = 2 * baseFee > 1.5x tier3) -> 12 bp raw penalty.
         uint256 snap = vm.snapshotState();
-        S.DefenseConfig memory pfOnly = amm.getDefenseConfig();
-        pfOnly.fastlaneEnabled = false;
-        vm.prank(admin);
-        amm.setDefenseConfig(pfOnly);
-        vm.txGasPrice(150 gwei);
-        vm.prank(trader);
-        uint256 outDefended = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
-        uint256 expectedDefended = M.applyExecutionFriction(quoteAge2, 1200);
-        assertEq(outDefended, expectedDefended);
+        {
+            vm.txGasPrice(150 gwei);
+            vm.prank(trader);
+            uint256 outDefended = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outDefended, M.applyExecutionFriction(quoteAge2, 1200));
+        }
 
         // Disable defenses on storage slot 3 -> exact zero friction even at 3x baseFee!
-        vm.revertToState(snap);
-        S.DefenseConfig memory offCfg = amm.getDefenseConfig();
-        offCfg.enabled = false;
-        vm.prank(admin);
-        amm.setDefenseConfig(offCfg);
+        {
+            vm.revertToState(snap);
+            S.DefenseConfig memory offCfg = amm.getDefenseConfig();
+            offCfg.enabled = false;
+            vm.prank(admin);
+            amm.setDefenseConfig(offCfg);
 
-        vm.prank(trader);
-        uint256 outUndefended = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
-        assertEq(outUndefended, quoteAge2);
+            vm.prank(trader);
+            uint256 outUndefended = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outUndefended, quoteAge2);
+        }
 
-        // Custom priority-fee defense (with FastLane disabled so priority-fee tiers govern):
+        // Custom priority-fee defense (FastLane remains enabled, inactive):
         // 25 bp when priorityFee > 0.25 * baseFee (2500 bps)
-        vm.revertToState(snap);
-        S.DefenseConfig memory customCfg = amm.getDefenseConfig();
-        customCfg.fastlaneEnabled = false;
-        customCfg.tier1RatioBps = 2500;
-        customCfg.tier1FrictionUnits = 2500; // 25 bp
-        customCfg.tier2RatioBps = 10000;
-        customCfg.tier2FrictionUnits = 2500;
-        customCfg.tier3RatioBps = 15000;
-        customCfg.tier3FrictionUnits = 2500;
-        vm.prank(admin);
-        amm.setDefenseConfig(customCfg);
+        {
+            vm.revertToState(snap);
+            S.DefenseConfig memory customCfg = amm.getDefenseConfig();
+            customCfg.tier1RatioBps = 2500;
+            customCfg.tier1FrictionUnits = 2500; // 25 bp
+            customCfg.tier2RatioBps = 10000;
+            customCfg.tier2FrictionUnits = 2500;
+            customCfg.tier3RatioBps = 15000;
+            customCfg.tier3FrictionUnits = 2500;
+            vm.prank(admin);
+            amm.setDefenseConfig(customCfg);
 
-        vm.txGasPrice(70 gwei); // priorityFee = 20 gwei > 12.5 gwei (0.25 * 50 gwei)
-        vm.prank(trader);
-        uint256 outCustom = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
-        assertEq(outCustom, M.applyExecutionFriction(quoteAge2, 2500));
+            vm.txGasPrice(70 gwei); // priorityFee = 20 gwei > 12.5 gwei (0.25 * 50 gwei)
+            vm.prank(trader);
+            uint256 outCustom = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outCustom, M.applyExecutionFriction(quoteAge2, 2500));
+        }
 
-        // FastLane hot defense with custom 18 bp penalty when gasPrice == baseFee
-        // Uses single-tx helper so warming + swap occur in the same transaction even under `forge test --isolate`.
-        vm.revertToState(snap);
+        // Warming the FastLane auction address WITHOUT an active FastLane reentrancy lock MUST NOT
+        // trigger FastLane friction (eliminates cross-pool warm-address false positives).
         S.DefenseConfig memory flCfg = amm.getDefenseConfig();
         flCfg.fastlaneEnabled = true;
         flCfg.fastlaneFrictionUnits = 1800; // 18 bp
-        vm.prank(admin);
-        amm.setDefenseConfig(flCfg);
+        {
+            vm.revertToState(snap);
+            vm.prank(admin);
+            amm.setDefenseConfig(flCfg);
 
-        WarmAuctionSwapHelper helper = new WarmAuctionSwapHelper();
-        vm.txGasPrice(50 gwei);
-        vm.startPrank(trader);
-        usdc.approve(address(helper), 2000e6);
-        uint256 outFlHot = helper.warmAndSwap(amm, address(auction), address(usdc), address(weth), 2000e6, trader);
-        vm.stopPrank();
-        assertEq(outFlHot, M.applyExecutionFriction(quoteAge2, 1800));
+            WarmAuctionSwapHelper helper = new WarmAuctionSwapHelper();
+            vm.txGasPrice(50 gwei);
+            vm.startPrank(trader);
+            usdc.approve(address(helper), 2000e6);
+            uint256 outWarmOnly = helper.warmAndSwap(amm, address(auction), address(usdc), address(weth), 2000e6, trader);
+            vm.stopPrank();
+            assertEq(outWarmOnly, quoteAge2, "merely warming auction address must not trigger FastLane friction");
+        }
+
+        // Executing inside an active FastLane `flashExecutionBid` callback MUST trigger 18 bp friction
+        // even when gasPrice == baseFee.
+        {
+            vm.revertToState(snap);
+            vm.prank(admin);
+            amm.setDefenseConfig(flCfg);
+
+            FastLaneSwapSearcher searcher = new FastLaneSwapSearcher(address(auction));
+            usdc.mint(address(searcher), 2000e6);
+            vm.deal(trader, 1 ether);
+            vm.txGasPrice(50 gwei);
+            bytes32[] memory txHashes = new bytes32[](1);
+            txHashes[0] = bytes32(0);
+            bytes memory swapReq = abi.encode(amm, address(usdc), address(weth), uint256(2000e6), trader);
+            vm.prank(trader);
+            auction.flashExecutionBid{value: 0.01 ether}(
+                0.01 ether, txHashes, block.number, true, false, address(searcher), swapReq
+            );
+            assertEq(
+                searcher.lastAmountOut(),
+                M.applyExecutionFriction(quoteAge2, 1800),
+                "active FastLane flashExecutionBid must trigger FastLane friction"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2510,6 +2539,377 @@ contract PropAMMTest is Test {
         assertEq(reason2, bytes("aborted"));
         assertEq(statefulTarget.touched(), 0, "reverting sub-frame must roll back callback storage/logs");
         assertEq(updater1.balance, callerBefore, "failed relay must refund msg.value");
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. FastLane Reentrancy-Probe Detection: Multi-PropAMM, Proxy, Adversarial
+    // -------------------------------------------------------------------------
+
+    function _deployBootstrappedPeerPropAMM(address auctionAddr) internal returns (PropAMM peer) {
+        (address proxyAddr,) = factory.deployPropAMM(admin, "Peer PropAMM");
+        peer = PropAMM(payable(proxyAddr));
+        vm.startPrank(admin);
+        peer.setUpdater(updater1, true);
+        peer.setFastLaneAuction(auctionAddr);
+        vm.stopPrank();
+
+        PropAMM orig = amm;
+        amm = peer;
+        _bootstrapTwoTokenPool();
+        amm = orig;
+
+        vm.startPrank(admin);
+        peer.setTokenEnabled(address(usdc), true);
+        peer.setTokenEnabled(address(weth), true);
+        peer.setPairEnabled(address(usdc), address(weth), true);
+        vm.stopPrank();
+    }
+
+    function testFastLaneReentrancyDetectionMultiPropAMMAndEdgeCases() public {
+        assertEq(
+            MockFastLaneAuction.flashExecutionBid.selector,
+            bytes4(0x0c7abd22),
+            "flashExecutionBid selector must match live FastLaneAuctionHandler"
+        );
+        assertEq(
+            MockFastLaneAuction.RelayUnapprovedReentrancy.selector,
+            bytes4(0x0f3db762),
+            "RelayUnapprovedReentrancy selector must match live FastLaneAuctionHandler"
+        );
+
+        _bootstrapTwoTokenPool();
+        vm.startPrank(admin);
+        amm.setTokenEnabled(address(usdc), true);
+        amm.setTokenEnabled(address(weth), true);
+        amm.setPairEnabled(address(usdc), address(weth), true);
+        vm.stopPrank();
+
+        PropAMM amm2 = _deployBootstrappedPeerPropAMM(address(auction));
+
+        S.DefenseConfig memory flCfg = amm.getDefenseConfig();
+        flCfg.enabled = true;
+        flCfg.fastlaneEnabled = true;
+        flCfg.fastlaneFrictionUnits = 1800; // 18 bp
+        vm.startPrank(admin);
+        amm.setDefenseConfig(flCfg);
+        amm2.setDefenseConfig(flCfg);
+        vm.stopPrank();
+
+        // Advance 2 blocks so same-block discount does not apply (raw 18 bp when FastLane active).
+        vm.roll(block.number + 2);
+        vm.txGasPrice(50 gwei); // priorityFee == 0
+
+        (uint256 quote1,) = amm.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
+        (uint256 quote2,) = amm2.makerQuoteExactInput(address(usdc), address(weth), 2000e6);
+        assertEq(quote1, quote2);
+
+        // 1. Multi-PropAMM in the SAME non-FastLane transaction:
+        //    amm1 probes (and warms) `auction`, then amm2 executes in the same tx.
+        //    NEITHER may suffer a false-positive FastLane penalty!
+        uint256 snap = vm.snapshotState();
+        assertEq(
+            amm.shadowSimulateSwap(address(usdc), address(weth), 2000e6).frictionUnits,
+            0,
+            "shadowSimulateSwap outside FastLane must report 0 friction"
+        );
+        {
+            MultiPropAMMSwapHelper multi = new MultiPropAMMSwapHelper();
+            usdc.mint(address(multi), 4000e6);
+            (uint256 out1, uint256 out2) = multi.swapTwoPools(amm, amm2, address(usdc), address(weth), 2000e6);
+            assertEq(out1, quote1, "first PropAMM in non-FastLane tx must pay 0 FastLane friction");
+            assertEq(out2, quote2, "second PropAMM in same non-FastLane tx must NOT suffer warm-address false positive");
+        }
+
+        // 2. Multi-PropAMM in the SAME active FastLane transaction (covering makerSwapExactInput,
+        //    swapWithExtraFees, and ERC-7815 swap): ALL detect FastLane and apply 18 bp friction.
+        {
+            vm.revertToState(snap);
+            FastLaneMultiSwapSearcher multiSearcher = new FastLaneMultiSwapSearcher(address(auction));
+            usdc.mint(address(multiSearcher), 10_000e6);
+            vm.deal(trader, 1 ether);
+            bytes32[] memory txHashes = new bytes32[](1);
+            txHashes[0] = bytes32(0);
+            bytes memory multiPayload = abi.encode(amm, amm2, address(usdc), address(weth), uint256(2000e6));
+            vm.prank(trader);
+            auction.flashExecutionBid{value: 0.01 ether}(
+                0.01 ether, txHashes, block.number, true, false, address(multiSearcher), multiPayload
+            );
+            assertEq(
+                multiSearcher.outMaker1(),
+                M.applyExecutionFriction(quote1, 1800),
+                "first PropAMM inside FastLane must apply 18 bp"
+            );
+            assertEq(
+                multiSearcher.outMaker2(),
+                M.applyExecutionFriction(quote2, 1800),
+                "second PropAMM inside FastLane must apply 18 bp"
+            );
+            assertEq(
+                multiSearcher.outExtraFee(),
+                M.applyExecutionFriction(quote1, 1800),
+                "swapWithExtraFees inside FastLane must apply 18 bp"
+            );
+            assertEq(
+                multiSearcher.outErc7815(),
+                M.applyExecutionFriction(quote2, 1800),
+                "ERC-7815 swap inside FastLane must apply 18 bp"
+            );
+            assertEq(
+                multiSearcher.shadowFriction(),
+                1800,
+                "shadowSimulateSwap inside FastLane must report 18 bp friction"
+            );
+        }
+
+        // 3. Mixed single-tx phases (outside -> inside FastLane -> outside again):
+        //    No stale tx-scoped cache poisoning across phases!
+        {
+            vm.revertToState(snap);
+            MixedPhaseSwapHelper mixed = new MixedPhaseSwapHelper();
+            usdc.mint(address(mixed), 6000e6);
+            vm.deal(address(mixed), 1 ether);
+            (uint256 beforeFl, uint256 duringFl, uint256 afterFl) =
+                mixed.runMixedPhases(amm, amm2, auction, address(usdc), address(weth), 2000e6);
+            assertEq(beforeFl, quote1, "swap before flashExecutionBid must have 0 FastLane friction");
+            assertEq(
+                duringFl,
+                M.applyExecutionFriction(quote2, 1800),
+                "swap inside flashExecutionBid after earlier swap in same tx must NOT be bypassed by stale cache"
+            );
+            assertEq(afterFl, quote1, "swap after flashExecutionBid unlocks must return to 0 FastLane friction");
+        }
+
+        // 4. Proxy-wrapped FastLaneAuctionHandler (extra SLOAD + DELEGATECALL overhead) still fits
+        //    comfortably inside FASTLANE_PROBE_GAS when active and returns false when inactive.
+        {
+            vm.revertToState(snap);
+            ERC1967Proxy auctionProxy =
+                new ERC1967Proxy(address(auction), abi.encodeCall(MockFastLaneAuction.initLock, ()));
+            MockFastLaneAuction proxiedAuction = MockFastLaneAuction(payable(address(auctionProxy)));
+            vm.prank(admin);
+            amm.setFastLaneAuction(address(proxiedAuction));
+
+            // Inactive via proxy -> 0 bp
+            vm.prank(trader);
+            uint256 outProxyIdle = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outProxyIdle, quote1, "inactive proxy-wrapped auction must not charge FastLane friction");
+
+            // Active via proxy -> 18 bp
+            vm.revertToState(snap);
+            auctionProxy = new ERC1967Proxy(address(auction), abi.encodeCall(MockFastLaneAuction.initLock, ()));
+            proxiedAuction = MockFastLaneAuction(payable(address(auctionProxy)));
+            vm.prank(admin);
+            amm.setFastLaneAuction(address(proxiedAuction));
+            FastLaneSwapSearcher proxySearcher = new FastLaneSwapSearcher(address(proxiedAuction));
+            usdc.mint(address(proxySearcher), 2000e6);
+            vm.deal(trader, 1 ether);
+            bytes32[] memory txHashes = new bytes32[](1);
+            txHashes[0] = bytes32(0);
+            vm.prank(trader);
+            proxiedAuction.flashExecutionBid{value: 0.01 ether}(
+                0.01 ether,
+                txHashes,
+                block.number,
+                true,
+                false,
+                address(proxySearcher),
+                abi.encode(amm, address(usdc), address(weth), uint256(2000e6), trader)
+            );
+            assertEq(
+                proxySearcher.lastAmountOut(),
+                M.applyExecutionFriction(quote1, 1800),
+                "active proxy-wrapped FastLaneAuctionHandler must be detected within FASTLANE_PROBE_GAS"
+            );
+        }
+
+        // 5. Adversarial & degenerate auction addresses: gas burner, return-bomb, wrong error, address(0).
+        {
+            vm.revertToState(snap);
+            GasBurnerAuction gasBurner = new GasBurnerAuction();
+            vm.prank(admin);
+            amm.setFastLaneAuction(address(gasBurner));
+            uint256 gasBeforeBurn = gasleft();
+            vm.prank(trader);
+            uint256 outBurn = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            uint256 gasUsedBurn = gasBeforeBurn - gasleft();
+            assertEq(outBurn, quote1, "infinite-loop auction probe must be bounded and return false");
+            assertLt(gasUsedBurn, 500_000, "gas-burner probe must remain tightly bounded by FASTLANE_PROBE_GAS");
+        }
+
+        {
+            vm.revertToState(snap);
+            ReturnBombAuction returnBomb = new ReturnBombAuction();
+            vm.prank(admin);
+            amm.setFastLaneAuction(address(returnBomb));
+            vm.prank(trader);
+            uint256 outBomb = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outBomb, quote1, "oversized returndata starting with error selector must be rejected");
+        }
+
+        {
+            vm.revertToState(snap);
+            WrongErrorAuction wrongErr = new WrongErrorAuction();
+            vm.prank(admin);
+            amm.setFastLaneAuction(address(wrongErr));
+            vm.prank(trader);
+            uint256 outWrong = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outWrong, quote1, "non-reentrancy error selector must not trigger FastLane friction");
+        }
+
+        {
+            vm.revertToState(snap);
+            vm.prank(admin);
+            amm.setFastLaneAuction(address(0));
+            vm.prank(trader);
+            uint256 outZero = amm.makerSwapExactInput(address(usdc), address(weth), 2000e6, 1, trader, block.number);
+            assertEq(outZero, quote1, "zero auction address must skip probe cleanly");
+        }
+    }
+}
+
+contract FastLaneSwapSearcher {
+    address public immutable auction;
+    uint256 public lastAmountOut;
+
+    constructor(address _auction) {
+        auction = _auction;
+    }
+
+    function fastLaneCall(address, uint256 bidAmount, bytes calldata searcherCallData)
+        external
+        payable
+        returns (bool, bytes memory)
+    {
+        require(msg.sender == auction, "only auction");
+        (PropAMM amm, address tokenIn, address tokenOut, uint256 amountIn, address recipient) =
+            abi.decode(searcherCallData, (PropAMM, address, address, uint256, address));
+        MockERC20(tokenIn).approve(address(amm), amountIn);
+        lastAmountOut = amm.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, recipient, block.number);
+        (bool paid,) = payable(auction).call{value: bidAmount}("");
+        require(paid, "bid payment failed");
+        return (true, "");
+    }
+}
+
+contract MultiPropAMMSwapHelper {
+    function swapTwoPools(PropAMM amm1, PropAMM amm2, address tokenIn, address tokenOut, uint256 amountIn)
+        external
+        returns (uint256 out1, uint256 out2)
+    {
+        MockERC20(tokenIn).approve(address(amm1), amountIn);
+        MockERC20(tokenIn).approve(address(amm2), amountIn);
+        out1 = amm1.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+        out2 = amm2.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+    }
+}
+
+contract FastLaneMultiSwapSearcher {
+    address public immutable auction;
+    uint256 public outMaker1;
+    uint256 public outMaker2;
+    uint256 public outExtraFee;
+    uint256 public outErc7815;
+    uint256 public shadowFriction;
+
+    constructor(address _auction) {
+        auction = _auction;
+    }
+
+    function fastLaneCall(address, uint256 bidAmount, bytes calldata searcherCallData)
+        external
+        payable
+        returns (bool, bytes memory)
+    {
+        require(msg.sender == auction, "only auction");
+        (PropAMM amm1, PropAMM amm2, address tokenIn, address tokenOut, uint256 amountIn) =
+            abi.decode(searcherCallData, (PropAMM, PropAMM, address, address, uint256));
+        MockERC20(tokenIn).approve(address(amm1), type(uint256).max);
+        MockERC20(tokenIn).approve(address(amm2), type(uint256).max);
+
+        shadowFriction = amm1.shadowSimulateSwap(tokenIn, tokenOut, amountIn).frictionUnits;
+        outMaker1 = amm1.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+        outMaker2 = amm2.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+        outExtraFee = amm1.swapWithExtraFees(tokenIn, tokenOut, amountIn, 1, block.timestamp + 60, 0, address(0));
+        IERC_LiquidityInterface.Trade memory t = amm2.swap(
+            amm2.PROP_AMM_POOL_ID(), tokenIn, tokenOut, IERC_LiquidityInterface.OrderSide.Sell, amountIn
+        );
+        outErc7815 = t.calculatedAmount;
+
+        (bool paid,) = payable(auction).call{value: bidAmount}("");
+        require(paid, "bid payment failed");
+        return (true, "");
+    }
+}
+
+contract MixedPhaseSwapHelper {
+    uint256 internal _duringOut;
+
+    function runMixedPhases(
+        PropAMM amm1,
+        PropAMM amm2,
+        MockFastLaneAuction auction,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn
+    ) external returns (uint256 beforeFl, uint256 duringFl, uint256 afterFl) {
+        MockERC20(tokenIn).approve(address(amm1), type(uint256).max);
+        MockERC20(tokenIn).approve(address(amm2), type(uint256).max);
+
+        // Phase 1: outside FastLane
+        beforeFl = amm1.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+
+        // Phase 2: inside FastLane flashExecutionBid in the SAME tx
+        {
+            bytes32[] memory txHashes = new bytes32[](1);
+            txHashes[0] = bytes32(0);
+            bytes memory payload = abi.encode(amm2, tokenIn, tokenOut, amountIn);
+            auction.flashExecutionBid{value: 0.01 ether}(
+                0.01 ether, txHashes, block.number, true, false, address(this), payload
+            );
+            duringFl = _duringOut;
+        }
+
+        // Phase 3: after FastLane unlocks in the SAME tx
+        afterFl = amm1.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+    }
+
+    function fastLaneCall(address, uint256 bidAmount, bytes calldata data)
+        external
+        payable
+        returns (bool, bytes memory)
+    {
+        (PropAMM amm, address tokenIn, address tokenOut, uint256 amountIn) =
+            abi.decode(data, (PropAMM, address, address, uint256));
+        _duringOut = amm.makerSwapExactInput(tokenIn, tokenOut, amountIn, 1, address(this), block.number);
+        (bool paid,) = payable(msg.sender).call{value: bidAmount}("");
+        require(paid, "bid payment failed");
+        return (true, "");
+    }
+}
+
+contract GasBurnerAuction {
+    fallback() external payable {
+        while (true) {}
+    }
+}
+
+contract ReturnBombAuction {
+    fallback() external payable {
+        // Reverts well within FASTLANE_PROBE_GAS with 64 bytes prefixed by RelayUnapprovedReentrancy()
+        // (0x0f3db762) so the test proves `returndatasize() == 4` is strictly enforced.
+        assembly {
+            mstore(0x00, 0x0f3db76200000000000000000000000000000000000000000000000000000000)
+            mstore(0x20, 0xdeadbeef)
+            revert(0x00, 0x40)
+        }
+    }
+}
+
+contract WrongErrorAuction {
+    error RelayTargetBlockNumberExceeded();
+
+    fallback() external payable {
+        revert RelayTargetBlockNumberExceeded();
     }
 }
 

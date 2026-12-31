@@ -37,13 +37,22 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     uint256 internal constant MAKER_PPM_DENOMINATOR = 1_000_000;
     uint256 internal constant MAKER_FEE_TOKEN_SETUP_GAS_LIMIT = 150_000;
     uint256 internal constant MAKER_FEE_CONFIRM_GAS_LIMIT = 25_000;
-    uint256 internal constant MONAD_COLD_ACCOUNT_ACCESS_COST = 10_100;
+    /// @dev Function selector for `FastLaneAuctionHandler.flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)`.
+    bytes4 internal constant FASTLANE_FLASH_EXECUTION_BID_SELECTOR =
+        bytes4(keccak256("flashExecutionBid(uint256,bytes32[],uint256,bool,bool,address,bytes)"));
+    /// @dev Custom error selector for `FastLaneAuctionHandlerErrors.RelayUnapprovedReentrancy()`.
+    bytes4 internal constant FASTLANE_REENTRANCY_ERROR_SELECTOR = bytes4(keccak256("RelayUnapprovedReentrancy()"));
+    /// @dev Upper gas bound forwarded to the read-only `STATICCALL` reentrancy probe against
+    ///      `FastLaneAuctionHandler`. Comfortably covers warm-slot reentrancy reverts (~954 gas
+    ///      direct on Monad mainnet, ~1.6k behind an ERC-1967 proxy) while staying well below
+    ///      Monad's 8,100-gas cold SLOAD so inactive probes terminate cleanly via OOG (or
+    ///      `STATICCALL` violation if already warm).
+    uint256 internal constant FASTLANE_PROBE_GAS = 3_000;
     uint256 internal constant NATIVE_CONFIG_AMOUNT_BITS = 120;
     uint256 internal constant NATIVE_CONFIG_AMOUNT_MASK = (uint256(1) << NATIVE_CONFIG_AMOUNT_BITS) - 1;
     uint256 internal constant NATIVE_CONFIG_INITIALIZED = uint256(1) << 248;
     uint256 internal constant DEFAULT_MAX_UPDATER_REFILL_BALANCE = 250 ether;
 
-    bytes32 private constant FAST_LANE_HOT_CACHE_SLOT = keccak256("montePropAMM.fastLaneHotCache");
     bytes32 private constant POOL_ID_DOMAIN = keccak256("MONTE_PROP_AMM_V1");
 
     // -------------------------------------------------------------------------
@@ -930,30 +939,54 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
     // Execution Defense Evaluation
     // -------------------------------------------------------------------------
 
-    function _isFastLaneHot(address auction) internal returns (bool isHot) {
+    /// @notice Detects whether the configured `FastLaneAuctionHandler` is currently executing on
+    ///         the active call stack by probing `flashExecutionBid(...)` via a gas-bounded `STATICCALL`.
+    /// @dev `flashExecutionBid` is the sole non-owner entrypoint guarded by `nonReentrant`
+    ///      (`require(lock == UNLOCKED, RelayUnapprovedReentrancy())` before `SSTORE`).
+    ///      - When FastLane is active, both `auction` and its `lock` slot are already warm, so the
+    ///        probe reverts with `RelayUnapprovedReentrancy()` (`0x0f3db762`, 4 bytes) well within
+    ///        `FASTLANE_PROBE_GAS` and unused probe gas is immediately returned to the caller.
+    ///      - When FastLane is inactive, the probe either OOGs on the cold `SLOAD` (bounded by
+    ///        `FASTLANE_PROBE_GAS`) or hits a `STATICCALL` violation at the `SSTORE` lock write if
+    ///        the slot is already warm — returning `false` with zero state mutation and eliminating
+    ///        cross-pool warm-address false positives in multi-PropAMM transactions.
+    function _isFastLaneActive(address auction) internal view returns (bool active) {
         if (auction == address(0)) return false;
-        bytes32 cacheSlot = FAST_LANE_HOT_CACHE_SLOT;
-        uint256 cached;
-        assembly ("memory-safe") {
-            cached := tload(cacheSlot)
-        }
-        if (cached != 0) return (cached & 2) != 0;
+        uint256 probeGas = FASTLANE_PROBE_GAS;
+        // Guard against EIP-150 63/64ths starvation so a caller cannot suppress detection by
+        // forwarding too little gas (any real swap settlement requires far more gas than this).
+        require(gasleft() > probeGas + 1_000, "maker: low gas");
 
-        uint256 gasBefore = gasleft();
+        bytes32 selectorWord = bytes32(FASTLANE_FLASH_EXECUTION_BID_SELECTOR);
+        uint32 expectedErr = uint32(FASTLANE_REENTRANCY_ERROR_SELECTOR);
         assembly ("memory-safe") {
-            pop(staticcall(0, auction, 0, 0, 0, 0))
-        }
-        isHot = gasBefore - gasleft() < MONAD_COLD_ACCOUNT_ACCESS_COST;
-        assembly ("memory-safe") {
-            tstore(cacheSlot, or(1, shl(1, isHot)))
+            let ptr := mload(0x40)
+            // Canonical ABI encoding of:
+            // flashExecutionBid(0, new bytes32[](0), 0, false, false, address(0), "")
+            // Length = 4 + 9 * 32 = 0x124 (292 bytes).
+            mstore(ptr, selectorWord)
+            mstore(add(ptr, 0x04), 0) // bidAmount = 0
+            mstore(add(ptr, 0x24), 0xe0) // txHashes offset
+            mstore(add(ptr, 0x44), 0) // targetBlockNumber = 0
+            mstore(add(ptr, 0x64), 0) // executeOnLoss = false
+            mstore(add(ptr, 0x84), 0) // payBidOnFail = false
+            mstore(add(ptr, 0xa4), 0) // searcherToAddress = address(0)
+            mstore(add(ptr, 0xc4), 0x100) // searcherCallData offset
+            mstore(add(ptr, 0xe4), 0) // txHashes.length = 0
+            mstore(add(ptr, 0x104), 0) // searcherCallData.length = 0
+
+            // Clear scratch word and cap returndata copy to 4 bytes (returnbomb-safe).
+            mstore(0x00, 0)
+            let ok := staticcall(probeGas, auction, ptr, 0x124, 0x00, 0x04)
+            active := and(iszero(ok), and(eq(returndatasize(), 4), eq(shr(224, mload(0x00)), expectedErr)))
         }
     }
 
-    function _makerExecutionFriction(uint256 postedBlock) internal returns (uint256) {
+    function _makerExecutionFriction(uint256 postedBlock) internal view returns (uint256) {
         S.DefenseConfig memory cfg = S.unpackDefenseConfig(S.read(S.DEFENSE_CONFIG));
         if (!cfg.enabled) return 0;
-        bool hot = cfg.fastlaneEnabled ? _isFastLaneHot(S.fastlaneAuction()) : false;
-        return M.executionFriction(cfg, tx.gasprice, block.basefee, hot, postedBlock == block.number);
+        bool fastLaneActive = cfg.fastlaneEnabled ? _isFastLaneActive(S.fastlaneAuction()) : false;
+        return M.executionFriction(cfg, tx.gasprice, block.basefee, fastLaneActive, postedBlock == block.number);
     }
 
     // -------------------------------------------------------------------------
@@ -1040,9 +1073,7 @@ contract PropAMM is ReentrancyGuardTransient, IPropAMM, IPropAMMRegistry {
         returns (Cache.ShadowSwapResult memory)
     {
         uint256 postedBlock = uint32(S.read(S.CONTROL) >> S.BLOCK_SHIFT);
-        S.DefenseConfig memory cfg = S.unpackDefenseConfig(S.read(S.DEFENSE_CONFIG));
-        uint256 friction =
-            cfg.enabled ? M.executionFriction(cfg, tx.gasprice, block.basefee, false, postedBlock == block.number) : 0;
+        uint256 friction = _makerExecutionFriction(postedBlock);
         return Cache.shadowSimulateSwapView(tokenIn, tokenOut, amountIn, friction);
     }
 

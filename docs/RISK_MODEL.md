@@ -138,7 +138,7 @@ Configured by `admin` via `PropAMM.setDefenseConfig(...)` and applied **only on 
 | Field | Default | Effect |
 | --- | --- | --- |
 | `enabled` | `true` | Master toggle |
-| `fastlaneEnabled` / `fastlaneFrictionUnits` | `true` / `1200` (`12 bp`) | Charges `12 bp` if the FastLane auction address is already warm in the tx |
+| `fastlaneEnabled` / `fastlaneFrictionUnits` | `true` / `1200` (`12 bp`) | Charges `12 bp` when a gas-bounded `STATICCALL` probe to `FastLaneAuctionHandler.flashExecutionBid` reverts with `RelayUnapprovedReentrancy()` (confirming FastLane is active on the current call stack without cross-pool warm-address false positives) |
 | `priorityFeeEnabled` + 3 tiers | `>0.5x` → `6 bp`, `>1.0x` → `8 bp`, `>1.5x` → `12 bp` | Taxes high `priorityFee / baseFee` transactions when FastLane wasn't triggered |
 | `zeroBaseFeeFrictionUnits` | `1200` (`12 bp`) | Applied when `block.basefee == 0` and `tx.gasprice > 0` |
 | `sameBlockDiscountEnabled` / `Divisor` / `Subtract` | `true` / `4` / `100` (`1 bp`) | When `postedBlock == block.number`, discounts friction to `max(0, friction / 4 - 1 bp)` (`12 bp → 2 bp`) |
