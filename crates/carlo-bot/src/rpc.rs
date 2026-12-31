@@ -1734,6 +1734,7 @@ pub(crate) fn is_failover_rpc_error(status: reqwest::StatusCode, code: Option<i6
         || lower.contains("unknown block")
         || lower.contains("header not found")
         || lower.contains("block not found")
+        || lower.contains("block hash not found")
         || lower.contains("missing trie node")
         || lower.contains("internal error")
 }
@@ -2465,29 +2466,74 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn unknown_block_retries_same_hash_on_another_endpoint() {
+    async fn pinned_read_peers(first_error: &'static str) -> RpcClient {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         let mut urls = vec![];
-        for result in [
-            json!({"error":{"code":-32602, "message":"unknown block"}}),
-            json!({"result":"0x10"}),
-        ] {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            urls.push(format!("http://{}", l.local_addr().unwrap()));
+        for first in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", listener.local_addr().unwrap()));
             tokio::spawn(async move {
-                let (mut c, _) = l.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let n = c.read(&mut buf).await.unwrap();
-                assert!(
-                    String::from_utf8_lossy(&buf[..n]).contains(&format!("0x{}", "02".repeat(32)))
-                );
-                let body = result.to_string();
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut buf = vec![];
+                let request: Value = loop {
+                    assert_ne!(c.read_buf(&mut buf).await.unwrap(), 0);
+                    if let Some(end) = buf.windows(4).position(|b| b == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice(&buf[end + 4..])
+                    {
+                        break body;
+                    }
+                };
+                let reply = |call: &Value| {
+                    assert_eq!(
+                        call["params"].as_array().unwrap().last().unwrap()["blockHash"],
+                        format!("0x{}", "02".repeat(32))
+                    );
+                    if first {
+                        json!({"id":call["id"],"error":{"code":-32602,"message":first_error}})
+                    } else {
+                        json!({"id":call["id"],"result":"0x10"})
+                    }
+                };
+                let body = match request.as_array() {
+                    Some(items) => Value::Array(items.iter().map(reply).collect()),
+                    None => reply(&request),
+                }
+                .to_string();
                 c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
             });
         }
-        let rpc = RpcClient::new(urls).unwrap();
+        RpcClient::new(urls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pinned_storage_reads_retry_missing_hashes_but_reject_malformed_params() {
+        for message in [
+            "unknown block",
+            "block hash not found",
+            "invalid params: malformed block hash",
+        ] {
+            let single = pinned_read_peers(message)
+                .await
+                .get_storage_word_at_block_hash([1; 20], 2, [2; 32])
+                .await;
+            let batch = pinned_read_peers(message)
+                .await
+                .get_storage_words_at_block_hash([1; 20], &[2, 3], [2; 32])
+                .await;
+            if message.starts_with("invalid params") {
+                assert!(single.unwrap_err().to_string().contains(message));
+                assert!(batch.unwrap_err().to_string().contains(message));
+            } else {
+                assert_eq!(single.unwrap(), Word::from_u64(16));
+                assert_eq!(batch.unwrap(), vec![Word::from_u64(16); 2]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_block_retries_same_hash_on_another_endpoint() {
+        let rpc = pinned_read_peers("unknown block").await;
         let v = rpc
             .call_inner(
                 "eth_getBalance",
