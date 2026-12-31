@@ -108,7 +108,7 @@ contract PropAMMFactoryTest is Test {
 
     function testOfficialImplementationLifecycleAndVoluntaryOwnerUpgrades() public {
         // Deploy Pool 1 with v1.
-        (address pool1, address beacon1) = factory.deployPropAMM(admin1);
+        (address pool1, address beacon1) = factory.deployPropAMM(admin1, "Pool One");
         assertEq(factory.propAMMCount(), 1);
         assertTrue(factory.isDeployedPropAMM(pool1));
         assertEq(factory.beaconOf(pool1), beacon1);
@@ -143,7 +143,7 @@ contract PropAMMFactoryTest is Test {
         factory.addImplementation(address(implV1));
 
         // New Pool 2 deploys automatically with latest (v2).
-        (address pool2, address beacon2) = factory.deployPropAMM(admin2);
+        (address pool2, address beacon2) = factory.deployPropAMM(admin2, "Pool Two");
         assertEq(factory.propAMMCount(), 2);
         assertEq(factory.deployedImplementationOf(pool2), address(implV2));
         assertEq(factory.getCurrentImpl(pool2), address(implV2));
@@ -214,14 +214,14 @@ contract PropAMMFactoryTest is Test {
         assertFalse(factory.isSupportedImpl(address(implV3)));
 
         // Subsequent deploys use v2.
-        (address pool,) = factory.deployPropAMM(admin1);
+        (address pool,) = factory.deployPropAMM(admin1, "Rollback Pool");
         assertEq(factory.deployedImplementationOf(pool), address(implV2));
         assertTrue(factory.isValidPropAMM(pool));
     }
 
     function testColdStartValidationRejectsRogueUpgradesAndNonFactoryProxies() public {
-        (address pool1, address beacon1) = factory.deployPropAMM(admin1);
-        (address pool2,) = factory.deployPropAMM(admin2);
+        (address pool1, address beacon1) = factory.deployPropAMM(admin1, "Pool Rogue");
+        (address pool2,) = factory.deployPropAMM(admin2, "Pool Valid");
 
         // Admin1 upgrades beacon1 to an unofficial custom implementation -> permanently tainted!
         vm.prank(admin1);
@@ -284,7 +284,7 @@ contract PropAMMFactoryTest is Test {
         // 1. Deploy pool on v2 (after setting latest=v2 temporarily) and check Page 0 slot 127 directly!
         vm.prank(factoryOwner);
         factory.setLatestImplementation(address(implV2));
-        (address poolDowngrade, address beaconDowngrade) = factory.deployPropAMM(admin1);
+        (address poolDowngrade, address beaconDowngrade) = factory.deployPropAMM(admin1, "Pool Downgrade");
         assertEq(vm.load(poolDowngrade, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV2)))));
         assertEq(factory.highestOfficialVersionOf(poolDowngrade), 2);
         assertFalse(factory.hasUsedUnsupportedImpl(poolDowngrade));
@@ -309,8 +309,8 @@ contract PropAMMFactoryTest is Test {
         vm.startPrank(factoryOwner);
         factory.setLatestImplementation(address(implV1));
         vm.stopPrank();
-        (address poolDepUpgrade, address beaconDepUpgrade) = factory.deployPropAMM(admin1);
-        (address poolCleanForward, address beaconCleanForward) = factory.deployPropAMM(admin2);
+        (address poolDepUpgrade, address beaconDepUpgrade) = factory.deployPropAMM(admin1, "Pool Dep Upgrade");
+        (address poolCleanForward, address beaconCleanForward) = factory.deployPropAMM(admin2, "Pool Clean Forward");
 
         vm.startPrank(factoryOwner);
         factory.setLatestImplementation(address(implV3));
@@ -360,7 +360,7 @@ contract PropAMMFactoryTest is Test {
 
         // 6. Even if a pool upgrades to a malicious impl that directly writes `sstore(127, implV3)`
         //    to try to sneak back onto official code, the factory ALREADY flagged it permanently!
-        (address poolTamper, address beaconTamper) = factory.deployPropAMM(admin1);
+        (address poolTamper, address beaconTamper) = factory.deployPropAMM(admin1, "Pool Tamper");
         Slot127TamperImpl tamper = new Slot127TamperImpl();
         vm.prank(admin1);
         PropAMMBeacon(beaconTamper).upgradeTo(address(tamper));
@@ -375,10 +375,10 @@ contract PropAMMFactoryTest is Test {
     }
 
     function testUUPSFactoryUpgradeAndTwoStepOwnershipPreserveAllRegistryState() public {
-        (address pool1, address beacon1) = factory.deployPropAMM(admin1);
+        (address pool1, address beacon1) = factory.deployPropAMM(admin1, "Pool UUPS 1");
         vm.prank(factoryOwner);
         factory.addImplementation(address(implV2));
-        (address pool2,) = factory.deployPropAMM(admin2);
+        (address pool2,) = factory.deployPropAMM(admin2, "Pool UUPS 2");
 
         // Unauthorized caller cannot upgrade factory.
         PropAMMFactoryV2Mock factoryV2Impl = new PropAMMFactoryV2Mock();
@@ -434,7 +434,7 @@ contract PropAMMFactoryTest is Test {
         factory.setLatestImplementation(address(implV1));
         vm.stopPrank();
 
-        (address pool, address beacon) = factory.deployPropAMM(admin1);
+        (address pool, address beacon) = factory.deployPropAMM(admin1, "Pool Emergency");
         assertEq(vm.load(pool, bytes32(uint256(127))), bytes32(uint256(uint160(address(implV1)))));
         assertTrue(factory.isValidPropAMM(pool));
 
@@ -490,7 +490,7 @@ contract PropAMMFactoryTest is Test {
         vm.stopPrank();
 
         // Pool starts on v3.
-        (address poolA, address beaconA) = factory.deployPropAMM(admin1);
+        (address poolA, address beaconA) = factory.deployPropAMM(admin1, "Pool A");
         assertEq(factory.highestOfficialVersionOf(poolA), 3);
 
         // Downgrade v3 -> v1 emits previousVersion=3, newVersion=1, isOlder=true.
@@ -514,7 +514,7 @@ contract PropAMMFactoryTest is Test {
         // while permanently flagging hasUsedUnsupportedImpl.
         vm.prank(factoryOwner);
         factory.setLatestImplementation(address(implV1));
-        (address poolB, address beaconB) = factory.deployPropAMM(admin2);
+        (address poolB, address beaconB) = factory.deployPropAMM(admin2, "Pool B");
 
         vm.startPrank(factoryOwner);
         factory.setLatestImplementation(address(implV2));
@@ -528,5 +528,127 @@ contract PropAMMFactoryTest is Test {
         assertEq(factory.highestOfficialVersionOf(poolB), 3);
         assertTrue(factory.hasUsedUnsupportedImpl(poolB));
         assertFalse(factory.isValidPropAMM(poolB));
+    }
+
+    function testPropAMMBytecodeNameRoundTripStorageFreeAndSurvivesUpgrades() public {
+        vm.startPrank(factoryOwner);
+        factory.addImplementation(address(implV2));
+        factory.addImplementation(address(implV3));
+        factory.setLatestImplementation(address(implV1));
+        vm.stopPrank();
+
+        // 1. Validation: empty, >128-byte, invalid UTF-8, and control-character names MUST revert.
+        vm.expectRevert("proxy: empty name");
+        factory.deployPropAMM(admin1, "");
+
+        bytes memory tooLong = new bytes(129);
+        for (uint256 i; i < 129; ++i) {
+            tooLong[i] = bytes1(uint8(0x61 + (i % 26)));
+        }
+        vm.expectRevert("proxy: name too long");
+        factory.deployPropAMM(admin1, string(tooLong));
+
+        bytes[10] memory badNames = [
+            bytes(hex"ff"), // invalid leading byte
+            hex"c0af", // overlong 2-byte ASCII '/'
+            hex"eda080", // UTF-16 high surrogate U+D800
+            hex"e280", // truncated 3-byte sequence
+            hex"f4908080", // above U+10FFFF
+            hex"80", // lone continuation byte
+            hex"410a42", // embedded newline '\n'
+            hex"411b5b33316d", // ANSI ESC control byte
+            hex"410042", // embedded NUL byte
+            hex"c29b" // C1 control character (CSI U+009B)
+        ];
+        for (uint256 i; i < badNames.length; ++i) {
+            vm.expectRevert("proxy: invalid name");
+            factory.deployPropAMM(admin1, string(badNames[i]));
+        }
+
+        // 2. Boundary lengths: 1 byte, normal ASCII, exact 32 bytes, multi-byte UTF-8 (2/3/4 B), exact 128 bytes.
+        bytes memory max128 = new bytes(128);
+        for (uint256 i; i < 128; ++i) {
+            max128[i] = bytes1(uint8(0x41 + (i % 26)));
+        }
+        string[5] memory names = [
+            "X",
+            "Alpha Monad PropAMM",
+            "0123456789abcdef0123456789abcdef",
+            unicode"Café PropAMM — 東京 #01 🚀",
+            string(max128)
+        ];
+
+        address firstPool;
+        address firstBeacon;
+
+        for (uint256 i; i < names.length; ++i) {
+            (address pool, address beacon) = factory.deployPropAMM(admin1, names[i]);
+            if (i == 0) {
+                firstPool = pool;
+                firstBeacon = beacon;
+            }
+            _assertBytecodeName(pool, beacon, names[i]);
+        }
+
+        // 3. Name survives upgrades across implementations (standard upgradeTo + emergency escape hatch).
+        (address poolUp, address beaconUp) = factory.deployPropAMMWithConfig(
+            admin2, "Upgrade-Persistent Pool", address(wmon), address(auction), keccak256("named-salt")
+        );
+        assertEq(PropAMM(payable(poolUp)).name(), "Upgrade-Persistent Pool");
+        vm.prank(admin2);
+        PropAMMBeacon(beaconUp).upgradeTo(address(implV2));
+        assertEq(PropAMM(payable(poolUp)).name(), "Upgrade-Persistent Pool");
+        assertEq(factory.propAMMName(poolUp), "Upgrade-Persistent Pool");
+
+        vm.prank(admin2);
+        PropAMMBeacon(beaconUp).emergencyUpgradeWithoutFactory(address(implV3));
+        assertEq(PropAMM(payable(poolUp)).name(), "Upgrade-Persistent Pool");
+        assertEq(factory.propAMMName(poolUp), "Upgrade-Persistent Pool");
+
+        // 4. Direct call on implementation or non-factory BeaconProxy (no bytecode footer) returns "".
+        assertEq(implV1.name(), "");
+        assertEq(factory.propAMMName(address(implV1)), "");
+        bytes memory initData = abi.encodeCall(PropAMM.initialize, (attacker, address(wmon), address(auction)));
+        UpgradeableBeacon extBeacon = new UpgradeableBeacon(address(implV1), attacker);
+        BeaconProxy legacyProxy = new BeaconProxy(address(extBeacon), initData);
+        assertEq(PropAMM(payable(address(legacyProxy))).name(), "");
+        assertEq(factory.propAMMName(address(legacyProxy)), "");
+
+        // 5. Beacon syncImplementation still works when beacon is read from the runtime bytecode tail.
+        vm.prank(admin1);
+        PropAMMBeacon(firstBeacon).upgradeTo(address(implV2));
+        assertEq(PropAMMImplMock(payable(firstPool)).tag(), 2);
+        assertEq(PropAMM(payable(firstPool)).name(), "X");
+    }
+
+    function _assertBytecodeName(address pool, address beacon, string memory expectedName) internal {
+        assertEq(PropAMM(payable(pool)).name(), expectedName, "PropAMM.name() must match deployed name");
+        assertEq(factory.propAMMName(pool), expectedName, "factory.propAMMName() must match deployed name");
+
+        // Confirm the exact UTF-8 bytes + [uint16 len][MAGIC][beacon] footer sit directly in runtime bytecode.
+        bytes memory code = pool.code;
+        uint256 nameLen = bytes(expectedName).length;
+        assertGe(code.length, 26 + nameLen);
+
+        bytes20 tailBeacon;
+        bytes4 tailMagic;
+        uint16 tailLen;
+        assembly {
+            let tailStart := add(add(code, 32), mload(code))
+            tailBeacon := mload(sub(tailStart, 20))
+            tailMagic := mload(sub(tailStart, 24))
+            tailLen := shr(240, mload(sub(tailStart, 26)))
+        }
+        assertEq(address(tailBeacon), beacon, "last 20 bytes of proxy runtime bytecode must be beacon");
+        assertEq(tailMagic, bytes4(keccak256("PROP_AMM_NAME_V1")), "magic footer must match PROP_AMM_NAME_V1");
+        assertEq(uint256(tailLen), nameLen, "encoded footer length must match name byte length");
+
+        // Zero storage reads or writes on the proxy when reading name from bytecode!
+        vm.record();
+        string memory readViaFactory = factory.propAMMName(pool);
+        (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(pool);
+        assertEq(readViaFactory, expectedName);
+        assertEq(reads.length, 0, "reading bytecode name must perform zero SLOADs on proxy");
+        assertEq(writes.length, 0, "reading bytecode name must perform zero SSTOREs on proxy");
     }
 }

@@ -63,13 +63,13 @@ To avoid cold `0 → nonzero` `SSTORE` penalties on Monad:
 
 Never touched by read-only quotes or external swaps:
 - `pendingAdmin` (slot `128`), `approvedUpdaters` (`129..131`), Euler vault registry & borrow pause flags (`132..136`), `gasRefiller` (`137`), `lendingManager` (`138`), `maxUpdaterRefillBalance` (`139`, default `250 ether`), and `__adminGap` (`140..175`).
-- `PropAMMProxy` stores `_BEACON` as immutable bytecode and writes `ERC1967_BEACON_SLOT` once in the constructor for explorer visibility only.
+- `PropAMMProxy` embeds its immutable UTF-8 name (1..=128 bytes) and `beacon` address directly in the trailing runtime bytecode footer (`[runtimeCode][nameBytes][uint16 nameLen (2 B, BE)][bytes4 keccak256("PROP_AMM_NAME_V1")][address beacon (20 B)]`) with zero storage slots, readable via `PropAMM.name()`, `PropAMMFactory.propAMMName(propAMM)`, or raw `eth_getCode`, and writes `ERC1967_BEACON_SLOT` once in the constructor for explorer visibility only.
 
 ---
 
 ## Event-Driven Aggregator Discovery & Indexing
 
-1. **Discover pools:** Watch `PropAMMFactory.PropAMMDeployed(propAMM, beacon, admin, implementation, wmon, fastlaneAuction, poolId, index)` (`poolId = keccak256(abi.encode(keccak256("MONTE_PROP_AMM_V1"), block.chainid, propAMM))`).
+1. **Discover pools:** Watch `PropAMMFactory.PropAMMDeployed(propAMM, beacon, admin, implementation, wmon, fastlaneAuction, poolId, index, name)` (`poolId = keccak256(abi.encode(keccak256("MONTE_PROP_AMM_V1"), block.chainid, propAMM))`), or pull `PropAMM(propAMM).name()` / `factory.propAMMName(propAMM)` / `eth_getCode(propAMM)` directly from chain.
 2. **Validate universe:** Call `factory.isValidPropAMM(propAMM)` / `isValidPropAMMs(list)` on cold start, and watch `PropAMMUpgraded`, `PropAMMUnsupportedUpgrade`, `Upgraded`, `ImplementationAdded`, and `ImplementationDeprecated`. Permanently exclude any pool emitting `PropAMMUnsupportedUpgrade`.
 3. **Seed & track state:** Call `propAMM.getPoolData(0, 20)` at a pinned block, then apply pool events incrementally:
    - `MakerPageUpdated` (lanes `1`=prices, `2`=risk, `4`=wrappers, `8`=caps)
