@@ -263,6 +263,8 @@ pub mod topics {
         LazyLock::new(|| event_topic("MakerPageUpdated(uint8,bytes,uint256)"));
     pub static FASTLANE_CALL_FAILED: LazyLock<[u8; 32]> =
         LazyLock::new(|| event_topic("FastLaneCallFailed(address,bytes4,bytes)"));
+    pub static TAKER_RISK_POLICY_UPDATED: LazyLock<[u8; 32]> =
+        LazyLock::new(|| event_topic("RiskPolicyUpdated(bool,uint16,uint256)"));
     pub static TAKER_EXECUTION_COMPLETED: LazyLock<[u8; 32]> =
         LazyLock::new(|| event_topic("TakerExecutionCompleted(address,address,uint256)"));
     pub static MAKER_INVENTORY_UPDATED: LazyLock<[u8; 32]> =

@@ -7035,7 +7035,7 @@ fn lifecycle_followups_settle_before_dispatch_and_waves_never_steal_batch_eoas()
                                 max_allowed_tip_wei: 5_000_000_000,
                             },
                             outer_gas_limit: 300_000,
-                            unbundled_gas_limit: None,
+                            unbundled: None,
                             auction_options: Default::default(),
                             taker_gas_limit: 0,
                             access_list: Vec::new(),
@@ -9438,8 +9438,8 @@ fn moose_executable_plan_enforces_anchor_reorg_lag_deadline_and_atomic_price_bun
         .filter(|d| d.kind == carlo_core::execution::TxKind::TakerSwap)
         .collect();
     assert_eq!(
-        price_pushes, 1,
-        "the independent maker update must remain eligible"
+        price_pushes, 0,
+        "the accepted bundle carries the identical price update"
     );
     assert_eq!(taker_swaps.len(), 1);
     let sel_bundled = function_selector("executeTakerWithPrices(address[],bytes,bytes,uint256)");
@@ -9721,6 +9721,7 @@ fn begin_maker_shutdown_halts_trading_bumps_epoch_cancels_in_flight_and_tracks_i
                 sides_mask: 0x0f,
             };
             out.push(Action::PushPrices(MakerPriceAction {
+                fallback_for_bundle: None,
                 client_tag: 101,
                 plan,
                 lane_name: "regular",
@@ -11747,4 +11748,486 @@ fn taker_can_reprice_after_rpc_receipt_and_branch_replay() {
             "replaying a fill must not freeze a pair"
         );
     }
+}
+
+#[test]
+fn priority_burst_cannot_resurrect_an_older_normal_rate() {
+    let (tx, mut rx) = event_channel(64);
+    let rate = |key: String, valid: bool| {
+        Event::SignalDelta(SignalDelta::MarketRate {
+            key,
+            rate: 12.,
+            valid,
+            source_timestamp_ns: None,
+        })
+    };
+    for n in 0..63 {
+        assert!(tx.try_send(rate(format!("queued_{n}"), true)));
+    }
+    assert!(tx.try_send(rate("watched".to_string(), true)));
+    assert!(tx.try_send(rate("watched".to_string(), false)));
+    for n in 0..66 {
+        assert!(tx.try_send(rate(format!("other_{n}"), false)));
+    }
+    let mut observed = vec![];
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SignalDelta(SignalDelta::MarketRate { key, valid, .. }) = ev
+            && key == "watched"
+        {
+            observed.push(valid);
+        }
+    }
+    assert_eq!(observed, vec![false]);
+}
+
+#[test]
+fn zero_replacement_percentage_is_preserved() {
+    let (pool, _) = sender_pool(1, 0, 100);
+    assert_eq!(pool.with_replacement_bump_pct(0).replacement_bump_pct(), 0);
+}
+
+fn bundle_fixture(require_prices: bool) -> WorldState {
+    let now = Instant::now();
+    let ns = 1_750_000_000_000_000_000;
+    let mut cfg = base_config();
+    cfg.taker.bundle_fresh_prices = true;
+    let mut pair = cfg.taker.pairs[0].clone();
+    pair.token_in = "USDC".into();
+    pair.token_out = "WMON".into();
+    pair.monte_market_rate_key = Some("usdc_wmon_rate".into());
+    pair.monte_onchain_price_in_key = None;
+    pair.monte_onchain_price_out_key = None;
+    pair.monte_strategy_id = None;
+    pair.invert_rate = false;
+    let (mut world, _) = setup_taker_world(cfg.clone(), pair, now, ns, 22.0);
+    let mut snap = two_token_snap(100, 1);
+    if require_prices {
+        snap.posted_block = 0;
+    }
+    world
+        .chain
+        .seed_canonical(head_id(100, 0x10, 0x09, now), Arc::new(snap), None, true)
+        .unwrap();
+    world
+}
+
+#[test]
+fn accepted_bundle_avoids_identical_standalone_publication() {
+    let world = bundle_fixture(true);
+    let (now, ns) = (world.now, world.now_unix_ns);
+    let strategy = StandardStrategy::defaults(&world.cfg);
+    let mut core = EngineCore::new(world, strategy);
+    core.step(Event::TimerTick, now, ns);
+    let p = &core.world.publications.pending_prices;
+    assert!(p.iter().any(|a| a.conditional));
+    assert!(
+        !p.iter()
+            .any(|a| p.iter().any(|b| b.conditional != a.conditional
+                && a.prices_usd == b.prices_usd
+                && a.sides_mask == b.sides_mask))
+    );
+}
+
+#[test]
+fn superseded_price_reservation_does_not_block_next_sequence() {
+    let now = Instant::now();
+    let mut t = crate::tracker::PublicationTracker::default();
+    let snap = two_token_snap(100, 1);
+    for seq in [2u16, 3] {
+        t.register_price_dispatch(crate::tracker::PendingPriceTx {
+            conditional: seq == 2,
+            dispatch_id: u64::from(seq),
+            tx_hash: None,
+            sender: [seq as u8; 20],
+            nonce: 0,
+            sequence: seq,
+            registry_generation: snap.registry_generation,
+            valid_until_block: 106,
+            submitted_block: 100,
+            sides_mask: 15,
+            prices_usd: vec![1.0, 0.05],
+        });
+    }
+    let pool = [0xbb; 20];
+    let inc = ChainTxInclusion {
+        sender: [3; 20],
+        nonce: 0,
+        status: true,
+        block_number: 101,
+        logs: vec![lane1_log(pool)],
+        ..Default::default()
+    };
+    assert!(
+        t.on_lane_inclusion(1, 3, Some(3), &pool, &snap, &inc, now)
+            .0
+    );
+    assert_eq!(t.highest_applied_price_seq, 3);
+    assert_eq!(t.next_price_sequence_for(&snap), Some(4));
+}
+
+#[tokio::test]
+async fn full_queues_allow_signal_listener_progress() {
+    let (tx, _rx) = event_channel(64);
+    let msg = |valid| SignalDelta::MarketRate {
+        key: "A".to_string(),
+        rate: 1.0,
+        valid,
+        source_timestamp_ns: None,
+    };
+    for _ in 0..64 {
+        assert!(tx.try_send(Event::SignalDelta(msg(true))));
+    }
+    for _ in 0..256 {
+        assert!(tx.try_send(Event::SignalDelta(msg(false))));
+    }
+    let attempt =
+        tokio::time::timeout(Duration::from_millis(50), tx.deliver_signal(msg(true))).await;
+    assert!(
+        attempt.is_ok(),
+        "normal signal could not return control to the listener while full"
+    );
+}
+
+struct ReplayActions(ActionBuf);
+impl Strategy for ReplayActions {
+    fn name(&self) -> &'static str {
+        "replay-actions"
+    }
+    fn on_event(&mut self, _: &WorldState, _: &Event, out: &mut ActionBuf) {
+        for action in self.0.drain() {
+            out.push(action);
+        }
+    }
+}
+
+#[test]
+fn rejected_taker_still_submits_matching_maker_price() {
+    let world = bundle_fixture(true);
+    let (now, ns) = (world.now, world.now_unix_ns);
+    let mut out = ActionBuf::default();
+    StandardStrategy::defaults(&world.cfg).on_event(&world, &Event::TimerTick, &mut out);
+    let mut actions = ActionBuf::default();
+    for mut action in out.drain() {
+        if let Action::ExecuteTaker(t) = &mut action {
+            t.tokens_touched.clear();
+        }
+        actions.push(action);
+    }
+    let mut core = EngineCore::new(world, ReplayActions(actions));
+    let commands = core.step(Event::TimerTick, now, ns);
+    assert!(commands.iter().any(|c| matches!(c, Command::SubmitTx(t) if t.kind == carlo_core::execution::TxKind::MakerPrices)));
+    assert!(
+        core.world
+            .publications
+            .pending_prices
+            .iter()
+            .all(|p| !p.conditional)
+    );
+}
+
+#[test]
+fn optional_bundle_reprices_both_initial_and_late_downgrades() {
+    use carlo_core::execution::{MaintenanceTxKind, MakerExecutionPrice, TxFeeQuote};
+    use carlo_core::taker::{TakerFireDecision, TakerFireInputs, TakerPayment};
+    struct GasPricer {
+        max_gas: u64,
+    }
+    impl ExecutionPricer for GasPricer {
+        fn name(&self) -> &'static str {
+            "gas-sensitive"
+        }
+        fn price_maker(
+            &mut self,
+            w: &WorldState,
+            r: &UpdateRoute,
+            b: u64,
+            e: u64,
+            g: u64,
+            f: Option<bool>,
+        ) -> MakerExecutionPrice {
+            DefaultExecutionPricer.price_maker(w, r, b, e, g, f)
+        }
+        fn price_maintenance(
+            &mut self,
+            w: &WorldState,
+            k: MaintenanceTxKind,
+            g: u64,
+        ) -> TxFeeQuote {
+            DefaultExecutionPricer.price_maintenance(w, k, g)
+        }
+        fn price_taker(
+            &mut self,
+            w: &WorldState,
+            p: &str,
+            target: u64,
+            inputs: TakerFireInputs,
+        ) -> TakerFireDecision {
+            let gas = inputs.outer_gas_limit;
+            let mut d = DefaultExecutionPricer.price_taker(w, p, target, inputs);
+            d.should_fire = gas <= self.max_gas;
+            d.net_surplus_usd = 1e9 - gas as f64;
+            d.payment = TakerPayment::DirectPga {
+                priority_fee_wei: gas as u128,
+            };
+            d.max_allowed_tip_wei = gas as u128;
+            d
+        }
+        fn taker_min_out(
+            &self,
+            _: &WorldState,
+            d: &TakerFireDecision,
+            floor: u128,
+            _: f64,
+        ) -> u128 {
+            floor + d.max_allowed_tip_wei
+        }
+    }
+    let mut world = bundle_fixture(false);
+    let (now, ns) = (world.now, world.now_unix_ns);
+    let plan = |max_gas| {
+        let mut out = ActionBuf::default();
+        StandardStrategy::defaults(&world.cfg)
+            .with_pricer(GasPricer { max_gas })
+            .on_event(&world, &Event::TimerTick, &mut out);
+        out.drain()
+            .find_map(|a| {
+                if let Action::ExecuteTaker(t) = a {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    let bundled = plan(u64::MAX);
+    let quote = bundled.unbundled.as_ref().unwrap();
+    let gas = quote.gas_limit;
+    let floor = quote.min_out;
+    assert!(gas < bundled.outer_gas_limit);
+    assert_ne!(floor, bundled.planned_min_amount_out_raw);
+    let plain = plan(gas);
+    assert!(plain.bundled_price_plan.is_none());
+    assert_eq!(plain.outer_gas_limit, gas);
+    assert_eq!(plain.planned_min_amount_out_raw, floor);
+    assert_eq!(
+        plain.decision.net_surplus_usd,
+        quote.decision.net_surplus_usd
+    );
+    let mut actions = ActionBuf::default();
+    actions.push(Action::ExecuteTaker(bundled));
+    let mut snap = two_token_snap(100, 0);
+    snap.posted_block = 100;
+    world
+        .chain
+        .seed_canonical(head_id(100, 0x10, 0x09, now), Arc::new(snap), None, true)
+        .unwrap();
+    let mut core = EngineCore::new(world, ReplayActions(actions));
+    core.world
+        .publications
+        .register_price_dispatch(crate::tracker::PendingPriceTx {
+            conditional: false,
+            dispatch_id: 1000,
+            tx_hash: None,
+            sender: [0xaa; 20],
+            nonce: 0,
+            sequence: 15,
+            registry_generation: 1,
+            valid_until_block: 106,
+            submitted_block: 100,
+            sides_mask: 15,
+            prices_usd: vec![1., 0.05],
+        });
+    assert!(
+        core.world
+            .publications
+            .next_price_sequence_for(core.world.pool().unwrap())
+            .is_none()
+    );
+    let commands = core.step(Event::TimerTick, now, ns);
+    let tx = commands
+        .iter()
+        .find_map(|c| {
+            if let Command::SubmitTx(t) = c {
+                Some(t)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(tx.gas_limit, gas);
+    assert_eq!(tx.assignment.effective_tip_cap, gas as u128);
+    assert_eq!(decode_submitted_moose_taker_inner(&tx.calldata).1, floor);
+    assert_eq!(
+        &tx.calldata[..4],
+        &function_selector("executeTaker(address[],bytes)")
+    );
+}
+
+#[test]
+fn missing_explicit_mon_mark_never_substitutes_live_wmon() {
+    let mut world = bundle_fixture(false);
+    Arc::make_mut(&mut world.cfg).taker.mon_valuation_key = Some("other_mark".into());
+    world.rebind_signals();
+    assert_eq!(
+        world.resolve_taker_mon_usd(world.pool().unwrap(), &[Some(1.), Some(0.05)]),
+        None
+    );
+}
+
+#[test]
+fn independent_issuer_syncs_can_be_pending_together() {
+    use carlo_core::xstock::XStockTokenSchedule;
+    let mut world = bundle_fixture(false);
+    let (now, ns) = (world.now, world.now_unix_ns);
+    let mut snap = two_token_snap(100, 1);
+    for token in &mut snap.tokens {
+        token.is_rebasing = true;
+        token.stored_multiplier = 1_000_000_000_000_000_000;
+    }
+    let (a, b) = (snap.tokens[0].address, snap.tokens[1].address);
+    let schedule = XStockTokenSchedule {
+        last_multiplier: 2_000_000_000_000_000_000,
+        scheduled_multiplier: 2_000_000_000_000_000_000,
+        observed_event: true,
+        ..Default::default()
+    };
+    world
+        .chain
+        .seed_canonical(head_id(100, 0x10, 0x09, now), Arc::new(snap), None, true)
+        .unwrap();
+    world.senders = Some(sender_pool(6, 0, 100).0);
+    let strategy = StandardStrategy::defaults(&world.cfg);
+    let mut core = EngineCore::new(world, strategy);
+    for token in [a, b] {
+        core.world
+            .xstock_multipliers
+            .seed_rpc_schedules(&[(token, schedule)]);
+        assert_eq!(
+            core.world.pending_xstock_syncs(),
+            vec![(token, schedule.last_multiplier)]
+        );
+        let cmds = core.step(Event::TimerTick, now, ns);
+        assert!(cmds.iter().any(|cmd|matches!(cmd,Command::SubmitTx(tx) if tx.kind == carlo_core::execution::TxKind::XStockMultiplierSync)));
+        assert!(core.world.pending_xstock_syncs().is_empty());
+    }
+    assert_eq!(
+        core.world
+            .in_flight
+            .values()
+            .filter(|tx| tx.kind == carlo_core::execution::TxKind::XStockMultiplierSync)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn overflow_coalesces_rates_without_reviving_stale_values() {
+    let (tx, mut rx) = event_channel(64);
+    for _ in 0..64 {
+        assert!(tx.try_send(Event::TimerTick));
+    }
+    let sample = |v| SignalDelta::MarketRate {
+        key: "rate".into(),
+        rate: v,
+        valid: true,
+        source_timestamp_ns: None,
+    };
+    for _ in 0..256 {
+        assert!(tx.try_send_high(Event::SignalDelta(sample(1.0))));
+    }
+    for i in 2..=512 {
+        assert!(tx.deliver_signal(sample(i as f64)).await);
+    }
+    let mut got = vec![];
+    while let Ok(event) = rx.try_recv() {
+        if let Event::SignalDelta(delta) = event {
+            let values = match delta {
+                SignalDelta::Batch(values) => values,
+                d => vec![d],
+            };
+            for value in values {
+                if let SignalDelta::MarketRate { rate, .. } = value {
+                    got.push(rate);
+                }
+            }
+        }
+    }
+    assert_eq!(got, vec![512.0]);
+    assert!(!rx.has_pending());
+}
+
+#[test]
+fn inherited_taker_spread_changes_estimate_but_keeps_zero_on_wire() {
+    let mut world = bundle_fixture(false);
+    let mut snap = two_token_snap(100, 1);
+    let mut price = |default_units| {
+        snap.taker_default_spread_units = Some(default_units);
+        world
+            .chain
+            .seed_canonical(
+                head_id(100, 0x10, 0x09, world.now),
+                Arc::new(snap.clone()),
+                None,
+                true,
+            )
+            .unwrap();
+        let mut out = ActionBuf::default();
+        StandardStrategy::defaults(&world.cfg).on_event(&world, &Event::TimerTick, &mut out);
+        out.drain()
+            .find_map(|a| {
+                if let Action::ExecuteTaker(t) = a {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    let before = price(0);
+    let after = price(100);
+    assert!(after.expected_surplus_usd < before.expected_surplus_usd);
+    assert_eq!(&after.taker_calldata[36..68], &[0u8; 32]);
+}
+
+#[test]
+fn rejected_identity_and_hash_share_one_history_slot() {
+    use carlo_core::proposal_tree::{ProposalKey, RecentProposals};
+    let mut history = RecentProposals::default();
+    for i in 1..=8 {
+        history.record_with_hash(ProposalKey([i; 32]), [i + 32; 32], 1);
+        history.record(ProposalKey([i; 32]), 1);
+    }
+    for i in 1..=8 {
+        assert!(history.contains(&ProposalKey([i; 32])));
+        assert!(history.contains(&ProposalKey([i + 32; 32])));
+    }
+    history.record_with_hash(ProposalKey([9; 32]), [41; 32], 1);
+    for i in [1, 33] {
+        assert!(!history.contains(&ProposalKey([i; 32])));
+    }
+}
+
+#[test]
+fn priority_fairness_cannot_replay_an_older_promoted_rate() {
+    let (tx, mut rx) = event_channel(64);
+    for _ in 0..32 {
+        assert!(tx.try_send_high(Event::Wake));
+    }
+    let msg = |rate| {
+        Event::SignalDelta(SignalDelta::MarketRate {
+            key: "watched".into(),
+            rate,
+            valid: true,
+            source_timestamp_ns: None,
+        })
+    };
+    assert!(tx.try_send_high(msg(1.0)));
+    assert!(tx.try_send(msg(2.0)));
+    let mut seen = vec![];
+    while let Ok(event) = rx.try_recv() {
+        if let Event::SignalDelta(SignalDelta::MarketRate { rate, .. }) = event {
+            seen.push(rate);
+        }
+    }
+    assert_eq!(seen, vec![2.0]);
 }

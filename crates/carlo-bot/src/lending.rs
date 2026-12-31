@@ -287,6 +287,9 @@ async fn read_neverland_state(
                 .read_neverland_reserve_tokens_at(provider, tok_addr, &tag)
                 .await?;
             if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
+                if target_usd.is_some() {
+                    anyhow::bail!("configured Neverland target {sym} has no reserve at {tag}");
+                }
                 return Ok(None);
             }
             let (pos, price_base, r_cfg, r_caps, wallet, avail_liq, v_sup, s_sup) = tokio::try_join!(

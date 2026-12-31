@@ -24,7 +24,7 @@ use crate::world::WorldState;
 use carlo_core::cadence::UpdateRoute;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::config::{BotConfig, ShadowMode};
-use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxKind, TxRouteIntent};
+use carlo_core::execution::{ActionRejectReason, MaintenanceTxKind, SenderTier, TxRouteIntent};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::wire::{
     pack_risk_params_payload_with_rounding, pack_wrapper_params_payload,
@@ -251,17 +251,11 @@ impl StandardStrategy {
         if updates.is_empty() {
             return;
         }
-        if world
-            .in_flight
-            .values()
-            .any(|tx| tx.kind == TxKind::XStockMultiplierSync)
-        {
-            return;
-        }
-        let gas_limit =
-            world
-                .gas_scaler
-                .compute_xstock_sync_limit(snap.registry_generation, updates.len(), None);
+        let gas_limit = world.gas_scaler.compute_xstock_sync_limit(
+            snap.registry_generation,
+            updates.len(),
+            None,
+        );
         let fee = self.pricer.price_maintenance(
             world,
             MaintenanceTxKind::XStockMultiplierSync,
@@ -386,7 +380,23 @@ impl StandardStrategy {
         } else {
             Vec::new()
         };
+        // A matching same-pass bundle can carry this publication. Core still receives
+        // the full standalone action in case the bundle is rejected or loses its price leg.
+        let matches = |t: &crate::protocol::TakerAction| {
+            snap.enabled
+                && t.target_block == sched.target_block
+                && t.send_at == sched.send_at
+                && t.bundled_price_plan.as_ref().is_some_and(|p| {
+                    p.sides_mask == plan.sides_mask && p.packed_prices == plan.packed_prices
+                })
+        };
+        let fallback_for_bundle = out.as_slice().iter().find_map(|a| match a {
+            Action::ExecuteTaker(t) if matches(t) => Some(t.client_tag),
+            Action::ExecuteTakerBatch(ts) => ts.iter().find(|t| matches(t)).map(|t| t.client_tag),
+            _ => None,
+        });
         out.push(Action::PushPrices(MakerPriceAction {
+            fallback_for_bundle,
             client_tag: 0,
             plan,
             lane_name,

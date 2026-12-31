@@ -193,7 +193,7 @@ impl PublicationTracker {
             .pending_prices
             .iter()
             .rev()
-            .find(|p| p.registry_generation == reg_gen)
+            .find(|p| p.registry_generation == reg_gen && sequence_advances(base, p.sequence))
             .map(|p| p.sequence)
             .unwrap_or(base);
         let next = next_price_sequence(latest);

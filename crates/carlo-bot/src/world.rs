@@ -773,6 +773,30 @@ impl SignalBindings {
         let px = signals.get_valuation_slot(slot, now, max_age)?;
         (px.is_finite() && px > 0.0).then_some(px)
     }
+
+    /// Resolve the selected fee asset mark. Selecting a key disables automatic WMON lookup.
+    pub fn native_fee_mark(
+        &self,
+        cfg: &BotConfig,
+        signals: &SignalState,
+        now: Instant,
+        wmon_mark: impl FnOnce() -> Option<f64>,
+    ) -> Option<f64> {
+        let max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
+        let price = match cfg
+            .taker
+            .mon_valuation_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            Some(_) if self.matches_store(signals) => {
+                self.resolve_taker_mon_usd(signals, now, max_age)
+            }
+            Some(key) => signals.get_valuation_scoped(None, key, now, max_age),
+            None => wmon_mark(),
+        };
+        price.filter(|p| p.is_finite() && *p > 0.0)
+    }
 }
 
 /// Single-owner coherent world state owned by [`crate::core::EngineCore`].
@@ -806,8 +830,8 @@ pub struct WorldState {
     /// (cleared automatically at the start of every step; zero allocations when no hooks fire).
     pub venue_triggers: Vec<VenueTriggerEvent>,
     pub xstock_multipliers: XStockMultiplierTracker,
-    /// Confirmed issuer updates not yet reflected in this branch's pool snapshot.
-    pub(crate) included_syncs: HashMap<[u8; 20], (u64, u64, u128)>,
+    /// Per issuer and expected multiplier, scoped to the chain epoch.
+    pub(crate) multiplier_syncs: HashMap<[u8; 20], (u64, u128, SyncProgress)>,
     pub extensions: Extensions,
     pub telemetry: Arc<dyn TelemetrySink>,
 }
@@ -857,7 +881,7 @@ impl WorldState {
             venues: None,
             venue_triggers: Vec::new(),
             xstock_multipliers: XStockMultiplierTracker::new(),
-            included_syncs: HashMap::new(),
+            multiplier_syncs: HashMap::new(),
             extensions: Extensions::default(),
             telemetry: telemetry.unwrap_or_else(|| Arc::new(NoopTelemetry)),
         })
@@ -930,10 +954,15 @@ impl WorldState {
             .pending_syncs(snap, self.current_block_timestamp_secs());
         updates.retain(|(token, mult)| {
             !self
-                .included_syncs
+                .multiplier_syncs
                 .get(token)
-                .is_some_and(|&(epoch, block, value)| {
-                    epoch == self.chain.chain_epoch() && block > snap.block_number && value == *mult
+                .is_some_and(|&(epoch, value, progress)| {
+                    epoch == self.chain.chain_epoch()
+                        && value == *mult
+                        && match progress {
+                            SyncProgress::Pending(id) => self.in_flight.get_by_id(id).is_some(),
+                            SyncProgress::Included(block) => block > snap.block_number,
+                        }
                 })
         });
         updates
@@ -1105,43 +1134,20 @@ impl WorldState {
         (rate.is_finite() && rate > 0.0).then_some(rate)
     }
 
-    /// Resolves MON USD price via pre-resolved `taker.mon_valuation_key` slot, falling back to
-    /// the WMON token's live valuation in `live_prices`.
+    /// Use the configured MON mark, or live WMON only if no key is selected.
     #[inline]
     pub fn resolve_taker_mon_usd(
         &self,
         snap: &DecodedPoolSnapshot,
         live_prices: &[Option<f64>],
     ) -> Option<f64> {
-        let max_age = Duration::from_millis(self.cfg.risk.stale_valuation_ms);
-        let mon_usd = if self.signal_bindings.matches_store(&self.signals) {
-            self.signal_bindings
-                .resolve_taker_mon_usd(&self.signals, self.now, max_age)
-        } else {
-            self.cfg
-                .taker
-                .mon_valuation_key
-                .as_deref()
-                .filter(|k| !k.trim().is_empty())
-                .and_then(|k| self.signals.get_valuation_scoped(None, k, self.now, max_age))
-        };
-        if self
-            .cfg
-            .taker
-            .mon_valuation_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
-        {
-            return mon_usd;
-        }
-        mon_usd
-            .or_else(|| {
+        self.signal_bindings
+            .native_fee_mark(&self.cfg, &self.signals, self.now, || {
                 snap.tokens
                     .iter()
-                    .enumerate()
-                    .find_map(|(i, t)| (t.address == self.wmon).then(|| live_prices[i]).flatten())
+                    .position(|t| t.address == self.wmon)
+                    .and_then(|idx| live_prices.get(idx).copied().flatten())
             })
-            .filter(|p| p.is_finite() && *p > 0.0)
     }
 
     /// Returns fresh cached Moose depth & executable plan for `pair_key` matching the current
@@ -1182,4 +1188,10 @@ impl WorldState {
         }
         Some(entry)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SyncProgress {
+    Pending(u64),
+    Included(u64),
 }

@@ -286,6 +286,32 @@ impl RpcBatchRequest {
     }
 }
 
+/// Per-asset results for the pinned issuer snapshot. Missing reads never replace known schedules.
+#[derive(Default, Debug)]
+pub struct XStockScheduleReads {
+    pub observed: Vec<([u8; 20], XStockTokenSchedule)>,
+    pub unavailable: Vec<[u8; 20]>,
+}
+
+impl XStockScheduleReads {
+    pub(crate) fn into_observed(self) -> Vec<([u8; 20], XStockTokenSchedule)> {
+        for token in self.unavailable {
+            tracing::warn!(token = %format_address(&token), "issuer schedule unavailable, preserving prior observation");
+        }
+        self.observed
+    }
+}
+fn decode_taker_spread(word: &[u8]) -> Result<u64> {
+    if word.len() != 32 || word[..24].iter().any(|&b| b != 0) {
+        bail!("invalid defaultExtraSpreadUnits response");
+    }
+    let units = u64::from_be_bytes(word[24..].try_into().unwrap());
+    if units >= 1_000_000 {
+        bail!("invalid defaultExtraSpreadUnits value");
+    }
+    Ok(units)
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     urls: Vec<String>,
@@ -436,6 +462,11 @@ impl RpcClient {
                                 "{safe_url} rpc {method} (HTTP {status}, code={code:?}): {msg}"
                             ));
                             continue;
+                        }
+                        if matches!(code, Some(-32602..=-32600))
+                            || matches!(status.as_u16(), 401 | 403)
+                        {
+                            bail!("RPC request rejected permanently for {method}: {msg}");
                         }
                         return Err(anyhow!("rpc {method}: {msg}"));
                     }
@@ -755,8 +786,27 @@ impl RpcClient {
         Ok((head, control))
     }
 
-    /// Reads `(allowRiskCredit, maxRiskCreditBps, defaultExtraSpreadUnits)` from a deployed
-    /// `PropAMMMooseTaker` contract for startup config cross-checking.
+    /// Read the inherited spread at bootstrap and resnapshot, never during planning.
+    pub(crate) async fn seed_taker_spread(&self, snap: &mut DecodedPoolSnapshot, tag: &str) {
+        if snap.taker_contract == [0; 20] {
+            return;
+        }
+        match self
+            .eth_call_at(
+                snap.taker_contract,
+                &function_selector("defaultExtraSpreadUnits()"),
+                tag,
+            )
+            .await
+            .and_then(|word| decode_taker_spread(&word))
+        {
+            Ok(units) => snap.taker_default_spread_units = Some(units),
+            Err(err) => {
+                tracing::warn!(error=%err, "inherited taker spread unavailable at snapshot")
+            }
+        }
+    }
+
     pub async fn read_moose_taker_risk_policy_at(
         &self,
         taker_contract: [u8; 20],
@@ -775,9 +825,7 @@ impl RpcClient {
         }
         let allow = allow_ret[31] != 0;
         let max_cap = u16::from_be_bytes([cap_ret[30], cap_ret[31]]);
-        let mut s_bytes = [0u8; 8];
-        s_bytes.copy_from_slice(&spread_ret[24..32]);
-        let default_spread = u64::from_be_bytes(s_bytes);
+        let default_spread = decode_taker_spread(&spread_ret)?;
         Ok((allow, max_cap, default_spread))
     }
 
@@ -1041,9 +1089,9 @@ impl RpcClient {
         tokens: &[[u8; 20]],
         block_tag: &str,
         block_timestamp: Option<u64>,
-    ) -> Result<Vec<([u8; 20], XStockTokenSchedule)>> {
+    ) -> Result<XStockScheduleReads> {
         if tokens.is_empty() {
-            return Ok(Vec::new());
+            return Ok(XStockScheduleReads::default());
         }
         let call_data = format!("0x{}", hex::encode(*SEL_GET_CURRENT_MULTIPLIER));
         let mut reqs = Vec::with_capacity(tokens.len() * 4);
@@ -1067,7 +1115,7 @@ impl RpcClient {
             ));
         }
         let results = self.call_batch(&reqs).await?;
-        let mut out = Vec::with_capacity(tokens.len());
+        let mut out = XStockScheduleReads::default();
         for (i, &tok) in tokens.iter().enumerate() {
             let base = i * 4;
             let word = |idx: usize| {
@@ -1082,7 +1130,7 @@ impl RpcClient {
             let (Some(live), Some(last), Some(new), Some(activation)) =
                 (word(0), word(1), word(2), word(3))
             else {
-                tracing::warn!(token=%format_address(&tok),"multiplier schedule unavailable for this asset");
+                out.unavailable.push(tok);
                 continue;
             };
             let live_mult = u128_from_word(&live);
@@ -1130,7 +1178,9 @@ impl RpcClient {
                 None
             };
             if let Some(s) = sched {
-                out.push((tok, s));
+                out.observed.push((tok, s));
+            } else {
+                out.unavailable.push(tok);
             }
         }
         Ok(out)
@@ -1527,13 +1577,23 @@ impl RpcClient {
         prop_amm: [u8; 20],
         block_tag: &str,
     ) -> Result<([u8; 20], [u8; 20])> {
-        let ref_sel = function_selector("gasRefiller()");
-        let lend_sel = function_selector("lendingManager()");
-        let (ref_ret, lend_ret) = tokio::try_join!(
-            self.eth_call_at(prop_amm, &ref_sel, block_tag),
-            self.eth_call_at(prop_amm, &lend_sel, block_tag),
-        )?;
-        Ok((decode_address_return(&ref_ret)?, decode_address_return(&lend_ret)?))
+        tokio::try_join!(
+            self.read_role_at(prop_amm, "gasRefiller()", block_tag),
+            self.read_role_at(prop_amm, "lendingManager()", block_tag),
+        )
+    }
+
+    pub(crate) async fn read_role_at(
+        &self,
+        prop_amm: [u8; 20],
+        method: &str,
+        tag: &str,
+    ) -> Result<[u8; 20]> {
+        decode_address_return(
+            &self
+                .eth_call_at(prop_amm, &function_selector(method), tag)
+                .await?,
+        )
     }
 
     /// Reads `PropAMM.isApprovedUpdater(account)` at `block_tag`.
@@ -2201,6 +2261,9 @@ mod tests {
                             .iter()
                             .map(|it| {
                                 let id = it["id"].clone();
+                                if it["params"][0].as_str() == Some(&format_address(&[0x98;20])) && it["params"][1] == "0x10b" {
+                                    return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"missing slot"}});
+                                }
                                 let method = it["method"].as_str().unwrap_or("");
                                 let result = if method == "eth_call" {
                                     format!("0x{}", hex::encode(Word::from_u128(m_old).0))
@@ -2250,9 +2313,11 @@ mod tests {
 
         // 1. Cold-start batched schedule read captures pending future split from slots 0x106/0x10b/0x10c.
         let seeded = client
-            .read_xstock_schedules_at(&[spyx], "0x64", Some(act_ts - 60))
+            .read_xstock_schedules_at(&[spyx, [0x98; 20]], "0x64", Some(act_ts - 60))
             .await
             .unwrap();
+        assert_eq!(seeded.unavailable, vec![[0x98; 20]]);
+        let seeded = seeded.observed;
         assert_eq!(seeded.len(), 1);
         assert_eq!(seeded[0].0, spyx);
         assert_eq!(seeded[0].1.last_multiplier, m_old);

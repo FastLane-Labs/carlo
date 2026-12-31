@@ -197,6 +197,24 @@ impl MakerShutdownController {
         }
     }
 
+    /// A second explicit stop cancels the wait, never certifies the pool as disabled.
+    /// Dropping the sender alone is not a request to abandon verification.
+    pub async fn confirm_disabled_until_cancelled(
+        &self,
+        phase: &str,
+        issued_through: u16,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<ConfirmedMakerDisable> {
+        tokio::select! {
+            result = self.confirm_disabled(phase, issued_through) => result,
+            _ = async {
+                while cancel.changed().await.is_ok() {
+                    if *cancel.borrow_and_update() { return; }
+                }
+                std::future::pending::<()>().await;
+            } => bail!("maker disable cancelled before finalized confirmation (phase={phase}, issued_through={issued_through})"),
+        }
+    }
     async fn confirm_loop(
         &self,
         phase: &str,
@@ -242,8 +260,10 @@ impl MakerShutdownController {
                     }
                 }
                 Err(err) => {
-                    if self.signers.is_empty() && err.to_string().contains("no updater signers") {
-                        return Err(err);
+                    if terminal_disable_error(&err) {
+                        return Err(
+                            err.context(format!("maker disable unconfirmed during {phase}"))
+                        );
                     }
                     if Instant::now() >= next_report {
                         warn!(
@@ -293,7 +313,9 @@ impl MakerShutdownController {
                 return Ok(None);
             }
             if self.signers.is_empty() {
-                bail!("cannot disable PropAMM maker onchain: no updater signers configured");
+                return Err(anyhow::Error::new(PermanentDisableError(
+                    "no updater signers configured",
+                )));
             }
 
             let (reg_gen, fallback_prices) = self
@@ -309,7 +331,8 @@ impl MakerShutdownController {
                 valid_until_block,
                 live.token_count,
                 &fallback_prices,
-            )?;
+            )
+            .context(PermanentDisableError("cannot encode maker disable"))?;
             let calldata = encode_single_bytes_call("pushPrices(bytes)", &packed);
 
             let signer = &self.signers[progress.next_signer_idx % self.signers.len()];
@@ -365,7 +388,9 @@ impl MakerShutdownController {
                 data: calldata,
                 access_list,
             };
-            let signed = signer.sign_eip1559(&tx)?;
+            let signed = signer
+                .sign_eip1559(&tx)
+                .context(PermanentDisableError("cannot sign maker disable"))?;
             let env = SignedTxEnvelope {
                 dispatch_id: 0,
                 client_tag: 0,
@@ -463,6 +488,47 @@ impl MakerShutdownController {
     }
 }
 
+#[derive(Debug)]
+struct PermanentDisableError(&'static str);
+impl std::fmt::Display for PermanentDisableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for PermanentDisableError {}
+
+fn terminal_disable_error(error: &anyhow::Error) -> bool {
+    if error.is::<PermanentDisableError>() {
+        return true;
+    }
+    // RPC and transport adapters may wrap provider rejections. Connectivity, fork
+    // changes, nonce races and unfinalized heads remain retryable.
+    error.chain().any(|cause| {
+        let reason = cause.to_string().to_ascii_lowercase();
+        [
+            "unexpected propamm layout version",
+            "invalid chain id",
+            "chain id mismatch",
+            "invalid sender",
+            "invalid signature",
+            "method not found",
+            "invalid params",
+            "unauthorized",
+            "forbidden",
+            "http 401",
+            "http 403",
+            "invalid api key",
+            "unsupported transaction type",
+            "intrinsic gas too low",
+            "insufficient funds",
+            "execution reverted",
+            "invalid argument",
+            "rpc request rejected permanently",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+    })
+}
 #[inline]
 fn bump_wei(prev: u128, pct: u64) -> u128 {
     let scaled = prev
@@ -473,7 +539,7 @@ fn bump_wei(prev: u128, pct: u64) -> u128 {
 
 /// Installs OS process signal handlers returning `(shutdown_rx, prepare_shutdown_rx)`:
 /// - `SIGINT` and (on Unix) `SIGTERM` / `SIGHUP` trigger graceful shutdown (`shutdown_rx = true`).
-///   Repeated signals are logged and ignored so a second signal cannot bypass on-chain disable confirmation.
+///   A repeated stop explicitly cancels pending confirmation and exits with an error.
 /// - On Unix, `SIGUSR1` triggers two-phase prepare-shutdown (`prepare_shutdown_rx = true`) on a
 ///   separate channel so a pending `SIGUSR1` can never displace `SIGTERM`.
 pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiver<bool>) {
@@ -520,9 +586,8 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                     info!("received shutdown signal; beginning confirmed maker shutdown");
                     let _ = shutdown_tx_c.send(true);
                 } else {
-                    warn!(
-                        "received repeated shutdown signal while confirming onchain maker disable; waiting for confirmation"
-                    );
+                    warn!("repeated shutdown signal cancels the confirmation wait with an error");
+                    let _ = shutdown_tx_c.send(true);
                 }
             }
         });
@@ -550,9 +615,8 @@ pub fn spawn_process_shutdown_signals() -> (watch::Receiver<bool>, watch::Receiv
                     info!("received Ctrl-C; beginning confirmed maker shutdown");
                     let _ = shutdown_tx.send(true);
                 } else {
-                    warn!(
-                        "received repeated Ctrl-C while confirming onchain maker disable; waiting for confirmation"
-                    );
+                    warn!("repeated interrupt cancels the confirmation wait with an error");
+                    let _ = shutdown_tx.send(true);
                 }
             }
         });
@@ -1008,6 +1072,24 @@ mod tests {
     }
 
     #[test]
+    fn terminal_disable_failures_are_distinct_from_reorgs_and_transient_rpc_errors() {
+        for reason in [
+            "unexpected PropAMM layout version",
+            "method not found",
+            "invalid chain id",
+        ] {
+            assert!(terminal_disable_error(&anyhow::anyhow!(reason)));
+        }
+        for reason in [
+            "RPC timeout",
+            "PropAMM control fork mismatch at equal height",
+            "nonce too low",
+        ] {
+            assert!(!terminal_disable_error(&anyhow::anyhow!(reason)));
+        }
+    }
+
+    #[test]
     fn shutdown_controller_fails_closed_on_timeout_when_pool_remains_enabled() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1061,6 +1143,16 @@ mod tests {
                 .confirm_disabled("shutdown", 5)
                 .await
                 .expect_err("must fail closed if maker disable never confirms on chain");
+            let mut ctrl = ctrl;
+            ctrl.cfg.timeout = None;
+            let (cancel, rx) = watch::channel(false);
+            let _guard = ctrl.serialize.lock().await;
+            cancel.send(true).unwrap();
+            let err_cancel = ctrl
+                .confirm_disabled_until_cancelled("shutdown", 5, rx)
+                .await
+                .unwrap_err();
+            assert!(err_cancel.to_string().contains("cancelled"));
             srv.abort();
             assert!(err.to_string().contains("timed out"));
             // At most one submission on the same head hash!

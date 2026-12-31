@@ -232,7 +232,7 @@ impl<S: Strategy> EngineCore<S> {
             venues.seed_canonical(head);
         }
         self.clear_resnap_retry_state();
-        self.buffered_inclusions.clear();
+        self.world.chain.clear_deferred_updates();
         self.world.using_fallback_rpc = from_fallback;
         self.world.xstock_multipliers.seed_from_snapshot(snap);
         self.world.xstock_multipliers.on_block_applied();
@@ -428,7 +428,8 @@ impl<S: Strategy> EngineCore<S> {
                             // `record_tx_inclusion` updates `node.senders` in place with zero
                             // redundant `BTreeMap` copy.
                             if self.world.chain.active_key() == Some(key)
-                                && let Some(buffered) = self.buffered_inclusions.remove(&key)
+                                && let Some(buffered) =
+                                    self.world.chain.take_deferred_inclusions(&key)
                             {
                                 for inc in &buffered {
                                     self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
@@ -470,7 +471,7 @@ impl<S: Strategy> EngineCore<S> {
                                 }
                             }
                         } else if self.world.chain.active_key() == Some(key)
-                            && let Some(buffered) = self.buffered_inclusions.remove(&key)
+                            && let Some(buffered) = self.world.chain.take_deferred_inclusions(&key)
                         {
                             for inc in &buffered {
                                 self.reconcile_tx_inclusion_inner(inc, false, true, cmds);
@@ -603,12 +604,6 @@ impl<S: Strategy> EngineCore<S> {
                     reason = %reason,
                     "consensus proposal rejected"
                 );
-                if let Some(pid) = proposal_id.filter(|id| *id != [0u8; 32]) {
-                    self.buffered_inclusions.remove(&ProposalKey(pid));
-                }
-                if *block_hash != [0u8; 32] {
-                    self.buffered_inclusions.remove(&ProposalKey(*block_hash));
-                }
                 let notify = match self
                     .world
                     .chain
@@ -683,7 +678,7 @@ impl<S: Strategy> EngineCore<S> {
                 // prunes the parent before returning).
                 let fin_key = ProposalKey::from_id_or_hash(*proposal_id, *block_hash);
                 let pre_receipt_baseline = fin_key
-                    .filter(|k| self.buffered_inclusions.contains_key(k))
+                    .filter(|k| self.world.chain.has_deferred_inclusions(k))
                     .map(|k| {
                         let parent = self.world.chain.parent_senders(k).cloned();
                         let fin = self.world.chain.finalized_senders().clone();
@@ -876,8 +871,9 @@ impl<S: Strategy> EngineCore<S> {
         self.world.xstock_multipliers.on_block_applied();
 
         let buffered = self
-            .buffered_inclusions
-            .remove(&new_tip.key)
+            .world
+            .chain
+            .take_deferred_inclusions(&new_tip.key)
             .unwrap_or_default();
         let acct_updated_addrs: HashSet<[u8; 20]> =
             drained_accounts.iter().map(|a| a.address).collect();

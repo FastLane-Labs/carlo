@@ -79,7 +79,7 @@ struct QueuedEvent {
     ev: Event,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SignalKind {
     Valuation = 0,
     Aux = 1,
@@ -88,13 +88,15 @@ enum SignalKind {
     SideControl = 4,
 }
 
-/// Zero-overhead per-key / global invalidation fence on [`EventReceiver`].
+/// Priority signals can overtake any number of older keys in a batch. Retire a
+/// sequence checkpoint only after both queues have drained past its tail.
 ///
 /// On the steady-state fast path (`seq == 0 || seq > max_seq`), checking the fence is a single
 /// integer comparison with zero hash lookups and zero allocations.
 #[derive(Default)]
 struct SignalFence {
     retention: usize,
+    checkpoint: Option<(u64, usize, usize)>,
     max_seq: u64,
     global_seq: u64,
     prefix_seqs: Vec<(String, u64)>,
@@ -104,6 +106,25 @@ struct SignalFence {
 }
 
 impl SignalFence {
+    fn advance(&mut self, high: bool) {
+        if let Some((_, high_left, normal_left)) = &mut self.checkpoint {
+            let left = if high { high_left } else { normal_left };
+            *left = left.saturating_sub(1);
+        }
+    }
+
+    fn checkpoint(&mut self, high: &Receiver<QueuedEvent>, normal: &Receiver<QueuedEvent>) {
+        if let Some((through, 0, 0)) = self.checkpoint {
+            self.by_key
+                .retain(|_, slots| slots.iter().any(|s| *s > through));
+            self.prefix_seqs.retain(|(_, s)| *s > through);
+            self.checkpoint = None;
+        }
+        if self.checkpoint.is_none() && self.by_key.len() + self.prefix_seqs.len() >= self.retention
+        {
+            self.checkpoint = Some((self.max_seq, high.len(), normal.len()));
+        }
+    }
     fn record_key(&mut self, kind: SignalKind, key: &str, seq: u64) {
         if let Some(arr) = self.by_key.get_mut(key) {
             let slot = &mut arr[kind as usize];
@@ -111,10 +132,6 @@ impl SignalFence {
                 *slot = seq;
             }
             return;
-        }
-        if self.by_key.len() >= self.retention {
-            let floor = self.max_seq.saturating_sub(self.retention as u64);
-            self.by_key.retain(|_, arr| arr.iter().any(|&s| s >= floor));
         }
         let mut arr = [0u64; 5];
         arr[kind as usize] = seq;
@@ -137,15 +154,6 @@ impl SignalFence {
                 {
                     *existing = (*existing).max(seq);
                 } else {
-                    if self.prefix_seqs.len() >= self.retention
-                        && let Some((min_idx, _)) = self
-                            .prefix_seqs
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, (_, s))| *s)
-                    {
-                        self.prefix_seqs.swap_remove(min_idx);
-                    }
                     self.prefix_seqs.push((prefix.clone(), seq));
                 }
             }
@@ -190,7 +198,7 @@ impl SignalFence {
             .is_some_and(|arr| seq < arr[kind as usize])
     }
 
-    fn filter_normal(&self, seq: u64, delta: SignalDelta) -> Option<SignalDelta> {
+    fn filter_signal(&self, seq: u64, delta: SignalDelta) -> Option<SignalDelta> {
         match delta {
             SignalDelta::Valuation { ref key, .. } => {
                 (!self.is_superseded(seq, SignalKind::Valuation, key)).then_some(delta)
@@ -218,7 +226,7 @@ impl SignalFence {
             SignalDelta::Batch(items) => {
                 let mut filtered = Vec::with_capacity(items.len());
                 for item in items {
-                    if let Some(kept) = self.filter_normal(seq, item) {
+                    if let Some(kept) = self.filter_signal(seq, item) {
                         filtered.push(kept);
                     }
                 }
@@ -228,6 +236,58 @@ impl SignalFence {
     }
 }
 
+// Only the NATS producer touches this mailbox when both bounded queues are
+// saturated. One wake covers all pending keys, including coherent batches.
+// Ordinary sends, receives and transaction outcomes never take this lock.
+#[derive(Default)]
+struct SignalOverflow {
+    latest: HashMap<(SignalKind, String), (u64, SignalDelta)>,
+}
+
+impl SignalOverflow {
+    fn insert(&mut self, seq: u64, delta: SignalDelta) {
+        let (kind, key) = match &delta {
+            SignalDelta::Valuation { key, .. } => (SignalKind::Valuation, key),
+            SignalDelta::MarketRate { key, .. } => (SignalKind::MarketRate, key),
+            SignalDelta::Aux { key, .. } => (SignalKind::Aux, key),
+            SignalDelta::Short { key, .. } => (SignalKind::Short, key),
+            _ => {
+                match delta {
+                    SignalDelta::ValuationBatch(items) => {
+                        for (key, price_usd, valid, source_timestamp_ns) in items {
+                            self.insert(
+                                seq,
+                                SignalDelta::Valuation {
+                                    key,
+                                    price_usd,
+                                    valid,
+                                    source_timestamp_ns,
+                                },
+                            );
+                        }
+                    }
+                    SignalDelta::Batch(items) => {
+                        for item in items {
+                            self.insert(seq, item);
+                        }
+                    }
+                    _ => unreachable!("controls always use priority delivery"),
+                }
+                return;
+            }
+        };
+        use std::collections::hash_map::Entry;
+        match self.latest.entry((kind, key.clone())) {
+            Entry::Vacant(v) => {
+                v.insert((seq, delta));
+            }
+            Entry::Occupied(mut entry) if seq >= entry.get().0 => {
+                entry.insert((seq, delta));
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+}
 /// Error returned by recoverable non-blocking custom-event senders without dropping the payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CustomSendError<T> {
@@ -235,11 +295,10 @@ pub enum CustomSendError<T> {
     Disconnected(T),
 }
 
-/// Lock-free, cloneable priority sender pushing [`Event`]s into Core's ingress.
+/// Cloneable priority sender pushing [`Event`]s into Core's ingress.
 ///
-/// - **Internal outcome lane** (`send_outcome`): wait-free unbounded lane reserved strictly for
-///   Core-originated `TxBroadcaster` completions/rejections so external queue saturation can never
-///   drop a reservation outcome or block `TxBroadcaster::shutdown`.
+/// - **Internal outcome lane**: reliable broadcaster completions and at most one coalesced
+///   overflow wake. Saturated external queues cannot drop a transaction outcome.
 /// - **High-priority lane** (`send_high` / `try_send_high` / `send_custom_high` /
 ///   `try_send_custom_high` / `try_send_custom_high_result`): chain heads, block starts, reorgs,
 ///   resnapshots, RPC receipt resolutions, latency-critical custom events, and **risk halts / side
@@ -257,7 +316,8 @@ pub enum CustomSendError<T> {
 /// or Tokio worker threads, as a saturated bounded lane will block the calling OS thread.
 #[derive(Clone)]
 pub struct EventSender {
-    outcome_tx: Sender<Event>,
+    outcome_tx: Sender<Option<Event>>,
+    overflow: Arc<std::sync::Mutex<SignalOverflow>>,
     high_tx: Sender<QueuedEvent>,
     normal_tx: Sender<QueuedEvent>,
     signal_seq: Arc<AtomicU64>,
@@ -279,7 +339,7 @@ impl EventSender {
     /// Wait-free delivery for internal `TxBroadcaster` outcomes (`TxBroadcast`/`TxBroadcastFailed`).
     #[inline]
     pub(crate) fn send_outcome(&self, ev: Event) {
-        if self.outcome_tx.send(ev).is_ok() {
+        if self.outcome_tx.send(Some(ev)).is_ok() {
             self.enqueued.fetch_add(1, Ordering::Release);
         }
     }
@@ -302,6 +362,21 @@ impl EventSender {
                 }
                 Err(TrySendError::Disconnected(_)) => return false,
                 Err(TrySendError::Full(ev)) => {
+                    if !urgent && std::ptr::eq(lane, &self.high_tx) {
+                        let Event::SignalDelta(delta) = ev.ev else {
+                            unreachable!()
+                        };
+                        let mut pending = self.overflow.lock().unwrap();
+                        let wake = pending.latest.is_empty();
+                        pending.insert(ev.seq, delta);
+                        if wake && !pending.latest.is_empty() {
+                            if self.outcome_tx.send(None).is_err() {
+                                return false;
+                            }
+                            self.enqueued.fetch_add(1, Ordering::Release);
+                        }
+                        return true;
+                    }
                     item = ev;
                     if std::ptr::eq(lane, &self.high_tx) {
                         tokio::task::yield_now().await;
@@ -467,7 +542,8 @@ impl EventSender {
 }
 
 pub struct EventReceiver {
-    outcome_rx: Receiver<Event>,
+    outcome_rx: Receiver<Option<Event>>,
+    overflow: Arc<std::sync::Mutex<SignalOverflow>>,
     high_rx: Receiver<QueuedEvent>,
     normal_rx: Receiver<QueuedEvent>,
     enqueued: Arc<AtomicU64>,
@@ -482,32 +558,66 @@ impl EventReceiver {
         self.enqueued.load(Ordering::Acquire) != self.dequeued
     }
 
-    #[inline]
-    fn accept_high(&mut self, q: QueuedEvent) -> Event {
+    fn accept_outcome(&mut self, event: Option<Event>) -> Event {
         self.dequeued = self.dequeued.wrapping_add(1);
-        self.consecutive_high = self.consecutive_high.saturating_add(1);
-        if q.seq != 0
-            && let Event::SignalDelta(ref delta) = q.ev
-        {
-            self.signal_fence.record_high(q.seq, delta);
+        if let Some(event) = event {
+            return event;
         }
-        q.ev
+        let pending = std::mem::take(&mut self.overflow.lock().unwrap().latest);
+        let mut items = Vec::with_capacity(pending.len());
+        for (seq, delta) in pending.into_values() {
+            if let Some(delta) = self.signal_fence.filter_signal(seq, delta) {
+                self.signal_fence.record_high(seq, &delta);
+                items.push(delta);
+            }
+        }
+        self.signal_fence.checkpoint(&self.high_rx, &self.normal_rx);
+        if items.is_empty() {
+            Event::Wake
+        } else {
+            Event::SignalDelta(SignalDelta::Batch(items))
+        }
     }
 
     #[inline]
-    fn accept_normal(&mut self, q: QueuedEvent) -> Option<Event> {
+    fn accept_high(&mut self, q: QueuedEvent) -> Option<Event> {
+        self.dequeued = self.dequeued.wrapping_add(1);
+        self.consecutive_high = self.consecutive_high.saturating_add(1);
+        self.signal_fence.advance(true);
+        if let Event::SignalDelta(delta) = q.ev {
+            let delta = if q.seq < self.signal_fence.max_seq {
+                self.signal_fence.filter_signal(q.seq, delta)?
+            } else {
+                delta
+            };
+            self.signal_fence.record_high(q.seq, &delta);
+            self.signal_fence.checkpoint(&self.high_rx, &self.normal_rx);
+            return Some(Event::SignalDelta(delta));
+        }
+        Some(q.ev)
+    }
+
+    #[inline]
+    fn accept_normal(&mut self, q: QueuedEvent, yielded: bool) -> Option<Event> {
         self.dequeued = self.dequeued.wrapping_add(1);
         self.consecutive_high = 0;
-        if q.seq == 0 || q.seq > self.signal_fence.max_seq {
+        self.signal_fence.advance(false);
+        if q.seq == 0 {
             return Some(q.ev);
         }
-        match q.ev {
-            Event::SignalDelta(delta) => self
-                .signal_fence
-                .filter_normal(q.seq, delta)
-                .map(Event::SignalDelta),
-            other => Some(other),
+        let Event::SignalDelta(mut delta) = q.ev else {
+            return Some(q.ev);
+        };
+        if q.seq < self.signal_fence.max_seq {
+            delta = self.signal_fence.filter_signal(q.seq, delta)?;
         }
+        // A fairness yield may also let a newer normal sample overtake an older
+        // promoted one. Only record the reverse fence during a priority backlog.
+        if yielded && !self.high_rx.is_empty() {
+            self.signal_fence.record_high(q.seq, &delta);
+            self.signal_fence.checkpoint(&self.high_rx, &self.normal_rx);
+        }
+        Some(Event::SignalDelta(delta))
     }
 
     /// Drains internal broadcaster outcomes first, then high-priority chain/risk events, then
@@ -526,30 +636,32 @@ impl EventReceiver {
     pub(crate) fn try_recv_with_priority(&mut self) -> Result<(Event, bool), TryRecvError> {
         loop {
             match self.outcome_rx.try_recv() {
-                Ok(ev) => {
-                    self.dequeued = self.dequeued.wrapping_add(1);
-                    return Ok((ev, true));
-                }
+                Ok(ev) => return Ok((self.accept_outcome(ev), true)),
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
             if self.consecutive_high >= 32 {
                 self.consecutive_high = 0;
                 if let Ok(q) = self.normal_rx.try_recv() {
-                    if let Some(ev) = self.accept_normal(q) {
+                    if let Some(ev) = self.accept_normal(q, true) {
                         return Ok((ev, false));
                     }
                     continue;
                 }
             }
             match self.high_rx.try_recv() {
-                Ok(q) => return Ok((self.accept_high(q), true)),
+                Ok(q) => {
+                    if let Some(ev) = self.accept_high(q) {
+                        return Ok((ev, true));
+                    }
+                    continue;
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             }
             self.consecutive_high = 0;
             let q = self.normal_rx.try_recv()?;
-            if let Some(ev) = self.accept_normal(q) {
+            if let Some(ev) = self.accept_normal(q, false) {
                 return Ok((ev, false));
             }
         }
@@ -571,7 +683,7 @@ impl EventReceiver {
                 };
             }
             enum Selected {
-                Outcome(Result<Event, crossbeam_channel::RecvError>),
+                Outcome(Result<Option<Event>, crossbeam_channel::RecvError>),
                 High(Result<QueuedEvent, crossbeam_channel::RecvError>),
                 Normal(Result<QueuedEvent, crossbeam_channel::RecvError>),
                 Timeout,
@@ -594,13 +706,14 @@ impl EventReceiver {
                 }
             };
             match picked {
-                Selected::Outcome(Ok(ev)) => {
-                    self.dequeued = self.dequeued.wrapping_add(1);
-                    return Ok(ev);
+                Selected::Outcome(Ok(ev)) => return Ok(self.accept_outcome(ev)),
+                Selected::High(Ok(q)) => {
+                    if let Some(ev) = self.accept_high(q) {
+                        return Ok(ev);
+                    }
                 }
-                Selected::High(Ok(q)) => return Ok(self.accept_high(q)),
                 Selected::Normal(Ok(q)) => {
-                    if let Some(ev) = self.accept_normal(q) {
+                    if let Some(ev) = self.accept_normal(q, false) {
                         return Ok(ev);
                     }
                 }
@@ -616,6 +729,7 @@ impl EventReceiver {
 pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let cap = capacity.max(64);
     let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
+    let overflow = Arc::new(std::sync::Mutex::new(SignalOverflow::default()));
     let (high_tx, high_rx) = crossbeam_channel::bounded(cap.clamp(256, 4096));
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(cap);
     let signal_seq = Arc::new(AtomicU64::new(0));
@@ -624,6 +738,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     (
         EventSender {
             outcome_tx,
+            overflow: Arc::clone(&overflow),
             high_tx,
             normal_tx,
             signal_seq,
@@ -632,6 +747,7 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
         },
         EventReceiver {
             outcome_rx,
+            overflow,
             high_rx,
             normal_rx,
             enqueued,
@@ -989,6 +1105,21 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let prop_amm_bootstrap = self.prop_amm_bootstrap;
         let synthetic_local =
             prop_amm_bootstrap && shadow_mode == ShadowMode::Local && prop_amm == [0u8; 20];
+        let use_depth = cfg.taker.enabled
+            && !synthetic_local
+            && (!cfg.taker.pairs.is_empty() || !self.extra_moose_depth_pairs.is_empty());
+        if use_depth {
+            cfg.validate_moose_client()?;
+        }
+        let primary_rpc = self
+            .chain_feed
+            .as_ref()
+            .map_or(!cfg.chain.exec_events.enabled, |feed| feed.is_rpc_primary());
+        if !synthetic_local && !primary_rpc && cfg.chain.exec_events.fallback_timeout_ms == 0 {
+            anyhow::bail!(
+                "active RPC fallback requires a positive chain.exec_events.fallback_timeout_ms"
+            );
+        }
         let quiet_window = Arc::new(AtomicBool::new(false));
 
         // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
@@ -1184,6 +1315,10 @@ impl<S: Strategy> RuntimeBuilder<S> {
             }
         }
 
+        if use_depth && !cfg.taker.pairs.is_empty() && prop_amm_bootstrap {
+            rpc.seed_taker_spread(Arc::make_mut(&mut initial_snap), &initial_head.block_tag())
+                .await;
+        }
         // Seed updater nonces/balances before starting Core.
         let mut seeded_pool = sender_pool;
         if let Some(pool) = seeded_pool.as_mut() {
@@ -1225,10 +1360,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             .custom_effects
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
         let extra_moose_depth_pairs = self.extra_moose_depth_pairs;
-        let moose = if cfg.taker.enabled
-            && !synthetic_local
-            && (!cfg.taker.pairs.is_empty() || !extra_moose_depth_pairs.is_empty())
-        {
+        let moose = if use_depth {
             let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
             let client = MooseClient::with_timeout(
                 cfg.taker.moose_api_url.clone(),
@@ -1397,8 +1529,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
         }
 
         // 6. Spawn optional Monte NATS listener (valuations, offchain shorts, taker rates, side controls).
-        let accept_rates =
-            self.accept_nats_valuations && cfg.taker.enabled && !cfg.taker.pairs.is_empty();
+        // Embedded consumers can use rate subjects without the built-in depth planner.
+        let accept_rates = self.accept_nats_valuations && cfg.taker.enabled;
         let has_nats_subjects = !cfg.monte.strategy_status_subjects.is_empty()
             || (self.accept_nats_valuations && !cfg.monte.valuation_subjects.is_empty())
             || !cfg.monte.offchain_short_subjects.is_empty()
@@ -1410,6 +1542,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 .tokens
                 .iter()
                 .filter_map(|t| t.monte_valuation_key.clone())
+                .chain(cfg.taker.mon_valuation_key.iter().cloned())
                 .collect();
             let nats_cfg = MonteNatsConfig {
                 nats_addr: cfg.monte.nats_addr.clone(),
@@ -1460,6 +1593,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             )
             .await
             .inspect_err(|err| tracing::warn!(error=%err, "initial issuer schedules unavailable"))
+            .map(crate::rpc::XStockScheduleReads::into_observed)
             .ok()
         } else {
             None
@@ -2054,7 +2188,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             &issued_price_seq,
                         )
                         .await;
-                        ctrl.confirm_disabled("shutdown", issued_through).await.map(|_| ())
+                        ctrl.confirm_disabled_until_cancelled("shutdown", issued_through, shutdown.clone()).await.map(|_| ())
                     } else {
                         Ok(())
                     };
@@ -2080,7 +2214,11 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     )
                     .await;
                     if let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
-                        match ctrl.confirm_disabled("prepare", issued_through).await {
+                        let preparation = tokio::select! {
+                            result = ctrl.confirm_disabled("prepare", issued_through) => result,
+                            _ = wait_for_shutdown(&mut shutdown) => continue,
+                        };
+                        match preparation {
                             Ok(confirmed) => {
                                 info!(
                                     finalized_block = confirmed.finalized_block,
@@ -2107,7 +2245,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     };
                     let disable_res = if confirm_on_shutdown && let Some(ctrl) = maker_shutdown_ctrl.as_ref() {
                         let issued_through = issued_price_seq.load(Ordering::Acquire);
-                        ctrl.confirm_disabled("core-exit", issued_through).await.map(|_| ())
+                        ctrl.confirm_disabled_until_cancelled("core-exit", issued_through, shutdown.clone()).await.map(|_| ())
                     } else {
                         Ok(())
                     };
@@ -2211,7 +2349,7 @@ impl Drop for CoreExitNotifyGuard {
 /// Resolves when a shutdown `watch::Receiver<bool>` becomes `true` OR when all senders are dropped
 /// (ignoring redundant `false` updates and succeeding immediately if already `true`).
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
+    if *rx.borrow_and_update() {
         return;
     }
     while rx.changed().await.is_ok() {

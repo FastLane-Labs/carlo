@@ -258,10 +258,9 @@ offchain_short_subjects = ["prop_amm.shorts.*"]
 #   and B->A). Stored onchain in Page 0 `PAIR_SPREAD` slots (190 pairs packed 15/word).
 #   Depends on: exact uppercase/case-insensitive token `symbol`s listed in `[[monte.tokens]]`.
 #   Depended on by: onchain effective spread in `PropAMMQuoteCache` (Lane 2 `pushRiskParams`).
-#   NOTE: Pair spreads DO count toward `cadence.*.spread_move_pct`'s denominator (effective
-#   one-way spread = `token_in_bid + token_out_ask + cat_in + cat_out + pair_spread`, floored at
-#   1.0 bp across enabled pairs, falling back to all pairs). Also remember pairs start OFF onchain
-#   until enabled by `admin` via `PropAMM.setPairEnabled(tokenIn, tokenOut, true)`.
+#   The spread trigger uses the smallest positive one-way spread over enabled directions.
+#   Each spread includes the input bid, output ask, both categories and pair spread.
+#   A direction must be enabled onchain to contribute.
 #   Default: {} (0.0 bp override for all pairs; template sets 5.0 bp on "USDC/WMON").
 #   Range: min 0.0 bp | max 655.35 bp (`uint16` 0.01 bp ticks; total quote spread must be < 100%).
 #   Increase: widens quotes strictly on this pair (e.g. to protect a volatile/thin pair like
@@ -315,7 +314,7 @@ decimals = 6
 #   Depends on: onchain category assigned when calling `PropAMM.addNewToken` (MUST match!) and
 #   a matching `[[monte.categories]]` entry.
 #   Depended on by: Kelly covariance lookup, externalOffset netting, CATEGORY_CAP grouping,
-#   wrapper_target_usd denominator, and fail-closed category compromise propagation.
+#   wrapper_target_usd denominator and category exposure.
 #   Default: none (required).
 #   Range: min 0 | max 19 (`MAX_CATEGORIES = 20`).
 #   WARNING: Putting two UNCORRELATED assets (e.g. WETH and WMON) in the same category makes
@@ -357,9 +356,8 @@ fixed_price_usd = 1.0
 #   (`ask_spread_bps` of `tokenOut`, `category_spread_bps`, `pair_spreads_bps`, `widen_per_block_bps`).
 #   Depended on by:
 #     1) Onchain quote spread (`spreadUnits += bid_spread_bps * 100`) on every trade selling this token INTO the pool.
-#     2) Offchain cadence `spread_move_pct` denominator = tightest effective one-way quote spread
-#        across enabled pairs (`bid_in + ask_out + cat_in + cat_out + pair_spread`, floored at 1.0 bp;
-#        falls back to all pairs if none are enabled yet).
+#     2) The spread trigger uses the smallest positive spread over enabled directions.
+#        A zero denominator leaves that trigger inactive.
 #   Default: 0.0 (blank slate; template uses 1.0 bp for USDC, 2.0 bp for WMON).
 #   Range: min 0.0 bp | max 655.35 bp (`uint16` 0.01 bp ticks).
 #   Increase: protects against buying this token too expensively (e.g. toxic dumps / depeg risk),
@@ -374,7 +372,7 @@ bid_spread_bps = 1.0
 #   a trader receives this token as `tokenOut`).
 #   Depends on: volatility, inventory/liquidity value, and overlapping spread terms.
 #   Depended on by: onchain quote spread whenever this token is `tokenOut`, AND the offchain
-#   `spread_move_pct` denominator (tightest effective one-way pair spread, floored at 1.0 bp).
+#   spread_move_pct denominator (smallest positive spread over enabled directions).
 #   Default: 0.0 (blank slate; template uses 1.0 bp for USDC, 2.0 bp for WMON).
 #   Range: min 0.0 bp | max 655.35 bp (`uint16` 0.01 bp ticks).
 #   Increase: charges more to buy this token from the pool; protects inventory during rallies
@@ -632,13 +630,11 @@ wrapper_target_usd = 0.0
 #   a short unit horizon (e.g. 1s or 10s return variance where crypto fits cleanly in 1e-8..1e-5)
 #   and scale `risk.lambda` by `(hedging_horizon / covariance_time_unit) / (2 * bankroll_usd)`.
 #   Depends on: `risk.lambda > 0` (unused when `lambda == 0.0`) and PSD consistency across all rows.
-#   Depended on by:
-#     1) Onchain Kelly penalty `lambda * (V^2 * dSigma + 2*V * sum_c E_c * covDiff_c)`.
-#     2) Fail-closed compromise propagation: any nonzero off-diagonal `Cov(a, b) != 0` links
-#        category `a` and `b` so a stale valuation or missing hedge in `a` also pulls quotes in `b`!
+#   Covariance affects the onchain Kelly penalty. Missing inputs affect the exposed category
+#   independently of covariance with other categories.
 #   Default: [] (all zeros -> zero Kelly penalty even if lambda > 0).
-#   Range: per-entry min -3.2768e-5 | max +3.2767e-5 (diagonal >= 0; full matrix MUST be PSD;
-#   validated by `check-config` and enforced onchain in `pushRiskParams`).
+#   The valid range is -3.2768e-5 to +3.2767e-5 per entry, with nonnegative diagonals.
+#   check-config validates the full matrix. The contract checks pairwise bounds.
 #   Increase (diagonal variance): stronger Kelly penalty on inventory skew and trade size for
 #   this category (similar direction to raising `risk.lambda`, but targeted to one asset).
 #   Decrease (diagonal variance): weaker Kelly penalty for this category (closer to flat spreads).
@@ -705,10 +701,7 @@ euler_enabled = false
 #   Set to 0.0 to disable Kelly covariance penalties entirely (blank-slate flat/volume-only mode).
 #   Depends on: `monte.categories[].covariance_row` (only the product `lambda * Sigma` matters!),
 #   `borrows_mode`, `target_anchor_units`, and accurate `depositToken`/`syncInventory` accounting.
-#   Depended on by:
-#     1) Cross-category quote pricing (skipped when `lambda == 0` or `cat_in == cat_out`).
-#     2) Fail-closed enforcement: when `lambda > 0`, stale valuations and stale offchain hedges
-#        propagate across all nonzero covariance links and pull quotes on dependent categories!
+#   Cross-category pricing uses this term when lambda is positive.
 #   Default: 0.0 (blank-slate default so a new pool doesn't apply uncalibrated Kelly penalties).
 #   Range: min 0.0 | max 4294.967295 (`u32::MAX / 1e6`). Practical: depends on Sigma horizon; e.g.
 #   with 1-minute variance ~2e-6, lambda ~0.0005-0.01 charges ~2-40 bps per $10k at $100k skew.
@@ -878,9 +871,9 @@ max_blocks = 3
 price_move_bps = 6.0
 
 # spread_move_pct — Relative valuation move threshold as a percentage of each active token's
-#   tightest effective one-way quote spread across its enabled pairs (falling back to all pairs
-#   if none are enabled yet): `token_spread + counterparty_spread + category_spread + pair_spread`,
-#   floored at 1.0 bp.
+#   smallest positive one-way spread over enabled directions. The spread combines
+#   input bid, output ask, both category spreads and the pair spread. No positive
+#   spread means only the other cadence triggers apply.
 #   Example: on USDC (1 bp) / WMON (2 bp) with a 5 bp pair spread (effective spread = 8 bp),
 #   `30.0%` triggers at a 2.4 bp move; on a 40 bp pair, `30.0%` triggers at 12 bp (where
 #   `price_move_bps = 6.0` fires first).
@@ -1011,9 +1004,8 @@ lookahead_blocks = 1
 #   Decrease (e.g. 5.0): wins landing order on smaller moves, at higher FastLane/PGA MON cost.
 price_move_bps = 10.0
 
-# spread_move_pct — Relative valuation move (% of each token's tightest effective one-way quote
-#   spread across enabled pairs, including `pair_spreads_bps` and `category_spread_bps`, floored
-#   at 1.0 bp) that triggers an URGENT update.
+# spread_move_pct — Relative valuation move that triggers an urgent update. Uses the
+#   smallest positive one-way spread over enabled directions, including pair and category spreads.
 #   Example: on an 8 bp effective-spread pair at `50.0%`, a 4 bp move fires FastLane/PGA
 #   immediately before fair value crosses your quote.
 #   Depends on: `bid_spread_bps`, `ask_spread_bps`, `category_spread_bps`, `pair_spreads_bps`,
@@ -1546,8 +1538,8 @@ enabled = false
 target_coverage = 1.50
 
 # warning_coverage — Preventive top-up trigger AND hard post-borrow floor for each Euler vault
-#   (Phase 3 tops up toward `target_coverage`; Phase 4 caps new borrows so coverage stays >= warning;
-#   on a zero-debt cold-start vault, initial borrow also applies a conservative 0.70 cold LTV cap).
+#   Phase 3 tops up toward target_coverage. Phase 4 uses the vault's collateral-specific
+#   borrow LTV, including when the initial debt balance is zero.
 #   Depends on: `critical_coverage <= warning_coverage <= target_coverage`.
 #   Depended on by: Phase 3 Euler collateral top-ups and Phase 4 borrow sizing.
 #   Default: 1.35.
@@ -1666,7 +1658,8 @@ required_surplus_gas_multiplier = 1.20
 min_net_surplus_usd = 0.0
 
 # extra_edge_bps — Optional extra spread/edge (in bps) enforced onchain inside `minAmountOut`.
-#   Default: 0.0 (sunk gas is excluded onchain; raise > 0 if you want extra onchain cushion).
+#   The default 0.0 inherits the contract's defaultExtraSpreadUnits. Local sizing uses
+#   the observed default when available. An explicit nonzero value overrides it.
 #   Rounded hundredths of a basis point must be in 0..999999.
 extra_edge_bps = 0.0
 
@@ -1788,6 +1781,8 @@ bind_addr = "127.0.0.1:9108"
 [runtime]
 # RPC deadline, allowable future source timestamp skew and leader freshness in milliseconds.
 rpc_timeout_ms = 5000
+# A missing source timestamp uses arrival age only. With a source timestamp Carlo
+# checks source age and future skew independently of time since arrival.
 source_future_skew_ms = 5000
 leader_max_age_ms = 2000
 # Retain the last declared side restrictions unless live permission is required.
@@ -1819,7 +1814,7 @@ max_events_per_turn = 256
 
 # broadcast_workers — Number of dedicated OS worker threads in the work-stealing TxBroadcaster pool
 #   (signs EIP-1559 txs with thread-local RLP scratch and handles precision `send_at` release
-#   concurrently). Choose at least one worker.
+#   concurrently). Choose 1 to 32 workers.
 broadcast_workers = 4
 
 # broadcast_pin_cpus — Optional per-worker Linux CPU core pins for `TxBroadcaster` OS threads.
@@ -1851,6 +1846,7 @@ receipt_timeout_secs = 6
 
 # Monte inline engine freshness & feed-guard tuning (used by `carlo-inprocess`).
 valuation_heartbeat_ms = 250
+# A zero millisecond hold uses the feed guard’s minimum of one nanosecond.
 feed_gap_hold_ms = 10000
 fresh_feed_age_ms = 2000
 

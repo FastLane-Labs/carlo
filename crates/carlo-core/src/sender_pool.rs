@@ -237,7 +237,7 @@ impl SenderPool {
     /// Configures the minimum percentage fee bump applied when replacing an unmined nonce
     /// (default: `15` for +15%; configurable to match target mempool rules).
     pub fn with_replacement_bump_pct(mut self, pct: u128) -> Self {
-        self.replacement_bump_pct = pct.max(1);
+        self.replacement_bump_pct = pct;
         self
     }
 

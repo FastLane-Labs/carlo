@@ -454,6 +454,16 @@ impl<S: Strategy> EngineCore<S> {
         };
         let dispatch_id = self.alloc_dispatch_id();
         let calldata = encode_sync_multipliers_call(&updates);
+        for (token, mult) in updates {
+            self.world.multiplier_syncs.insert(
+                token,
+                (
+                    self.world.chain.chain_epoch(),
+                    mult,
+                    crate::world::SyncProgress::Pending(dispatch_id),
+                ),
+            );
+        }
         self.world.in_flight.insert(InFlightTx {
             dispatch_id,
             client_tag: 0,

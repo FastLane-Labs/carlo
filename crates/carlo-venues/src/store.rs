@@ -729,7 +729,7 @@ pub struct VenueStore {
     generation: u64,
 
     /// Pre-`Block` buffered storage updates keyed by unseen `ProposalKey`.
-    buffered_storage: carlo_core::proposal_tree::ProposalBuffer<(u64, StorageUpdate)>,
+    buffered_storage: carlo_core::proposal_tree::ProposalBuffer<Vec<(u64, StorageUpdate)>>,
 
     /// Optional `BlockStart` anchors and speculative mid-block `apply_tx_logs` overlays keyed by
     /// in-progress `ProposalKey`. Empty when unused (zero hot-path cost).
@@ -1604,7 +1604,10 @@ impl VenueStore {
         activate: bool,
     ) -> VenueBlockApplyOutcome {
         let key = ProposalKey::from_head(head);
-        if self.rejected_keys.contains(&key) {
+        if self.rejected_keys.contains(&key)
+            || (head.block_hash != [0; 32]
+                && self.rejected_keys.contains(&ProposalKey(head.block_hash)))
+        {
             return VenueBlockApplyOutcome::default();
         }
         // Distinguish completing/redelivering a known proposal node (e.g. `BlockStart` ->
@@ -2809,25 +2812,17 @@ impl VenueStore {
         block_hash: [u8; 32],
         proposal_id: Option<[u8; 32]>,
     ) -> VenueRollbackOutcome {
-        if let Some(resolved) = self.resolve_proposal_key(block_number, block_hash, proposal_id) {
-            if let Some(pid) = proposal_id
-                && pid != [0u8; 32]
-            {
-                self.rejected_keys
-                    .record(ProposalKey(pid), self.cfg.max_proposals);
-            }
-            if block_hash != [0u8; 32] {
-                self.rejected_keys
-                    .record(ProposalKey(block_hash), self.cfg.max_proposals);
-            }
-            return self.reject_proposal(resolved);
-        }
-        let fallback = proposal_id
-            .filter(|id| *id != [0u8; 32])
-            .or((block_hash != [0u8; 32]).then_some(block_hash))
-            .map(ProposalKey);
-        if let Some(k) = fallback {
-            self.reject_proposal(k)
+        let key = self
+            .resolve_proposal_key(block_number, block_hash, proposal_id)
+            .or_else(|| ProposalKey::from_id_or_hash(proposal_id, block_hash));
+        if let Some(key) = key {
+            let id = proposal_id
+                .filter(|id| *id != [0; 32])
+                .map(ProposalKey)
+                .unwrap_or(key);
+            self.rejected_keys
+                .record_with_hash(id, block_hash, self.cfg.max_proposals);
+            self.reject_proposal(key)
         } else {
             VenueRollbackOutcome::InactivePruned { pruned_count: 0 }
         }
@@ -2837,7 +2832,9 @@ impl VenueStore {
     /// state atomically via an O(1) `Arc` swap to the nearest surviving ancestor if the active
     /// branch was affected while leaving valid sibling branches untouched.
     pub fn reject_proposal(&mut self, key: ProposalKey) -> VenueRollbackOutcome {
-        self.rejected_keys.record(key, self.cfg.max_proposals);
+        let hash = self.nodes.get(&key).map_or([0; 32], |n| n.block_hash);
+        self.rejected_keys
+            .record_with_hash(key, hash, self.cfg.max_proposals);
         self.buffered_storage.remove(&key);
         if !self.mid_block.is_empty() {
             self.mid_block.remove(&key);
@@ -2873,7 +2870,9 @@ impl VenueStore {
         let prev_active = Arc::clone(&self.active_pools);
         let pruned_count = to_prune.len();
         for &k in &to_prune {
-            self.rejected_keys.record(k, self.cfg.max_proposals);
+            let hash = self.nodes.get(&k).map_or([0; 32], |n| n.block_hash);
+            self.rejected_keys
+                .record_with_hash(k, hash, self.cfg.max_proposals);
             self.nodes.remove(&k);
             self.buffered_storage.remove(&k);
         }

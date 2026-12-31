@@ -979,7 +979,7 @@ fn parallel_taker_batch_allocates_distinct_tiered_eoas_and_broadcaster_aborts_st
                     max_allowed_tip_wei: 5_000_000_000,
                 },
                 outer_gas_limit: 250_000,
-                unbundled_gas_limit: None,
+                unbundled: None,
                 auction_options: Default::default(),
                 taker_gas_limit: 180_000,
                 access_list: vec![],

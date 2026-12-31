@@ -58,7 +58,7 @@ pub struct RuntimeTuningConfig {
     #[serde(default = "default_max_events_per_turn")]
     pub max_events_per_turn: usize,
     /// Number of dedicated OS worker threads in the parallel `TxBroadcaster` signing/send pool
-    /// (default 4, at least one worker).
+    /// (default 4, range 1 to 32).
     #[serde(default = "default_broadcast_workers")]
     pub broadcast_workers: usize,
     /// Optional per-worker Linux CPU core IDs for pinning `TxBroadcaster` OS threads (empty = unpinned).
@@ -718,7 +718,7 @@ pub struct RefillConfig {
     /// Refill monitor interval in seconds.
     #[serde(default = "default_refill_check_interval_secs")]
     pub check_interval_secs: u64,
-    /// Maximum replacement fee per gas relative to the initial fee cap.
+    /// Maximum replacement fee per gas relative to the current fee budget.
     #[serde(default = "default_refill_replacement_budget")]
     pub replacement_fee_multiple: u64,
 }
@@ -1458,8 +1458,8 @@ impl BotConfig {
         if self.runtime.max_events_per_turn == 0 {
             bail!("runtime.max_events_per_turn must be >= 1");
         }
-        if self.runtime.broadcast_workers == 0 {
-            bail!("at least one broadcast worker required");
+        if !(1..=32).contains(&self.runtime.broadcast_workers) {
+            bail!("runtime.broadcast_workers must be in 1..=32");
         }
         if self.runtime.proposal_tree_capacity < 4 {
             bail!("runtime.proposal_tree_capacity must be >= 4");
@@ -1483,12 +1483,10 @@ impl BotConfig {
         Ok(())
     }
 
-    fn validate_taker(&self) -> Result<()> {
+    /// Validate the depth client independently of optional built-in trading pairs.
+    pub fn validate_moose_client(&self) -> Result<()> {
         use crate::wire::parse_address;
         let t = &self.taker;
-        if !t.enabled || t.pairs.is_empty() {
-            return Ok(());
-        }
         if t.moose_timeout_ms == 0 {
             bail!("taker.moose_timeout_ms must be positive");
         }
@@ -1497,6 +1495,15 @@ impl BotConfig {
         if agg == [0u8; 20] {
             bail!("taker.moose_aggregator_address cannot be zero");
         }
+        Ok(())
+    }
+
+    fn validate_taker(&self) -> Result<()> {
+        let t = &self.taker;
+        if !t.enabled || t.pairs.is_empty() {
+            return Ok(());
+        }
+        self.validate_moose_client()?;
         if !t.execution_gas_headroom_pct.is_finite() || t.execution_gas_headroom_pct < 0.0 {
             bail!("taker.execution_gas_headroom_pct must be finite and nonnegative");
         }
@@ -1951,6 +1958,18 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn selected_depth_client_and_broadcaster_validate_their_own_settings() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");
+        let mut cfg = BotConfig::load_with_options(&path, true).unwrap();
+        cfg.taker.pairs.clear();
+        cfg.taker.moose_timeout_ms = 0;
+        cfg.runtime.broadcast_workers = 32;
+        cfg.validate_with_options(true).unwrap();
+        assert!(cfg.validate_moose_client().is_err());
+        cfg.runtime.broadcast_workers = 33;
+        assert!(cfg.validate_with_options(true).is_err());
+    }
     #[test]
     fn config_validation_rejects_unrunnable_configs_and_allows_template_explicitly() {
         let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prop_amm.example.toml");

@@ -309,6 +309,18 @@ pub fn apply_prop_amm_log(
     prop_amm: [u8; 20],
     log: &ChainLog,
 ) -> PoolDeltaOutcome {
+    if log.address == snap.taker_contract
+        && log.address != [0; 20]
+        && log.topics.first() == Some(&*topics::TAKER_RISK_POLICY_UPDATED)
+    {
+        snap.taker_default_spread_units = log
+            .data
+            .get(64..96)
+            .filter(|word| word[..24].iter().all(|&b| b == 0))
+            .map(|word| u64::from_be_bytes(word[24..].try_into().unwrap()))
+            .filter(|&units| units < 1_000_000);
+        return PoolDeltaOutcome::Applied;
+    }
     if log.address != prop_amm || log.topics.is_empty() {
         return PoolDeltaOutcome::Ignored;
     }
@@ -525,6 +537,9 @@ pub fn apply_prop_amm_log(
     if t0 == *topics::TAKER_CONTRACT_SET {
         if log.topics.len() >= 3 {
             let new_taker = addr_from_topic(&log.topics[2]);
+            if snap.taker_contract != new_taker {
+                snap.taker_default_spread_units = None;
+            }
             snap.taker_contract = new_taker;
             snap.page_words[usize::from(SLOT_TAKER_AND_FLAGS)].0[12..32].copy_from_slice(&new_taker);
             return PoolDeltaOutcome::Applied;
@@ -934,6 +949,7 @@ mod tests {
             lending_sequence: 0,
             admin: [0x11; 20],
             taker_contract: [0u8; 20],
+            taker_default_spread_units: None,
             shadow_mode: false,
             token_enabled_mask: 0b11,
             token_risk_ready_mask: 0b11,

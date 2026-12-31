@@ -46,6 +46,8 @@ Run `check-config --strict` after removing `cadence.eval_interval_ms`, `senders.
 - Omitted taker settings now give zero volume haircut, a 1× gas cost hurdle, no notional band and zero surplus shares for auction bids and PGA tips. Configured tip floors and spending caps still apply. The sample profiles explicitly select some different values.
 - Required price refreshes still bundle. Set `taker.bundle_fresh_prices = true` to bundle optional refreshes. Both Moose fee fields must be known to price a route. A zero fee is valid when explicitly reported.
 - Zero base fee headroom blocks apply no multiplier. A zero execution gas headroom percentage adds no padding.
+- A zero encoded taker spread inherits `defaultExtraSpreadUnits`. The planner uses the observed value at bootstrap and resnapshot and applies policy events when provided by the feed. If unavailable, the local estimate omits the unknown spread. The contract still applies it on settlement. `doctor` reports the effective spread and the MON fee valuation source.
+- An explicit `taker.mon_valuation_key` selects that source exclusively. With no explicit key, the planner uses the live WMON valuation.
 - `senders.refill.enabled` and `runtime.confirm_maker_disable_on_startup` default to false. Managed shutdown confirmation defaults to true. Omitting a lending debt target leaves it unmanaged during routine rebalancing. Set a zero target to request repayment.
 - Local shadow mode uses a simulated head and synthetic balances of about $100,000 per token. It seeds prices from `fixed_price_usd` or a $1 placeholder. Local probe outputs are estimates. Onchain shadow probes call the deployed contract.
 
@@ -250,8 +252,10 @@ Set `monte.side_control_subjects = ["prop_amm.sides.*"]` to let an external risk
 ```
 
 - `bid: false` stops buying the token; `ask: false` stops selling it; `null` clears the override.
-- Both Maker and `MooseTakerPlanner` honor side controls.
-- **Fail-closed:** `valid: false` or age `> risk.stale_valuation_ms` shuts **both** sides off until refreshed.
+- Side controls normally apply to maker quotes. Set `runtime.taker_side_controls = true` to apply them to taking.
+- Invalid controls close both sides for the affected token. The last valid permissions persist across age expiry by default. Set `runtime.expire_side_permissions = true` to close both sides after `risk.stale_valuation_ms`.
+- Without a source timestamp, freshness uses time since arrival. With a timestamp, the source must also be within the age budget and no more than `runtime.source_future_skew_ms` ahead of the local clock.
+- `runtime.feed_gap_hold_ms = 0` gives the in-process feed guard a one-nanosecond hold.
 
 ### Confirmed Maker Shutdown (Preventing Stale Quotes During Stops & Restarts)
 
@@ -259,7 +263,7 @@ Managed maker sessions confirm shutdown by default (`runtime.confirm_maker_disab
 
 1. **Halt & Fence:** On `SIGTERM` / `SIGINT` (or `SIGUSR1` prepare), `EngineCore` irreversibly rejects new trading/publication actions (`ActionRejectReason::ShuttingDown`), cancels pending `send_at` tokens, bumps `TxBroadcaster`'s epoch, and freezes the highest issued Lane-1 `price_sequence`.
 2. **Disable Past Issued Sequence:** Using configured updater keys (never requiring the cold `admin` key and never clearing an existing admin `paused` bit), `MakerShutdownController` submits direct EIP-1559 `pushPrices(enabled=false, sides=0)` transactions advancing `CONTROL.sequence` at or beyond every sequence issued by this process—permanently invalidating any older in-flight `pushPrices` or `executeTakerWithPrices` transactions.
-3. **Verify Both `latest` and `finalized`:** The runtime stays alive (keeping RPC and ingress intact; repeated `SIGINT`/`SIGTERM` signals do not bypass the barrier) until block-hash-verified `SLOT_CONTROL` reads confirm `enabled == false` in **both** `latest` and `finalized` at or past the disable height.
+3. **Confirm onchain state.** Both `latest` and `finalized` must show the maker disabled at or past the requested sequence and height. A zero timeout permits waiting through transient errors. A terminal error or a second stop signal ends the wait with an error. In that case, verify the pool independently before assuming quotes have stopped.
 
 **Two-phase operator shutdown workflow:**
 

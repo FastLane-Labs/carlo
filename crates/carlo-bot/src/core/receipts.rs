@@ -358,9 +358,7 @@ impl<S: Strategy> EngineCore<S> {
                 None,
                 None,
             );
-            self.buffered_inclusions
-                .get_or_insert(pkey, self.world.cfg.runtime.proposal_tree_capacity)
-                .push(inc.clone());
+            self.world.chain.defer_inclusion(pkey, inc.clone());
             return;
         }
 
@@ -542,10 +540,12 @@ impl<S: Strategy> EngineCore<S> {
                 {
                     let token = topic[12..].try_into().unwrap();
                     let mult = u128::from_be_bytes(word[16..].try_into().unwrap());
-                    self.world.included_syncs.insert(
-                        token,
-                        (self.world.chain.chain_epoch(), inc.block_number, mult),
-                    );
+                    // An older receipt must not displace a newer, different request.
+                    if !self.world.multiplier_syncs.get(&token).is_some_and(|&(_, _, state)| {
+                        matches!(state, crate::world::SyncProgress::Pending(id) if id != meta.dispatch_id && self.world.in_flight.get_by_id(id).is_some())
+                    }) {
+                        self.world.multiplier_syncs.insert(token, (self.world.chain.chain_epoch(), mult, crate::world::SyncProgress::Included(inc.block_number)));
+                    }
                 }
             }
         }

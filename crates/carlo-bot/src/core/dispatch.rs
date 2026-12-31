@@ -21,7 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
 
 impl<S: Strategy> EngineCore<S> {
-    pub(super) fn translate_action(&mut self, action: Action, cmds: &mut Vec<Command>) {
+    pub(super) fn translate_action(
+        &mut self,
+        action: Action,
+        first_dispatch: u64,
+        cmds: &mut Vec<Command>,
+    ) {
         if self.maker_shutdown_active {
             match action {
                 Action::PushPrices(act) => {
@@ -55,7 +60,28 @@ impl<S: Strategy> EngineCore<S> {
             return;
         }
         match action {
-            Action::PushPrices(act) => self.handle_push_prices(act, cmds),
+            Action::PushPrices(act) => {
+                if let Some(tag) = act.fallback_for_bundle
+                    && self
+                        .world
+                        .publications
+                        .pending_prices
+                        .iter()
+                        .rev()
+                        .take_while(|p| p.dispatch_id >= first_dispatch)
+                        .any(|p| {
+                            p.conditional
+                                && self
+                                    .world
+                                    .in_flight
+                                    .get_by_id(p.dispatch_id)
+                                    .is_some_and(|tx| tx.client_tag == tag)
+                        })
+                {
+                    return;
+                }
+                self.handle_push_prices(act, cmds);
+            }
             Action::PushRisk(act) => self.handle_push_risk(act, cmds),
             Action::PushWrappers(act) => self.handle_push_wrappers(act, cmds),
             Action::SyncXStocks {
@@ -195,7 +221,55 @@ impl<S: Strategy> EngineCore<S> {
 
         let mut dispatches = Vec::with_capacity(batch.len());
 
-        for mut act in batch {
+        let mut remaining = batch.into_iter();
+        let mut resolved = false;
+        while !remaining.as_slice().is_empty() {
+            // A preceding action may have used the final sequence. Select the full
+            // alternative before telemetry, ranking and sender reservation.
+            if !resolved
+                && (remaining.len() > 1 || remaining.as_slice()[0].bundled_price_plan.is_some())
+                && self
+                    .world
+                    .publications
+                    .next_price_sequence_for(&snap)
+                    .is_none()
+            {
+                resolved = true;
+                let mut changed = false;
+                for t in remaining.as_mut_slice() {
+                    if t.bundled_price_plan.is_none() || t.requires_bundled_prices {
+                        continue;
+                    }
+                    let Some(quote) = t.unbundled.take() else {
+                        continue;
+                    };
+                    if quote.min_out != t.planned_min_amount_out_raw
+                        && !carlo_core::wire::patch_moose_taker_swap_min_out_in_place(
+                            &mut t.taker_calldata,
+                            quote.min_out,
+                        )
+                    {
+                        t.decision.should_fire = false;
+                        continue;
+                    }
+                    t.bundled_price_plan = None;
+                    t.planned_min_amount_out_raw = quote.min_out;
+                    t.decision = quote.decision;
+                    t.outer_gas_limit = quote.gas_limit;
+                    t.valid_until_block = quote.valid_until_block;
+                    t.sender_tier = quote.sender_tier;
+                    t.bid_funded_by_contract = quote.bid_funded_by_contract;
+                    changed = true;
+                }
+                if changed {
+                    remaining.as_mut_slice().sort_by(|a, b| {
+                        b.decision
+                            .net_surplus_usd
+                            .total_cmp(&a.decision.net_surplus_usd)
+                    });
+                }
+            }
+            let mut act = remaining.next().unwrap();
             // Unbypassable authorization gate.
             if !act.decision.should_fire
                 || act.outer_gas_limit == 0
@@ -289,21 +363,8 @@ impl<S: Strategy> EngineCore<S> {
                         )
                     }
                     None => {
-                        if act.requires_bundled_prices {
-                            self.reject_action(
-                                act.client_tag,
-                                ActionRejectReason::SequenceExhausted,
-                            );
-                            continue;
-                        }
-                        if let Some(gas) = act.unbundled_gas_limit {
-                            act.outer_gas_limit = gas;
-                        }
-                        (
-                            encode_execute_taker_call(&act.tokens_touched, &act.taker_calldata),
-                            None,
-                            None,
-                        )
+                        self.reject_action(act.client_tag, ActionRejectReason::SequenceExhausted);
+                        continue;
                     }
                 }
             } else {

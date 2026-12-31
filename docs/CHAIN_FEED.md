@@ -31,6 +31,8 @@ pub struct ChainFeedCapabilities {
 
 ### How `ProposalTree` Handles Speculative Blocks & Rollbacks
 
+Before a proposal arrives, receipts, account snapshots and transaction inclusions share one entry keyed by proposal identity. Overflow evicts that entry as a unit in first-arrival order. A rejected proposal ID and its block hash share one retention slot in the core and venue histories.
+
 When `provides_pool_events == true`, `apply_prop_amm_log` updates each proposal's copy-on-write `Arc<DecodedPoolSnapshot>` in O(1) across routine lanes (`MakerPageUpdated` Lanes 1/2/4/8, inventory/multiplier/lending checkpoints, enablement/pause/shadow/defense flags):
 
 - **Branch isolation:** Competing proposals at the same height (and pre-`BlockEnd` `TxnEnd` / `AccountUpdated` events tagged with `proposal_id`) mutate only their own overlay.

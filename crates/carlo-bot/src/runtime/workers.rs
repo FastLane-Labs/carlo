@@ -215,10 +215,13 @@ impl AsyncWorkers {
                                     DecodedPoolSnapshot::empty_placeholder(head.block_number);
                                 return Ok::<_, anyhow::Error>((head, placeholder, None));
                             }
-                            let snap = w
+                            let mut snap = w
                                 .rpc
                                 .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
                                 .await?;
+                            if w.cfg.taker.enabled && !w.cfg.taker.pairs.is_empty() {
+                                w.rpc.seed_taker_spread(&mut snap, &head.block_tag()).await;
+                            }
                             let rebasing: Vec<[u8; 20]> = snap
                                 .tokens
                                 .iter()
@@ -229,7 +232,7 @@ impl AsyncWorkers {
                                 .read_xstock_schedules_at(&rebasing, &head.block_tag(), head.timestamp)
                                 .await
                                 .inspect_err(|err| tracing::warn!(error=%err, "preserving known issuer schedules during recovery"))
-                                .ok();
+                                .map(crate::rpc::XStockScheduleReads::into_observed).ok();
                             Ok::<_, anyhow::Error>((head, snap, xstock_schedules))
                         }
                         .await;

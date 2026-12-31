@@ -1067,6 +1067,7 @@ pub fn build_synthetic_local_snapshot(
         lending_sequence: 0,
         admin: [0u8; 20],
         taker_contract: [0u8; 20],
+        taker_default_spread_units: None,
         shadow_mode: true,
         token_enabled_mask: mask_n,
         token_risk_ready_mask: mask_n,

@@ -142,7 +142,7 @@ struct PlannedCandidate {
     target_block: u64,
     valid_until_block: u64,
     send_at: Option<Instant>,
-    unbundled_gas_limit: Option<u64>,
+    unbundled: Option<(TakerFireDecision, u64, u64)>,
     min_pga_tip_wei: u128,
     category_room_usd: f64,
     category_growth_usd: f64,
@@ -405,6 +405,19 @@ impl MooseTakerPlanner {
             .taker_volume_buffer
             .unwrap_or(world.cfg.taker.taker_volume_buffer);
 
+        if !overlay.extra_edge_bps.is_finite()
+            || overlay.extra_edge_bps < 0.0
+            || (overlay.extra_edge_bps * 100.).round() >= 1_000_000.
+        {
+            return None;
+        }
+
+        let extra_spread_units = (overlay.extra_edge_bps * 100.0)
+            .round()
+            .clamp(0.0, u64::MAX as f64) as u64;
+        let effective_bps = snap
+            .effective_taker_spread_units(extra_spread_units)
+            .map_or(overlay.extra_edge_bps, |units| units as f64 / 100.0);
         let sized = size_taker_swap_local(
             snap,
             live_prices,
@@ -416,7 +429,7 @@ impl MooseTakerPlanner {
                 volume_buffer: pair_volume_buffer,
                 min_trade_usd: pair_min_trade_usd,
                 max_trade_usd: pair_max_trade_usd,
-                extra_edge_bps: overlay.extra_edge_bps,
+                extra_edge_bps: effective_bps,
                 allow_risk_credit: overlay.allow_risk_credit,
                 max_risk_credit_bps: overlay.max_risk_credit_bps,
             },
@@ -448,7 +461,7 @@ impl MooseTakerPlanner {
             in_idx,
             out_idx,
             amount_in_raw,
-            overlay.extra_edge_bps,
+            effective_bps,
             overlay.allow_risk_credit,
             overlay.max_risk_credit_bps,
         )?;
@@ -517,7 +530,7 @@ impl MooseTakerPlanner {
         let payload_end = head
             .block_number
             .saturating_add(u64::from(world.cfg.cadence.max_price_tx_age_blocks));
-        let bundled_price_plan = if world.shadow_mode == ShadowMode::Off
+        let mut bundled_price_plan = if world.shadow_mode == ShadowMode::Off
             && (requires_bundled_prices || world.cfg.taker.bundle_fresh_prices)
             && target_block <= payload_end
             && world.publications.next_price_sequence_for(snap).is_some()
@@ -545,19 +558,6 @@ impl MooseTakerPlanner {
             self.gas.shared_depth,
         )?;
 
-        if bundled_price_plan.is_some() {
-            valid_until_block = valid_until_block.min(payload_end);
-        }
-        if !overlay.extra_edge_bps.is_finite()
-            || overlay.extra_edge_bps < 0.0
-            || (overlay.extra_edge_bps * 100.).round() >= 1_000_000.
-        {
-            return None;
-        }
-
-        let extra_spread_units = (overlay.extra_edge_bps * 100.0)
-            .round()
-            .clamp(0.0, u64::MAX as f64) as u64;
         let swap_direct_data =
             plan.encode_swap_direct(amount_in_raw, req.min_amount_out_raw, execution_gas);
         let taker_calldata = encode_moose_taker_swap_calldata(
@@ -591,43 +591,62 @@ impl MooseTakerPlanner {
             )
         };
         let pair_label = self.resolved_pairs[slot].label.clone();
-        let direct_gas = gas_for(false, bundles);
-        let auction_gas = if fl_available {
-            gas_for(true, bundles)
-        } else {
-            direct_gas
+        let mut price = |bundled| {
+            let direct_gas = gas_for(false, bundled);
+            let auction_gas = if fl_available {
+                gas_for(true, bundled)
+            } else {
+                direct_gas
+            };
+            let decision = pricer.price_taker_route(
+                world,
+                &pair_label,
+                target_block,
+                direct_gas,
+                TakerFireInputs {
+                    expected_surplus_usd,
+                    outer_gas_limit: auction_gas,
+                    base_fee_wei: head.base_fee_wei,
+                    mon_usd,
+                    required_surplus_gas_multiplier: world
+                        .cfg
+                        .taker
+                        .required_surplus_gas_multiplier,
+                    min_net_surplus_usd: world.cfg.taker.min_net_surplus_usd,
+                    fastlane_available: fl_available,
+                    fastlane_bid_pct: world.cfg.taker.fastlane_bid_pct,
+                    pga_tip_pct: world.cfg.taker.pga_tip_pct,
+                    max_fastlane_bid_mon: world.cfg.taker.max_fastlane_bid_mon,
+                    max_pga_tip_mon: world.cfg.taker.max_pga_tip_mon,
+                    min_pga_priority_fee_wei: min_pga_tip_wei,
+                },
+            );
+            let auction = matches!(decision.payment, TakerPayment::FastLane { .. });
+            // A direct transaction cannot precede the anchor.
+            if !decision.should_fire || (!auction && plan.anchor_block_number >= next) {
+                return None;
+            }
+            Some((decision, if auction { auction_gas } else { direct_gas }))
         };
-        let decision = pricer.price_taker_route(
-            world,
-            &pair_label,
-            target_block,
-            direct_gas,
-            TakerFireInputs {
-                expected_surplus_usd,
-                outer_gas_limit: auction_gas,
-                base_fee_wei: head.base_fee_wei,
-                mon_usd,
-                required_surplus_gas_multiplier: world.cfg.taker.required_surplus_gas_multiplier,
-                min_net_surplus_usd: world.cfg.taker.min_net_surplus_usd,
-                fastlane_available: fl_available,
-                fastlane_bid_pct: world.cfg.taker.fastlane_bid_pct,
-                pga_tip_pct: world.cfg.taker.pga_tip_pct,
-                max_fastlane_bid_mon: world.cfg.taker.max_fastlane_bid_mon,
-                max_pga_tip_mon: world.cfg.taker.max_pga_tip_mon,
-                min_pga_priority_fee_wei: min_pga_tip_wei,
-            },
-        );
-        if !decision.should_fire {
-            return None;
-        }
-        let auction = matches!(decision.payment, TakerPayment::FastLane { .. });
-        // A public transaction can land in the very next block.
-        if !auction && plan.anchor_block_number >= next {
-            return None;
-        }
-        let outer_gas_limit = if auction { auction_gas } else { direct_gas };
-        let unbundled_gas_limit =
-            (bundles && !requires_bundled_prices).then(|| gas_for(auction, false));
+        let preferred = price(bundles);
+        let mut unbundled = if bundles && !requires_bundled_prices {
+            price(false).map(|(decision, gas)| (decision, gas, valid_until_block))
+        } else {
+            None
+        };
+        let (decision, outer_gas_limit) = match preferred {
+            Some(quote) => {
+                if bundles {
+                    valid_until_block = valid_until_block.min(payload_end);
+                }
+                quote
+            }
+            None => {
+                let (decision, gas, _) = unbundled.take()?;
+                bundled_price_plan = None;
+                (decision, gas)
+            }
+        };
         Some(PlannedCandidate {
             pair_label,
             pair_key,
@@ -644,7 +663,7 @@ impl MooseTakerPlanner {
             target_block,
             valid_until_block,
             send_at: sched.send_at,
-            unbundled_gas_limit,
+            unbundled,
             category_room_usd: sized.output_category_room_usd,
             category_growth_usd: expected_net_out_human * price_out
                 - if in_cat == out_cat { notional_usd } else { 0. },
@@ -681,6 +700,27 @@ impl MooseTakerPlanner {
         let sender_tier = pricer.taker_sender_tier(world, &cand.pair_label, &decision);
         let bid_funded_by_contract =
             pricer.taker_bid_funded_by_contract(world, &cand.pair_label, &decision);
+        let unbundled = cand
+            .unbundled
+            .map(
+                |(decision, gas_limit, valid_until_block)| crate::protocol::UnbundledTakerQuote {
+                    min_out: pricer.taker_min_out(
+                        world,
+                        &decision,
+                        cand.min_amount_out_raw,
+                        mon_usd / cand.price_out * cand.out_scale,
+                    ),
+                    bid_funded_by_contract: pricer.taker_bid_funded_by_contract(
+                        world,
+                        &cand.pair_label,
+                        &decision,
+                    ),
+                    sender_tier: pricer.taker_sender_tier(world, &cand.pair_label, &decision),
+                    decision,
+                    gas_limit,
+                    valid_until_block,
+                },
+            );
         let client_tag = self.alloc_action_tag();
         TakerAction {
             client_tag,
@@ -695,7 +735,7 @@ impl MooseTakerPlanner {
             expected_surplus_usd: cand.expected_surplus_usd,
             decision,
             outer_gas_limit: cand.outer_gas_limit,
-            unbundled_gas_limit: cand.unbundled_gas_limit,
+            unbundled,
             auction_options: pricer.auction_options(world, true),
             taker_gas_limit: 0,
             access_list: Vec::new(),

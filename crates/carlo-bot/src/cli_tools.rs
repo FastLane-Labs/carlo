@@ -91,26 +91,33 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
     let head = rpc.latest_block_head().await?;
     let tag = head.block_tag();
 
-    let (snap, reserve_res, roles_res) = tokio::join!(
+    let (snap, reserve, refiller, manager) = tokio::join!(
         rpc.read_prop_amm_state_at(prop_amm, &tag),
         rpc.read_native_reserve_config_at(prop_amm, &tag),
-        rpc.read_prop_amm_roles_at(prop_amm, &tag),
+        rpc.read_role_at(prop_amm, "gasRefiller()", &tag),
+        rpc.read_role_at(prop_amm, "lendingManager()", &tag),
     );
     let snap = snap?;
-    let (native_floor_wei, native_target_wei) = reserve_res?;
-    let (gas_refiller, lending_manager) = roles_res?;
+    let unavailable = |err: anyhow::Error| format!("unavailable ({err})");
+    let reserve = reserve
+        .map(|(floor, target)| {
+            format!(
+                "floor={:.4}, target={:.4}",
+                floor as f64 / 1e18,
+                target as f64 / 1e18
+            )
+        })
+        .unwrap_or_else(unavailable);
 
     let scaler = GasScaler::new(cfg.gas.auto_gas_headroom_pct, cfg.cadence.fastlane.gas_overhead);
     let scaled = scaler.compute(snap.registry_generation, snap.token_count, snap.category_count);
 
     println!("=== Onchain PropAMM State ({}) ===", format_address(&prop_amm));
     println!(
-        "Block: {}  BaseFee: {:.2} gwei  NativeBalance: {:.4} MON (floor={:.4}, target={:.4})",
+        "Block: {}  BaseFee: {:.2} gwei  NativeBalance: {:.4} MON ({reserve})",
         snap.block_number,
         (snap.base_fee_per_gas as f64) / 1e9,
         (snap.native_balance_wei as f64) / 1e18,
-        (native_floor_wei as f64) / 1e18,
-        (native_target_wei as f64) / 1e18,
     );
     println!(
         "Layout v{}  Schema v{}  Gen={}  Tokens={}/20  Categories={}  PriceSeq={}  RiskSeq={}  WrapSeq={}  LendSeq={}",
@@ -142,21 +149,31 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
     );
     println!("Roles:");
     println!("  Admin:          {}", format_address(&snap.admin));
-    println!("  GasRefiller:    {}", format_address(&gas_refiller));
-    println!("  LendingManager: {}", format_address(&lending_manager));
+    println!(
+        "  GasRefiller:    {}",
+        refiller
+            .map(|a| format_address(&a))
+            .unwrap_or_else(unavailable)
+    );
+    println!(
+        "  LendingManager: {}",
+        manager
+            .map(|a| format_address(&a))
+            .unwrap_or_else(unavailable)
+    );
     println!("  TakerContract:  {}", format_address(&snap.taker_contract));
 
-    if snap.taker_contract != [0u8; 20]
-        && let Ok((allow_rc, max_rc_bps, default_extra)) = rpc
+    if snap.taker_contract != [0; 20] {
+        match rpc
             .read_moose_taker_risk_policy_at(snap.taker_contract, &tag)
             .await
-    {
-        println!(
-            "  MooseTaker:     allowRiskCredit={} maxRiskCreditBps={} defaultExtraSpread={:.2}bp",
-            allow_rc,
-            max_rc_bps,
-            (default_extra as f64) / 100.0
-        );
+        {
+            Ok((allow_rc, max_rc_bps, default_extra)) => println!(
+                "  MooseTaker:     allowRiskCredit={allow_rc} maxRiskCreditBps={max_rc_bps} defaultExtraSpread={:.2}bp",
+                default_extra as f64 / 100.0
+            ),
+            Err(err) => println!("  MooseTaker:     {}", unavailable(err)),
+        }
     }
 
     if let Some(factory_str) = cfg.contract.factory_address.as_deref()
@@ -280,15 +297,17 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
             env_updaters.len()
         );
         for addr in env_updaters {
-            let approved = rpc
-                .read_is_approved_updater_at(prop_amm, addr, &tag)
-                .await?;
-            let bal_mon = rpc.get_balance_at(addr, &tag).await? as f64 / 1e18;
+            let (approved, balance) = tokio::join!(
+                rpc.read_is_approved_updater_at(prop_amm, addr, &tag),
+                rpc.get_balance_at(addr, &tag)
+            );
             println!(
-                "  {}  approved={}  balance={:.4} MON",
+                "  {}  approved={}  balance={}",
                 format_address(&addr),
-                approved,
-                bal_mon
+                approved.map(|a| a.to_string()).unwrap_or_else(unavailable),
+                balance
+                    .map(|b| format!("{:.4} MON", b as f64 / 1e18))
+                    .unwrap_or_else(unavailable)
             );
         }
     }
@@ -829,10 +848,24 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                     .read_moose_taker_risk_policy_at(snap.taker_contract, &head.block_tag())
                     .await
                 {
-                    Ok((allow_rc, max_rc_bps, _)) => {
-                        if allow_rc == cfg.taker.allow_risk_credit && max_rc_bps == cfg.taker.max_risk_credit_bps {
+                    Ok((allow_rc, max_rc_bps, default_extra)) => {
+                        let encoded = (cfg.taker.extra_edge_bps * 100.).round() as u64;
+                        let effective = if encoded == 0 { default_extra } else { encoded };
+                        rep.pass(format!(
+                            "Taker spread: effective {:.2} bp ({}), onchain default {:.2} bp",
+                            effective as f64 / 100.,
+                            if encoded == 0 {
+                                "inherited"
+                            } else {
+                                "explicit"
+                            },
+                            default_extra as f64 / 100.
+                        ));
+                        if allow_rc == cfg.taker.allow_risk_credit
+                            && max_rc_bps == cfg.taker.max_risk_credit_bps
+                        {
                             rep.pass(format!(
-                                "PropAMMMooseTaker ({}) policy matches [taker] config",
+                                "PropAMMMooseTaker ({}) risk credit settings match [taker]",
                                 format_address(&snap.taker_contract)
                             ));
                         } else {
@@ -879,6 +912,7 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                 .tokens
                 .iter()
                 .filter_map(|t| t.monte_valuation_key.clone())
+                .chain(cfg.taker.mon_valuation_key.iter().cloned())
                 .collect(),
             accept_valuations: true,
         },
@@ -949,6 +983,37 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
     }
 
     if cfg.taker.enabled {
+        if !cfg.taker.pairs.is_empty() {
+            let source = cfg
+                .taker
+                .mon_valuation_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .map(|k| format!("valuation key '{k}'"))
+                .unwrap_or_else(|| format!("WMON {}", cfg.contract.wmon_address));
+            let price = bindings.native_fee_mark(&cfg, &signals, now, || {
+                let wmon = parse_address(&cfg.contract.wmon_address).ok()?;
+                if snap_opt
+                    .as_ref()
+                    .is_some_and(|s| !s.tokens.iter().any(|t| t.address == wmon))
+                {
+                    return None;
+                }
+                bindings.resolve_token_binding(
+                    bindings.token_binding(&wmon)?,
+                    &signals,
+                    now,
+                    val_age,
+                )
+            });
+            if let Some(px) = price {
+                rep.pass(format!("Taker MON fee valuation via {source}: ${px:.6}"));
+            } else {
+                rep.warn(format!(
+                    "Taker MON fee valuation unavailable via {source}{inproc_hint}"
+                ));
+            }
+        }
         for (idx, pair) in cfg.taker.pairs.iter().enumerate() {
             if let Some(rate) = bindings
                 .pair_binding(idx)
