@@ -88,6 +88,14 @@ enum SignalKind {
     SideControl = 4,
 }
 
+// A queued recovery supersedes older samples, but cannot cancel a control
+// that must be delivered before it. Only delivered updates supersede controls.
+#[derive(Default, Clone, Copy)]
+struct SignalSequence {
+    delivered: u64,
+    deferred: u64,
+}
+
 /// Priority signals can overtake any number of older keys in a batch. Retire a
 /// sequence checkpoint only after both queues have drained past its tail.
 ///
@@ -102,7 +110,7 @@ struct SignalFence {
     prefix_seqs: Vec<(String, u64)>,
     /// Keyed by signal store key -> `[Valuation, Aux, MarketRate, Short, SideControl]` max seqs.
     /// Using `String` keys lets normal-lane lookups borrow `&str` with zero heap allocation.
-    by_key: HashMap<String, [u64; 5]>,
+    by_key: HashMap<String, [SignalSequence; 5]>,
 }
 
 impl SignalFence {
@@ -115,8 +123,11 @@ impl SignalFence {
 
     fn checkpoint(&mut self, high: &Receiver<QueuedEvent>, normal: &Receiver<QueuedEvent>) {
         if let Some((through, 0, 0)) = self.checkpoint {
-            self.by_key
-                .retain(|_, slots| slots.iter().any(|s| *s > through));
+            self.by_key.retain(|_, slots| {
+                slots
+                    .iter()
+                    .any(|s| s.delivered > through || s.deferred > through)
+            });
             self.prefix_seqs.retain(|(_, s)| *s > through);
             self.checkpoint = None;
         }
@@ -125,26 +136,27 @@ impl SignalFence {
             self.checkpoint = Some((self.max_seq, high.len(), normal.len()));
         }
     }
-    fn record_key(&mut self, kind: SignalKind, key: &str, seq: u64) {
-        if let Some(arr) = self.by_key.get_mut(key) {
-            let slot = &mut arr[kind as usize];
-            if seq > *slot {
-                *slot = seq;
-            }
-            return;
-        }
-        let mut arr = [0u64; 5];
-        arr[kind as usize] = seq;
-        self.by_key.insert(key.to_owned(), arr);
-    }
 
-    fn record_high(&mut self, seq: u64, delta: &SignalDelta) {
+    fn record(&mut self, seq: u64, delta: &SignalDelta, deferred: bool) {
         if seq == 0 {
             return;
         }
         if seq > self.max_seq {
             self.max_seq = seq;
         }
+        let mut record_key = |kind: SignalKind, key: &str| {
+            let slots = match self.by_key.get_mut(key) {
+                Some(slots) => slots,
+                None => self.by_key.entry(key.to_owned()).or_default(),
+            };
+            let order = &mut slots[kind as usize];
+            let latest = if deferred {
+                &mut order.deferred
+            } else {
+                &mut order.delivered
+            };
+            *latest = (*latest).max(seq);
+        };
         match delta {
             SignalDelta::InvalidateAllNats => {
                 self.global_seq = self.global_seq.max(seq);
@@ -157,30 +169,28 @@ impl SignalFence {
                     self.prefix_seqs.push((prefix.clone(), seq));
                 }
             }
-            SignalDelta::Valuation { key, .. } => self.record_key(SignalKind::Valuation, key, seq),
+            SignalDelta::Valuation { key, .. } => record_key(SignalKind::Valuation, key),
             SignalDelta::ValuationBatch(items) => {
                 for (key, _, _, _) in items {
-                    self.record_key(SignalKind::Valuation, key, seq);
+                    record_key(SignalKind::Valuation, key);
                 }
             }
-            SignalDelta::Aux { key, .. } => self.record_key(SignalKind::Aux, key, seq),
-            SignalDelta::MarketRate { key, .. } => {
-                self.record_key(SignalKind::MarketRate, key, seq)
-            }
-            SignalDelta::Short { key, .. } => self.record_key(SignalKind::Short, key, seq),
+            SignalDelta::Aux { key, .. } => record_key(SignalKind::Aux, key),
+            SignalDelta::MarketRate { key, .. } => record_key(SignalKind::MarketRate, key),
+            SignalDelta::Short { key, .. } => record_key(SignalKind::Short, key),
             SignalDelta::SideControl { key, .. } | SignalDelta::ClearSideControl { key } => {
-                self.record_key(SignalKind::SideControl, key, seq);
+                record_key(SignalKind::SideControl, key);
             }
             SignalDelta::Batch(items) => {
                 for item in items {
-                    self.record_high(seq, item);
+                    self.record(seq, item, deferred);
                 }
             }
         }
     }
 
     #[inline]
-    fn is_superseded(&self, seq: u64, kind: SignalKind, key: &str) -> bool {
+    fn is_superseded(&self, seq: u64, kind: SignalKind, key: &str, sample: bool) -> bool {
         if !matches!(kind, SignalKind::SideControl) {
             if seq < self.global_seq {
                 return true;
@@ -193,44 +203,39 @@ impl SignalFence {
                 return true;
             }
         }
-        self.by_key
-            .get(key)
-            .is_some_and(|arr| seq < arr[kind as usize])
+        self.by_key.get(key).is_some_and(|slots| {
+            let order = &slots[kind as usize];
+            seq < order.delivered || (sample && seq < order.deferred)
+        })
     }
 
-    fn filter_signal(&self, seq: u64, delta: SignalDelta) -> Option<SignalDelta> {
+    fn retain_signal(&self, seq: u64, delta: &mut SignalDelta) -> bool {
         match delta {
-            SignalDelta::Valuation { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::Valuation, key)).then_some(delta)
+            SignalDelta::Valuation { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::Valuation, key, *valid)
             }
-            SignalDelta::ValuationBatch(mut items) => {
-                items.retain(|(k, _, _, _)| !self.is_superseded(seq, SignalKind::Valuation, k));
-                (!items.is_empty()).then_some(SignalDelta::ValuationBatch(items))
+            SignalDelta::ValuationBatch(items) => {
+                items.retain(|(key, _, valid, _)| {
+                    !self.is_superseded(seq, SignalKind::Valuation, key, *valid)
+                });
+                !items.is_empty()
             }
-            SignalDelta::Aux { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::Aux, key)).then_some(delta)
+            SignalDelta::Aux { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::Aux, key, *valid)
             }
-            SignalDelta::MarketRate { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::MarketRate, key)).then_some(delta)
+            SignalDelta::MarketRate { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::MarketRate, key, *valid)
             }
-            SignalDelta::Short { ref key, .. } => {
-                (!self.is_superseded(seq, SignalKind::Short, key)).then_some(delta)
+            SignalDelta::Short { key, valid, .. } => {
+                !self.is_superseded(seq, SignalKind::Short, key, *valid)
             }
-            SignalDelta::SideControl { ref key, .. }
-            | SignalDelta::ClearSideControl { ref key } => {
-                (!self.is_superseded(seq, SignalKind::SideControl, key)).then_some(delta)
+            SignalDelta::SideControl { key, .. } | SignalDelta::ClearSideControl { key } => {
+                !self.is_superseded(seq, SignalKind::SideControl, key, false)
             }
-            SignalDelta::InvalidateSourcePrefix { .. } | SignalDelta::InvalidateAllNats => {
-                Some(delta)
-            }
+            SignalDelta::InvalidateSourcePrefix { .. } | SignalDelta::InvalidateAllNats => true,
             SignalDelta::Batch(items) => {
-                let mut filtered = Vec::with_capacity(items.len());
-                for item in items {
-                    if let Some(kept) = self.filter_signal(seq, item) {
-                        filtered.push(kept);
-                    }
-                }
-                (!filtered.is_empty()).then_some(SignalDelta::Batch(filtered))
+                items.retain_mut(|item| self.retain_signal(seq, item));
+                !items.is_empty()
             }
         }
     }
@@ -627,9 +632,9 @@ impl EventReceiver {
         self.dequeued = self.dequeued.wrapping_add(1);
         let pending = pending.latest;
         let mut items = Vec::with_capacity(pending.len());
-        for (seq, delta) in pending.into_values() {
-            if let Some(delta) = self.signal_fence.filter_signal(seq, delta) {
-                self.signal_fence.record_high(seq, &delta);
+        for (seq, mut delta) in pending.into_values() {
+            if self.signal_fence.retain_signal(seq, &mut delta) {
+                self.signal_fence.record(seq, &delta, false);
                 items.push(delta);
             }
         }
@@ -647,13 +652,13 @@ impl EventReceiver {
         self.consecutive_high = self.consecutive_high.saturating_add(1);
         self.priority_drained += 1;
         self.signal_fence.advance(true);
-        if let Event::SignalDelta(delta) = q.ev {
-            let delta = if q.seq < self.signal_fence.max_seq && !is_urgent_risk_delta(&delta) {
-                self.signal_fence.filter_signal(q.seq, delta)?
-            } else {
-                delta
-            };
-            self.signal_fence.record_high(q.seq, &delta);
+        if let Event::SignalDelta(mut delta) = q.ev {
+            if q.seq < self.signal_fence.max_seq
+                && !self.signal_fence.retain_signal(q.seq, &mut delta)
+            {
+                return None;
+            }
+            self.signal_fence.record(q.seq, &delta, false);
             self.checkpoint_signals();
             return Some(Event::SignalDelta(delta));
         }
@@ -668,7 +673,7 @@ impl EventReceiver {
             let ahead = self.high_rx.len();
             if ahead > 0 {
                 if let Event::SignalDelta(delta) = &q.ev {
-                    self.signal_fence.record_high(q.seq, delta);
+                    self.signal_fence.record(q.seq, delta, true);
                 }
                 self.deferred_normal = Some((self.priority_drained + ahead, q));
                 return None;
@@ -683,8 +688,12 @@ impl EventReceiver {
         let Event::SignalDelta(mut delta) = q.ev else {
             return Some(q.ev);
         };
-        if q.seq < self.signal_fence.max_seq {
-            delta = self.signal_fence.filter_signal(q.seq, delta)?;
+        if q.seq < self.signal_fence.max_seq && !self.signal_fence.retain_signal(q.seq, &mut delta)
+        {
+            return None;
+        }
+        if deferred {
+            self.signal_fence.record(q.seq, &delta, false);
         }
         Some(Event::SignalDelta(delta))
     }
@@ -731,7 +740,7 @@ impl EventReceiver {
                 if ahead > 0 {
                     // Supersede older samples, but always deliver priority controls first.
                     for (seq, delta) in pending.latest.values() {
-                        self.signal_fence.record_high(*seq, delta);
+                        self.signal_fence.record(*seq, delta, true);
                     }
                 }
                 self.deferred_overflow = Some((self.priority_drained + ahead, pending));
@@ -2565,6 +2574,81 @@ mod ingress_tests {
             rate: 1.,
             valid,
             source_timestamp_ns: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_priority_batch_filters_superseded_members_in_place() {
+        let (tx, mut rx) = event_channel(64);
+        for _ in 0..tx.high_tx.capacity().unwrap() {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        let batch = tx.deliver_signal(SignalDelta::Batch(vec![
+            rate("a", true),
+            rate("b", false),
+            SignalDelta::ValuationBatch(vec![
+                ("a".into(), 10., true, None),
+                ("c".into(), 0., false, None),
+            ]),
+            SignalDelta::ClearSideControl { key: "d".into() },
+        ]));
+        tokio::pin!(batch);
+        tokio::select! {
+            biased;
+            _ = &mut batch => panic!("priority queue is full"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+        assert!(tx.try_send(Event::SignalDelta(SignalDelta::Batch(vec![
+            rate("a", false),
+            SignalDelta::Valuation {
+                key: "a".into(),
+                price_usd: 0.,
+                valid: false,
+                source_timestamp_ns: None
+            },
+        ]))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+        assert!(batch.await);
+        let mut delivered = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|ev| match ev {
+            Event::SignalDelta(SignalDelta::Batch(items)) => Some(items),
+            _ => None,
+        });
+        assert_eq!(delivered.next().unwrap().len(), 2);
+        let late = delivered.next().unwrap();
+        assert!(matches!(&late[..], [
+            SignalDelta::MarketRate { key, valid: false, .. },
+            SignalDelta::ValuationBatch(items),
+            SignalDelta::ClearSideControl { key: cleared },
+        ] if key == "b" && matches!(&items[..], [(k, _, false, _)] if k == "c") && cleared == "d"));
+        assert!(delivered.next().is_none());
+        assert!(!rx.has_pending());
+    }
+
+    #[tokio::test]
+    async fn invalidation_precedes_deferred_recovery_on_both_paths() {
+        for overflow in [false, true] {
+            let (tx, mut rx) = event_channel(64);
+            if overflow {
+                for _ in 0..64 {
+                    assert!(tx.try_send(Event::TimerTick));
+                }
+            } else {
+                // Give the normal queue a fairness turn ahead of the invalidation.
+                for _ in 0..32 {
+                    assert!(tx.try_send_high(Event::Wake));
+                }
+            }
+            assert!(tx.deliver_signal(rate("a", false)).await);
+            assert!(tx.deliver_signal(rate("a", true)).await);
+            let mut seen = vec![];
+            while let Ok(ev) = rx.try_recv() {
+                if let Event::SignalDelta(SignalDelta::MarketRate { valid, .. }) = ev {
+                    seen.push(valid);
+                }
+            }
+            assert_eq!(seen, [false, true]);
+            assert!(!rx.has_pending());
         }
     }
 
