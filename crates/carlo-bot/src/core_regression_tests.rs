@@ -10712,7 +10712,7 @@ fn taker_lost_race_and_non_funding_rejects_never_freeze_other_pairs_and_zero_dis
             "consecutive dispatch errors must double backoff to 2000ms rather than resetting on emit"
         );
         // Onchain confirmation resets consecutive failures cleanly.
-        planner.on_tx_confirmed_at_block(fwd_key, false, Some(101), w_t.now);
+        planner.on_tx_confirmed_at_block(fwd_key, false, Some(101), w_t.chain.chain_epoch(), w_t.now);
         out.clear();
         planner.plan(&w_t, &mut risk, &mut pricer, &mut sched, &mut out);
         assert_eq!(
@@ -10948,9 +10948,45 @@ fn maker_price_backoff_ignores_late_and_fastlane_outcomes_and_allows_urgent_bypa
         "mainnet outer-success FastLane callback non-apply must not trigger LANE_PRICES backoff"
     );
 
+    // 3b. On-time FastLane outer revert (`is_fastlane = true`, `block_number <= target_block`,
+    //     `status = false`) MUST NOT arm `LANE_PRICES` backoff (only on-time direct reverts do).
+    insert_price_inflight(&mut core, 35, 25, [0x55; 32], 5, 105, 108, true, t0);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x55; 32],
+                sender: addrs[0],
+                nonce: 25,
+                block_number: 105,
+                proposal_id: Some([0x15; 32]),
+                tx_index: Some(0),
+                status: false,
+                gas_used: 150_000,
+                gas_limit: Some(150_000),
+                effective_gas_price: 100_000_000_000,
+                logs: vec![],
+                metadata: None,
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(35),
+        now_ns + 35_000_000,
+    );
+    assert!(
+        core.world.in_flight.get_by_id(35).is_none(),
+        "on-time FastLane outer revert inclusion must reconcile immediately on active proposal 105"
+    );
+    assert!(
+        !core
+            .world
+            .publications
+            .is_backed_off(crate::tracker::LANE_PRICES, t0 + Duration::from_millis(35)),
+        "on-time FastLane outer revert must not trigger LANE_PRICES backoff"
+    );
+
     // 4. On-time direct revert (`inc.block_number <= valid_until_block`, status = false) DOES back
     //    off `RegularDirect` heartbeats, while an urgent price move MUST bypass backoff!
-    insert_price_inflight(&mut core, 4, 3, [0x54; 32], 5, 105, 110, false, t0);
+    insert_price_inflight(&mut core, 4, 3, [0x54; 32], 6, 105, 110, false, t0);
     let t_rev = t0 + Duration::from_millis(40);
     let _ = core.step(
         Event::Chain {
@@ -11099,6 +11135,131 @@ fn fastlane_taker_folds_contingent_bid_into_min_amount_out_while_pga_does_not() 
         fl_trade_min_out, fl_floor,
         "FastLane Trade.minAmountOut must match bid-adjusted minAmountOutFloor"
     );
+
+    // Verify the FastLane `outer_gas_limit` was budgeted upfront before pricing (no post-pricing
+    // bump invalidating `TakerFireDecision::max_allowed_tip_wei`) and covers the patched calldata!
+    {
+        use crate::strategy::{ExecutionPricer, StandardStrategy};
+        struct CapturingPricer {
+            inner: crate::strategy::DefaultExecutionPricer,
+            priced_gas: Arc<std::sync::atomic::AtomicU64>,
+            priced_max_tip: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl ExecutionPricer for CapturingPricer {
+            fn name(&self) -> &'static str {
+                "capturing-pricer"
+            }
+            fn price_maker(
+                &mut self,
+                world: &WorldState,
+                route: &carlo_core::cadence::UpdateRoute,
+                target_block: u64,
+                valid_until_block: u64,
+                gas_limit: u64,
+                target_fastlane: Option<bool>,
+            ) -> carlo_core::execution::MakerExecutionPrice {
+                self.inner.price_maker(
+                    world,
+                    route,
+                    target_block,
+                    valid_until_block,
+                    gas_limit,
+                    target_fastlane,
+                )
+            }
+            fn price_taker(
+                &mut self,
+                world: &WorldState,
+                pair_label: &str,
+                target_block: u64,
+                inputs: carlo_core::taker::TakerFireInputs,
+            ) -> carlo_core::taker::TakerFireDecision {
+                self.priced_gas
+                    .store(inputs.outer_gas_limit, Ordering::Relaxed);
+                let dec = self.inner.price_taker(world, pair_label, target_block, inputs);
+                self.priced_max_tip
+                    .store(dec.max_allowed_tip_wei as u64, Ordering::Relaxed);
+                dec
+            }
+            fn price_maintenance(
+                &mut self,
+                world: &WorldState,
+                kind: carlo_core::execution::MaintenanceTxKind,
+                gas_limit: u64,
+            ) -> carlo_core::execution::TxFeeQuote {
+                self.inner.price_maintenance(world, kind, gas_limit)
+            }
+        }
+
+        let mut cfg = base_config();
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.fastlane_bid_pct = 0.25;
+        cfg.taker.max_fastlane_bid_mon = 50.0;
+        cfg.cadence.fastlane.enabled = true;
+        let (mut w, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+        w.leader.update(
+            &[crate::leader::LeaderBlockInfo {
+                block_number: 101,
+                round: Some(101),
+                epoch: Some(1),
+                leader_id: Some(1),
+                leader_secp_pubkey: None,
+                leader_coinbase: None,
+                fastlane_enabled: true,
+            }],
+            t0,
+        );
+        let priced_gas = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let priced_max_tip = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let strat = StandardStrategy::defaults(&cfg).with_pricer(CapturingPricer {
+            inner: crate::strategy::DefaultExecutionPricer::new(),
+            priced_gas: Arc::clone(&priced_gas),
+            priced_max_tip: Arc::clone(&priced_max_tip),
+        });
+        let mut core = EngineCore::new(w, strat);
+        let cmds = core.step(Event::TimerTick, t0, now_ns);
+        let emitted = cmds
+            .into_iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d)
+                }
+                _ => None,
+            })
+            .expect("FastLane taker swap must emit");
+        assert_eq!(
+            emitted.gas_limit,
+            priced_gas.load(Ordering::Relaxed),
+            "emitted FastLane outer_gas_limit must match the exact gas limit priced in TakerFireDecision"
+        );
+        // Verify actual patched calldata gas fits within `emitted.gas_limit`.
+        let (_, _, patched_swap_direct) = decode_submitted_moose_taker_inner(&emitted.calldata);
+        let (_, _, _, _, _, _, exec_gas, _) = decode_swap_direct_header(&patched_swap_direct);
+        let actual_moose_tx_gas = carlo_core::taker::compute_moose_swap_direct_tx_gas(
+            u64::from(exec_gas),
+            925_000,
+            &patched_swap_direct,
+        );
+        let actual_outer_gas = carlo_core::taker::compute_taker_outer_gas_limit_with_buffer(
+            actual_moose_tx_gas,
+            u64::from(exec_gas),
+            925_000,
+            cfg.taker.wrapper_gas_overhead,
+            true,
+            false,
+        )
+        .max(carlo_core::taker::prague_calldata_floor_gas(
+            &emitted.calldata,
+            512 + 512,
+        ));
+        assert!(
+            emitted.gas_limit >= actual_outer_gas,
+            "upfront budgeted outer_gas_limit ({}) must cover patched calldata gas ({})",
+            emitted.gas_limit,
+            actual_outer_gas
+        );
+        assert!(priced_max_tip.load(Ordering::Relaxed) > 0);
+    }
 }
 
 #[test]
@@ -11327,4 +11488,280 @@ fn taker_post_fill_uses_anchor_block_guard_instead_of_restarting_cooldown() {
         )),
         "rollback to block 100 must clear last_fill_block so block-100 depth is tradeable again"
     );
+}
+
+#[test]
+fn taker_fill_guard_survives_lagging_head_rpc_receipt_and_sibling_branch_replay() {
+    let t0 = Instant::now();
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let pair = TakerPairConfig {
+        token_in: "USDC".to_owned(),
+        token_out: "WMON".to_owned(),
+        monte_market_rate_key: Some("usdc_wmon_rate".to_owned()),
+        monte_onchain_price_in_key: None,
+        monte_onchain_price_out_key: None,
+        invert_rate: false,
+        monte_strategy_id: None,
+        taker_volume_buffer: Some(0.0),
+        min_trade_usd: Some(25.0),
+        max_trade_usd: Some(100.0),
+    };
+
+    // Part A: Positive RPC receipt confirms fill in block 101 while local `world.head()` is still
+    // at block 100 -> `last_fill_block` MUST NOT be deleted, and block-100 depth MUST NOT re-fire!
+    {
+        let mut cfg = base_config();
+        cfg.taker.cooldown_ms = 300;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.runtime.receipt_rpc_defer_ms = 200;
+        let (mut w, _) = setup_taker_world(cfg.clone(), pair.clone(), t0, now_ns, 22.0);
+        let (pool2, _) = sender_pool(2, 0, 100);
+        w.senders = Some(pool2);
+        let prop_amm = w.prop_amm;
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let tx1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .expect("initial taker swap must emit");
+        let tx1_hash = [0x88; 32];
+        let _ = core.step(
+            Event::TxBroadcast {
+                dispatch_id: tx1.dispatch_id,
+                client_tag: tx1.client_tag,
+                sender: tx1.assignment.address,
+                nonce: tx1.assignment.nonce,
+                tx_hash: tx1_hash,
+                sent_at: t0 + Duration::from_millis(5),
+                returned_at: t0 + Duration::from_millis(5),
+                effective_fee_cap: tx1.assignment.effective_fee_cap,
+                effective_tip_cap: tx1.assignment.effective_tip_cap,
+            },
+            t0 + Duration::from_millis(5),
+            now_ns + 5_000_000,
+        );
+        // Trigger receipt sweeper at t = 260ms so `receipt_poll_in_flight` becomes true.
+        let c_sweep = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(260),
+            now_ns + 260_000_000,
+        );
+        assert!(
+            c_sweep.iter().any(|c| matches!(
+                c,
+                Command::CheckReceipt { tx_hash, .. } if *tx_hash == tx1_hash
+            )),
+            "receipt sweeper must issue CheckReceipt"
+        );
+        // RPC receipt confirms fill in block 101 at t = 290ms while local head is STILL block 100!
+        let _ = core.step(
+            Event::RpcReceiptResolved {
+                tx_hash: tx1_hash,
+                sender: tx1.assignment.address,
+                nonce: tx1.assignment.nonce,
+                inclusion: Some(ChainTxInclusion {
+                    tx_hash: tx1_hash,
+                    sender: tx1.assignment.address,
+                    nonce: tx1.assignment.nonce,
+                    block_number: 101,
+                    proposal_id: None,
+                    tx_index: Some(0),
+                    status: true,
+                    gas_used: tx1.gas_limit,
+                    gas_limit: Some(tx1.gas_limit),
+                    effective_gas_price: 100_000_000_000,
+                    logs: vec![ChainLog {
+                        address: prop_amm,
+                        topics: vec![*topics::TAKER_EXECUTION_COMPLETED],
+                        data: vec![],
+                    }],
+                    metadata: None,
+                }),
+                timed_out: false,
+            },
+            t0 + Duration::from_millis(290),
+            now_ns + 290_000_000,
+        );
+        assert_eq!(core.world.head().unwrap().block_number, 100);
+        // At t = 305ms (dispatch cooldown elapsed), local head is still 100 and cached depth is
+        // still anchored at block 100 -> fill guard MUST hold and prevent duplicate submission!
+        let c_dup = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(305),
+            now_ns + 305_000_000,
+        );
+        assert!(
+            !c_dup.iter().any(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+            )),
+            "lagging local head below confirmed RPC fill block must NOT delete fill guard"
+        );
+    }
+
+    // Part B: Buffered taker fill on sibling proposal 101B replays during branch switch (101A ->
+    // 101B, bumping chain_epoch) BEFORE the planner's next evaluation -> planner MUST sync epoch
+    // inside `on_tx_confirmed_at_block` so the newly replayed fill guard is NOT wiped on the next
+    // planning pass!
+    {
+        let mut cfg = base_config();
+        cfg.taker.cooldown_ms = 300;
+        cfg.taker.bundle_fresh_prices = false;
+        let (mut w, pair_key) = setup_taker_world(cfg.clone(), pair, t0, now_ns, 22.0);
+        let (pool2, _) = sender_pool(2, 0, 100);
+        w.senders = Some(pool2);
+        let prop_amm = w.prop_amm;
+        let mut core = EngineCore::new(w, StandardStrategy::defaults(&cfg));
+
+        let c1 = core.step(Event::TimerTick, t0, now_ns);
+        let tx1 = c1
+            .iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .expect("initial taker swap must emit");
+        let tx1_hash = [0x99; 32];
+        let _ = core.step(
+            Event::TxBroadcast {
+                dispatch_id: tx1.dispatch_id,
+                client_tag: tx1.client_tag,
+                sender: tx1.assignment.address,
+                nonce: tx1.assignment.nonce,
+                tx_hash: tx1_hash,
+                sent_at: t0 + Duration::from_millis(5),
+                returned_at: t0 + Duration::from_millis(5),
+                effective_fee_cap: tx1.assignment.effective_fee_cap,
+                effective_tip_cap: tx1.assignment.effective_tip_cap,
+            },
+            t0 + Duration::from_millis(5),
+            now_ns + 5_000_000,
+        );
+
+        // Proposal 101A becomes active first (still in epoch 1).
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(101, 0xa1, 0x10, t0 + Duration::from_millis(50)),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(50),
+            now_ns + 50_000_000,
+        );
+
+        // Successful taker inclusion arrives for sibling proposal 101B -> buffered until 101B activates!
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::TxIncluded(ChainTxInclusion {
+                    tx_hash: tx1_hash,
+                    sender: tx1.assignment.address,
+                    nonce: tx1.assignment.nonce,
+                    block_number: 101,
+                    proposal_id: Some([0xb1; 32]),
+                    tx_index: Some(0),
+                    status: true,
+                    gas_used: tx1.gas_limit,
+                    gas_limit: Some(tx1.gas_limit),
+                    effective_gas_price: 100_000_000_000,
+                    logs: vec![ChainLog {
+                        address: prop_amm,
+                        topics: vec![*topics::TAKER_EXECUTION_COMPLETED],
+                        data: vec![],
+                    }],
+                    metadata: None,
+                }),
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(80),
+            now_ns + 80_000_000,
+        );
+
+        // Sibling proposal 101B arrives, then child 102B activates branch 101B->102B (bumping
+        // chain_epoch and replaying the buffered fill for 101B before the strategy pass!).
+        let epoch_before = core.world.chain.chain_epoch();
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(101, 0xb1, 0x10, t0 + Duration::from_millis(100)),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(100),
+            now_ns + 100_000_000,
+        );
+        let _ = core.step(
+            Event::Chain {
+                event: ChainEvent::Block {
+                    head: head_id(102, 0xb2, 0xb1, t0 + Duration::from_millis(120)),
+                    logs: vec![],
+                    snapshot: None,
+                },
+                from_fallback: false,
+            },
+            t0 + Duration::from_millis(120),
+            now_ns + 120_000_000,
+        );
+        assert!(
+            core.world.chain.chain_epoch() > epoch_before,
+            "branch switch to 101B->102B must bump chain_epoch"
+        );
+        assert!(
+            core.world.in_flight.get_by_id(tx1.dispatch_id).is_none(),
+            "buffered fill on 101B must have been replayed during branch activation"
+        );
+
+        // At t = 350ms (cooldown elapsed), deliver depth still anchored at pre-fill block 100 in
+        // the new epoch -> the replayed fill guard (`fill_block = 101`) MUST still be intact!
+        let t_check = t0 + Duration::from_millis(350);
+        let check_ns = now_ns + 350_000_000;
+        let stale_100 = make_executable_depth_snapshot(
+            pair_key.0,
+            pair_key.1,
+            5_000_000_000,
+            100,
+            [0x10; 32],
+            check_ns / 1_000_000,
+            (check_ns / 1_000_000_000) + 120,
+            0xdd,
+            vec![MooseLaneDepth {
+                max_input_raw: 5_000_000_000,
+                start_offset_wad: 0,
+                slope_wad_per_input: 100_000,
+                quad_wad_per_input2: 0,
+            }],
+            vec![crate::moose::MooseGasBand {
+                max_input_raw: 5_000_000_000,
+                gas_limit: 600_000,
+            }],
+        );
+        let c_stale = core.step(
+            Event::MooseDepthUpdated {
+                pair: pair_key,
+                epoch: core.world.chain.chain_epoch(),
+                depth: stale_100,
+            },
+            t_check,
+            check_ns,
+        );
+        assert!(
+            !c_stale.iter().any(|c| matches!(
+                c,
+                Command::SubmitTx(d) if d.kind == carlo_core::execution::TxKind::TakerSwap
+            )),
+            "branch-activation replay of a fill in block 101 must NOT be cleared by sync_chain_epoch"
+        );
+    }
 }

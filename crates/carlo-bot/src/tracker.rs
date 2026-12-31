@@ -438,7 +438,24 @@ impl PublicationTracker {
         prop_amm: &[u8; 20],
         snap: &DecodedPoolSnapshot,
         inc: &ChainTxInclusion,
-        landed_late: bool,
+        now: Instant,
+    ) -> (bool, Option<ConfirmedRiskMeta>, Option<u32>) {
+        self.on_lane_inclusion_routed(lane, dispatch_id, tx_seq, prop_amm, snap, inc, true, now)
+    }
+
+    /// Route-aware inclusion reconciler used by [`crate::core::EngineCore`]: `allow_price_revert_backoff`
+    /// is `true` only for on-time direct `pushPrices` dispatches (FastLane outer reverts, late
+    /// landings, and expired pushes never throttle routine direct heartbeats on `LANE_PRICES`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_lane_inclusion_routed(
+        &mut self,
+        lane: u8,
+        dispatch_id: u64,
+        tx_seq: Option<u16>,
+        prop_amm: &[u8; 20],
+        snap: &DecodedPoolSnapshot,
+        inc: &ChainTxInclusion,
+        allow_price_revert_backoff: bool,
         now: Instant,
     ) -> (bool, Option<ConfirmedRiskMeta>, Option<u32>) {
         let applied = inc.status && inc.has_maker_page_updated(prop_amm, lane);
@@ -463,11 +480,15 @@ impl PublicationTracker {
                     let was_side_pull = removed
                         .as_ref()
                         .is_some_and(|r| (snap.sides_mask & !r.sides_mask) != 0);
-                    // Only on-time direct reverts count as Lane 1 failures. Late landings
-                    // (past `target_block` for FastLane or past `valid_until_block`), superseded
-                    // sequences, and FastLane outer-success `RelayBidFailed` outcomes reflect
-                    // normal block/auction competition rather than a broken price lane.
-                    if !benign_supersede && !was_side_pull && !landed_late && !inc.status {
+                    // Only on-time direct reverts count as Lane 1 failures. FastLane outer reverts,
+                    // late/expired landings, superseded sequences, and FastLane outer-success
+                    // `RelayBidFailed` outcomes reflect normal block/auction competition rather
+                    // than a broken direct price lane.
+                    if !benign_supersede
+                        && !was_side_pull
+                        && allow_price_revert_backoff
+                        && !inc.status
+                    {
                         self.record_failure(LANE_PRICES, now);
                     }
                 }

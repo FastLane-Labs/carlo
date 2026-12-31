@@ -183,6 +183,7 @@ impl<S: Strategy> EngineCore<S> {
                         pair_key,
                         false,
                         None,
+                        self.world.chain.chain_epoch(),
                         self.world.now,
                     );
                 }
@@ -560,20 +561,21 @@ impl<S: Strategy> EngineCore<S> {
         if let Some(lane) = meta.publication_lane
             && let Some(snap) = self.world.pool().cloned()
         {
-            let landed_late = (meta.is_fastlane && inc.block_number > meta.target_block)
-                || meta
+            let allow_price_revert_backoff = !meta.is_fastlane
+                && meta
                     .publication_valid_until_block
-                    .is_some_and(|v| inc.block_number > v);
-            let (applied, risk_meta, confirmed_seq) = self.world.publications.on_lane_inclusion(
-                lane,
-                meta.dispatch_id,
-                meta.publication_seq,
-                &self.world.prop_amm,
-                &snap,
-                inc,
-                landed_late,
-                self.world.now,
-            );
+                    .is_none_or(|v| inc.block_number <= v);
+            let (applied, risk_meta, confirmed_seq) =
+                self.world.publications.on_lane_inclusion_routed(
+                    lane,
+                    meta.dispatch_id,
+                    meta.publication_seq,
+                    &self.world.prop_amm,
+                    &snap,
+                    inc,
+                    allow_price_revert_backoff,
+                    self.world.now,
+                );
             self.world.telemetry.on_maker_tx_outcome(
                 lane,
                 applied,
@@ -610,6 +612,7 @@ impl<S: Strategy> EngineCore<S> {
                 pair_key,
                 filled,
                 Some(inc.block_number),
+                self.world.chain.chain_epoch(),
                 self.world.now,
             );
             self.world.telemetry.on_taker_outcome(

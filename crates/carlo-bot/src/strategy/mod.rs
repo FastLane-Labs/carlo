@@ -98,13 +98,14 @@ pub trait Strategy: 'static {
     fn on_taker_dispatched(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_taker_dispatch_error(&mut self, _pair_key: ([u8; 20], [u8; 20]), _now: Instant) {}
     fn on_taker_confirmed(&mut self, _pair_key: ([u8; 20], [u8; 20]), _succeeded: bool, _now: Instant) {}
-    /// Block-aware taker confirmation callback (`block_number = Some(blk)` on inclusion, `None` on
-    /// receipt timeout). Defaults to [`Self::on_taker_confirmed`] for backwards compatibility.
+    /// Block- and epoch-aware taker confirmation callback (`block_number = Some(blk)` on inclusion,
+    /// `None` on receipt timeout). Defaults to [`Self::on_taker_confirmed`] for backwards compatibility.
     fn on_taker_confirmed_at_block(
         &mut self,
         pair_key: ([u8; 20], [u8; 20]),
         succeeded: bool,
         _block_number: Option<u64>,
+        _chain_epoch: u64,
         now: Instant,
     ) {
         self.on_taker_confirmed(pair_key, succeeded, now);
@@ -724,10 +725,11 @@ impl Strategy for StandardStrategy {
         pair_key: ([u8; 20], [u8; 20]),
         succeeded: bool,
         block_number: Option<u64>,
+        chain_epoch: u64,
         now: Instant,
     ) {
         self.taker
-            .on_tx_confirmed_at_block(pair_key, succeeded, block_number, now);
+            .on_tx_confirmed_at_block(pair_key, succeeded, block_number, chain_epoch, now);
     }
 
     fn on_risk_confirmed(&mut self, risk_seq: u32, block_number: u64) {
