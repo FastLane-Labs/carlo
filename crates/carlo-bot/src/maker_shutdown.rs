@@ -421,11 +421,9 @@ impl MakerShutdownController {
                 effective_tip_cap: tip_wei,
                 is_fastlane: false,
             };
-            let outcome = if self.transport.supports_sync(&env) {
-                self.transport.send_raw_tx_sync(&env)
-            } else {
-                self.transport.send_raw_tx(&env).await
-            };
+            let outcome =
+                crate::runtime::broadcaster::send_signed_envelope(self.transport.as_ref(), &env)
+                    .await;
             match outcome {
                 TxSubmitOutcome::Accepted | TxSubmitOutcome::AlreadyKnown { .. } => {}
                 TxSubmitOutcome::DeliveryUnknown { reason } => {
@@ -1739,6 +1737,203 @@ mod tests {
             srv.abort();
             res.expect("runtime must return Ok(()) after confirmed shutdown");
             assert_eq!(sent.lock().unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn shutdown_controller_honors_split_send_transport_and_retries_capacity_exhaustion() {
+        use crate::runtime::broadcaster::{TxSubmitPermit, TxWriteStage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SplitOnlyBoundedTransport {
+            state: Arc<StdMutex<MockChainState>>,
+            sent: Arc<StdMutex<Vec<SignedTxEnvelope>>>,
+            reject_first: AtomicUsize,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: usize,
+            reserves: AtomicUsize,
+            split_writes: AtomicUsize,
+        }
+
+        impl TxTransport for SplitOnlyBoundedTransport {
+            fn name(&self) -> &'static str {
+                "split-only-shutdown-transport"
+            }
+
+            fn try_reserve_submit(
+                &self,
+                _env: &SignedTxEnvelope,
+            ) -> std::result::Result<TxSubmitPermit, Cow<'static, str>> {
+                self.reserves.fetch_add(1, Ordering::AcqRel);
+                let rem = self.reject_first.load(Ordering::Acquire);
+                if rem > 0
+                    && self
+                        .reject_first
+                        .compare_exchange(rem, rem - 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    return Err(Cow::Borrowed("shutdown test transport saturated"));
+                }
+                let prev = self.in_flight.fetch_add(1, Ordering::AcqRel);
+                if prev >= self.max_in_flight {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err(Cow::Borrowed("in-flight limit reached"));
+                }
+                Ok(TxSubmitPermit::from_atomic_slot(Arc::clone(&self.in_flight)))
+            }
+
+            fn supports_split_send(&self, _env: &SignedTxEnvelope) -> bool {
+                true
+            }
+
+            fn begin_send_raw_tx(
+                &self,
+                env: &SignedTxEnvelope,
+                permit: TxSubmitPermit,
+            ) -> TxWriteStage {
+                self.split_writes.fetch_add(1, Ordering::AcqRel);
+                let env_c = env.clone();
+                let state = Arc::clone(&self.state);
+                let sent = Arc::clone(&self.sent);
+                let written_at = Instant::now();
+                TxWriteStage::PendingAck {
+                    written_at: Some(written_at),
+                    ack: Box::pin(async move {
+                        let _permit = permit;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        sent.lock().unwrap().push(env_c.clone());
+                        let mut st = state.lock().unwrap();
+                        let mut cb = st.on_send_advance.take();
+                        if let Some(f) = cb.as_mut() {
+                            f(&mut st, &env_c);
+                        }
+                        st.on_send_advance = cb;
+                        TxSubmitOutcome::Accepted
+                    }),
+                }
+            }
+
+            fn send_raw_tx<'a>(
+                &'a self,
+                _env: &'a SignedTxEnvelope,
+            ) -> BoxFuture<'a, TxSubmitOutcome> {
+                panic!("split-only transport must not fall back to send_raw_tx")
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let p0 = encode_price_usd(1.0).unwrap();
+            let blk100 = MockBlock {
+                number: 100,
+                hash: [0x20; 32],
+                base_fee_wei: 50_000_000_000,
+                control: build_control_word(1, 1, 5, 100, 0x03, false, true),
+                metadata: build_metadata_word(2),
+                price_words: vec![build_price_word(p0, 0)],
+            };
+            let mut st = MockChainState {
+                latest: blk100.clone(),
+                finalized: blk100.clone(),
+                by_hash: HashMap::new(),
+                by_number: HashMap::new(),
+                nonce: 3,
+                on_send_advance: Some(Box::new(|st, env| {
+                    let (seq, enabled, sides, _, _) = decode_push_prices_from_raw_tx(&env.raw_tx);
+                    let next_num = st.latest.number + 1;
+                    let mut h = [0u8; 32];
+                    h[0] = next_num as u8;
+                    let blk = MockBlock {
+                        number: next_num,
+                        hash: h,
+                        base_fee_wei: 50_000_000_000,
+                        control: build_control_word(1, 1, seq, next_num as u32, sides, false, enabled),
+                        metadata: build_metadata_word(2),
+                        price_words: st.latest.price_words.clone(),
+                    };
+                    st.record_block(blk.clone());
+                    st.latest = blk.clone();
+                    st.finalized = blk;
+                    st.nonce += 1;
+                })),
+            };
+            st.record_block(blk100);
+            let state = Arc::new(StdMutex::new(st));
+            let sent = Arc::new(StdMutex::new(Vec::new()));
+            let (url, srv) = spawn_mock_rpc(Arc::clone(&state)).await;
+
+            let rpc = RpcClient::new(vec![url]).unwrap();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let transport = Arc::new(SplitOnlyBoundedTransport {
+                state: Arc::clone(&state),
+                sent: Arc::clone(&sent),
+                reject_first: AtomicUsize::new(1),
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: 1,
+                reserves: AtomicUsize::new(0),
+                split_writes: AtomicUsize::new(0),
+            });
+            let ctrl = MakerShutdownController::new(
+                rpc,
+                Arc::clone(&transport) as Arc<dyn TxTransport>,
+                vec![test_signer()],
+                MakerShutdownConfig {
+                    prop_amm: [0x42; 20],
+                    chain_id: 143,
+                    gas: carlo_core::config::GasConfig::default(),
+                    replacement_bump_pct: 15,
+                    validity_blocks: 16,
+                    fastlane_gas_overhead: 150_000,
+                    timeout: Some(Duration::from_secs(2)),
+                    poll_interval: Duration::from_millis(10),
+                },
+            );
+
+            // Startup disable: first attempt hits capacity rejection, second succeeds via split-send!
+            let confirmed = ctrl
+                .confirm_disabled("startup", 6)
+                .await
+                .expect("startup disable must recover from capacity saturation via split-send");
+            assert_eq!(confirmed.sequence, 7);
+            assert!(
+                transport.reserves.load(Ordering::Acquire) >= 2,
+                "must call try_reserve_submit and retry after capacity rejection"
+            );
+            assert_eq!(transport.split_writes.load(Ordering::Acquire), 1);
+            assert_eq!(
+                in_flight.load(Ordering::Acquire),
+                0,
+                "capacity permit must be released once PendingAck finishes"
+            );
+            assert_eq!(sent.lock().unwrap().len(), 1);
+
+            // Re-enable pool and verify shutdown phase also uses split-send cleanly!
+            {
+                let mut st = state.lock().unwrap();
+                let blk102 = MockBlock {
+                    number: 102,
+                    hash: [0x22; 32],
+                    base_fee_wei: 50_000_000_000,
+                    control: build_control_word(1, 1, 8, 102, 0x03, false, true),
+                    metadata: build_metadata_word(2),
+                    price_words: st.latest.price_words.clone(),
+                };
+                st.record_block(blk102.clone());
+                st.latest = blk102.clone();
+                st.finalized = blk102;
+            }
+            let confirmed_shutdown = ctrl
+                .confirm_disabled("shutdown", 8)
+                .await
+                .expect("shutdown disable must succeed via split-send");
+            assert_eq!(confirmed_shutdown.sequence, 9);
+            assert_eq!(transport.split_writes.load(Ordering::Acquire), 2);
+            assert_eq!(in_flight.load(Ordering::Acquire), 0);
+
+            srv.abort();
         });
     }
 }

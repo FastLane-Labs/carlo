@@ -9,6 +9,8 @@ use carlo_core::execution::{TxRouteIntent, wait_until_send_at_cancellable};
 use carlo_core::signer::Eip1559Tx;
 use carlo_core::wire::encode_fastlane_flash_bid_with_flags;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
+use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -16,16 +18,184 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{debug, warn};
 
+struct AtomicSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for AtomicSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum PermitInner {
+    None,
+    AtomicDec { _guard: AtomicSlotGuard },
+    Guard(Box<dyn Any + Send>),
+}
+
+/// Nonblocking RAII capacity reservation returned by [`TxTransport::try_reserve_submit`].
+///
+/// Unlimited transports return [`Self::none`] with zero heap allocation and zero drop overhead.
+/// Bounded transports return [`Self::from_atomic_slot`] (zero heap allocation, decrementing a
+/// shared in-flight counter on drop) or [`Self::from_guard`] (wrapping any `Send + 'static` guard
+/// such as `tokio::sync::OwnedSemaphorePermit` or a connection-pool ticket), ensuring reserved
+/// capacity is returned automatically on every abort, exclusive-claim loss, or completion.
+pub struct TxSubmitPermit(PermitInner);
+
+impl TxSubmitPermit {
+    /// Zero-allocation no-op permit for transports without explicit submission limits.
+    #[inline]
+    pub const fn none() -> Self {
+        Self(PermitInner::None)
+    }
+
+    /// Returns `true` if this is a zero-cost [`Self::none`] no-op permit.
+    #[inline]
+    pub const fn is_none(&self) -> bool {
+        matches!(self.0, PermitInner::None)
+    }
+
+    /// Zero-allocation permit that decrements `counter` (`fetch_sub(1, Ordering::AcqRel)`) on drop.
+    #[inline]
+    pub fn from_atomic_slot(counter: Arc<AtomicUsize>) -> Self {
+        Self(PermitInner::AtomicDec {
+            _guard: AtomicSlotGuard(counter),
+        })
+    }
+
+    /// Wraps any `Send + 'static` RAII guard whose `Drop` returns reserved transport capacity.
+    #[inline]
+    pub fn from_guard<G: Send + 'static>(guard: G) -> Self {
+        Self(PermitInner::Guard(Box::new(guard)))
+    }
+
+    /// Unwraps a typed guard previously stored via [`Self::from_guard`], returning `None` (and
+    /// preserving the permit's drop behavior) if the stored permit has a different type.
+    #[inline]
+    pub fn into_guard<G: Send + 'static>(mut self) -> Option<G> {
+        match std::mem::replace(&mut self.0, PermitInner::None) {
+            PermitInner::Guard(boxed) => match boxed.downcast::<G>() {
+                Ok(g) => Some(*g),
+                Err(orig) => {
+                    self.0 = PermitInner::Guard(orig);
+                    None
+                }
+            },
+            other => {
+                self.0 = other;
+                None
+            }
+        }
+    }
+}
+
+/// Result of entering a split-phase transport via [`TxTransport::begin_send_raw_tx`].
+///
+/// Separates immediate socket/relay writes (capturing optional `written_at`) from asynchronous
+/// acknowledgment reads so neither OS signing workers nor scheduled release tasks block waiting on
+/// network replies.
+pub enum TxWriteStage {
+    /// Submission completed inline (e.g. immediate write error or fire-and-forget write).
+    Completed {
+        written_at: Option<Instant>,
+        outcome: TxSubmitOutcome,
+    },
+    /// Write initiated / flushed; broadcaster awaits `ack` asynchronously without stalling workers.
+    PendingAck {
+        written_at: Option<Instant>,
+        ack: BoxFuture<'static, TxSubmitOutcome>,
+    },
+}
+
+/// Opt-in per-stage timing breakdown delivered to [`TxJournalSink::on_tx_result_with_timings`]
+/// when [`TxJournalSink::wants_timings`] returns `true`.
+///
+/// Stack-allocated `Copy` value (zero heap allocations). When `wants_timings()` is `false` (the
+/// default), [`TxBroadcaster`] skips capturing pre-dispatch timestamps entirely.
+#[derive(Clone, Copy, Debug)]
+pub struct TxBroadcastTimings {
+    /// When [`TxBroadcaster::submit`] accepted the dispatch into the worker queue.
+    pub queued_at: Option<Instant>,
+    /// When an OS signer worker picked up the dispatch to begin encoding and signing.
+    pub sign_started_at: Option<Instant>,
+    /// When EIP-1559 signing completed on the OS worker thread.
+    pub signed_at: Option<Instant>,
+    /// Scheduled release target when the dispatch specified `send_at: Some(...)`.
+    pub scheduled_send_at: Option<Instant>,
+    /// True transport entry timestamp (matches `sent_at` passed to `on_tx_dispatched`).
+    pub dispatched_at: Instant,
+    /// Optional socket/transport write completion timestamp reported by split-phase transports.
+    pub written_at: Option<Instant>,
+    /// When the transport call or asynchronous acknowledgment completed.
+    pub returned_at: Instant,
+}
+
+impl TxBroadcastTimings {
+    /// Queue entry to signing start (worker saturation).
+    #[inline]
+    pub fn queue_wait(&self) -> Option<Duration> {
+        Some(self.sign_started_at?.saturating_duration_since(self.queued_at?))
+    }
+
+    /// Signing start to signing completion (signing overhead).
+    #[inline]
+    pub fn sign_duration(&self) -> Option<Duration> {
+        Some(self.signed_at?.saturating_duration_since(self.sign_started_at?))
+    }
+
+    /// Scheduled release target to transport entry (scheduling accuracy).
+    #[inline]
+    pub fn release_to_dispatch(&self) -> Option<Duration> {
+        Some(self.dispatched_at.saturating_duration_since(self.scheduled_send_at?))
+    }
+
+    /// Transport entry to socket write completion (connection, serialization, and write overhead).
+    #[inline]
+    pub fn dispatch_to_write(&self) -> Option<Duration> {
+        Some(self.written_at?.saturating_duration_since(self.dispatched_at))
+    }
+
+    /// Socket write completion to acknowledgment (RPC response latency).
+    #[inline]
+    pub fn write_to_ack(&self) -> Option<Duration> {
+        Some(self.returned_at.saturating_duration_since(self.written_at?))
+    }
+
+    /// End-to-end transport entry to acknowledgment duration.
+    #[inline]
+    pub fn dispatch_to_ack(&self) -> Duration {
+        self.returned_at.saturating_duration_since(self.dispatched_at)
+    }
+}
+
 /// Pluggable raw transaction transport (default: [`RpcTxTransport`]).
 ///
 /// Implement [`Self::send_raw_tx`] for async HTTP/WebSocket relays (dispatched off the OS signer
-/// thread onto Tokio so workers never stall on network responses), or additionally override
-/// [`Self::supports_sync`] + [`Self::send_raw_tx_sync`] for raw TCP/IPC socket transports that
-/// execute synchronously on the OS signer thread without a Tokio hop.
+/// thread onto Tokio so workers never stall on network responses), override
+/// [`Self::supports_sync`] + [`Self::send_raw_tx_sync`] for fully synchronous socket transports,
+/// or override [`Self::supports_split_send`] + [`Self::begin_send_raw_tx`] to perform immediate
+/// writes while awaiting RPC acknowledgments asynchronously.
+///
+/// Bounded transports may additionally override [`Self::try_reserve_submit`] to admit capacity at
+/// release time BEFORE final cancellation checks, `exclusive_claim`, `sent_at`, and
+/// [`TxJournalSink::on_tx_dispatched`].
 pub trait TxTransport: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, TxSubmitOutcome>;
+
+    /// Optional nonblocking capacity admission checked right at release time, BEFORE final
+    /// epoch/cancel checks, `exclusive_claim`, `sent_at`, and [`TxJournalSink::on_tx_dispatched`].
+    ///
+    /// Parked future `send_at` sends do not hold permits while waiting. Returning `Err` rejects
+    /// this leg locally (`sent_at = None`) without consuming `exclusive_claim`, leaving any viable
+    /// exclusive sibling eligible to send. Returning `Ok(permit)` ties capacity lifetime to this
+    /// send attempt so every abort or completion releases it automatically.
+    fn try_reserve_submit(
+        &self,
+        _env: &SignedTxEnvelope,
+    ) -> std::result::Result<TxSubmitPermit, Cow<'static, str>> {
+        Ok(TxSubmitPermit::none())
+    }
 
     /// Pure mode selector checked BEFORE any dispatch side effects (`exclusive_claim`, `sent_at`,
     /// and [`TxJournalSink::on_tx_dispatched`]). Override to return `true` when implementing
@@ -41,6 +211,30 @@ pub trait TxTransport: Send + Sync + 'static {
             "TxTransport::supports_sync returned true without overriding send_raw_tx_sync",
         )
     }
+
+    /// Pure mode selector for split-phase transports that write bytes immediately and process
+    /// acknowledgments asynchronously via [`Self::begin_send_raw_tx`]. Checked BEFORE dispatch
+    /// side effects; takes precedence over [`Self::supports_sync`] when `true`.
+    fn supports_split_send(&self, _env: &SignedTxEnvelope) -> bool {
+        false
+    }
+
+    /// Split-phase submission path entered immediately after final authorization and exclusive
+    /// claim (with zero Tokio hop on the immediate worker path, and zero `.await` between claim
+    /// and transport entry on scheduled sends). Receives the [`TxSubmitPermit`] acquired from
+    /// [`Self::try_reserve_submit`].
+    fn begin_send_raw_tx(
+        &self,
+        _env: &SignedTxEnvelope,
+        _permit: TxSubmitPermit,
+    ) -> TxWriteStage {
+        TxWriteStage::Completed {
+            written_at: None,
+            outcome: TxSubmitOutcome::not_sent(
+                "TxTransport::supports_split_send returned true without overriding begin_send_raw_tx",
+            ),
+        }
+    }
 }
 
 /// Optional asynchronous/non-blocking transaction lifecycle observer (e.g., crash-recovery journal
@@ -50,6 +244,13 @@ pub trait TxTransport: Send + Sync + 'static {
 /// authorization and before awaiting the network response, so crash-recovery sinks observe
 /// in-flight sends immediately without waiting for HTTP RTT). Keep implementations non-blocking.
 pub trait TxJournalSink: Send + Sync + 'static {
+    /// Return `true` to opt into capturing per-stage queue/signing/scheduling/write timings and
+    /// receiving [`Self::on_tx_result_with_timings`]. Default `false` incurs zero extra clock
+    /// reads on the default path.
+    fn wants_timings(&self) -> bool {
+        false
+    }
+
     /// Invoked right as `sent_at` is stamped and the raw transport call is entered.
     fn on_tx_dispatched(&self, _env: &SignedTxEnvelope, _sent_at: Instant) {}
 
@@ -61,6 +262,17 @@ pub trait TxJournalSink: Send + Sync + 'static {
         _returned_at: Instant,
         _error: Option<&str>,
     ) {
+    }
+
+    /// Invoked instead of [`Self::on_tx_result`] when [`Self::wants_timings`] returns `true`.
+    /// Defaults to forwarding to [`Self::on_tx_result`].
+    fn on_tx_result_with_timings(
+        &self,
+        env: &SignedTxEnvelope,
+        timings: &TxBroadcastTimings,
+        error: Option<&str>,
+    ) {
+        self.on_tx_result(env, timings.dispatched_at, timings.returned_at, error);
     }
 }
 
@@ -94,16 +306,50 @@ impl TxTransport for RpcTxTransport {
     }
 }
 
+struct QueuedDispatch {
+    job: TxDispatch,
+    queued_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreDispatchTimings {
+    queued_at: Option<Instant>,
+    sign_started_at: Option<Instant>,
+    signed_at: Option<Instant>,
+    scheduled_send_at: Option<Instant>,
+}
+
+impl PreDispatchTimings {
+    #[inline]
+    fn finish(
+        self,
+        dispatched_at: Instant,
+        written_at: Option<Instant>,
+        returned_at: Instant,
+    ) -> TxBroadcastTimings {
+        TxBroadcastTimings {
+            queued_at: self.queued_at,
+            sign_started_at: self.sign_started_at,
+            signed_at: self.signed_at,
+            scheduled_send_at: self.scheduled_send_at,
+            dispatched_at,
+            written_at,
+            returned_at,
+        }
+    }
+}
+
 /// Dedicated multi-threaded signing, precision-release, and broadcast worker pool backed by a
 /// shared lock-free work-stealing queue (no blind round-robin head-of-line blocking, and future
 /// `send_at` sleeps are offloaded after signing so OS signer workers are never starved!).
 pub struct TxBroadcaster {
-    queue_tx: Option<Sender<TxDispatch>>,
+    queue_tx: Option<Sender<QueuedDispatch>>,
     handles: Vec<JoinHandle<()>>,
     active_epoch: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     in_flight_async: Arc<AtomicUsize>,
+    capture_timings: bool,
     event_tx: EventSender,
 }
 
@@ -141,12 +387,13 @@ impl TxBroadcaster {
     ) -> Self {
         let count = worker_count.clamp(1, 32);
         let queue_cap = count.saturating_mul(128).max(128);
-        let (queue_tx, queue_rx): (Sender<TxDispatch>, Receiver<TxDispatch>) =
+        let (queue_tx, queue_rx): (Sender<QueuedDispatch>, Receiver<QueuedDispatch>) =
             crossbeam_channel::bounded(queue_cap);
         let mut handles = Vec::with_capacity(count);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
         let in_flight_async = Arc::new(AtomicUsize::new(0));
+        let capture_timings = journal.wants_timings();
 
         for idx in 0..count {
             let rx = queue_rx.clone();
@@ -169,9 +416,11 @@ impl TxBroadcaster {
                         warn!(worker = idx, cpu, error = %err, "failed pinning tx worker CPU");
                     }
                     let mut rlp_scratch = Vec::with_capacity(1024);
-                    while let Ok(job) = rx.recv() {
+                    while let Ok(queued) = rx.recv() {
                         run_single_dispatch(
-                            job,
+                            queued.job,
+                            queued.queued_at,
+                            capture_timings,
                             &mut rlp_scratch,
                             &epoch,
                             &shutdown_c,
@@ -197,6 +446,7 @@ impl TxBroadcaster {
             shutdown,
             shutdown_notify,
             in_flight_async,
+            capture_timings,
             event_tx,
         }
     }
@@ -212,12 +462,16 @@ impl TxBroadcaster {
     /// [`Event::TxBroadcastFailed`] on Core's dedicated internal outcome lane so Core never leaks
     /// a reserved EOA or loses a rejection even when external ingress lanes are full.
     pub fn submit(&mut self, job: TxDispatch) {
+        let queued = QueuedDispatch {
+            job,
+            queued_at: self.capture_timings.then(Instant::now),
+        };
         let rejected = match self.queue_tx.as_ref() {
-            Some(tx) => match tx.try_send(job) {
+            Some(tx) => match tx.try_send(queued) {
                 Ok(()) => return,
-                Err(TrySendError::Full(j)) | Err(TrySendError::Disconnected(j)) => j,
+                Err(TrySendError::Full(q)) | Err(TrySendError::Disconnected(q)) => q.job,
             },
-            None => job,
+            None => queued.job,
         };
         warn!(
             dispatch_id = rejected.dispatch_id,
@@ -308,9 +562,29 @@ fn emit_abort(
     });
 }
 
+#[inline]
+fn emit_capacity_rejected(event_tx: &EventSender, env: &SignedTxEnvelope, reason: Cow<'static, str>) {
+    event_tx.send_outcome(Event::TxBroadcastFailed {
+        dispatch_id: env.dispatch_id,
+        client_tag: env.client_tag,
+        sender: env.sender,
+        nonce: env.nonce,
+        aborted_by_epoch: false,
+        failure_kind: TxFailureKind::NotSent,
+        error: reason.into_owned(),
+        fee_cap: env.effective_fee_cap,
+        tip_cap: env.effective_tip_cap,
+        tx_hash: Some(env.tx_hash),
+        sent_at: None,
+        returned_at: None,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_dispatch(
     job: TxDispatch,
+    queued_at: Option<Instant>,
+    capture_timings: bool,
     rlp_scratch: &mut Vec<u8>,
     active_epoch: &Arc<AtomicU64>,
     shutdown: &Arc<AtomicBool>,
@@ -344,6 +618,8 @@ fn run_single_dispatch(
         );
         return;
     }
+
+    let sign_started_at = capture_timings.then(Instant::now);
 
     // 2. Wrap into FastLane `flashExecutionBid` if requested.
     let (to, data, value, is_fastlane) = match job.route {
@@ -408,6 +684,14 @@ fn run_single_dispatch(
         }
     };
 
+    let signed_at = capture_timings.then(Instant::now);
+    let pre_timings = PreDispatchTimings {
+        queued_at,
+        sign_started_at,
+        signed_at,
+        scheduled_send_at: job.send_at,
+    };
+
     let envelope = SignedTxEnvelope {
         dispatch_id: job.dispatch_id,
         client_tag,
@@ -427,7 +711,8 @@ fn run_single_dispatch(
     let exclusive_claim = job.exclusive_claim;
 
     // 4. If `send_at` lies beyond `spin_window`, offload waiting onto Tokio immediately so this OS
-    //    signer worker is FREE to sign urgent immediate transactions without ever being starved!
+    //    signer worker is FREE to sign urgent immediate transactions without ever being starved,
+    //    and without holding any transport capacity permit while parked!
     let is_future_wait = job
         .send_at
         .is_some_and(|dl| dl.saturating_duration_since(Instant::now()) > spin_window);
@@ -471,7 +756,8 @@ fn run_single_dispatch(
                 }
             }
             // Tight spin for the final `<= spin_window` followed immediately (zero `.await`!) by
-            // final authorization, exclusive claim, true entry timestamp, and transport entry.
+            // capacity reservation, final authorization, exclusive claim, true entry timestamp,
+            // and transport entry.
             if !wait_until_send_at_cancellable(
                 deadline,
                 &epoch_c,
@@ -496,6 +782,8 @@ fn run_single_dispatch(
             }
             execute_guarded_transport_async(
                 envelope,
+                pre_timings,
+                capture_timings,
                 job_epoch,
                 &epoch_c,
                 cancel.as_deref(),
@@ -549,15 +837,41 @@ fn run_single_dispatch(
         return;
     }
 
-    // 6. Fast path for synchronous transports (zero Tokio hop): mode is declared upfront via
-    //    `supports_sync` so authorization, exclusive claim, `sent_at`, and `on_tx_dispatched`
-    //    execute in one exact pre-send sequence starting from the very first transaction!
-    if transport.supports_sync(&envelope) {
+    // 6. Fast path for split-phase or synchronous transports (zero Tokio hop before socket write):
+    //    mode is declared upfront so capacity admission, final abort check, exclusive claim,
+    //    `sent_at`, and `on_tx_dispatched` execute in one exact contiguous pre-send sequence!
+    let split = transport.supports_split_send(&envelope);
+    let sync = !split && transport.supports_sync(&envelope);
+    if split || sync {
+        let permit = match transport.try_reserve_submit(&envelope) {
+            Ok(p) => p,
+            Err(reason) => {
+                emit_capacity_rejected(event_tx, &envelope, reason);
+                return;
+            }
+        };
+        if !permit.is_none() && is_aborted_flags(job_epoch, active_epoch, cancel.as_deref(), shutdown)
+        {
+            drop(permit);
+            emit_abort(
+                event_tx,
+                envelope.dispatch_id,
+                envelope.client_tag,
+                envelope.sender,
+                envelope.nonce,
+                envelope.effective_fee_cap,
+                envelope.effective_tip_cap,
+                Some(envelope.tx_hash),
+                "aborted before broadcast: epoch advanced, cancelled, or shutting down",
+            );
+            return;
+        }
         if let Some(claim) = exclusive_claim.as_deref()
             && claim
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
+            drop(permit);
             emit_abort(
                 event_tx,
                 envelope.dispatch_id,
@@ -573,23 +887,62 @@ fn run_single_dispatch(
         }
         let sent_at = Instant::now();
         journal.on_tx_dispatched(&envelope, sent_at);
-        let sync_res = transport.send_raw_tx_sync(&envelope);
-        let returned_at = Instant::now();
-        emit_broadcast_outcome(
-            sync_res,
-            &envelope,
-            sent_at,
-            returned_at,
-            journal.as_ref(),
-            event_tx,
-        );
+        if split {
+            match transport.begin_send_raw_tx(&envelope, permit) {
+                TxWriteStage::Completed {
+                    written_at,
+                    outcome,
+                } => {
+                    let returned_at = Instant::now();
+                    emit_broadcast_outcome(
+                        outcome,
+                        &envelope,
+                        pre_timings.finish(sent_at, written_at, returned_at),
+                        capture_timings,
+                        journal.as_ref(),
+                        event_tx,
+                    );
+                }
+                TxWriteStage::PendingAck { written_at, ack } => {
+                    let in_flight_c = Arc::clone(in_flight_async);
+                    let journal_c = Arc::clone(journal);
+                    let event_tx_c = event_tx.clone();
+                    in_flight_c.fetch_add(1, Ordering::AcqRel);
+                    rt_handle.spawn(async move {
+                        let res = ack.await;
+                        let returned_at = Instant::now();
+                        emit_broadcast_outcome(
+                            res,
+                            &envelope,
+                            pre_timings.finish(sent_at, written_at, returned_at),
+                            capture_timings,
+                            journal_c.as_ref(),
+                            &event_tx_c,
+                        );
+                        in_flight_c.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+            }
+        } else {
+            let sync_res = transport.send_raw_tx_sync(&envelope);
+            drop(permit);
+            let returned_at = Instant::now();
+            emit_broadcast_outcome(
+                sync_res,
+                &envelope,
+                pre_timings.finish(sent_at, None, returned_at),
+                capture_timings,
+                journal.as_ref(),
+                event_tx,
+            );
+        }
         return;
     }
 
     // 7. Non-blocking async transport path: spawn onto Tokio so this OS signer worker is
-    //    IMMEDIATELY free. All final invalidation guards (epoch, cancel, shutdown), exclusive
-    //    claim, `sent_at` timestamp, and `journal.on_tx_dispatched` execute INSIDE the spawned
-    //    task with ZERO `.await` between authorization and transport entry!
+    //    IMMEDIATELY free. Capacity admission, final invalidation guards (epoch, cancel,
+    //    shutdown), exclusive claim, `sent_at` timestamp, and `journal.on_tx_dispatched` execute
+    //    INSIDE the spawned task with ZERO `.await` before transport entry!
     let epoch_c = Arc::clone(active_epoch);
     let shutdown_c = Arc::clone(shutdown);
     let in_flight_c = Arc::clone(in_flight_async);
@@ -600,6 +953,8 @@ fn run_single_dispatch(
     rt_handle.spawn(async move {
         execute_guarded_transport_async(
             envelope,
+            pre_timings,
+            capture_timings,
             job_epoch,
             &epoch_c,
             cancel.as_deref(),
@@ -614,11 +969,13 @@ fn run_single_dispatch(
     });
 }
 
-/// Final authorization + claim + timestamp + dispatch boundary executed with ZERO `.await`
-/// between the final epoch/cancel/shutdown guard and transport entry!
+/// Capacity admission + final authorization + claim + timestamp + dispatch boundary executed with
+/// ZERO `.await` between admission, final guards, exclusive claim, and transport entry!
 #[allow(clippy::too_many_arguments)]
 async fn execute_guarded_transport_async(
     envelope: SignedTxEnvelope,
+    pre_timings: PreDispatchTimings,
+    capture_timings: bool,
     job_epoch: u64,
     active_epoch: &AtomicU64,
     cancel: Option<&AtomicBool>,
@@ -642,11 +999,34 @@ async fn execute_guarded_transport_async(
         );
         return;
     }
+    let permit = match transport.try_reserve_submit(&envelope) {
+        Ok(p) => p,
+        Err(reason) => {
+            emit_capacity_rejected(event_tx, &envelope, reason);
+            return;
+        }
+    };
+    if !permit.is_none() && is_aborted_flags(job_epoch, active_epoch, cancel, shutdown) {
+        drop(permit);
+        emit_abort(
+            event_tx,
+            envelope.dispatch_id,
+            envelope.client_tag,
+            envelope.sender,
+            envelope.nonce,
+            envelope.effective_fee_cap,
+            envelope.effective_tip_cap,
+            Some(envelope.tx_hash),
+            "aborted at transport boundary: epoch advanced, cancelled, or shutting down",
+        );
+        return;
+    }
     if let Some(claim) = exclusive_claim
         && claim
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
     {
+        drop(permit);
         emit_abort(
             event_tx,
             envelope.dispatch_id,
@@ -662,33 +1042,83 @@ async fn execute_guarded_transport_async(
     }
     let sent_at = Instant::now();
     journal.on_tx_dispatched(&envelope, sent_at);
-    let res = if transport.supports_sync(&envelope) {
-        transport.send_raw_tx_sync(&envelope)
+    let (written_at, outcome) = if transport.supports_split_send(&envelope) {
+        match transport.begin_send_raw_tx(&envelope, permit) {
+            TxWriteStage::Completed {
+                written_at,
+                outcome,
+            } => (written_at, outcome),
+            TxWriteStage::PendingAck { written_at, ack } => (written_at, ack.await),
+        }
+    } else if transport.supports_sync(&envelope) {
+        let out = transport.send_raw_tx_sync(&envelope);
+        drop(permit);
+        (None, out)
     } else {
-        transport.send_raw_tx(&envelope).await
+        let out = transport.send_raw_tx(&envelope).await;
+        drop(permit);
+        (None, out)
     };
     let returned_at = Instant::now();
     emit_broadcast_outcome(
-        res,
+        outcome,
         &envelope,
-        sent_at,
-        returned_at,
+        pre_timings.finish(sent_at, written_at, returned_at),
+        capture_timings,
         journal.as_ref(),
         event_tx,
     );
 }
 
+/// Submits a signed transaction through `transport` honoring the full [`TxTransport`] contract:
+/// nonblocking capacity admission via [`TxTransport::try_reserve_submit`], split-phase
+/// [`TxTransport::begin_send_raw_tx`] (awaiting any asynchronous acknowledgment), synchronous
+/// [`TxTransport::send_raw_tx_sync`], or standard asynchronous [`TxTransport::send_raw_tx`].
+pub async fn send_signed_envelope(
+    transport: &dyn TxTransport,
+    env: &SignedTxEnvelope,
+) -> TxSubmitOutcome {
+    let permit = match transport.try_reserve_submit(env) {
+        Ok(p) => p,
+        Err(reason) => {
+            return TxSubmitOutcome::NotSent {
+                reason: format!("transport capacity exhausted: {reason}"),
+            };
+        }
+    };
+    if transport.supports_split_send(env) {
+        match transport.begin_send_raw_tx(env, permit) {
+            TxWriteStage::Completed { outcome, .. } => outcome,
+            TxWriteStage::PendingAck { ack, .. } => ack.await,
+        }
+    } else if transport.supports_sync(env) {
+        let out = transport.send_raw_tx_sync(env);
+        drop(permit);
+        out
+    } else {
+        let out = transport.send_raw_tx(env).await;
+        drop(permit);
+        out
+    }
+}
+
 fn emit_broadcast_outcome(
     outcome: TxSubmitOutcome,
     env: &SignedTxEnvelope,
-    sent_at: Instant,
-    returned_at: Instant,
+    timings: TxBroadcastTimings,
+    capture_timings: bool,
     journal: &dyn TxJournalSink,
     event_tx: &EventSender,
 ) {
+    let sent_at = timings.dispatched_at;
+    let returned_at = timings.returned_at;
     match outcome {
         TxSubmitOutcome::Accepted => {
-            journal.on_tx_result(env, sent_at, returned_at, None);
+            if capture_timings {
+                journal.on_tx_result_with_timings(env, &timings, None);
+            } else {
+                journal.on_tx_result(env, sent_at, returned_at, None);
+            }
             debug!(
                 dispatch_id = env.dispatch_id,
                 sender = %carlo_core::wire::format_address(&env.sender),
@@ -718,7 +1148,11 @@ fn emit_broadcast_outcome(
                 | TxSubmitOutcome::DeliveryUnknown { reason } => reason,
                 TxSubmitOutcome::Accepted => unreachable!(),
             };
-            journal.on_tx_result(env, sent_at, returned_at, Some(&err_str));
+            if capture_timings {
+                journal.on_tx_result_with_timings(env, &timings, Some(&err_str));
+            } else {
+                journal.on_tx_result(env, sent_at, returned_at, Some(&err_str));
+            }
             event_tx.send_outcome(Event::TxBroadcastFailed {
                 dispatch_id: env.dispatch_id,
                 client_tag: env.client_tag,
