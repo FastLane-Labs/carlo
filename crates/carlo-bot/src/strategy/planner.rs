@@ -349,37 +349,14 @@ impl MooseTakerPlanner {
             .min_trade_usd
             .unwrap_or(world.cfg.taker.min_trade_usd);
         let market_rate = world.resolve_pair_market_rate_idx(pair_idx)?;
-        let depth = world.fresh_moose_depth(pair_key)?;
+        let (depth, plan) = world.fresh_executable_moose_depth(pair_key, std::time::Duration::MAX)?;
         if depth.depth.lanes.is_empty() {
             return None;
         }
-        let plan = depth.depth.executable_plan()?;
-        if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
-            return None;
-        }
-
-        // Enforce Moose DirectSwapPolicy anchor block age, canonical blockhash non-contradiction,
-        // and execution deadline before spending any CPU on sizing or calldata assembly.
         let next = head.block_number.saturating_add(1);
         let anchor_end = plan
             .anchor_block_number
             .saturating_add(MOOSE_MAX_ANCHOR_LAG_BLOCKS);
-        if next > anchor_end {
-            return None;
-        }
-        if world
-            .chain
-            .active_block_hash_at(plan.anchor_block_number)
-            .is_some_and(|h| h != plan.anchor_block_hash)
-        {
-            return None;
-        }
-        if plan.deadline == 0
-            || head.timestamp.is_some_and(|ts| ts >= plan.deadline)
-            || (world.now_unix_ns > 0 && (world.now_unix_ns / 1_000_000_000) >= plan.deadline)
-        {
-            return None;
-        }
 
         let avail_in_raw = snap.tokens[in_idx].physical_balance;
         let direction_max_in_raw = depth.depth.direction_max_input_raw();
@@ -465,9 +442,6 @@ impl MooseTakerPlanner {
         let expected_gross_out_human =
             moose_modeled_output_human(in_scale, market_rate, &depth.depth.lanes, in_human);
         let (fee, cap) = plan.surplus_fees?;
-        if fee > 10_000 || cap > 10_000 {
-            return None;
-        }
         let surplus_fee_human = if fee == 0 || cap == 0 {
             0.
         } else {
@@ -786,7 +760,9 @@ impl TakerPlanner for MooseTakerPlanner {
         }
         let pair_idx = self.resolved_pairs[slot].pair_idx;
         if world.resolve_pair_market_rate_idx(pair_idx).is_none()
-            || world.fresh_moose_depth(pair).is_none()
+            || world
+                .fresh_executable_moose_depth(pair, std::time::Duration::MAX)
+                .is_none()
         {
             return;
         }

@@ -14945,3 +14945,297 @@ fn engine_core_mid_block_proposal_view_invalidates_on_out_of_order_tx_and_recove
         3_000
     );
 }
+
+// =============================================================================
+// Shared WorldState::fresh_executable_moose_depth validation boundaries
+// =============================================================================
+
+#[test]
+fn fresh_executable_moose_depth_enforces_age_deadline_lag_hash_direction_and_fee_bounds() {
+    use carlo_core::taker::MOOSE_MAX_ANCHOR_LAG_BLOCKS;
+
+    let cfg = base_config();
+    let t0 = Instant::now();
+    let base_secs = 1_700_000_000u64;
+    let base_ms = base_secs * 1_000;
+    let base_ns = base_secs * 1_000_000_000;
+    let deadline = base_secs + 10;
+
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        base_ns,
+    )
+    .unwrap();
+    let mut h100 = head_id(100, 0x10, 0x0f, t0);
+    h100.timestamp = Some(base_secs);
+    world
+        .chain
+        .seed_canonical(h100.clone(), Arc::new(two_token_snap(100, 1)), None, true)
+        .unwrap();
+
+    let pair = (
+        parse_address("0x754704Bc059F8C67012fEd69BC8A327a5aafb603").unwrap(),
+        parse_address("0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A").unwrap(),
+    );
+    let epoch = world.chain.chain_epoch();
+
+    let make_valid = || {
+        make_executable_depth_snapshot(
+            pair.0,
+            pair.1,
+            1_000_000_000,
+            100,
+            [0x10; 32],
+            base_ms,
+            deadline,
+            0x01,
+            vec![MooseLaneDepth {
+                max_input_raw: 1_000_000_000,
+                start_offset_wad: 0,
+                slope_wad_per_input: 0,
+                quad_wad_per_input2: 0,
+            }],
+            vec![],
+        )
+    };
+
+    let insert = |w: &mut WorldState, depth: Arc<crate::moose::MooseDepthSnapshot>, ep: u64| {
+        w.moose_depths.insert(
+            pair,
+            CachedPairDepth {
+                epoch: ep,
+                depth,
+                updated_at: t0,
+            },
+        );
+    };
+
+    // 1. Valid baseline.
+    insert(&mut world, make_valid(), epoch);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::from_secs(5))
+            .is_some()
+    );
+
+    // 2. Stricter local age limit: accepted at exact limit, rejected 1ms past; large caller cap
+    //    NEVER extends past protocol 12s ceiling (MOOSE_DEPTH_LIFETIME_MS).
+    world.now = t0 + Duration::from_millis(2_000);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::from_millis(2_000))
+            .is_some()
+    );
+    world.now = t0 + Duration::from_millis(2_001);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::from_millis(2_000))
+            .is_none()
+    );
+    world.now = t0 + Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::from_secs(60))
+            .is_some()
+    );
+    world.now = t0 + Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS + 1);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::from_secs(60))
+            .is_none()
+    );
+    world.now = t0;
+
+    // 3. Exact wall-clock & head-timestamp deadline boundaries, plus deadline == 0.
+    world.now_unix_ns = deadline * 1_000_000_000 - 1_000_000;
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_some()
+    );
+    world.now_unix_ns = deadline * 1_000_000_000;
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+    world.now_unix_ns = base_ns;
+
+    let mut h_before_dl = h100.clone();
+    h_before_dl.timestamp = Some(deadline - 1);
+    world
+        .chain
+        .seed_canonical(h_before_dl, Arc::new(two_token_snap(100, 1)), None, true)
+        .unwrap();
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_some()
+    );
+    let mut h_at_dl = h100.clone();
+    h_at_dl.timestamp = Some(deadline);
+    world
+        .chain
+        .seed_canonical(h_at_dl, Arc::new(two_token_snap(100, 1)), None, true)
+        .unwrap();
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+    // Restore head 100 at base_secs.
+    world
+        .chain
+        .seed_canonical(h100.clone(), Arc::new(two_token_snap(100, 1)), None, true)
+        .unwrap();
+
+    let mut zero_dl = (*make_valid()).clone();
+    zero_dl
+        .stream
+        .as_mut()
+        .unwrap()
+        .executable_plan
+        .as_mut()
+        .unwrap()
+        .deadline = 0;
+    insert(&mut world, Arc::new(zero_dl), epoch);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+    insert(&mut world, make_valid(), epoch);
+
+    // 4. Anchor block lag boundary: next = head + 1 <= anchor + MOOSE_MAX_ANCHOR_LAG_BLOCKS.
+    let ok_head_num = 100 + MOOSE_MAX_ANCHOR_LAG_BLOCKS - 1;
+    let mut h_ok_lag = head_id(ok_head_num, 0x20, 0x10, t0);
+    h_ok_lag.timestamp = Some(base_secs);
+    world
+        .chain
+        .seed_canonical(
+            h_ok_lag,
+            Arc::new(two_token_snap(ok_head_num, 1)),
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_some()
+    );
+    let stale_head_num = 100 + MOOSE_MAX_ANCHOR_LAG_BLOCKS;
+    let mut h_stale_lag = head_id(stale_head_num, 0x21, 0x20, t0);
+    h_stale_lag.timestamp = Some(base_secs);
+    world
+        .chain
+        .seed_canonical(
+            h_stale_lag,
+            Arc::new(two_token_snap(stale_head_num, 1)),
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+    world
+        .chain
+        .seed_canonical(h100.clone(), Arc::new(two_token_snap(100, 1)), None, true)
+        .unwrap();
+
+    // 5. Conflicting known canonical block hash at anchor height.
+    let mut bad_hash = (*make_valid()).clone();
+    bad_hash
+        .stream
+        .as_mut()
+        .unwrap()
+        .executable_plan
+        .as_mut()
+        .unwrap()
+        .anchor_block_hash = [0x99; 32];
+    insert(&mut world, Arc::new(bad_hash), epoch);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+
+    // 6. Reversed token direction.
+    let mut reversed = (*make_valid()).clone();
+    {
+        let p = reversed
+            .stream
+            .as_mut()
+            .unwrap()
+            .executable_plan
+            .as_mut()
+            .unwrap();
+        p.token_in = pair.1;
+        p.token_out = pair.0;
+    }
+    insert(&mut world, Arc::new(reversed), epoch);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+
+    // 7. Missing or out-of-range surplus_fees vs valid zero / max 10_000 bps.
+    for (fees, expected_ok) in [
+        (None, false),
+        (Some((10_001, 500)), false),
+        (Some((500, 10_001)), false),
+        (Some((0, 0)), true),
+        (Some((10_000, 10_000)), true),
+    ] {
+        let mut d = (*make_valid()).clone();
+        d.stream
+            .as_mut()
+            .unwrap()
+            .executable_plan
+            .as_mut()
+            .unwrap()
+            .surplus_fees = fees;
+        insert(&mut world, Arc::new(d), epoch);
+        assert_eq!(
+            world
+                .fresh_executable_moose_depth(pair, Duration::MAX)
+                .is_some(),
+            expected_ok,
+            "surplus_fees={fees:?}"
+        );
+    }
+
+    // 8. Fresh depth WITHOUT an executable plan: depth-only accessor succeeds, executable fails.
+    let mut no_plan = (*make_valid()).clone();
+    no_plan.stream.as_mut().unwrap().executable_plan = None;
+    insert(&mut world, Arc::new(no_plan), epoch);
+    assert!(world.fresh_moose_depth(pair).is_some());
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+
+    // 9. Chain epoch change invalidates cached executable depth.
+    insert(&mut world, make_valid(), epoch);
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_some()
+    );
+    world.chain.bump_epoch();
+    assert!(
+        world
+            .fresh_executable_moose_depth(pair, Duration::MAX)
+            .is_none()
+    );
+}
