@@ -13352,3 +13352,285 @@ fn not_sent_and_definitive_rejections_preserve_distinct_sender_pool_semantics() 
     assert!(!st.in_use);
     assert!(st.needs_resync);
 }
+
+#[test]
+fn upstream_deadline_and_http_redirect_retain_nonce_and_unknown_tx_type_releases() {
+    use crate::planning::PricePlan;
+    use crate::protocol::MakerPriceAction;
+    use crate::rpc::RpcClient;
+    use crate::runtime::broadcaster::{RpcTxTransport, TxBroadcaster, TxTransport};
+    use crate::runtime::event_channel;
+    use carlo_core::execution::{ActionRejectReason, SenderTier, TxFailureKind, TxRouteIntent};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Helper running one end-to-end broadcaster + EngineCore + SenderPool submission against a
+    // custom one-shot loopback HTTP response after accepting the signed tx bytes.
+    enum ServerReply {
+        UpstreamDeadline,
+        Redirect307ToClosedPort,
+        UnknownTxType,
+    }
+
+    let run_case = |reply_mode: ServerReply| {
+        let (url, seen_raw_rx) = rt.block_on(async move {
+            let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_addr = closed_listener.local_addr().unwrap();
+            drop(closed_listener);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let body_start = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..body_start]);
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < body_start + content_len {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req: serde_json::Value =
+                    serde_json::from_slice(&buf[body_start..body_start + content_len]).unwrap();
+                let raw_hex = req["params"][0]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("0x");
+                let raw = hex::decode(raw_hex).unwrap();
+                let _ = tx.send(raw);
+
+                let resp = match reply_mode {
+                    ServerReply::UpstreamDeadline => {
+                        let body = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": "upstream: context deadline exceeded"
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    ServerReply::Redirect307ToClosedPort => format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{closed_addr}/rpc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    ServerReply::UnknownTxType => {
+                        let body = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": "unknown transaction type"
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            (format!("http://{addr}"), rx)
+        });
+
+        let cfg = base_config();
+        let t0 = Instant::now();
+        let now_ns = 1_700_000_000_000_000_000u64;
+        let signer = LocalSigner::from_hex(
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        )
+        .unwrap();
+        let sender = signer.address();
+        let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+        pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+            address: sender,
+            latest_nonce: 7,
+            pending_nonce: 7,
+            balance_wei: 100_000_000_000_000_000_000,
+            block_number: 100,
+        });
+        let world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+
+        struct OneShot {
+            next: Option<Action>,
+            rejected: Vec<(u64, ActionRejectReason)>,
+        }
+        impl Strategy for OneShot {
+            fn name(&self) -> &'static str {
+                "submit-classification-probe"
+            }
+            fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+                if matches!(event, Event::TimerTick)
+                    && let Some(a) = self.next.take()
+                {
+                    out.push(a);
+                }
+            }
+            fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
+                self.rejected.push((client_tag, reason));
+            }
+        }
+
+        let mut core = EngineCore::new(
+            world,
+            OneShot {
+                next: None,
+                rejected: Vec::new(),
+            },
+        );
+        core.seed_initial_state(
+            head_id(100, 0x10, 0x0f, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+
+        let mk_action = |tag: u64| {
+            Action::PushPrices(MakerPriceAction {
+                fallback_for_bundle: None,
+                client_tag: tag,
+                plan: PricePlan {
+                    sides_mask: 0x0f,
+                    packed_prices: vec![
+                        encode_price_usd(1.0).unwrap(),
+                        encode_price_usd(2.0).unwrap(),
+                    ],
+                    prices_usd: vec![1.0, 2.0],
+                    token_active: vec![true, true],
+                    effective_spreads_bps: vec![10.0, 10.0],
+                },
+                lane_name: "regular",
+                reason_label: "test".to_owned(),
+                route: TxRouteIntent::DirectPga,
+                target_block: 101,
+                valid_until_block: 106,
+                gas_limit: 200_000,
+                priority_fee_wei: 1_000_000_000,
+                max_fee_per_gas_wei: 100_000_000_000,
+                max_effective_tip_cap: None,
+                access_list: Vec::new(),
+                send_at: None,
+                sender_tier: SenderTier::Any,
+            })
+        };
+
+        core.strategy.next = Some(mk_action(1));
+        let dispatch = core
+            .step(Event::TimerTick, t0, now_ns)
+            .into_iter()
+            .find_map(|c| match c {
+                Command::SubmitTx(d) => Some(*d),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(dispatch.assignment.nonce, 7);
+
+        let (ev_tx, mut ev_rx) = event_channel(32);
+        let rpc = RpcClient::new(vec![url]).unwrap();
+        let transport: Arc<dyn TxTransport> = Arc::new(RpcTxTransport::new(rpc));
+        let epoch = Arc::new(AtomicU64::new(dispatch.epoch));
+        let mut broadcaster =
+            TxBroadcaster::spawn(1, Duration::ZERO, epoch, transport, ev_tx, rt.handle().clone());
+        broadcaster.submit(dispatch);
+
+        let raw = rt.block_on(seen_raw_rx).unwrap();
+        let expected_hash = carlo_core::wire::keccak256(&raw);
+        let ev = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        broadcaster.shutdown();
+
+        let failure_kind = match &ev {
+            Event::TxBroadcastFailed { failure_kind, .. } => *failure_kind,
+            _ => panic!("expected TxBroadcastFailed"),
+        };
+        let _ = core.step(ev, t0 + Duration::from_millis(5), now_ns + 5_000_000);
+
+        core.strategy.next = Some(mk_action(2));
+        let second_cmds = core.step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(10),
+            now_ns + 10_000_000,
+        );
+        let second_dispatched = second_cmds
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_)));
+        (
+            failure_kind,
+            core.world.senders.as_ref().unwrap().statuses()[0].in_use,
+            core.world.in_flight.get_by_hash(expected_hash).is_some(),
+            core.world.publications.pending_prices.len(),
+            second_dispatched,
+            core.strategy.rejected.clone(),
+        )
+    };
+
+    // 1. Upstream context deadline exceeded -> DeliveryUnknown, nonce 7 CANNOT be reused!
+    let (kind, in_use, tracked, pending_pubs, second_dispatched, rejected) =
+        run_case(ServerReply::UpstreamDeadline);
+    assert_eq!(kind, TxFailureKind::DeliveryUnknown);
+    assert!(in_use);
+    assert!(tracked);
+    assert_eq!(pending_pubs, 1);
+    assert!(!second_dispatched);
+    assert_eq!(rejected, vec![(2, ActionRejectReason::SenderUnavailable)]);
+
+    // 2. HTTP 307 redirect to closed loopback port -> DeliveryUnknown (NOT NotSent), nonce 7 CANNOT be reused!
+    let (kind, in_use, tracked, pending_pubs, second_dispatched, rejected) =
+        run_case(ServerReply::Redirect307ToClosedPort);
+    assert_eq!(kind, TxFailureKind::DeliveryUnknown);
+    assert!(in_use);
+    assert!(tracked);
+    assert_eq!(pending_pubs, 1);
+    assert!(!second_dispatched);
+    assert_eq!(rejected, vec![(2, ActionRejectReason::SenderUnavailable)]);
+
+    // 3. "unknown transaction type" -> Rejected (NOT AlreadyKnown), releases nonce 7 cleanly!
+    let (kind, in_use, tracked, pending_pubs, second_dispatched, rejected) =
+        run_case(ServerReply::UnknownTxType);
+    assert_eq!(kind, TxFailureKind::Rejected);
+    assert!(in_use, "second dispatch should now hold nonce 7 after definitive rejection");
+    assert!(!tracked, "definitively rejected tx hash must not remain tracked");
+    assert_eq!(pending_pubs, 1, "only the newly dispatched second publication should be pending");
+    assert!(second_dispatched);
+    assert!(rejected.is_empty());
+}

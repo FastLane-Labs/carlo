@@ -1235,6 +1235,41 @@ impl SenderPool {
         attempted_fee_cap: u128,
         attempted_tip_cap: u128,
     ) -> RpcErrorAction {
+        self.on_rpc_send_error_inner(
+            assignment,
+            err_msg,
+            attempted_fee_cap,
+            attempted_tip_cap,
+            true,
+        )
+    }
+
+    /// Classify a typed definitive RPC rejection without reinterpreting the error message as
+    /// [`RpcErrorAction::AlreadyKnown`].
+    pub fn on_rpc_rejected_error(
+        &mut self,
+        assignment: &SenderAssignment,
+        err_msg: &str,
+        attempted_fee_cap: u128,
+        attempted_tip_cap: u128,
+    ) -> RpcErrorAction {
+        self.on_rpc_send_error_inner(
+            assignment,
+            err_msg,
+            attempted_fee_cap,
+            attempted_tip_cap,
+            false,
+        )
+    }
+
+    fn on_rpc_send_error_inner(
+        &mut self,
+        assignment: &SenderAssignment,
+        err_msg: &str,
+        attempted_fee_cap: u128,
+        attempted_tip_cap: u128,
+        allow_already_known: bool,
+    ) -> RpcErrorAction {
         let lower = err_msg.to_ascii_lowercase();
         let Some(&idx) = self.by_address.get(&assignment.address) else {
             return RpcErrorAction::TransientRelease;
@@ -1247,7 +1282,7 @@ impl SenderPool {
         // Exact tx is already live in the mempool (do NOT release or treat as a nonce failure!).
         let was_timed_out = slot.broadcast_timed_out;
         slot.broadcast_timed_out = false;
-        if is_already_known_error_message(&lower) {
+        if allow_already_known && is_already_known_error_message(&lower) {
             slot.broadcast_pending = false;
             if was_timed_out {
                 slot.needs_resync = false;
@@ -1297,16 +1332,33 @@ impl SenderPool {
     }
 }
 
+#[inline]
+fn contains_word_bounded_phrase(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Returns `true` if an RPC submission error message indicates the exact signed transaction is
 /// already present in the node's mempool.
 #[inline]
 pub fn is_already_known_error_message(err_msg: &str) -> bool {
     let lower = err_msg.to_ascii_lowercase();
-    lower.contains("already known")
-        || lower.contains("known transaction")
-        || lower.contains("already imported")
-        || lower.contains("already have transaction")
-        || lower.contains("already in mempool")
+    contains_word_bounded_phrase(&lower, "already known")
+        || contains_word_bounded_phrase(&lower, "known transaction")
+        || contains_word_bounded_phrase(&lower, "already imported")
+        || contains_word_bounded_phrase(&lower, "already have transaction")
+        || contains_word_bounded_phrase(&lower, "already in mempool")
 }
 
 fn bump_by_pct(v: u128, pct: u128) -> u128 {
@@ -1340,6 +1392,14 @@ mod tests {
             (
                 "replacement transaction underpriced",
                 RpcErrorAction::NeedsHigherFee,
+            ),
+            (
+                "unknown transaction type",
+                RpcErrorAction::TransientRelease,
+            ),
+            (
+                "known transaction: 0xdeadbeef",
+                RpcErrorAction::AlreadyKnown,
             ),
         ] {
             let signers = test_signers();

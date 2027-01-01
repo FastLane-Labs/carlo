@@ -322,6 +322,7 @@ fn decode_taker_spread(word: &[u8]) -> Result<u64> {
 pub struct RpcClient {
     urls: Vec<String>,
     http: reqwest::Client,
+    submit_http: reqwest::Client,
     next_id: Arc<AtomicUsize>,
     read_sem: Option<Arc<Semaphore>>,
     high_gas_sem: Option<Arc<Semaphore>>,
@@ -345,9 +346,16 @@ impl RpcClient {
             .pool_max_idle_per_host(16)
             .timeout(cfg.timeout)
             .build()?;
+        let submit_http = reqwest::Client::builder()
+            .tcp_nodelay(cfg.tcp_nodelay)
+            .pool_max_idle_per_host(16)
+            .timeout(cfg.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
             urls,
             http,
+            submit_http,
             next_id: Arc::new(AtomicUsize::new(1)),
             read_sem: (cfg.max_concurrent_calls > 0)
                 .then(|| Arc::new(Semaphore::new(cfg.max_concurrent_calls))),
@@ -1031,7 +1039,7 @@ impl RpcClient {
 
         for url in &self.urls {
             let safe_url = redact_rpc_url(url);
-            let mut resp = match self.http.post(url).json(&body).send().await {
+            let mut resp = match self.submit_http.post(url).json(&body).send().await {
                 Ok(r) => r,
                 Err(e) => {
                     let pre_send = is_pre_send_reqwest_error(&e);
@@ -1046,6 +1054,14 @@ impl RpcClient {
             };
 
             let status = resp.status();
+            if status.is_redirection() {
+                prior_delivery_unknown.get_or_insert_with(|| {
+                    format!(
+                        "{safe_url} HTTP {status}: unexpected redirect after eth_sendRawTransaction"
+                    )
+                });
+                continue;
+            }
             if let Some(cl) = resp.content_length()
                 && cl > MAX_TX_SUBMIT_RESPONSE_BYTES as u64
             {
@@ -1874,6 +1890,109 @@ fn parse_strict_tx_hash(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+fn deserialize_present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+struct RawSubmitError {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    code: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    message: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawSubmitReply {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    jsonrpc: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    id: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    result: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    error: Option<Option<RawSubmitError>>,
+}
+
+/// Returns `true` only when a correlated JSON-RPC error provides positive evidence that the node
+/// definitively rejected the transaction without accepting or ambiguously forwarding it.
+/// Unknown provider/upstream/timeout/IO errors return `false` so callers treat them as
+/// [`TxSubmitOutcome::DeliveryUnknown`].
+fn is_definitive_tx_rejection(status: reqwest::StatusCode, code: i64, msg: &str) -> bool {
+    if matches!(status.as_u16(), 401 | 403) {
+        return true;
+    }
+    // Standard JSON-RPC request/param/method errors (never -32603 Internal Error or -32000).
+    if matches!(code, -32700 | -32600 | -32601 | -32602) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    // Nonce rejections.
+    lower.contains("nonce too low")
+        || lower.contains("nonce too high")
+        || lower.contains("nonce is too low")
+        || lower.contains("nonce is too high")
+        || lower.contains("future nonce")
+        || lower.contains("invalid nonce")
+        || lower.contains("incorrect nonce")
+        || lower.contains("stale nonce")
+        || lower.contains("nonce gap")
+        || lower.contains("nonce has already been used")
+        // Fee, gas, and cap rejections.
+        || lower.contains("underpriced")
+        || lower.contains("fee too low")
+        || lower.contains("gas price too low")
+        || lower.contains("max fee per gas less than block base fee")
+        || lower.contains("fee cap less than block base fee")
+        || lower.contains("max priority fee per gas higher than max fee per gas")
+        || lower.contains("priority fee higher than max fee")
+        || lower.contains("priority fee greater than max fee")
+        || lower.contains("exceeds the configured cap")
+        || lower.contains("intrinsic gas too low")
+        || lower.contains("exceeds block gas limit")
+        || lower.contains("gas limit too high")
+        || lower.contains("gas limit reached")
+        || lower.contains("tx gas limit")
+        // Balance / funds rejections.
+        || lower.contains("insufficient funds")
+        || lower.contains("insufficient balance")
+        || lower.contains("not enough funds")
+        // Encoding, signature, chain ID, tx-type, sender, and size rejections.
+        || lower.contains("invalid sender")
+        || lower.contains("invalid signature")
+        || lower.contains("invalid chain id")
+        || lower.contains("wrong chain id")
+        || lower.contains("chain id mismatch")
+        || lower.contains("invalid transaction")
+        || lower.contains("invalid rlp")
+        || lower.contains("rlp:")
+        || lower.contains("failed to decode")
+        || lower.contains("decode error")
+        || lower.contains("typed transaction")
+        || lower.contains("transaction type not supported")
+        || lower.contains("unknown transaction type")
+        || lower.contains("unsupported transaction type")
+        || lower.contains("sender not an eoa")
+        || lower.contains("eip-3607")
+        || lower.contains("oversized data")
+        || lower.contains("transaction too large")
+        || lower.contains("exceeds max size")
+        || lower.contains("max initcode size exceeded")
+        || lower.contains("negative value")
+        // Mempool admission / execution simulation rejections.
+        || lower.contains("execution reverted")
+        || lower.contains("txpool is full")
+        || lower.contains("transaction pool is full")
+        || lower.contains("mempool is full")
+        || lower.contains("too many transactions for account")
+        || lower.contains("per-account limit")
+        || lower.contains("account slots")
+}
+
 fn validate_tx_submit_response(
     status: reqwest::StatusCode,
     body: &[u8],
@@ -1881,7 +2000,7 @@ fn validate_tx_submit_response(
     expected_tx_hash: [u8; 32],
     safe_url: &str,
 ) -> EndpointSubmitOutcome {
-    let parsed: Value = match serde_json::from_slice(body) {
+    let reply: RawSubmitReply = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
             return EndpointSubmitOutcome::DeliveryUnknown(format!(
@@ -1889,41 +2008,36 @@ fn validate_tx_submit_response(
             ));
         }
     };
-    let Some(obj) = parsed.as_object() else {
-        return EndpointSubmitOutcome::DeliveryUnknown(format!(
-            "{safe_url} HTTP {status}: JSON-RPC reply is not an object"
-        ));
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if reply.jsonrpc.as_ref().and_then(Value::as_str) != Some("2.0") {
         return EndpointSubmitOutcome::DeliveryUnknown(format!(
             "{safe_url} HTTP {status}: missing or invalid jsonrpc version"
         ));
     }
-    if obj.get("id").and_then(Value::as_u64) != Some(expected_id) {
+    if reply.id.as_ref().and_then(Value::as_u64) != Some(expected_id) {
         return EndpointSubmitOutcome::DeliveryUnknown(format!(
             "{safe_url} HTTP {status}: mismatched JSON-RPC response id (expected {expected_id})"
         ));
     }
-    let has_result = obj.contains_key("result");
-    let has_error = obj.contains_key("error");
+    let has_result = reply.result.is_some();
+    let has_error = reply.error.is_some();
     if has_result == has_error {
         return EndpointSubmitOutcome::DeliveryUnknown(format!(
             "{safe_url} HTTP {status}: JSON-RPC reply must contain exactly one of result or error"
         ));
     }
 
-    if has_error {
-        let Some(err_obj) = obj.get("error").and_then(Value::as_object) else {
+    if let Some(maybe_err) = reply.error {
+        let Some(err_obj) = maybe_err else {
             return EndpointSubmitOutcome::DeliveryUnknown(format!(
-                "{safe_url} HTTP {status}: JSON-RPC error field is not an object"
+                "{safe_url} HTTP {status}: JSON-RPC error field is null"
             ));
         };
-        let Some(code) = err_obj.get("code").and_then(Value::as_i64) else {
+        let Some(code) = err_obj.code.as_ref().and_then(Value::as_i64) else {
             return EndpointSubmitOutcome::DeliveryUnknown(format!(
                 "{safe_url} HTTP {status}: JSON-RPC error missing integer code"
             ));
         };
-        let Some(msg) = err_obj.get("message").and_then(Value::as_str) else {
+        let Some(msg) = err_obj.message.as_ref().and_then(Value::as_str) else {
             return EndpointSubmitOutcome::DeliveryUnknown(format!(
                 "{safe_url} HTTP {status}: JSON-RPC error missing string message"
             ));
@@ -1948,8 +2062,13 @@ fn validate_tx_submit_response(
                 "{safe_url} rpc eth_sendRawTransaction (HTTP {status}, code={code}): {msg}"
             ));
         }
-        return EndpointSubmitOutcome::DefinitiveRejected(format!(
-            "rpc eth_sendRawTransaction: {msg}"
+        if is_definitive_tx_rejection(status, code, msg) {
+            return EndpointSubmitOutcome::DefinitiveRejected(format!(
+                "rpc eth_sendRawTransaction: {msg}"
+            ));
+        }
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} rpc eth_sendRawTransaction (HTTP {status}, code={code}): {msg}"
         ));
     }
 
@@ -1959,7 +2078,7 @@ fn validate_tx_submit_response(
             "{safe_url} non-success HTTP {status} with JSON-RPC result"
         ));
     }
-    let Some(hash_str) = obj.get("result").and_then(Value::as_str) else {
+    let Some(hash_str) = reply.result.as_ref().and_then(Value::as_str) else {
         return EndpointSubmitOutcome::DeliveryUnknown(format!(
             "{safe_url} HTTP {status}: JSON-RPC result is not a transaction hash string"
         ));
@@ -3008,6 +3127,41 @@ mod tests {
                 .to_string(),
                 "500 Internal Server Error",
             ),
+            (
+                "upstream context deadline exceeded",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": -32000, "message": "upstream: context deadline exceeded"}
+                })
+                .to_string(),
+                "200 OK",
+            ),
+            (
+                "unrecognized provider error defaults to delivery unknown",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": -32000, "message": "upstream stream closed before ack"}
+                })
+                .to_string(),
+                "200 OK",
+            ),
+            (
+                "duplicate conflicting response ids",
+                format!(r#"{{"jsonrpc":"2.0","id":999,"id":1,"result":"{expected_hex}"}}"#),
+                "200 OK",
+            ),
+            (
+                "duplicate result fields",
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{other_hex}","result":"{expected_hex}"}}"#),
+                "200 OK",
+            ),
+            (
+                "duplicate code field inside error object",
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"code":-32602,"message":"nonce too low"}}"#.to_owned(),
+                "200 OK",
+            ),
         ];
 
         for (label, template_body, status_line) in bad_cases {
@@ -3196,6 +3350,44 @@ mod tests {
         })
         .await;
         let rpc = RpcClient::new(vec![format!("http://{closed_addr}"), rej_url]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::Rejected { .. }
+        ));
+
+        // 11. HTTP 307 redirect pointing to a closed loopback port MUST return DeliveryUnknown
+        //     (never follow the redirect and turn a completed POST into NotSent!).
+        let redir_target = format!("http://{closed_addr}/rpc");
+        let redir_url = spawn_one_shot_raw_http(move |mut sock, _req| async move {
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redir_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![redir_url]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::DeliveryUnknown { .. }
+        ));
+
+        // 12. "unknown transaction type" MUST be classified as Rejected, NEVER AlreadyKnown!
+        let unknown_type_url = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32000, "message": "unknown transaction type"}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![unknown_type_url]).unwrap();
         assert!(matches!(
             rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
             TxSubmitOutcome::Rejected { .. }

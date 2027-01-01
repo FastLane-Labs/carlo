@@ -157,19 +157,8 @@ impl<S: Strategy> EngineCore<S> {
                     } else if sibling_active && sent_at.is_none() {
                         // Local pre-send rejection on one leg while sibling still owns the EOA.
                     } else {
-                        let action = pool.on_rpc_send_error(&assign, error, fee_cap, tip_cap);
+                        let action = pool.on_rpc_rejected_error(&assign, error, fee_cap, tip_cap);
                         match action {
-                            RpcErrorAction::AlreadyKnown => {
-                                if let Some(h) = tx_hash {
-                                    let ts = sent_at.unwrap_or(self.world.now);
-                                    pool.mark_submitted(&assign, h, target_block, fee_cap, tip_cap);
-                                    self.world.publications.attach_tx_hash(dispatch_id, h);
-                                    let _ =
-                                        self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
-                                }
-                                self.active_assignments.insert(dispatch_id, assign);
-                                return true;
-                            }
                             RpcErrorAction::NeedsNonceResync
                             | RpcErrorAction::InsufficientFunds => {
                                 if let Some(head) = self.world.head() {
@@ -179,7 +168,9 @@ impl<S: Strategy> EngineCore<S> {
                                     });
                                 }
                             }
-                            RpcErrorAction::NeedsHigherFee | RpcErrorAction::TransientRelease => {}
+                            RpcErrorAction::NeedsHigherFee
+                            | RpcErrorAction::TransientRelease
+                            | RpcErrorAction::AlreadyKnown => {}
                         }
                     }
                 }
