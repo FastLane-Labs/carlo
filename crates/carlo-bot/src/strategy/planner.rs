@@ -12,10 +12,10 @@
 use super::pricer::ExecutionPricer;
 use super::risk::{RiskPolicy, TakerPolicyOverlay};
 use super::scheduler::SendScheduler;
-use crate::moose::estimate_signed_baseline_human;
+use crate::moose::{MooseExecutablePlan, estimate_signed_baseline_human};
 use crate::planning::PricePlan;
 use crate::protocol::{Action, ActionBuf, TakerAction};
-use crate::world::WorldState;
+use crate::world::{CachedPairDepth, WorldState};
 use carlo_core::chain_feed::ChainBlockHead;
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::execution::{ActionRejectReason, compute_priority_fee};
@@ -304,6 +304,7 @@ impl MooseTakerPlanner {
         overlay: &TakerPolicyOverlay,
         live_prices: &[Option<f64>],
         mon_usd: f64,
+        prevalidated: Option<(f64, &CachedPairDepth, &MooseExecutablePlan)>,
         risk: &mut dyn RiskPolicy,
         pricer: &mut dyn ExecutionPricer,
         scheduler: &mut dyn SendScheduler,
@@ -348,38 +349,21 @@ impl MooseTakerPlanner {
         let pair_min_trade_usd = pair_cfg
             .min_trade_usd
             .unwrap_or(world.cfg.taker.min_trade_usd);
-        let market_rate = world.resolve_pair_market_rate_idx(pair_idx)?;
-        let depth = world.fresh_moose_depth(pair_key)?;
+        let (market_rate, depth, plan) = match prevalidated {
+            Some(validated) => validated,
+            None => {
+                let rate = world.resolve_pair_market_rate_idx(pair_idx)?;
+                let (d, p) = world.fresh_executable_moose_depth(pair_key, std::time::Duration::MAX)?;
+                (rate, d, p)
+            }
+        };
         if depth.depth.lanes.is_empty() {
             return None;
         }
-        let plan = depth.depth.executable_plan()?;
-        if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
-            return None;
-        }
-
-        // Enforce Moose DirectSwapPolicy anchor block age, canonical blockhash non-contradiction,
-        // and execution deadline before spending any CPU on sizing or calldata assembly.
         let next = head.block_number.saturating_add(1);
         let anchor_end = plan
             .anchor_block_number
             .saturating_add(MOOSE_MAX_ANCHOR_LAG_BLOCKS);
-        if next > anchor_end {
-            return None;
-        }
-        if world
-            .chain
-            .active_block_hash_at(plan.anchor_block_number)
-            .is_some_and(|h| h != plan.anchor_block_hash)
-        {
-            return None;
-        }
-        if plan.deadline == 0
-            || head.timestamp.is_some_and(|ts| ts >= plan.deadline)
-            || (world.now_unix_ns > 0 && (world.now_unix_ns / 1_000_000_000) >= plan.deadline)
-        {
-            return None;
-        }
 
         let avail_in_raw = snap.tokens[in_idx].physical_balance;
         let direction_max_in_raw = depth.depth.direction_max_input_raw();
@@ -465,9 +449,6 @@ impl MooseTakerPlanner {
         let expected_gross_out_human =
             moose_modeled_output_human(in_scale, market_rate, &depth.depth.lanes, in_human);
         let (fee, cap) = plan.surplus_fees?;
-        if fee > 10_000 || cap > 10_000 {
-            return None;
-        }
         let surplus_fee_human = if fee == 0 || cap == 0 {
             0.
         } else {
@@ -785,9 +766,14 @@ impl TakerPlanner for MooseTakerPlanner {
             return;
         }
         let pair_idx = self.resolved_pairs[slot].pair_idx;
-        if world.resolve_pair_market_rate_idx(pair_idx).is_none()
-            || world.fresh_moose_depth(pair).is_none()
-        {
+        let Some(market_rate) = world.resolve_pair_market_rate_idx(pair_idx) else {
+            return;
+        };
+        let Some((depth, plan)) = world.fresh_executable_moose_depth(pair, std::time::Duration::MAX)
+        else {
+            return;
+        };
+        if depth.depth.lanes.is_empty() {
             return;
         }
 
@@ -816,6 +802,7 @@ impl TakerPlanner for MooseTakerPlanner {
             &overlay,
             &live_prices,
             mon_usd,
+            Some((market_rate, depth, plan)),
             risk,
             pricer,
             scheduler,
@@ -884,6 +871,7 @@ impl TakerPlanner for MooseTakerPlanner {
                 &overlay,
                 &live_prices,
                 mon_usd,
+                None,
                 risk,
                 pricer,
                 scheduler,

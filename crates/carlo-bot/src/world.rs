@@ -2,7 +2,7 @@
 //! exclusively by [`crate::core::EngineCore`] on a single pinned OS thread (zero locks!).
 
 use crate::leader::LeaderBlockInfo;
-use crate::moose::MooseDepthSnapshot;
+use crate::moose::{MooseDepthSnapshot, MooseExecutablePlan};
 use crate::signals::{RateSlot, SignalState, ValSlot};
 use crate::telemetry::{NoopTelemetry, TelemetrySink};
 use crate::tracker::{ConfirmedRiskMeta, PublicationTracker};
@@ -1187,6 +1187,66 @@ impl WorldState {
             }
         }
         Some(entry)
+    }
+
+    /// Returns a fresh, protocol-valid cached Moose depth and signed [`MooseExecutablePlan`] for
+    /// `pair_key` ready for synchronous taker execution (zero allocations).
+    ///
+    /// Enforces every shared execution constraint before a caller spends CPU on sizing, quoting,
+    /// or calldata encoding:
+    /// - current chain epoch and Moose anchor timestamp freshness (via [`Self::fresh_moose_depth`]);
+    /// - monotonic local age within `min(max_local_age, MOOSE_DEPTH_LIFETIME_MS)` (callers may
+    ///   specify a stricter local limit without ever extending protocol validity);
+    /// - presence of an executable plan matching exact `(token_in, token_out)` direction;
+    /// - anchor block age within `MOOSE_MAX_ANCHOR_LAG_BLOCKS` for the next executable block;
+    /// - non-contradiction with any known canonical block hash along the active branch;
+    /// - non-zero, unexpired execution `deadline` against both active head timestamp and wall
+    ///   clock (`now_unix_ns`); and
+    /// - verified surplus fee metadata (`Some((fee, cap))` with both `<= 10_000` bps).
+    ///
+    /// Consumers that only need market depth without an executable plan should continue using
+    /// [`Self::fresh_moose_depth`].
+    pub fn fresh_executable_moose_depth(
+        &self,
+        pair_key: PairKey,
+        max_local_age: Duration,
+    ) -> Option<(&CachedPairDepth, &MooseExecutablePlan)> {
+        let entry = self.fresh_moose_depth(pair_key)?;
+        let protocol_max_local = Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
+        let effective_max_local = max_local_age.min(protocol_max_local);
+        if self.now.saturating_duration_since(entry.updated_at) > effective_max_local {
+            return None;
+        }
+        let plan = entry.depth.executable_plan()?;
+        if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
+            return None;
+        }
+        let head = self.head()?;
+        let next = head.block_number.saturating_add(1);
+        let anchor_end = plan
+            .anchor_block_number
+            .saturating_add(carlo_core::taker::MOOSE_MAX_ANCHOR_LAG_BLOCKS);
+        if next > anchor_end {
+            return None;
+        }
+        if self
+            .chain
+            .active_block_hash_at(plan.anchor_block_number)
+            .is_some_and(|h| h != plan.anchor_block_hash)
+        {
+            return None;
+        }
+        if plan.deadline == 0
+            || head.timestamp.is_some_and(|ts| ts >= plan.deadline)
+            || (self.now_unix_ns > 0 && (self.now_unix_ns / 1_000_000_000) >= plan.deadline)
+        {
+            return None;
+        }
+        let (fee, cap) = plan.surplus_fees?;
+        if fee > 10_000 || cap > 10_000 {
+            return None;
+        }
+        Some((entry, plan))
     }
 }
 
