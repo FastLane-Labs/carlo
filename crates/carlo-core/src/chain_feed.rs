@@ -282,9 +282,12 @@ pub enum ChainEvent {
         value: [u8; 32],
     },
     /// Feed detected a ring overrun, sequence gap, or reorg and requests an async RPC resync.
+    /// Delivered to `Strategy::on_event` after Core invalidates venues, marks the chain unsynced,
+    /// bumps the chain epoch, and schedules a recovery resnapshot.
     ResyncRequired { reason: String },
-    /// Feed transport disconnected; Carlo Core automatically falls back to RPC polling
-    /// until the feed resumes delivering events.
+    /// Feed transport disconnected; Core sets `world.using_fallback_rpc = true` and delivers the
+    /// event to `Strategy::on_event` so strategies can cancel scheduled sends or enforce their own
+    /// fallback policy until a completed, accepted primary block restores primary health.
     Disconnected { reason: String },
 }
 

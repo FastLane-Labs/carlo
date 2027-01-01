@@ -246,7 +246,10 @@ impl<S: Strategy> EngineCore<S> {
         }
         self.clear_resnap_retry_state();
         self.world.chain.clear_deferred_updates();
-        self.world.using_fallback_rpc = from_fallback;
+        // A background RPC resnapshot can restore canonical state on fallback, but never clears an
+        // active primary-feed disconnect; recovery back to primary requires a completed, accepted
+        // primary `ChainEvent::Block`.
+        self.world.using_fallback_rpc = from_fallback || self.world.using_fallback_rpc;
         self.world.xstock_multipliers.seed_from_snapshot(snap);
         self.world.xstock_multipliers.on_block_applied();
         self.on_canonical_head_accepted(head, snap, from_fallback);
@@ -348,7 +351,6 @@ impl<S: Strategy> EngineCore<S> {
                 logs,
                 snapshot,
             } => {
-                self.world.using_fallback_rpc = from_fallback;
                 let snap_arc = snapshot.as_ref().map(|b| Arc::new((**b).clone()));
                 if let Some(s) = &snap_arc
                     && (self.world.prop_amm_bootstrap || is_real_prop_amm_snapshot(s))
@@ -414,6 +416,11 @@ impl<S: Strategy> EngineCore<S> {
                         drained_accounts,
                         ..
                     } => {
+                        if self.world.chain.active_key() == Some(key)
+                            && (from_fallback || head_changed || reorg_detected)
+                        {
+                            self.world.using_fallback_rpc = from_fallback;
+                        }
                         if self.world.is_chain_ready() {
                             self.clear_resnap_retry_state();
                         }
@@ -570,12 +577,19 @@ impl<S: Strategy> EngineCore<S> {
                                 .senders
                                 .as_ref()
                                 .map(|p| p.overlay_snapshot());
-                            let _ = self.world.chain.seed_canonical(
-                                head.clone(),
-                                Arc::clone(&placeholder),
-                                sender_overlays,
-                                reorg_detected,
-                            );
+                            if self
+                                .world
+                                .chain
+                                .seed_canonical(
+                                    head.clone(),
+                                    Arc::clone(&placeholder),
+                                    sender_overlays,
+                                    reorg_detected,
+                                )
+                                .is_ok()
+                            {
+                                self.world.using_fallback_rpc = from_fallback;
+                            }
                             self.clear_resnap_retry_state();
                             if let Some(venues) = self.world.venues.as_mut() {
                                 // Reseed marks pre-gap pools stale fail-closed; applying this
@@ -794,20 +808,20 @@ impl<S: Strategy> EngineCore<S> {
                 self.request_resnapshot(
                     QueuedResnap {
                         target_head: None,
-                        from_fallback,
+                        from_fallback: from_fallback || self.world.using_fallback_rpc,
                         refresh_senders: true,
                         allow_lower_height: true,
                         reason: "feed_resync_required",
                     },
                     cmds,
                 );
-                false
+                true
             }
 
             ChainEvent::Disconnected { reason } => {
                 warn!(reason = %reason, "chain feed disconnected; switching to fallback");
                 self.world.using_fallback_rpc = true;
-                false
+                true
             }
         }
     }

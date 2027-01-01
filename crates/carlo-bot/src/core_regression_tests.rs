@@ -13634,3 +13634,452 @@ fn upstream_deadline_and_http_redirect_retain_nonce_and_unknown_tx_type_releases
     assert!(second_dispatched);
     assert!(rejected.is_empty());
 }
+
+// =============================================================================
+// Feed disconnect and resync transitions reach Strategy & primary recovery
+// requires an accepted completed primary block
+// =============================================================================
+
+#[test]
+fn feed_disconnect_and_resync_reach_strategy_cancel_scheduled_tx_and_require_primary_block() {
+    use crate::protocol::{CancelSelector, RawTxAction};
+    use carlo_core::execution::{SenderTier, TxRouteIntent};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    struct CountingTransport(AtomicUsize);
+    impl TxTransport for CountingTransport {
+        fn name(&self) -> &'static str {
+            "counting-transport"
+        }
+        fn send_raw_tx<'a>(
+            &'a self,
+            _env: &'a SignedTxEnvelope,
+        ) -> crate::protocol::BoxFuture<'a, Result<carlo_core::execution::TxSubmitOutcome, anyhow::Error>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(carlo_core::execution::TxSubmitOutcome::Accepted) })
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Observed {
+        PrimaryBlock(u64),
+        FallbackBlock(u64),
+        Disconnected { using_fallback: bool, chain_ready: bool },
+        ResyncRequired { chain_ready: bool, epoch: u64 },
+        ResnapshotLoaded { using_fallback: bool },
+        TimerEvaluated { allowed: bool },
+    }
+
+    struct PolicyStrategy {
+        allow_fallback: bool,
+        primary_healthy: bool,
+        pending_tag: Option<u64>,
+        next_send_at: Option<Instant>,
+        observed: Vec<Observed>,
+    }
+    impl Strategy for PolicyStrategy {
+        fn name(&self) -> &'static str {
+            "lifecycle-policy-strategy"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            match event {
+                Event::Chain {
+                    event: ChainEvent::Block { head, .. },
+                    from_fallback,
+                } => {
+                    if !*from_fallback && !world.using_fallback_rpc {
+                        self.primary_healthy = true;
+                        self.observed.push(Observed::PrimaryBlock(head.block_number));
+                    } else {
+                        self.observed.push(Observed::FallbackBlock(head.block_number));
+                    }
+                    if (self.primary_healthy || self.allow_fallback)
+                        && let Some(send_at) = self.next_send_at.take()
+                    {
+                        let tag = 777;
+                        self.pending_tag = Some(tag);
+                        out.push(Action::RawTx(RawTxAction {
+                            client_tag: tag,
+                            label: "scheduled-primary",
+                            to: [0x22; 20],
+                            calldata: vec![0xde, 0xad],
+                            value_wei: 0,
+                            gas_limit: 100_000,
+                            priority_fee_wei: 1_000_000_000,
+                            max_fee_per_gas_wei: 100_000_000_000,
+                            max_effective_tip_cap: None,
+                            route: TxRouteIntent::DirectPga,
+                            access_list: Vec::new(),
+                            target_block: head.block_number + 1,
+                            send_at: Some(send_at),
+                            sender_tier: SenderTier::Any,
+                            cancel: None,
+                        }));
+                    }
+                }
+                Event::Chain {
+                    event: ChainEvent::Disconnected { .. },
+                    ..
+                } => {
+                    self.primary_healthy = false;
+                    self.observed.push(Observed::Disconnected {
+                        using_fallback: world.using_fallback_rpc,
+                        chain_ready: world.is_chain_ready(),
+                    });
+                    if !self.allow_fallback
+                        && let Some(tag) = self.pending_tag.take()
+                    {
+                        out.push(Action::CancelDispatch(CancelSelector::ByClientTag(tag)));
+                    }
+                }
+                Event::Chain {
+                    event: ChainEvent::ResyncRequired { .. },
+                    ..
+                } => {
+                    self.primary_healthy = false;
+                    self.observed.push(Observed::ResyncRequired {
+                        chain_ready: world.is_chain_ready(),
+                        epoch: world.chain.chain_epoch(),
+                    });
+                    if let Some(tag) = self.pending_tag.take() {
+                        out.push(Action::CancelDispatch(CancelSelector::ByClientTag(tag)));
+                    }
+                }
+                Event::ResnapshotLoaded { .. } => {
+                    self.observed.push(Observed::ResnapshotLoaded {
+                        using_fallback: world.using_fallback_rpc,
+                    });
+                }
+                Event::TimerTick => {
+                    let allowed =
+                        world.is_chain_ready() && (self.primary_healthy || self.allow_fallback);
+                    self.observed.push(Observed::TimerEvaluated { allowed });
+                    if allowed && self.pending_tag.is_none() {
+                        out.push(Action::RawTx(RawTxAction {
+                            client_tag: 888,
+                            label: "timer-trade",
+                            to: [0x22; 20],
+                            calldata: vec![0xca, 0xfe],
+                            value_wei: 0,
+                            gas_limit: 100_000,
+                            priority_fee_wei: 1_000_000_000,
+                            max_fee_per_gas_wei: 100_000_000_000,
+                            max_effective_tip_cap: None,
+                            route: TxRouteIntent::DirectPga,
+                            access_list: Vec::new(),
+                            target_block: world.head().map_or(0, |h| h.block_number + 1),
+                            send_at: None,
+                            sender_tier: SenderTier::Any,
+                            cancel: None,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let make_core = |allow_fallback: bool, t0: Instant, now_ns: u64, send_at: Option<Instant>| {
+        let cfg = base_config();
+        let (pool, _) = sender_pool(2, 1, 100);
+        let world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Off,
+            Some(pool),
+            ChainFeedCapabilities::full_exec_events(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap();
+        let mut core = EngineCore::new(
+            world,
+            PolicyStrategy {
+                allow_fallback,
+                primary_healthy: false,
+                pending_tag: None,
+                next_send_at: send_at,
+                observed: Vec::new(),
+            },
+        );
+        core.seed_initial_state(
+            head_id(100, 0x10, 0x0f, t0),
+            Arc::new(two_token_snap(100, 1)),
+        )
+        .unwrap();
+        core
+    };
+
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let send_at = Instant::now() + Duration::from_secs(10);
+
+    // 1. Strict primary-only strategy.
+    let mut strict = make_core(false, t0, now_ns, Some(send_at));
+    let cmds1 = strict.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0,
+        now_ns,
+    );
+    let scheduled = cmds1
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .expect("primary block 101 must schedule future send_at tx");
+    let cancel_flag = scheduled.cancel.clone().unwrap();
+
+    let (ev_tx, mut ev_rx) = event_channel(32);
+    let transport = Arc::new(CountingTransport(AtomicUsize::new(0)));
+    let epoch_atomic = Arc::new(AtomicU64::new(scheduled.epoch));
+    let mut broadcaster = TxBroadcaster::spawn(
+        1,
+        Duration::ZERO,
+        Arc::clone(&epoch_atomic),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+    broadcaster.submit(scheduled);
+
+    // 2. Feed Disconnect: Core flips `using_fallback_rpc = true` BEFORE calling Strategy::on_event,
+    //    and Strategy immediately cancels the scheduled tx before release!
+    let epoch_before_disconnect = strict.world.chain.chain_epoch();
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::Disconnected {
+                reason: "primary stream closed".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert!(strict.world.using_fallback_rpc);
+    assert!(strict.world.is_chain_ready());
+    assert!(
+        cancel_flag.load(Ordering::Acquire),
+        "strategy must cancel scheduled tx immediately on Disconnected"
+    );
+    let aborted = ev_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("broadcaster must abort cancelled tx immediately");
+    broadcaster.shutdown();
+    assert!(matches!(
+        aborted,
+        Event::TxBroadcastFailed {
+            aborted_by_epoch: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        transport.0.load(Ordering::Acquire),
+        0,
+        "cancelled scheduled tx must never hit transport"
+    );
+
+    // 3. TimerTick while disconnected: strict strategy sees primary_healthy == false and does NOT trade.
+    let timer_cmds = strict.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert!(
+        !timer_cmds
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_)))
+    );
+
+    // 4. Fallback block 102 accepted; stale lower primary block 101, duplicate primary block 102,
+    //    and primary BlockStart 103 MUST NOT clear `using_fallback_rpc`.
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(102, 0x12, 0x11, t0 + Duration::from_millis(400)),
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(102, 1))),
+            },
+            from_fallback: true,
+        },
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    assert!(strict.world.using_fallback_rpc);
+
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(405)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(405),
+        now_ns + 405_000_000,
+    );
+    assert!(
+        strict.world.using_fallback_rpc,
+        "ignored stale lower primary block must not clear using_fallback_rpc"
+    );
+
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(102, 0x12, 0x11, t0 + Duration::from_millis(410)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(410),
+        now_ns + 410_000_000,
+    );
+    assert!(
+        strict.world.using_fallback_rpc,
+        "duplicate of already-applied fallback block must not clear using_fallback_rpc"
+    );
+
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::BlockStart(head_id(103, 0x13, 0x12, t0 + Duration::from_millis(420))),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(420),
+        now_ns + 420_000_000,
+    );
+    assert!(
+        strict.world.using_fallback_rpc,
+        "BlockStart alone must not clear using_fallback_rpc"
+    );
+
+    // 5. ResyncRequired: Core bumps epoch, marks unsynced, requests resnapshot, AND delivers
+    //    ResyncRequired to Strategy::on_event!
+    let resync_cmds = strict.step(
+        Event::Chain {
+            event: ChainEvent::ResyncRequired {
+                reason: "ring overrun".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(450),
+        now_ns + 450_000_000,
+    );
+    let epoch_after_resync = strict.world.chain.chain_epoch();
+    assert!(epoch_after_resync > epoch_before_disconnect);
+    assert!(!strict.world.is_chain_ready());
+    assert!(
+        resync_cmds
+            .iter()
+            .any(|c| matches!(c, Command::BumpEpoch(e) if *e == epoch_after_resync))
+    );
+    assert!(resync_cmds.iter().any(|c| matches!(
+        c,
+        Command::Resnapshot {
+            from_fallback: true,
+            ..
+        }
+    )));
+
+    // 6. ResnapshotLoaded restores canonical block 102 on fallback (still awaiting accepted primary block).
+    let _ = strict.step(
+        Event::ResnapshotLoaded {
+            epoch: epoch_after_resync,
+            head: head_id(102, 0x12, 0x11, t0 + Duration::from_millis(500)),
+            snap: Arc::new(two_token_snap(102, 1)),
+            from_fallback: true,
+            refresh_senders: true,
+            allow_lower_height: true,
+        },
+        t0 + Duration::from_millis(500),
+        now_ns + 500_000_000,
+    );
+    assert!(strict.world.is_chain_ready());
+    assert!(strict.world.using_fallback_rpc);
+
+    // 7. Completed, accepted primary block 103 clears `using_fallback_rpc` and resumes trading!
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(103, 0x13, 0x12, t0 + Duration::from_millis(800)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(800),
+        now_ns + 800_000_000,
+    );
+    assert!(!strict.world.using_fallback_rpc);
+    let resume_cmds = strict.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(810),
+        now_ns + 810_000_000,
+    );
+    assert!(
+        resume_cmds
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_))),
+        "strict strategy must resume execution after an accepted completed primary block"
+    );
+
+    assert_eq!(
+        strict.strategy.observed,
+        vec![
+            Observed::PrimaryBlock(101),
+            Observed::Disconnected {
+                using_fallback: true,
+                chain_ready: true,
+            },
+            Observed::TimerEvaluated { allowed: false },
+            Observed::FallbackBlock(102),
+            Observed::FallbackBlock(102),
+            Observed::ResyncRequired {
+                chain_ready: false,
+                epoch: epoch_after_resync,
+            },
+            Observed::ResnapshotLoaded {
+                using_fallback: true,
+            },
+            Observed::PrimaryBlock(103),
+            Observed::TimerEvaluated { allowed: true },
+        ]
+    );
+
+    // 8. Fallback-tolerant strategy receives Disconnected too, yet can still trade on fallback.
+    let mut tolerant = make_core(true, t0, now_ns, None);
+    let _ = tolerant.step(
+        Event::Chain {
+            event: ChainEvent::Disconnected {
+                reason: "primary lost".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    let fallback_trade = tolerant.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert!(
+        fallback_trade
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_))),
+        "fallback-tolerant strategy must remain able to trade after Disconnected"
+    );
+}
