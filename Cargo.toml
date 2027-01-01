@@ -15,6 +15,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+arc-swap = "1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"

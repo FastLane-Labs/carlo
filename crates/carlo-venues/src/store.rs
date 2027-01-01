@@ -8,8 +8,8 @@
 //! - Rejecting a proposal or switching branches restores cached ancestor snapshots via an O(1)
 //!   `Arc` swap without RPC calls, with bounded proposal retention (`max_proposals`).
 //! - Background threads / async workers can read coherent, immutable [`VenueBranchSnapshot`]s via
-//!   [`VenueSnapshotReader`] (lock-free atomic generation check + short `Arc::clone` on change;
-//!   zero locks held during quoting or curve calculations).
+//!   [`VenueSnapshotReader`] (lock-free atomic generation check + wait-free `ArcSwap` load;
+//!   zero locks held during publication, snapshot loading, quoting, or curve calculations).
 
 use crate::hooks::{
     HookConfig, HookId, HookRegistry, PoolTransition, TriggerCause, VenueTriggerEvent,
@@ -20,12 +20,13 @@ use crate::types::{
     QuoteRequest, RpcCallSpec, StorageUpdate, UpdateMode, VenueDeltaOutcome, VenuePool, VenueQuote,
 };
 use anyhow::{Result, anyhow, bail};
+use arc_swap::ArcSwap;
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog};
 use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::taker::MooseLaneDepth;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 
 type PairPoolIndex = HashMap<([u8; 20], [u8; 20]), Vec<PoolIdx>>;
 
@@ -649,14 +650,14 @@ impl<'a> VenueQueryView<'a> {
 
 struct SnapshotBus {
     generation: AtomicU64,
-    latest: RwLock<Arc<VenueBranchSnapshot>>,
+    latest: ArcSwap<VenueBranchSnapshot>,
 }
 
 /// Concurrent snapshot reader cloned to background workers, RPC pollers, signal threads, or
 /// telemetry tasks.
 ///
-/// Generation checks (`generation()` / `load_if_changed()`) are lock-free atomics; loading a new
-/// snapshot takes a short `RwLock::read` solely for an `Arc::clone`, holding zero locks during
+/// Both generation checks (`generation()` / `load_if_changed()`) and snapshot loads (`load()`) are
+/// completely lock-free (`ArcSwap`), holding zero locks during publication, snapshot retrieval,
 /// quoting, curve calculation, or capacity evaluation.
 #[derive(Clone)]
 pub struct VenueSnapshotReader {
@@ -664,23 +665,17 @@ pub struct VenueSnapshotReader {
 }
 
 impl VenueSnapshotReader {
-    /// Current monotonic snapshot generation (single relaxed atomic load — zero lock!).
+    /// Current monotonic snapshot generation (single atomic load — zero lock!).
     #[inline]
     pub fn generation(&self) -> u64 {
         self.bus.generation.load(Ordering::Acquire)
     }
 
-    /// Loads the latest coherent [`VenueBranchSnapshot`] across all pools.
-    /// The read lock is held only for a single `Arc::clone` (~10 ns); callers never block writers
-    /// while computing quotes or curves.
+    /// Loads the latest coherent [`VenueBranchSnapshot`] across all pools (wait-free `ArcSwap`,
+    /// zero locks; callers never block or contend with Core's publisher thread).
     #[inline]
     pub fn load(&self) -> Arc<VenueBranchSnapshot> {
-        let guard = self
-            .bus
-            .latest
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(&guard)
+        self.bus.latest.load_full()
     }
 
     /// Loads a fresh snapshot ONLY if `generation() != last_seen_gen` (zero lock when unchanged!).
@@ -1196,7 +1191,7 @@ impl VenueStore {
         let snap = Arc::new(self.snapshot());
         let bus = Arc::new(SnapshotBus {
             generation: AtomicU64::new(snap.generation),
-            latest: RwLock::new(snap),
+            latest: ArcSwap::new(snap),
         });
         self.snapshot_bus = Some(Arc::clone(&bus));
         VenueSnapshotReader { bus }
@@ -3730,11 +3725,7 @@ impl VenueStore {
         self.generation = self.generation.saturating_add(1);
         if let Some(bus) = &self.snapshot_bus {
             let snap = Arc::new(self.snapshot());
-            let mut guard = bus
-                .latest
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = snap;
+            bus.latest.store(snap);
             bus.generation.store(self.generation, Ordering::Release);
         }
     }

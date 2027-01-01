@@ -810,23 +810,28 @@ impl RpcClient {
         Ok((head, control))
     }
 
-    /// Read the inherited spread at bootstrap and resnapshot, never during planning.
-    pub(crate) async fn seed_taker_spread(&self, snap: &mut DecodedPoolSnapshot, tag: &str) {
-        if snap.taker_contract == [0; 20] {
-            return;
+    /// Reads the inherited taker spread for `taker_contract` at `tag` without mutating a snapshot.
+    pub(crate) async fn read_taker_spread_at(
+        &self,
+        taker_contract: [u8; 20],
+        tag: &str,
+    ) -> Option<u64> {
+        if taker_contract == [0; 20] {
+            return None;
         }
         match self
             .eth_call_at(
-                snap.taker_contract,
+                taker_contract,
                 &function_selector("defaultExtraSpreadUnits()"),
                 tag,
             )
             .await
             .and_then(|word| decode_taker_spread(&word))
         {
-            Ok(units) => snap.taker_default_spread_units = Some(units),
+            Ok(units) => Some(units),
             Err(err) => {
-                tracing::warn!(error=%err, "inherited taker spread unavailable at snapshot")
+                tracing::warn!(error=%err, "inherited taker spread unavailable at snapshot");
+                None
             }
         }
     }

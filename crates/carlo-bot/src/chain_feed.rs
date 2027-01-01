@@ -122,20 +122,28 @@ pub trait ChainFeed: Send + 'static {
                                 } else if matches!(ev, ChainEvent::Disconnected { .. }) {
                                     primary_disconnected.store(true, Ordering::Release);
                                 }
-                                let _ = event_tx.send_high(Event::Chain {
-                                    event: ev,
-                                    from_fallback: false,
-                                });
+                                tokio::select! {
+                                    biased;
+                                    _ = sd.changed() => if *sd.borrow() { break; },
+                                    sent = event_tx.send_high_async(Event::Chain {
+                                        event: ev,
+                                        from_fallback: false,
+                                    }) => if !sent { break; },
+                                }
                             }
                             None => {
                                 if !is_rpc_primary {
                                     primary_disconnected.store(true, Ordering::Release);
-                                    let _ = event_tx.send_high(Event::Chain {
-                                        event: ChainEvent::Disconnected {
-                                            reason: "primary chain feed channel closed".to_owned(),
-                                        },
-                                        from_fallback: true,
-                                    });
+                                    tokio::select! {
+                                        biased;
+                                        _ = sd.changed() => {}
+                                        _ = event_tx.send_high_async(Event::Chain {
+                                            event: ChainEvent::Disconnected {
+                                                reason: "primary chain feed channel closed".to_owned(),
+                                            },
+                                            from_fallback: true,
+                                        }) => {}
+                                    }
                                 }
                                 break;
                             }
@@ -273,10 +281,11 @@ impl XStockRpcLogFilter {
                     }
                 }
             }
-            let logs = match rpc
-                .get_logs_range(&self.addresses, &self.topics0, from_block, to_block)
-                .await
-            {
+            let (logs_res, filter_res) = tokio::join!(
+                rpc.get_logs_range(&self.addresses, &self.topics0, from_block, to_block),
+                rpc.new_log_filter(&self.addresses, &self.topics0, to_block.saturating_add(1)),
+            );
+            let logs = match logs_res {
                 Ok(logs) => logs,
                 Err(err) => {
                     warn!(
@@ -288,10 +297,7 @@ impl XStockRpcLogFilter {
                     Vec::new()
                 }
             };
-            match rpc
-                .new_log_filter(&self.addresses, &self.topics0, to_block.saturating_add(1))
-                .await
-            {
+            match filter_res {
                 Ok(id) => self.filter_id = Some(id),
                 Err(err) => {
                     warn!(

@@ -104,14 +104,18 @@ pub async fn inspect_maker_control_pair(
     rpc: &RpcClient,
     prop_amm: [u8; 20],
 ) -> Result<MakerShutdownStatus> {
-    let (latest_head, latest) = rpc
-        .read_verified_maker_control_at(prop_amm, "latest")
-        .await
-        .context("failed reading verified latest PropAMM CONTROL word")?;
-    let (final_head, finalized) = rpc
-        .read_verified_maker_control_at(prop_amm, "finalized")
-        .await
-        .context("failed reading verified finalized PropAMM CONTROL word")?;
+    let ((latest_head, latest), (final_head, finalized)) = tokio::try_join!(
+        async {
+            rpc.read_verified_maker_control_at(prop_amm, "latest")
+                .await
+                .context("failed reading verified latest PropAMM CONTROL word")
+        },
+        async {
+            rpc.read_verified_maker_control_at(prop_amm, "finalized")
+                .await
+                .context("failed reading verified finalized PropAMM CONTROL word")
+        },
+    )?;
     if final_head.block_number > latest_head.block_number {
         bail!(
             "inconsistent RPC view: finalized block {} > latest block {}",
@@ -334,9 +338,12 @@ impl MakerShutdownController {
                 )));
             }
 
-            let (reg_gen, fallback_prices) = self
-                .read_metadata_and_prices_at_hash(head.block_hash, live.token_count)
-                .await?;
+            let signer = &self.signers[progress.next_signer_idx % self.signers.len()];
+            let sender = signer.address();
+            let ((reg_gen, fallback_prices), nonce) = tokio::try_join!(
+                self.read_metadata_and_prices_at_hash(head.block_hash, live.token_count),
+                self.rpc.get_nonce(sender, "latest"),
+            )?;
             let disable_seq = next_disable_price_sequence(live.price_sequence, issued_through);
             let valid_until_block = height
                 .saturating_add(u64::from(self.cfg.validity_blocks))
@@ -350,11 +357,7 @@ impl MakerShutdownController {
             )
             .context(PermanentDisableError("cannot encode maker disable"))?;
             let calldata = encode_single_bytes_call("pushPrices(bytes)", &packed);
-
-            let signer = &self.signers[progress.next_signer_idx % self.signers.len()];
             progress.next_signer_idx = progress.next_signer_idx.wrapping_add(1);
-            let sender = signer.address();
-            let nonce = self.rpc.get_nonce(sender, "latest").await?;
 
             let mut tip_wei = compute_priority_fee(
                 head.base_fee_wei,
@@ -1935,5 +1938,81 @@ mod tests {
 
             srv.abort();
         });
+    }
+
+    #[tokio::test]
+    async fn inspect_maker_control_pair_reads_latest_and_finalized_concurrently() {
+        use tokio::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let bar_srv = Arc::clone(&barrier);
+        let blk100 = MockBlock {
+            number: 100,
+            hash: [0xaa; 32],
+            base_fee_wei: 50_000_000_000,
+            control: build_control_word(1, 1, 5, 100, 0x0, false, false),
+            metadata: build_metadata_word(2),
+            price_words: vec![Word::zero()],
+        };
+        let blk100_c = blk100.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let bar = Arc::clone(&bar_srv);
+                let blk = blk100_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let tag = req["params"][0].as_str().unwrap_or("");
+                    if method == "eth_getBlockByNumber" && (tag == "latest" || tag == "finalized") {
+                        // Barrier passes ONLY if both `latest` and `finalized` are in-flight concurrently!
+                        bar.wait().await;
+                    }
+                    let result = match method {
+                        "eth_getBlockByNumber" => json!({
+                            "number": format!("0x{:x}", blk.number),
+                            "hash": format!("0x{}", hex::encode(blk.hash)),
+                            "baseFeePerGas": format!("0x{:x}", blk.base_fee_wei),
+                            "timestamp": "0x67000000"
+                        }),
+                        "eth_getStorageAt" => json!(encode_physical_word(blk.control)),
+                        _ => Value::Null,
+                    };
+                    let resp_body = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let rpc = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            inspect_maker_control_pair(&rpc, [0x42; 20]),
+        )
+        .await
+        .expect("latest and finalized control reads must run concurrently")
+        .unwrap();
+        assert!(status.is_confirmed_off(false));
+        assert_eq!(status.latest_block, 100);
+        assert_eq!(status.finalized_block, 100);
+        srv.abort();
     }
 }

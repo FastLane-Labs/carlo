@@ -6,10 +6,11 @@
 //! custom schedulers.
 
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use carlo_core::wire::parse_address;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Parsed public leader-schedule entry for one upcoming block.
@@ -62,6 +63,7 @@ struct LeaderEnvelope {
     data: Vec<LeaderEntry>,
 }
 
+#[derive(Clone, Default)]
 struct ScheduleState {
     by_block: BTreeMap<u64, LeaderBlockInfo>,
     last_refresh: Option<Instant>,
@@ -71,7 +73,7 @@ struct ScheduleState {
 pub struct FastLaneLeaderClient {
     url: String,
     http: reqwest::Client,
-    state: Arc<RwLock<ScheduleState>>,
+    state: Arc<ArcSwap<ScheduleState>>,
 }
 
 impl FastLaneLeaderClient {
@@ -83,15 +85,12 @@ impl FastLaneLeaderClient {
         Ok(Self {
             url,
             http,
-            state: Arc::new(RwLock::new(ScheduleState {
-                by_block: BTreeMap::new(),
-                last_refresh: None,
-            })),
+            state: Arc::new(ArcSwap::from_pointee(ScheduleState::default())),
         })
     }
 
     /// Fetches parsed [`LeaderBlockInfo`] entries directly for Core's lock-free
-    /// `FastLaneSchedule` without touching any internal `RwLock`.
+    /// `FastLaneSchedule` without touching any internal state.
     pub async fn fetch_entries(&self) -> Result<Vec<LeaderBlockInfo>> {
         let resp = self.http.get(&self.url).send().await?.error_for_status()?;
         let raw = resp.bytes().await?;
@@ -101,28 +100,34 @@ impl FastLaneLeaderClient {
 
     pub async fn refresh(&self) -> Result<usize> {
         let entries = self.fetch_entries().await?;
-        let mut guard = self.state.write().expect("leader schedule lock poisoned");
         let inserted = entries.len();
-        for info in entries {
-            guard.by_block.insert(info.block_number, info);
-        }
-        if let Some(&max_block) = guard.by_block.keys().next_back() {
-            let cutoff = max_block.saturating_sub(32);
-            guard.by_block.retain(|&b, _| b >= cutoff);
-        }
-        guard.last_refresh = Some(Instant::now());
+        let now = Instant::now();
+        self.state.rcu(|prev| {
+            let mut next = (**prev).clone();
+            for info in &entries {
+                next.by_block.insert(info.block_number, info.clone());
+            }
+            if let Some(&max_block) = next.by_block.keys().next_back() {
+                let cutoff = max_block.saturating_sub(32);
+                next.by_block.retain(|&b, _| b >= cutoff);
+            }
+            next.last_refresh = Some(now);
+            next
+        });
         Ok(inserted)
     }
 
     /// Returns `Some(true)` if the target block's validator uses FastLane, `Some(false)` if not,
     /// or `None` if the schedule has no fresh entry for `target_block`.
+    ///
+    /// Wait-free lock-free lookup via `ArcSwap::load`.
     pub fn is_fastlane_enabled(&self, target_block: u64, max_stale: Duration) -> Option<bool> {
-        let guard = self.state.read().expect("leader schedule lock poisoned");
-        let last = guard.last_refresh?;
+        let snap = self.state.load();
+        let last = snap.last_refresh?;
         if last.elapsed() > max_stale {
             return None;
         }
-        guard.by_block.get(&target_block).map(|e| e.fastlane_enabled)
+        snap.by_block.get(&target_block).map(|e| e.fastlane_enabled)
     }
 }
 

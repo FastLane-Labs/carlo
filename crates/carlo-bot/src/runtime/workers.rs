@@ -24,8 +24,16 @@ use carlo_core::wire::{format_address, pack_risk_params_payload_with_rounding};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
+
+/// Default bounded mailbox capacity for [`WorkerActorHandle`].
+pub const DEFAULT_WORKER_MAILBOX_CAPACITY: usize = 128;
+
+/// Default maximum number of concurrent cold-path async worker tasks executed by the worker actor.
+pub const DEFAULT_WORKER_MAX_IN_FLIGHT: usize = 32;
 
 /// Result of one [`CapitalManager`] cycle.
 #[derive(Clone, Debug, Default)]
@@ -192,349 +200,556 @@ pub struct AsyncWorkers {
     pub rt_handle: tokio::runtime::Handle,
 }
 
-impl AsyncWorkers {
-    /// Dispatches a cold-path [`Command`] onto the Tokio runtime (non-blocking for Core!).
+/// Non-blocking bounded message-passing handle to the cold-path worker actor.
+///
+/// Decouples Core's pinned OS thread from cold-path cloning and Tokio task spawning: dispatching
+/// a cold-path [`Command`] is a single lock-free `mpsc::Sender::try_send`, while the actor loop
+/// enforces bounded mailbox capacity and bounded concurrency (`Semaphore`) with explicit
+/// fail-closed backpressure notifications back to Core on saturation.
+#[derive(Clone)]
+pub struct WorkerActorHandle {
+    tx: mpsc::Sender<Command>,
+    event_tx: EventSender,
+    capital_name: &'static str,
+    rejected: Arc<AtomicU64>,
+}
+
+impl WorkerActorHandle {
+    /// Non-blocking bounded dispatch from Core's OS thread into the cold-path worker actor.
+    ///
+    /// If the actor mailbox is saturated or closed, increments [`Self::rejected_count`] and emits
+    /// the matching fail-closed completion/failure [`Event`] on Core's wait-free outcome lane so
+    /// single-flight in-flight flags in `EngineCore` can never leak.
+    #[inline]
     pub fn dispatch(&self, cmd: Command) {
-        let w = self.clone();
-        match cmd {
-            Command::Resnapshot {
+        if matches!(
+            cmd,
+            Command::SubmitTx(_) | Command::SubmitBatch(_) | Command::BumpEpoch(_)
+        ) {
+            return;
+        }
+        if let Err(err) = self.tx.try_send(cmd) {
+            let dropped_cmd = match err {
+                mpsc::error::TrySendError::Full(c) => c,
+                mpsc::error::TrySendError::Closed(c) => c,
+            };
+            let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+            warn!(
+                rejected = count,
+                "cold-path worker actor mailbox saturated or closed; failing command closed"
+            );
+            self.emit_backpressure_failure(dropped_cmd);
+        }
+    }
+
+    /// Number of cold-path commands rejected due to worker actor mailbox backpressure.
+    #[inline]
+    pub fn rejected_count(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    fn emit_backpressure_failure(&self, cmd: Command) {
+        let ev = match cmd {
+            Command::Resnapshot { epoch, reason, .. } => Event::ResnapshotFailed {
                 epoch,
-                target_head,
-                from_fallback,
-                refresh_senders,
-                allow_lower_height,
-                reason,
-            } => {
-                self.rt_handle.spawn(async move {
-                    let res =
-                        async {
-                            let head = match target_head {
-                                Some(h) => h,
-                                None => w.rpc.latest_block_head().await?.into(),
-                            };
-                            if !w.prop_amm_bootstrap {
-                                let placeholder =
-                                    DecodedPoolSnapshot::empty_placeholder(head.block_number);
-                                return Ok::<_, anyhow::Error>((head, placeholder, None));
-                            }
-                            let mut snap = w
-                                .rpc
-                                .read_prop_amm_state_at(w.prop_amm, &head.block_tag())
-                                .await?;
-                            if w.cfg.taker.enabled && !w.cfg.taker.pairs.is_empty() {
-                                w.rpc.seed_taker_spread(&mut snap, &head.block_tag()).await;
-                            }
-                            let rebasing: Vec<[u8; 20]> = snap
-                                .tokens
-                                .iter()
-                                .filter(|t| t.is_rebasing)
-                                .map(|t| t.address)
-                                .collect();
-                            let xstock_schedules = w.rpc
-                                .read_xstock_schedules_at(&rebasing, &head.block_tag(), head.timestamp)
-                                .await
-                                .inspect_err(|err| tracing::warn!(error=%err, "preserving known issuer schedules during recovery"))
-                                .map(crate::rpc::XStockScheduleReads::into_observed).ok();
-                            Ok::<_, anyhow::Error>((head, snap, xstock_schedules))
-                        }
-                        .await;
-                    match res {
-                        Ok((head, snap, xstock_schedules)) => {
-                            let _ = w.event_tx.send_high(Event::ResnapshotLoaded {
-                                epoch,
-                                head,
-                                snap: Arc::new(snap),
-                                from_fallback,
-                                refresh_senders,
-                                allow_lower_height,
-                            });
-                            if let Some(xstock_schedules) = xstock_schedules.filter(|updates| !updates.is_empty()) {
-                                let _ = w.event_tx.send_high(Event::XStockSchedulesSeeded {
-                                    epoch,
-                                    schedules: xstock_schedules,
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            let _ = w.event_tx.send_high(Event::ResnapshotFailed {
-                                epoch,
-                                reason: format!("{reason}: {err}"),
-                            });
-                        }
-                    }
-                });
-            }
-
-            Command::PollSenders {
-                targets,
-                block_number,
-            } => {
-                self.rt_handle.spawn(async move {
-                    let mut set = JoinSet::new();
-                    for (addr, obs_id) in targets {
-                        let rpc = w.rpc.clone();
-                        set.spawn(async move {
-                            rpc.get_account_snapshot(addr, block_number)
-                                .await
-                                .map(|s| (s, obs_id))
-                        });
-                    }
-                    let mut snapshots = Vec::new();
-                    while let Some(joined) = set.join_next().await {
-                        if let Ok(Ok(item)) = joined {
-                            snapshots.push(item);
-                        }
-                    }
-                    if !snapshots.is_empty() {
-                        let _ = w.event_tx.send(Event::SendersPolled { snapshots });
-                    }
-                });
-            }
-
+                reason: format!("{reason}: worker actor mailbox saturated"),
+            },
             Command::CheckReceipt {
                 tx_hash,
                 sender,
                 nonce,
                 timed_out,
-            } => {
-                self.rt_handle.spawn(async move {
-                    let inclusion = match w.rpc.get_receipt(tx_hash).await {
-                        Ok(Some(rcpt)) => Some(rpc_receipt_to_inclusion(tx_hash, sender, nonce, rcpt)),
-                        _ => None,
-                    };
-                    let _ = w.event_tx.send_high(Event::RpcReceiptResolved {
-                        tx_hash,
-                        sender,
-                        nonce,
-                        inclusion,
-                        timed_out,
-                    });
-                });
-            }
-
-            Command::BuildRiskPayload {
+            } => Event::RpcReceiptResolved {
+                tx_hash,
+                sender,
+                nonce,
+                inclusion: None,
+                timed_out,
+            },
+            Command::BuildRiskPayload { epoch, .. } => Event::RiskBuildFailed {
                 epoch,
-                head,
-                snap,
-                risk_sequence,
-                shorts_rev,
-                clears_capital_refresh,
-                token_prices_usd,
-                offchain_shorts,
-            } => {
-                self.rt_handle.spawn(async move {
-                    let res = async {
-                        let (debts, collaterals) = read_onchain_lending_exposures_rpc(
-                            &w.cfg,
-                            &w.rpc,
-                            &head,
-                            &snap,
-                            w.prop_amm,
-                        )
-                        .await?;
-                        let input = build_risk_input_from_slices(
-                            &w.cfg,
-                            &snap,
-                            &token_prices_usd,
-                            &offchain_shorts,
-                            &debts,
-                            &collaterals,
-                            risk_sequence,
-                        )?;
-                        let payload = pack_risk_params_payload_with_rounding(
-                            &input,
-                            w.cfg.risk.round_up_spreads,
-                        )?;
-                        Ok::<Vec<u8>, anyhow::Error>(payload)
-                    }
-                    .await;
-                    match res {
-                        Ok(payload) => {
-                            let _ = w.event_tx.send(Event::RiskPayloadReady {
-                                epoch,
-                                registry_generation: snap.registry_generation,
-                                risk_sequence,
-                                payload,
-                                shorts_rev: Some(shorts_rev),
-                                clears_capital_refresh,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = w.event_tx.send(Event::RiskBuildFailed {
-                                epoch,
-                                error: err.to_string(),
-                            });
-                        }
-                    }
-                });
-            }
+                error: "worker actor mailbox saturated".to_owned(),
+            },
+            Command::RefreshLendingExposures { epoch, .. } => Event::LendingExposuresFailed {
+                epoch,
+                error: "worker actor mailbox saturated".to_owned(),
+            },
+            Command::RunCapitalCycle { .. } => Event::CapitalCycleDone {
+                module: self.capital_name,
+                actions_executed: 0,
+                trigger_risk_republish: false,
+                ok: false,
+            },
+            Command::RunRefillCycle { .. } => Event::RefillCycleDone { ok: false },
+            Command::RunShadowProbes { .. } => Event::ShadowProbesDone,
+            Command::PollVenues { .. } => Event::VenuePollDone,
+            Command::PollSenders { .. }
+            | Command::Custom(_)
+            | Command::SubmitTx(_)
+            | Command::SubmitBatch(_)
+            | Command::BumpEpoch(_) => return,
+        };
+        self.event_tx.send_outcome(ev);
+    }
+}
 
-            Command::RefreshLendingExposures { epoch, head, snap } => {
-                self.rt_handle.spawn(async move {
-                    if !matches!(
-                        w.cfg.risk.borrows_mode,
-                        BorrowsMode::Onchain | BorrowsMode::Both
-                    ) {
-                        let _ = w.event_tx.send(Event::LendingExposuresFailed {
-                            epoch,
-                            error:
-                                "onchain borrows disabled (risk.borrows_mode is not onchain/both)"
-                                    .to_owned(),
-                        });
-                        return;
-                    }
-                    match read_onchain_lending_exposures_with_coverage_rpc(
-                        &w.cfg,
-                        &w.rpc,
-                        &head,
-                        &snap,
-                        w.prop_amm,
-                    )
-                    .await
-                    {
-                        Ok(res) => {
-                            let _ = w.event_tx.send(Event::LendingExposuresLoaded {
-                                epoch,
-                                registry_generation: snap.registry_generation,
-                                block_number: head.block_number,
-                                coverage: res.coverage,
-                                debts: res.debts,
-                                collaterals: res.collaterals,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = w.event_tx.send(Event::LendingExposuresFailed {
-                                epoch,
-                                error: err.to_string(),
-                            });
-                        }
-                    }
-                });
-            }
+impl AsyncWorkers {
+    /// Spawns a single bounded message-passing worker actor on `self.rt_handle` with explicit
+    /// mailbox capacity (`mailbox_capacity`) and bounded task concurrency (`max_in_flight`),
+    /// returning a lightweight lock-free [`WorkerActorHandle`] for Core's pinned OS thread.
+    pub fn spawn_actor(
+        self,
+        mailbox_capacity: usize,
+        max_in_flight: usize,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> WorkerActorHandle {
+        let cap = mailbox_capacity.max(1);
+        let concurrency = max_in_flight.max(1);
+        let (tx, mut rx) = mpsc::channel::<Command>(cap);
+        let event_tx = self.event_tx.clone();
+        let capital_name = self.capital.name();
+        let rt_handle = self.rt_handle.clone();
+        let workers = Arc::new(self);
+        let sem = Arc::new(Semaphore::new(concurrency));
 
-            Command::RunCapitalCycle {
-                head,
-                snap,
-                token_prices_usd,
-                protective_only,
-            } => {
-                self.rt_handle.spawn(async move {
-                    let bh = BlockHead::from(&head);
-                    let module = w.capital.name();
-                    match w
-                        .capital
-                        .run_cycle(CapitalCycleInput {
-                            cfg: &w.cfg,
-                            rpc: &w.rpc,
-                            prop_amm: w.prop_amm,
-                            head: &bh,
-                            snap: &snap,
-                            token_prices_usd: &token_prices_usd,
-                            protective_only,
-                        })
-                        .await
-                    {
-                        Ok(out) => {
-                            let _ = w.event_tx.send(Event::CapitalCycleDone {
-                                module,
-                                actions_executed: out.actions_executed,
-                                trigger_risk_republish: out.trigger_risk_republish,
-                                ok: true,
-                            });
+        rt_handle.spawn(async move {
+            loop {
+                let cmd = tokio::select! {
+                    biased;
+                    _ = async {
+                        if *shutdown.borrow_and_update() {
+                            return;
                         }
-                        Err(err) => {
-                            let (actions_executed, trigger_risk_republish) = err
-                                .downcast_ref::<LendingPartialFailure>()
-                                .map(|pf| (pf.actions_executed, pf.trigger_risk_republish))
-                                .unwrap_or((0, false));
-                            warn!(module, error = %err, "capital cycle failed");
-                            let _ = w.event_tx.send(Event::CapitalCycleDone {
-                                module,
-                                actions_executed,
-                                trigger_risk_republish,
-                                ok: false,
-                            });
-                        }
-                    }
-                });
-            }
-
-            Command::RunRefillCycle { head, snap, .. } => {
-                self.rt_handle.spawn(async move {
-                    let ok = if let Some(refiller) = w.gas_refiller.as_ref() {
-                        let bh = BlockHead::from(&head);
-                        match run_refill_cycle(
-                            &w.cfg,
-                            &w.rpc,
-                            refiller,
-                            w.prop_amm,
-                            w.wmon,
-                            &bh,
-                            &snap,
-                            &w.updater_addrs,
-                        )
-                        .await
-                        {
-                            Ok(()) => true,
-                            Err(err) => {
-                                warn!(error = %err, "gasRefiller cycle failed");
-                                false
+                        while shutdown.changed().await.is_ok() {
+                            if *shutdown.borrow() {
+                                return;
                             }
                         }
-                    } else {
-                        true
-                    };
-                    let _ = w.event_tx.send(Event::RefillCycleDone { ok });
+                    } => break,
+                    maybe_cmd = rx.recv() => match maybe_cmd {
+                        Some(cmd) => cmd,
+                        None => break,
+                    },
+                };
+                let permit = tokio::select! {
+                    biased;
+                    _ = async {
+                        if *shutdown.borrow_and_update() {
+                            return;
+                        }
+                        while shutdown.changed().await.is_ok() {
+                            if *shutdown.borrow() {
+                                return;
+                            }
+                        }
+                    } => break,
+                    p = Arc::clone(&sem).acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                let w = Arc::clone(&workers);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    execute_worker_command(w, cmd).await;
                 });
             }
+        });
 
-            Command::RunShadowProbes { head, snap } => {
-                self.rt_handle.spawn(async move {
-                    run_onchain_shadow_probes(&w.cfg, &w.rpc, w.prop_amm, &head, &snap, &w.telemetry)
-                        .await;
-                    let _ = w.event_tx.send(Event::ShadowProbesDone);
-                });
-            }
-
-            Command::PollVenues {
-                block_number,
-                block_timestamp,
-                block_hash,
-                block_tag,
-                proposal_key,
-                requests,
-            } => {
-                self.rt_handle.spawn(async move {
-                    let poller = VenueRpcPoller::default()
-                        .with_batch_size(w.cfg.chain.venue_rpc_batch_size);
-                    let outputs = poller
-                        .poll_batch_at_hash(&w.rpc, block_hash, &block_tag, requests)
-                        .await;
-                    for item in outputs {
-                        let _ = w.event_tx.send(Event::VenueRpcUpdated(Box::new(
-                            VenueRpcUpdate {
-                                pool_key: item.pool_key,
-                                block_number,
-                                block_timestamp,
-                                proposal_key,
-                                responses: item.responses,
-                            },
-                        )));
-                    }
-                    let _ = w.event_tx.send(Event::VenuePollDone);
-                });
-            }
-
-            Command::Custom(payload) => {
-                let handler = Arc::clone(&self.custom_effects);
-                let tx = self.event_tx.clone();
-                self.rt_handle.spawn(async move {
-                    handler.handle(payload, tx);
-                });
-            }
-
-            Command::SubmitTx(_) | Command::SubmitBatch(_) | Command::BumpEpoch(_) => {}
+        WorkerActorHandle {
+            tx,
+            event_tx,
+            capital_name,
+            rejected: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Dispatches a cold-path [`Command`] onto the Tokio runtime (non-blocking for Core!).
+    pub fn dispatch(&self, cmd: Command) {
+        if matches!(
+            cmd,
+            Command::SubmitTx(_) | Command::SubmitBatch(_) | Command::BumpEpoch(_)
+        ) {
+            return;
+        }
+        let w = Arc::new(self.clone());
+        self.rt_handle.spawn(execute_worker_command(w, cmd));
+    }
+}
+
+async fn execute_worker_command(w: Arc<AsyncWorkers>, cmd: Command) {
+    match cmd {
+        Command::Resnapshot {
+            epoch,
+            target_head,
+            from_fallback,
+            refresh_senders,
+            allow_lower_height,
+            reason,
+        } => {
+            let res = async {
+                let head = match target_head {
+                    Some(h) => h,
+                    None => w.rpc.latest_block_head().await?.into(),
+                };
+                if !w.prop_amm_bootstrap {
+                    let placeholder = DecodedPoolSnapshot::empty_placeholder(head.block_number);
+                    return Ok::<_, anyhow::Error>((head, placeholder, None));
+                }
+                let block_tag = head.block_tag();
+                let mut snap = w
+                    .rpc
+                    .read_prop_amm_state_at(w.prop_amm, &block_tag)
+                    .await?;
+                let rebasing: Vec<[u8; 20]> = snap
+                    .tokens
+                    .iter()
+                    .filter(|t| t.is_rebasing)
+                    .map(|t| t.address)
+                    .collect();
+                let fetch_spread = w.cfg.taker.enabled && !w.cfg.taker.pairs.is_empty();
+                let taker_contract = snap.taker_contract;
+                let (spread_units, xstock_schedules) = tokio::join!(
+                    async {
+                        if fetch_spread {
+                            w.rpc.read_taker_spread_at(taker_contract, &block_tag).await
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        w.rpc
+                            .read_xstock_schedules_at(&rebasing, &block_tag, head.timestamp)
+                            .await
+                            .inspect_err(|err| {
+                                tracing::warn!(
+                                    error = %err,
+                                    "preserving known issuer schedules during recovery"
+                                )
+                            })
+                            .map(crate::rpc::XStockScheduleReads::into_observed)
+                            .ok()
+                    }
+                );
+                if let Some(units) = spread_units {
+                    snap.taker_default_spread_units = Some(units);
+                }
+                Ok::<_, anyhow::Error>((head, snap, xstock_schedules))
+            }
+            .await;
+            match res {
+                Ok((head, snap, xstock_schedules)) => {
+                    let _ = w
+                        .event_tx
+                        .send_high_async(Event::ResnapshotLoaded {
+                            epoch,
+                            head,
+                            snap: Arc::new(snap),
+                            from_fallback,
+                            refresh_senders,
+                            allow_lower_height,
+                        })
+                        .await;
+                    if let Some(xstock_schedules) =
+                        xstock_schedules.filter(|updates| !updates.is_empty())
+                    {
+                        let _ = w
+                            .event_tx
+                            .send_high_async(Event::XStockSchedulesSeeded {
+                                epoch,
+                                schedules: xstock_schedules,
+                            })
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    let _ = w
+                        .event_tx
+                        .send_high_async(Event::ResnapshotFailed {
+                            epoch,
+                            reason: format!("{reason}: {err}"),
+                        })
+                        .await;
+                }
+            }
+        }
+
+        Command::PollSenders {
+            targets,
+            block_number,
+        } => {
+            let mut set = JoinSet::new();
+            for (addr, obs_id) in targets {
+                let rpc = w.rpc.clone();
+                set.spawn(async move {
+                    rpc.get_account_snapshot(addr, block_number)
+                        .await
+                        .map(|s| (s, obs_id))
+                });
+            }
+            let mut snapshots = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if let Ok(Ok(item)) = joined {
+                    snapshots.push(item);
+                }
+            }
+            if !snapshots.is_empty() {
+                let _ = w.event_tx.send_async(Event::SendersPolled { snapshots }).await;
+            }
+        }
+
+        Command::CheckReceipt {
+            tx_hash,
+            sender,
+            nonce,
+            timed_out,
+        } => {
+            let inclusion = match w.rpc.get_receipt(tx_hash).await {
+                Ok(Some(rcpt)) => Some(rpc_receipt_to_inclusion(tx_hash, sender, nonce, rcpt)),
+                _ => None,
+            };
+            let _ = w
+                .event_tx
+                .send_high_async(Event::RpcReceiptResolved {
+                    tx_hash,
+                    sender,
+                    nonce,
+                    inclusion,
+                    timed_out,
+                })
+                .await;
+        }
+
+        Command::BuildRiskPayload {
+            epoch,
+            head,
+            snap,
+            risk_sequence,
+            shorts_rev,
+            clears_capital_refresh,
+            token_prices_usd,
+            offchain_shorts,
+        } => {
+            let res = async {
+                let (debts, collaterals) = read_onchain_lending_exposures_rpc(
+                    &w.cfg,
+                    &w.rpc,
+                    &head,
+                    &snap,
+                    w.prop_amm,
+                )
+                .await?;
+                let input = build_risk_input_from_slices(
+                    &w.cfg,
+                    &snap,
+                    &token_prices_usd,
+                    &offchain_shorts,
+                    &debts,
+                    &collaterals,
+                    risk_sequence,
+                )?;
+                let payload = pack_risk_params_payload_with_rounding(
+                    &input,
+                    w.cfg.risk.round_up_spreads,
+                )?;
+                Ok::<Vec<u8>, anyhow::Error>(payload)
+            }
+            .await;
+            match res {
+                Ok(payload) => {
+                    let _ = w
+                        .event_tx
+                        .send_async(Event::RiskPayloadReady {
+                            epoch,
+                            registry_generation: snap.registry_generation,
+                            risk_sequence,
+                            payload,
+                            shorts_rev: Some(shorts_rev),
+                            clears_capital_refresh,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = w
+                        .event_tx
+                        .send_async(Event::RiskBuildFailed {
+                            epoch,
+                            error: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        }
+
+        Command::RefreshLendingExposures { epoch, head, snap } => {
+            if !matches!(
+                w.cfg.risk.borrows_mode,
+                BorrowsMode::Onchain | BorrowsMode::Both
+            ) {
+                let _ = w
+                    .event_tx
+                    .send_async(Event::LendingExposuresFailed {
+                        epoch,
+                        error:
+                            "onchain borrows disabled (risk.borrows_mode is not onchain/both)"
+                                .to_owned(),
+                    })
+                    .await;
+                return;
+            }
+            match read_onchain_lending_exposures_with_coverage_rpc(
+                &w.cfg,
+                &w.rpc,
+                &head,
+                &snap,
+                w.prop_amm,
+            )
+            .await
+            {
+                Ok(res) => {
+                    let _ = w
+                        .event_tx
+                        .send_async(Event::LendingExposuresLoaded {
+                            epoch,
+                            registry_generation: snap.registry_generation,
+                            block_number: head.block_number,
+                            coverage: res.coverage,
+                            debts: res.debts,
+                            collaterals: res.collaterals,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = w
+                        .event_tx
+                        .send_async(Event::LendingExposuresFailed {
+                            epoch,
+                            error: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        }
+
+        Command::RunCapitalCycle {
+            head,
+            snap,
+            token_prices_usd,
+            protective_only,
+        } => {
+            let bh = BlockHead::from(&head);
+            let module = w.capital.name();
+            match w
+                .capital
+                .run_cycle(CapitalCycleInput {
+                    cfg: &w.cfg,
+                    rpc: &w.rpc,
+                    prop_amm: w.prop_amm,
+                    head: &bh,
+                    snap: &snap,
+                    token_prices_usd: &token_prices_usd,
+                    protective_only,
+                })
+                .await
+            {
+                Ok(out) => {
+                    let _ = w
+                        .event_tx
+                        .send_async(Event::CapitalCycleDone {
+                            module,
+                            actions_executed: out.actions_executed,
+                            trigger_risk_republish: out.trigger_risk_republish,
+                            ok: true,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let (actions_executed, trigger_risk_republish) = err
+                        .downcast_ref::<LendingPartialFailure>()
+                        .map(|pf| (pf.actions_executed, pf.trigger_risk_republish))
+                        .unwrap_or((0, false));
+                    warn!(module, error = %err, "capital cycle failed");
+                    let _ = w
+                        .event_tx
+                        .send_async(Event::CapitalCycleDone {
+                            module,
+                            actions_executed,
+                            trigger_risk_republish,
+                            ok: false,
+                        })
+                        .await;
+                }
+            }
+        }
+
+        Command::RunRefillCycle { head, snap, .. } => {
+            let ok = if let Some(refiller) = w.gas_refiller.as_ref() {
+                let bh = BlockHead::from(&head);
+                match run_refill_cycle(
+                    &w.cfg,
+                    &w.rpc,
+                    refiller,
+                    w.prop_amm,
+                    w.wmon,
+                    &bh,
+                    &snap,
+                    &w.updater_addrs,
+                )
+                .await
+                {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn!(error = %err, "gasRefiller cycle failed");
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            let _ = w.event_tx.send_async(Event::RefillCycleDone { ok }).await;
+        }
+
+        Command::RunShadowProbes { head, snap } => {
+            run_onchain_shadow_probes(&w.cfg, &w.rpc, w.prop_amm, &head, &snap, &w.telemetry)
+                .await;
+            let _ = w.event_tx.send_async(Event::ShadowProbesDone).await;
+        }
+
+        Command::PollVenues {
+            block_number,
+            block_timestamp,
+            block_hash,
+            block_tag,
+            proposal_key,
+            requests,
+        } => {
+            let poller =
+                VenueRpcPoller::default().with_batch_size(w.cfg.chain.venue_rpc_batch_size);
+            let outputs = poller
+                .poll_batch_at_hash(&w.rpc, block_hash, &block_tag, requests)
+                .await;
+            for item in outputs {
+                let _ = w
+                    .event_tx
+                    .send_async(Event::VenueRpcUpdated(Box::new(VenueRpcUpdate {
+                        pool_key: item.pool_key,
+                        block_number,
+                        block_timestamp,
+                        proposal_key,
+                        responses: item.responses,
+                    })))
+                    .await;
+            }
+            let _ = w.event_tx.send_async(Event::VenuePollDone).await;
+        }
+
+        Command::Custom(payload) => {
+            let handler = Arc::clone(&w.custom_effects);
+            let tx = w.event_tx.clone();
+            handler.handle(payload, tx);
+        }
+
+        Command::SubmitTx(_) | Command::SubmitBatch(_) | Command::BumpEpoch(_) => {}
     }
 }
 
@@ -558,22 +773,24 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
     prop_amm: [u8; 20],
 ) -> Result<OnchainLendingExposures> {
     let block_tag = head.block_tag();
-    let mut debts: HashMap<[u8; 20], f64> = HashMap::new();
-    let mut collaterals: HashMap<[u8; 20], f64> = HashMap::new();
 
     if !matches!(cfg.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
         return Ok(OnchainLendingExposures {
-            debts,
-            collaterals,
+            debts: HashMap::new(),
+            collaterals: HashMap::new(),
             coverage: LendingExposureCoverage::all_disabled(),
         });
     }
 
-    let neverland_status = if !cfg.risk.neverland_enabled {
-        ProviderReadStatus::Disabled
-    } else if snap.neverland_provider == [0u8; 20] {
-        ProviderReadStatus::Unconfigured
-    } else {
+    let neverland_fut = async {
+        let mut nv_debts: HashMap<[u8; 20], f64> = HashMap::new();
+        let mut nv_collaterals: HashMap<[u8; 20], f64> = HashMap::new();
+        if !cfg.risk.neverland_enabled {
+            return Ok::<_, anyhow::Error>((ProviderReadStatus::Disabled, nv_debts, nv_collaterals));
+        }
+        if snap.neverland_provider == [0u8; 20] {
+            return Ok((ProviderReadStatus::Unconfigured, nv_debts, nv_collaterals));
+        }
         let col_tok = if snap.neverland_collateral != [0u8; 20] {
             let tok = snap
                 .tokens
@@ -621,24 +838,28 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
         while let Some(joined) = set.join_next().await {
             let (asset, dec, raw) = joined.context("Neverland debt task panicked")??;
             if raw > 0 {
-                *debts.entry(asset).or_default() += (raw as f64) / 10f64.powi(i32::from(dec));
+                *nv_debts.entry(asset).or_default() += (raw as f64) / 10f64.powi(i32::from(dec));
             }
         }
         if let Some(ct) = col_task {
             let (asset, dec, raw) = ct.await.context("Neverland collateral task panicked")??;
             if raw > 0 {
-                *collaterals.entry(asset).or_default() +=
+                *nv_collaterals.entry(asset).or_default() +=
                     (raw as f64) / 10f64.powi(i32::from(dec));
             }
         }
-        ProviderReadStatus::Loaded
+        Ok((ProviderReadStatus::Loaded, nv_debts, nv_collaterals))
     };
 
-    let euler_status = if !cfg.risk.euler_enabled {
-        ProviderReadStatus::Disabled
-    } else if snap.euler_evc == [0u8; 20] {
-        ProviderReadStatus::Unconfigured
-    } else {
+    let euler_fut = async {
+        let mut eu_debts: HashMap<[u8; 20], f64> = HashMap::new();
+        let mut eu_collaterals: HashMap<[u8; 20], f64> = HashMap::new();
+        if !cfg.risk.euler_enabled {
+            return Ok::<_, anyhow::Error>((ProviderReadStatus::Disabled, eu_debts, eu_collaterals));
+        }
+        if snap.euler_evc == [0u8; 20] {
+            return Ok((ProviderReadStatus::Unconfigured, eu_debts, eu_collaterals));
+        }
         let vaults = rpc.read_euler_vaults_at(prop_amm, &block_tag).await?;
         let mut set: JoinSet<Result<([u8; 20], crate::rpc::EulerVaultBalances)>> = JoinSet::new();
         for vault in vaults {
@@ -666,7 +887,7 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
                     )
                 })?;
             if bal.debt_assets > 0 {
-                *debts.entry(bal.debt_asset).or_default() +=
+                *eu_debts.entry(bal.debt_asset).or_default() +=
                     (bal.debt_assets as f64) / 10f64.powi(i32::from(debt_tok.decimals));
             }
             if bal.collateral_assets > 0 && seen_col.insert(bal.collateral_vault) {
@@ -681,12 +902,21 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
                             format_address(&bal.collateral_asset)
                         )
                     })?;
-                *collaterals.entry(bal.collateral_asset).or_default() +=
+                *eu_collaterals.entry(bal.collateral_asset).or_default() +=
                     (bal.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
             }
         }
-        ProviderReadStatus::Loaded
+        Ok((ProviderReadStatus::Loaded, eu_debts, eu_collaterals))
     };
+
+    let ((neverland_status, mut debts, mut collaterals), (euler_status, eu_debts, eu_collaterals)) =
+        tokio::try_join!(neverland_fut, euler_fut)?;
+    for (asset, val) in eu_debts {
+        *debts.entry(asset).or_default() += val;
+    }
+    for (asset, val) in eu_collaterals {
+        *collaterals.entry(asset).or_default() += val;
+    }
 
     Ok(OnchainLendingExposures {
         debts,
@@ -726,6 +956,7 @@ async fn run_onchain_shadow_probes(
     let pairs = crate::planning::probe_pairs(cfg, snap);
     let probe_usd = cfg.shadow.probe_usd;
     let block_tag = head.block_tag();
+    let mut set = JoinSet::new();
     for (in_idx, out_idx) in pairs {
         let tok_in = &snap.tokens[in_idx];
         let tok_out = &snap.tokens[out_idx];
@@ -740,19 +971,24 @@ async fn run_onchain_shadow_probes(
             .clamp(1.0, u128::MAX as f64) as u128;
         let sym_in = token_symbol_for_addr(cfg, tok_in.address);
         let sym_out = token_symbol_for_addr(cfg, tok_out.address);
-        if let Ok(sim) = rpc
-            .read_shadow_simulate_swap_at(
-                prop_amm,
-                tok_in.address,
-                tok_out.address,
-                amount_in_raw,
-                &block_tag,
-            )
-            .await
-        {
-            let out_human = (sim.amount_out as f64) / 10f64.powi(i32::from(tok_out.decimals));
+        let pair_label = format!("{sym_in}->{sym_out}");
+        let rpc_c = rpc.clone();
+        let tag = block_tag.clone();
+        let addr_in = tok_in.address;
+        let addr_out = tok_out.address;
+        let dec_out = tok_out.decimals;
+        set.spawn(async move {
+            let sim = rpc_c
+                .read_shadow_simulate_swap_at(prop_amm, addr_in, addr_out, amount_in_raw, &tag)
+                .await
+                .ok()?;
+            Some((pair_label, dec_out, px_out, sim))
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some((pair_label, dec_out, px_out, sim))) = joined {
+            let out_human = (sim.amount_out as f64) / 10f64.powi(i32::from(dec_out));
             let eff_spread_bps = ((probe_usd - out_human * px_out) / probe_usd) * 10_000.0;
-            let pair_label = format!("{sym_in}->{sym_out}");
             let caps_ok = sim.passes_quote_caps && sim.passes_settle_caps;
             telemetry.on_shadow_swap_probe(&pair_label, probe_usd, eff_spread_bps, caps_ok);
             info!(
@@ -1348,5 +1584,228 @@ mod tests {
 
             srv.abort();
         });
+    }
+
+    #[tokio::test]
+    async fn worker_actor_enforces_bounded_backpressure_and_fails_closed_on_saturation() {
+        use tokio::sync::Barrier;
+
+        struct BlockingCapital {
+            gate: Arc<Barrier>,
+        }
+        impl CapitalManager for BlockingCapital {
+            fn name(&self) -> &'static str {
+                "blocking-capital"
+            }
+            fn run_cycle<'a>(
+                &'a self,
+                _input: CapitalCycleInput<'a>,
+            ) -> BoxFuture<'a, Result<CapitalCycleOutcome>> {
+                let gate = Arc::clone(&self.gate);
+                Box::pin(async move {
+                    gate.wait().await;
+                    Ok(CapitalCycleOutcome::default())
+                })
+            }
+        }
+
+        let gate = Arc::new(Barrier::new(2));
+        let cfg = Arc::new(sample_cfg(
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+        ));
+        let rpc = RpcClient::new(cfg.chain.rpc_urls.clone()).unwrap();
+        let (ev_tx, mut ev_rx) = event_channel(32);
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let workers = AsyncWorkers {
+            cfg,
+            rpc,
+            prop_amm: [0x11; 20],
+            prop_amm_bootstrap: false,
+            wmon: [0x22; 20],
+            gas_refiller: None,
+            updater_addrs: vec![],
+            capital: Arc::new(BlockingCapital {
+                gate: Arc::clone(&gate),
+            }),
+            telemetry: Arc::new(NoopTelemetry),
+            custom_effects: Arc::new(NoopEffectHandler),
+            event_tx: ev_tx,
+            rt_handle: tokio::runtime::Handle::current(),
+        };
+
+        // Mailbox capacity = 1, concurrency = 1 -> 1st occupies worker permit, 2nd occupies
+        // semaphore wait inside actor loop, 3rd fills the 1-slot mailbox, 4th+ MUST hit backpressure
+        // and emit fail-closed completion events on Core's outcome lane!
+        let handle = workers.spawn_actor(1, 1, sd_rx);
+        let head = ChainBlockHead::new(50, [0xaa; 32], None, 1);
+        let snap = Arc::new(DecodedPoolSnapshot::empty_placeholder(50));
+
+        // Occupy the single in-flight slot.
+        handle.dispatch(Command::RunCapitalCycle {
+            head: head.clone(),
+            snap: Arc::clone(&snap),
+            token_prices_usd: vec![],
+            protective_only: false,
+        });
+        tokio::task::yield_now().await;
+        // Occupy the actor's pending permit acquisition + the 1-slot mailbox.
+        handle.dispatch(Command::RunShadowProbes {
+            head: head.clone(),
+            snap: Arc::clone(&snap),
+        });
+        tokio::task::yield_now().await;
+        handle.dispatch(Command::RunShadowProbes {
+            head: head.clone(),
+            snap: Arc::clone(&snap),
+        });
+
+        // Now mailbox is saturated: subsequent commands must fail closed synchronously!
+        handle.dispatch(Command::Resnapshot {
+            epoch: 77,
+            target_head: Some(head.clone()),
+            from_fallback: false,
+            refresh_senders: false,
+            allow_lower_height: false,
+            reason: "test",
+        });
+        handle.dispatch(Command::PollVenues {
+            block_number: 50,
+            block_timestamp: 1,
+            block_hash: [0xaa; 32],
+            block_tag: "0x32".to_owned(),
+            proposal_key: None,
+            requests: vec![],
+        });
+        handle.dispatch(Command::RefreshLendingExposures {
+            epoch: 78,
+            head: head.clone(),
+            snap: Arc::clone(&snap),
+        });
+
+        assert_eq!(handle.rejected_count(), 3);
+        let mut saw_resnap_fail = false;
+        let mut saw_venue_done = false;
+        let mut saw_lending_fail = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                Event::ResnapshotFailed { epoch: 77, .. } => saw_resnap_fail = true,
+                Event::VenuePollDone => saw_venue_done = true,
+                Event::LendingExposuresFailed { epoch: 78, .. } => saw_lending_fail = true,
+                _ => {}
+            }
+        }
+        assert!(saw_resnap_fail && saw_venue_done && saw_lending_fail);
+
+        // Release blocked worker and shut down cleanly.
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), gate.wait()).await;
+    }
+
+    #[tokio::test]
+    async fn lending_exposures_reads_neverland_and_euler_concurrently() {
+        use carlo_core::snapshot::DecodedTokenRecord;
+        use tokio::sync::Barrier;
+
+        // A 2-party barrier inside the mock RPC server proves Neverland and Euler reads are
+        // genuinely in-flight concurrently via `tokio::try_join!` (sequential calls would time out).
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_srv = Arc::clone(&barrier);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let bar = Arc::clone(&barrier_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                    let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let call_data = parsed["params"][0]["data"].as_str().unwrap_or("");
+                    let euler_sel = format!(
+                        "0x{}",
+                        hex::encode(carlo_core::wire::function_selector("getEulerVaults()"))
+                    );
+                    let nv_sel = format!(
+                        "0x{}",
+                        hex::encode(carlo_core::wire::function_selector(
+                            "getReserveTokensAddresses(address)"
+                        ))
+                    );
+                    if call_data.starts_with(&euler_sel) || call_data.starts_with(&nv_sel) {
+                        bar.wait().await;
+                    }
+                    let mut words = vec![0u8; 9 * 32];
+                    if call_data.starts_with(&euler_sel) {
+                        words[31] = 32;
+                    }
+                    let resp_body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": format!("0x{}", hex::encode(&words))
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = sample_cfg(format!("http://{addr}"), "http://127.0.0.1:1".to_owned());
+        cfg.risk.borrows_mode = BorrowsMode::Onchain;
+        cfg.risk.neverland_enabled = true;
+        cfg.risk.euler_enabled = true;
+        let rpc = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        let head = ChainBlockHead::new(110, [0xbb; 32], None, 1);
+        let mut snap = DecodedPoolSnapshot::empty_placeholder(110);
+        snap.neverland_provider = [0x33; 20];
+        snap.euler_evc = [0x44; 20];
+        snap.token_count = 1;
+        snap.tokens = vec![DecodedTokenRecord {
+            index: 0,
+            address: [0x22; 20],
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            bid_spread_units: 10,
+            ask_spread_units: 10,
+            volume_rate_units: 0,
+            wrapper_kind: 0,
+            wrapper_refund_permille: 0,
+            wrapper_coeff_wad: 0,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            packed_price: 0,
+            price_usd: Some(1.0),
+            accounted_units: 1_000_000,
+            physical_balance: 1_000_000,
+            stored_multiplier: 1_000_000_000_000_000_000,
+        }];
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_onchain_lending_exposures_with_coverage_rpc(&cfg, &rpc, &head, &snap, [0x11; 20]),
+        )
+        .await
+        .expect("Neverland and Euler reads must overlap concurrently")
+        .unwrap();
+        assert_eq!(res.coverage.neverland, ProviderReadStatus::Loaded);
+        assert_eq!(res.coverage.euler, ProviderReadStatus::Loaded);
+        srv.abort();
     }
 }

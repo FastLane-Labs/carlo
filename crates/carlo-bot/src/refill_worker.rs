@@ -16,6 +16,7 @@ use carlo_core::wire::{
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,18 @@ pub async fn run_refill_cycle(
     let state_path = PathBuf::from(&cfg.senders.refill.state_file);
     let block_tag = head.block_tag();
 
-    let refiller_native_wei = rpc.get_balance_at(refiller.address(), &block_tag).await?;
+    let (refiller_native_wei, (native_floor_wei, native_target_wei), contract_wmon_wei) =
+        tokio::try_join!(
+            rpc.get_balance_at(refiller.address(), &block_tag),
+            rpc.read_native_reserve_config_at(prop_amm, &block_tag),
+            async {
+                if wmon != [0u8; 20] {
+                    rpc.read_erc20_balance_at(wmon, prop_amm, &block_tag).await
+                } else {
+                    Ok(0)
+                }
+            },
+        )?;
     let low_warn_wei = mon_to_wei(cfg.runtime.maintenance_low_balance_warn_mon);
     if refiller_native_wei < low_warn_wei {
         warn!(
@@ -60,15 +72,6 @@ pub async fn run_refill_cycle(
             "gasRefiller EOA MON balance is low; top up so refills and reserve maintenance can execute"
         );
     }
-
-    let (native_floor_wei, native_target_wei) = rpc
-        .read_native_reserve_config_at(prop_amm, &block_tag)
-        .await?;
-    let contract_wmon_wei = if wmon != [0u8; 20] {
-        rpc.read_erc20_balance_at(wmon, prop_amm, &block_tag).await?
-    } else {
-        0
-    };
 
     let existing = RefillPlan::load(&state_path)?.filter(|p| !p.completed);
     if let Some(p) = &existing
@@ -84,12 +87,23 @@ pub async fn run_refill_cycle(
     let mut plan = match existing {
         Some(p) if p.pending_tx.is_some() => p,
         _ => {
-            // Read fresh balances for EVERY updater before planning to prevent double-funding.
-            let mut updaters = Vec::with_capacity(updater_addrs.len());
-            for &addr in updater_addrs {
-                let bal = rpc.get_balance_at(addr, &block_tag).await?;
-                updaters.push((addr, bal));
+            // Read fresh balances for EVERY updater concurrently before planning to prevent double-funding.
+            let mut set: JoinSet<Result<(usize, [u8; 20], u128)>> = JoinSet::new();
+            for (idx, &addr) in updater_addrs.iter().enumerate() {
+                let rpc_c = rpc.clone();
+                let tag = block_tag.clone();
+                set.spawn(async move {
+                    let bal = rpc_c.get_balance_at(addr, &tag).await?;
+                    Ok((idx, addr, bal))
+                });
             }
+            let mut indexed = Vec::with_capacity(updater_addrs.len());
+            while let Some(joined) = set.join_next().await {
+                indexed.push(joined.map_err(|e| anyhow!("updater balance task panicked: {e}"))??);
+            }
+            indexed.sort_by_key(|(idx, _, _)| *idx);
+            let updaters: Vec<([u8; 20], u128)> =
+                indexed.into_iter().map(|(_, addr, bal)| (addr, bal)).collect();
             let attempt_id = format!(
                 "refill-{}-{}",
                 head.block_number,
@@ -126,10 +140,6 @@ pub async fn run_refill_cycle(
         }
     };
 
-    let acct = rpc
-        .get_account_snapshot(refiller.address(), head.block_number)
-        .await?;
-
     if let Some(pending) = &plan.pending_tx {
         let tx_hash = parse_bytes32(&pending.tx_hash)?;
         if let Some(rcpt) = rpc.get_receipt(tx_hash).await? {
@@ -142,6 +152,14 @@ pub async fn run_refill_cycle(
             abandon_refill_plan(&mut plan, &state_path, "previous refill tx reverted")?;
             return Ok(());
         }
+    }
+
+    let acct = rpc
+        .get_account_snapshot(refiller.address(), head.block_number)
+        .await?;
+
+    if let Some(pending) = &plan.pending_tx {
+        let tx_hash = parse_bytes32(&pending.tx_hash)?;
         if acct.latest_nonce > pending.nonce {
             abandon_refill_plan(&mut plan, &state_path, "refiller nonce advanced past pending")?;
             return Ok(());
@@ -300,16 +318,15 @@ async fn maybe_maintain_native_reserve(
     head: &BlockHead,
 ) -> Result<()> {
     let calldata = encode_maintain_native_reserve_call();
-    let gas_limit = match rpc
-        .estimate_gas(refiller.address(), prop_amm, &calldata, 0, &[])
-        .await
-    {
+    let (est_res, acct_res) = tokio::join!(
+        rpc.estimate_gas(refiller.address(), prop_amm, &calldata, 0, &[]),
+        rpc.get_account_snapshot(refiller.address(), head.block_number),
+    );
+    let gas_limit = match est_res {
         Ok(est) => ((est as f64) * (1. + cfg.gas.auto_gas_headroom_pct / 100.)).ceil() as u64,
         Err(err) => anyhow::bail!("reserve estimate unavailable: {err}"),
     };
-    let acct = rpc
-        .get_account_snapshot(refiller.address(), head.block_number)
-        .await?;
+    let acct = acct_res?;
     let tip = compute_priority_fee(
         head.base_fee_wei,
         cfg.gas.priority_fee_pct_of_base_fee,
