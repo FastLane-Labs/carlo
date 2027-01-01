@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+arc-swap.workspace = true
 carlo-core = { path = "../carlo-core" }
 serde.workspace = true
 serde_json.workspace = true

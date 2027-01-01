@@ -15,7 +15,7 @@ pub use monte_core::strategy_subjects::default_status_subject;
 use monte_core::strategy_telemetry::{StrategyActorSnapshot, StrategyPositionSnapshot};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -124,13 +124,57 @@ fn default_true() -> bool {
 
 type UnscopedOwner = (&'static str, String);
 
-#[derive(Clone, Default)]
+const TRACKER_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+#[inline]
+fn tracker_shard_1(a: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in a.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (TRACKER_SHARDS - 1)
+}
+
+#[inline]
+fn tracker_shard_2(a: &str, b: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in a.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &byte in b.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (TRACKER_SHARDS - 1)
+}
+
+type StrategySessionShard = CachePadded<Mutex<HashMap<String, (String, u64)>>>;
+type SignalRunnerSessionShard =
+    CachePadded<Mutex<HashMap<String, HashMap<String, (String, u64)>>>>;
+type UnscopedOwnerShard =
+    CachePadded<RwLock<HashMap<&'static str, HashMap<String, Option<UnscopedOwner>>>>>;
+
+#[derive(Clone)]
 pub struct StrategyStreamTracker {
-    sessions: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    strategy_sessions: Arc<[StrategySessionShard; TRACKER_SHARDS]>,
+    signal_runner_sessions: Arc<[SignalRunnerSessionShard; TRACKER_SHARDS]>,
     allowed_strategies: Arc<HashSet<String>>,
     accept_valuations: bool,
-    unscoped_owners: Arc<Mutex<HashMap<String, Option<UnscopedOwner>>>>,
+    unscoped_owners: Arc<[UnscopedOwnerShard; TRACKER_SHARDS]>,
     known_valuation_keys: Arc<HashSet<String>>,
+}
+
+impl Default for StrategyStreamTracker {
+    fn default() -> Self {
+        Self::new(&[], false)
+    }
 }
 
 impl StrategyStreamTracker {
@@ -149,17 +193,24 @@ impl StrategyStreamTracker {
             .filter(|s| !s.is_empty())
             .collect();
         Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            strategy_sessions: Arc::new(std::array::from_fn(|_| {
+                CachePadded(Mutex::new(HashMap::new()))
+            })),
+            signal_runner_sessions: Arc::new(std::array::from_fn(|_| {
+                CachePadded(Mutex::new(HashMap::new()))
+            })),
             allowed_strategies: Arc::new(allowed),
             accept_valuations,
-            unscoped_owners: Arc::new(Mutex::new(HashMap::new())),
+            unscoped_owners: Arc::new(std::array::from_fn(|_| {
+                CachePadded(RwLock::new(HashMap::new()))
+            })),
             known_valuation_keys: Arc::new(known_valuation_keys),
         }
     }
 
     fn check_unscoped_write(
         &self,
-        kind_tag: &str,
+        kind_tag: &'static str,
         key: &str,
         source_kind: &'static str,
         source_id: &str,
@@ -170,11 +221,27 @@ impl StrategyStreamTracker {
         if self.allowed_strategies.len() > 1 {
             return Ok(false);
         }
-        let owner_key = format!("{kind_tag}:{key}");
-        let mut guard = self.unscoped_owners.lock().expect("unscoped owners lock");
-        match guard.get_mut(&owner_key) {
+        let shard = &self.unscoped_owners[tracker_shard_2(kind_tag, key)].0;
+        // Steady-state zero-allocation read-lock fast path.
+        {
+            let guard = shard.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = guard.get(kind_tag).and_then(|by_key| by_key.get(key)) {
+                match slot {
+                    Some((existing_kind, existing_id))
+                        if *existing_kind == source_kind && existing_id == source_id =>
+                    {
+                        return Ok(true);
+                    }
+                    None => return Err(false),
+                    Some(_) => {} // Collision: upgrade to write lock to invalidate once.
+                }
+            }
+        }
+        let mut guard = shard.write().unwrap_or_else(|p| p.into_inner());
+        let by_key = guard.entry(kind_tag).or_default();
+        match by_key.get_mut(key) {
             None => {
-                guard.insert(owner_key, Some((source_kind, source_id.to_owned())));
+                by_key.insert(key.to_owned(), Some((source_kind, source_id.to_owned())));
                 Ok(true)
             }
             Some(Some((existing_kind, existing_id)))
@@ -203,11 +270,15 @@ impl StrategyStreamTracker {
         let Some(seq) = sequence else {
             return true;
         };
-        let mut guard = self.sessions.lock().expect("strategy tracker lock");
+        let mut guard = self.strategy_sessions[tracker_shard_1(strategy_id)]
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         match guard.get_mut(strategy_id) {
             Some((prev_session, prev_seq)) => {
                 if !session_id.is_empty() && prev_session != session_id {
-                    *prev_session = session_id.to_owned();
+                    prev_session.clear();
+                    prev_session.push_str(session_id);
                     *prev_seq = seq;
                     true
                 } else if seq > *prev_seq {
@@ -240,26 +311,30 @@ impl StrategyStreamTracker {
         let Some(seq) = sequence else {
             return true;
         };
-        let stream_key = format!("signal_runner:{group}:{name}");
-        let mut guard = self.sessions.lock().expect("strategy tracker lock");
-        match guard.get_mut(&stream_key) {
-            Some((prev_session, prev_seq)) => {
-                if !session_id.is_empty() && prev_session != session_id {
-                    *prev_session = session_id.to_owned();
-                    *prev_seq = seq;
-                    true
-                } else if seq > *prev_seq {
-                    *prev_seq = seq;
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                guard.insert(stream_key, (session_id.to_owned(), seq));
+        let mut guard = self.signal_runner_sessions[tracker_shard_2(group, name)]
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(by_name) = guard.get_mut(group)
+            && let Some((prev_session, prev_seq)) = by_name.get_mut(name)
+        {
+            return if !session_id.is_empty() && prev_session != session_id {
+                prev_session.clear();
+                prev_session.push_str(session_id);
+                *prev_seq = seq;
                 true
-            }
+            } else if seq > *prev_seq {
+                *prev_seq = seq;
+                true
+            } else {
+                false
+            };
         }
+        guard
+            .entry(group.to_owned())
+            .or_default()
+            .insert(name.to_owned(), (session_id.to_owned(), seq));
+        true
     }
 }
 
@@ -396,7 +471,7 @@ const MAX_NATS_HEADER_LINE_BYTES: usize = 64 * 1024;
 /// Unlike `AsyncBufReadExt::read_line` wrapped in `tokio::time::timeout`, any bytes already
 /// received before `timeout` elapses are preserved in `line_buf` so an idle keepalive `PING`
 /// never splits or silently drops a partially received `MSG` header.
-async fn read_nats_line_preserving_partial(
+pub(crate) async fn read_nats_line_preserving_partial(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     line_buf: &mut Vec<u8>,
     timeout: Duration,
@@ -1614,5 +1689,53 @@ mod tests {
                 "split MSG header across idle keepalive PING must still deliver valuation"
             );
         });
+    }
+
+    #[test]
+    fn sharded_strategy_stream_tracker_concurrent_sessions_and_collision_isolation() {
+        let tracker = StrategyStreamTracker::new(&[], true);
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let tr = tracker.clone();
+            handles.push(std::thread::spawn(move || {
+                let strat = format!("strat-{t}");
+                let grp = format!("group-{t}");
+                for seq in 1..=200u64 {
+                    assert!(tr.accept_snapshot(&strat, "sess-1", Some(seq)));
+                    assert!(!tr.accept_snapshot(&strat, "sess-1", Some(seq)));
+                    assert!(tr.accept_signal_runner(&grp, "mon_fair_usd", "rs-1", Some(seq)));
+                    assert!(!tr.accept_signal_runner(&grp, "mon_fair_usd", "rs-1", Some(seq)));
+                    let key = format!("unique_key_{t}");
+                    assert_eq!(
+                        tr.check_unscoped_write("val", &key, "strategy", &strat),
+                        Ok(true)
+                    );
+                }
+                // Session restart resets sequence floor cleanly.
+                assert!(tr.accept_snapshot(&strat, "sess-2", Some(1)));
+                assert!(tr.accept_signal_runner(&grp, "mon_fair_usd", "rs-2", Some(1)));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Multi-publisher collision on the same unscoped key fails closed once (Err(true)) then
+        // suppresses subsequent writes (Err(false)).
+        assert_eq!(
+            tracker.check_unscoped_write("val", "shared_key", "strategy", "alpha"),
+            Ok(true)
+        );
+        assert_eq!(
+            tracker.check_unscoped_write("val", "shared_key", "strategy", "alpha"),
+            Ok(true)
+        );
+        assert_eq!(
+            tracker.check_unscoped_write("val", "shared_key", "signal_runner", "beta"),
+            Err(true)
+        );
+        assert_eq!(
+            tracker.check_unscoped_write("val", "shared_key", "strategy", "alpha"),
+            Err(false)
+        );
     }
 }

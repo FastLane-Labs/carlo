@@ -40,6 +40,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -301,31 +302,42 @@ impl MooseDepthStream {
         }
     }
 
-    /// Reads and parses the next complete newline-terminated [`MooseDepthStreamEvent`].
-    ///
-    /// Returns `Ok(None)` on clean EOF, or `Err` on silence timeout (>30s by default), transport
-    /// error, oversized line (>4 MiB), truncated trailing bytes, or malformed/unknown JSON event.
-    pub async fn next_event(&mut self) -> Result<Option<MooseDepthStreamEvent>> {
-        loop {
-            if let Some(rel_nl) = self.buf[self.scan_pos..].iter().position(|&b| b == b'\n') {
-                let nl_idx = self.scan_pos + rel_nl;
-                let line_start = self.read_pos;
-                let line_end = if nl_idx > line_start && self.buf[nl_idx - 1] == b'\r' {
-                    nl_idx - 1
-                } else {
-                    nl_idx
-                };
-                let parsed = parse_depth_stream_line(&self.buf[line_start..line_end]);
-                self.read_pos = nl_idx + 1;
-                self.scan_pos = self.read_pos;
-                if self.read_pos >= self.buf.len()
-                    || self.read_pos >= MOOSE_DEPTH_BUFFER_COMPACT_BYTES
-                {
-                    self.compact_buf();
-                }
-                return Ok(Some(parsed?));
+    /// Drains up to `max_lines` already-buffered complete newline-terminated raw lines without
+    /// performing I/O.
+    fn drain_buffered_raw_lines(&mut self, max_lines: usize, out: &mut Vec<Vec<u8>>) {
+        while out.len() < max_lines {
+            let Some(rel_nl) = self.buf[self.scan_pos..].iter().position(|&b| b == b'\n') else {
+                self.scan_pos = self.buf.len();
+                break;
+            };
+            let nl_idx = self.scan_pos + rel_nl;
+            let line_start = self.read_pos;
+            let line_end = if nl_idx > line_start && self.buf[nl_idx - 1] == b'\r' {
+                nl_idx - 1
+            } else {
+                nl_idx
+            };
+            out.push(self.buf[line_start..line_end].to_vec());
+            self.read_pos = nl_idx + 1;
+            self.scan_pos = self.read_pos;
+            if self.read_pos >= self.buf.len() || self.read_pos >= MOOSE_DEPTH_BUFFER_COMPACT_BYTES
+            {
+                self.compact_buf();
             }
-            self.scan_pos = self.buf.len();
+        }
+    }
+
+    /// Reads the next batch of 1..=`max_lines` complete raw NDJSON lines (returning an empty `Vec`
+    /// on clean EOF) so multi-pair snapshot and anchor waves can be parsed, ABI-encoded, and
+    /// ECDSA-verified concurrently across CPU cores off Tokio async worker threads.
+    pub(crate) async fn next_raw_batch(&mut self, max_lines: usize) -> Result<Vec<Vec<u8>>> {
+        let limit = max_lines.max(1);
+        let mut lines = Vec::new();
+        loop {
+            self.drain_buffered_raw_lines(limit, &mut lines);
+            if !lines.is_empty() {
+                return Ok(lines);
+            }
 
             let next_chunk = tokio::time::timeout(self.silence_timeout, self.resp.chunk())
                 .await
@@ -360,9 +372,21 @@ impl MooseDepthStream {
                     {
                         bail!("Moose depth stream closed with truncated trailing JSON line");
                     }
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
             }
+        }
+    }
+
+    /// Reads and parses the next complete newline-terminated [`MooseDepthStreamEvent`].
+    ///
+    /// Returns `Ok(None)` on clean EOF, or `Err` on silence timeout (>30s by default), transport
+    /// error, oversized line (>4 MiB), truncated trailing bytes, or malformed/unknown JSON event.
+    pub async fn next_event(&mut self) -> Result<Option<MooseDepthStreamEvent>> {
+        let lines = self.next_raw_batch(1).await?;
+        match lines.into_iter().next() {
+            Some(line) => Ok(Some(parse_depth_stream_line(&line)?)),
+            None => Ok(None),
         }
     }
 }
@@ -403,8 +427,21 @@ impl MooseClient {
         let normalized = normalize_depth_stream_pairs(pairs, effective_wmon)
             .map_err(|e| MooseDepthStreamOpenError::InvalidRequest(e.to_string()))?;
 
-        let (body_bytes, gzipped) = encode_depth_stream_request(&normalized)
-            .map_err(|e| MooseDepthStreamOpenError::InvalidRequest(e.to_string()))?;
+        let (body_bytes, gzipped) = if normalized.len() > 32 {
+            // Offload large JSON serialization + gzip compression off Tokio async worker threads.
+            let pairs_owned = normalized.clone();
+            tokio::task::spawn_blocking(move || encode_depth_stream_request(&pairs_owned))
+                .await
+                .map_err(|e| {
+                    MooseDepthStreamOpenError::Transport(anyhow!(
+                        "depth stream request encoding task failed: {e}"
+                    ))
+                })?
+                .map_err(|e| MooseDepthStreamOpenError::InvalidRequest(e.to_string()))?
+        } else {
+            encode_depth_stream_request(&normalized)
+                .map_err(|e| MooseDepthStreamOpenError::InvalidRequest(e.to_string()))?
+        };
 
         let url = format!("{}/v1/depth/stream", self.base_url());
         let mut req = self
@@ -770,6 +807,23 @@ struct TrackedStreamBook {
     cached_depth: Option<Arc<MooseDepthSnapshot>>,
 }
 
+const MAILBOX_SHARDS: usize = 32;
+const MAILBOX_SHARD_MASK: u64 = (1u64 << MAILBOX_SHARDS) - 1;
+const MAILBOX_RESET_BIT: u64 = 1u64 << 63;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+#[inline]
+fn mailbox_shard_index(pair: ([u8; 20], [u8; 20])) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in pair.0.iter().chain(pair.1.iter()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (MAILBOX_SHARDS - 1)
+}
+
 enum PendingDepthOp {
     Depth {
         epoch: u64,
@@ -779,15 +833,44 @@ enum PendingDepthOp {
     Unavailable,
 }
 
+struct StampedDepthOp {
+    reset_epoch: u64,
+    op: PendingDepthOp,
+}
+
 #[derive(Default)]
+struct MailboxShard {
+    pending: HashMap<([u8; 20], [u8; 20]), StampedDepthOp>,
+}
+
 struct MooseDepthMailboxInner {
-    reset: bool,
-    pending: HashMap<([u8; 20], [u8; 20]), PendingDepthOp>,
+    /// Bitmask of non-empty shards (`0..MAILBOX_SHARDS`) plus `MAILBOX_RESET_BIT` (`bit 63`).
+    /// Gives Core a wait-free single-load check when idle (zero mutex acquisition!).
+    active_bits: CachePadded<AtomicU64>,
+    /// Monotonic reset epoch stamped on every pending op while holding its shard lock.
+    reset_epoch: CachePadded<AtomicU64>,
+    /// Serializes only `push_reset` and reset-bit consumption in `drain_into` (never touched on
+    /// steady-state depth/anchor/unavailable pushes or idle polls).
+    reset_guard: Mutex<()>,
+    shards: [CachePadded<Mutex<MailboxShard>>; MAILBOX_SHARDS],
+}
+
+impl Default for MooseDepthMailboxInner {
+    fn default() -> Self {
+        Self {
+            active_bits: CachePadded(AtomicU64::new(0)),
+            reset_epoch: CachePadded(AtomicU64::new(0)),
+            reset_guard: Mutex::new(()),
+            shards: std::array::from_fn(|_| CachePadded(Mutex::new(MailboxShard::default()))),
+        }
+    }
 }
 
 /// Bounded, latest-state coalescing mailbox for Moose depth stream updates.
 ///
-/// Stores at most one pending authoritative state per subscribed direction (bounded by
+/// Uses a lock-free atomic activity bitmask for zero-lock idle polling on Core's hot loop and
+/// 32 cache-line-padded per-pair shards to eliminate single-lock contention during large depth
+/// waves. Stores at most one pending authoritative state per subscribed direction (bounded by
 /// [`MOOSE_DEPTH_STREAM_MAX_PAIRS`]):
 /// - Newer `depth` books replace superseded pending books or anchors for the same direction.
 /// - Matching `anchor` updates refresh a pending `depth` book's anchor and signed plan credentials
@@ -797,7 +880,7 @@ struct MooseDepthMailboxInner {
 /// - `reset` clears all pre-reset pending updates while preserving `Reset`-before-new-snapshot order.
 #[derive(Clone, Default)]
 pub struct MooseDepthMailbox {
-    inner: Arc<Mutex<MooseDepthMailboxInner>>,
+    inner: Arc<MooseDepthMailboxInner>,
 }
 
 impl MooseDepthMailbox {
@@ -805,11 +888,10 @@ impl MooseDepthMailbox {
         Self::default()
     }
 
-    /// Returns `true` if any coalesced depth events are waiting to be drained.
+    /// Returns `true` if any coalesced depth events are waiting to be drained (100% lock-free).
     #[inline]
     pub fn has_pending(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.reset || !inner.pending.is_empty()
+        self.inner.active_bits.0.load(Ordering::Acquire) != 0
     }
 
     /// Coalesces a full `depth` book for `pair`. Returns `true` when transitioning empty -> non-empty.
@@ -819,23 +901,44 @@ impl MooseDepthMailbox {
         epoch: u64,
         depth: Arc<MooseDepthSnapshot>,
     ) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let was_empty = !inner.reset && inner.pending.is_empty();
-        inner
-            .pending
-            .insert(pair, PendingDepthOp::Depth { epoch, depth });
-        was_empty
+        let idx = mailbox_shard_index(pair);
+        let mut shard = self.inner.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let reset_epoch = self.inner.reset_epoch.0.load(Ordering::Acquire);
+        shard.pending.insert(
+            pair,
+            StampedDepthOp {
+                reset_epoch,
+                op: PendingDepthOp::Depth { epoch, depth },
+            },
+        );
+        let prev = self
+            .inner
+            .active_bits
+            .0
+            .fetch_or(1u64 << idx, Ordering::AcqRel);
+        prev == 0
     }
 
     /// Coalesces an `anchor` refresh for `upd.pair`. If a matching pending `depth` book is already
-    /// queued, updates its anchor metadata and signed plan credentials in place; otherwise replaces
-    /// the pending op with the latest anchor. Returns `true` when transitioning empty -> non-empty.
+    /// queued in the current reset epoch, updates its anchor metadata and signed plan credentials
+    /// in place; otherwise replaces the pending op with the latest anchor. Returns `true` when
+    /// transitioning empty -> non-empty.
     pub fn push_anchor(&self, upd: MooseDepthAnchorUpdate) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let was_empty = !inner.reset && inner.pending.is_empty();
-        match inner.pending.get_mut(&upd.pair) {
-            Some(PendingDepthOp::Depth { depth, .. })
-                if depth
+        let idx = mailbox_shard_index(upd.pair);
+        let mut shard = self.inner.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let reset_epoch = self.inner.reset_epoch.0.load(Ordering::Acquire);
+        match shard.pending.get_mut(&upd.pair) {
+            Some(StampedDepthOp {
+                reset_epoch: entry_epoch,
+                op: PendingDepthOp::Depth { depth, .. },
+            }) if *entry_epoch == reset_epoch
+                && depth
                     .stream
                     .as_ref()
                     .is_some_and(|s| s.material_id == upd.material_id) =>
@@ -857,56 +960,162 @@ impl MooseDepthMailbox {
                 }
             }
             _ => {
-                inner
-                    .pending
-                    .insert(upd.pair, PendingDepthOp::Anchor(Box::new(upd)));
+                shard.pending.insert(
+                    upd.pair,
+                    StampedDepthOp {
+                        reset_epoch,
+                        op: PendingDepthOp::Anchor(Box::new(upd)),
+                    },
+                );
             }
         }
-        was_empty
+        let prev = self
+            .inner
+            .active_bits
+            .0
+            .fetch_or(1u64 << idx, Ordering::AcqRel);
+        prev == 0
     }
 
     /// Coalesces an `unavailable` withdrawal for `pair`, immediately superseding any pending book
     /// or anchor. Returns `true` when transitioning empty -> non-empty.
     pub fn push_unavailable(&self, pair: ([u8; 20], [u8; 20])) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let was_empty = !inner.reset && inner.pending.is_empty();
-        inner.pending.insert(pair, PendingDepthOp::Unavailable);
-        was_empty
+        let idx = mailbox_shard_index(pair);
+        let mut shard = self.inner.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let reset_epoch = self.inner.reset_epoch.0.load(Ordering::Acquire);
+        shard.pending.insert(
+            pair,
+            StampedDepthOp {
+                reset_epoch,
+                op: PendingDepthOp::Unavailable,
+            },
+        );
+        let prev = self
+            .inner
+            .active_bits
+            .0
+            .fetch_or(1u64 << idx, Ordering::AcqRel);
+        prev == 0
     }
 
     /// Records a fail-closed stream `reset`, discarding all obsolete pre-reset pending entries.
     /// Returns `true` when transitioning empty -> non-empty.
     pub fn push_reset(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let was_empty = !inner.reset && inner.pending.is_empty();
-        inner.reset = true;
-        inner.pending.clear();
-        was_empty
+        let (prev, new_epoch) = {
+            let _rg = self
+                .inner
+                .reset_guard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // Set `MAILBOX_RESET_BIT` BEFORE bumping `reset_epoch` so any `drain_into` that
+            // observes `new_epoch` is guaranteed to observe `MAILBOX_RESET_BIT` and emit
+            // `Event::MooseDepthReset` ahead of any post-reset entries.
+            let prev = self
+                .inner
+                .active_bits
+                .0
+                .fetch_or(MAILBOX_RESET_BIT, Ordering::AcqRel);
+            let new_epoch = self.inner.reset_epoch.0.fetch_add(1, Ordering::AcqRel) + 1;
+            (prev, new_epoch)
+        };
+        // Eagerly sweep obsolete pre-reset entries from dirty shards to release cached Arcs.
+        let mut dirty = self.inner.active_bits.0.load(Ordering::Acquire) & MAILBOX_SHARD_MASK;
+        while dirty != 0 {
+            let idx = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let mut shard = self.inner.shards[idx]
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            shard.pending.retain(|_, v| v.reset_epoch >= new_epoch);
+            if shard.pending.is_empty() {
+                self.inner
+                    .active_bits
+                    .0
+                    .fetch_and(!(1u64 << idx), Ordering::AcqRel);
+            }
+        }
+        prev == 0
     }
 
     /// Drains all coalesced pending depth events into `out` (reset first, then withdrawals, then
-    /// anchors/books). Returns the number of events appended.
+    /// anchors/books). Lock-free when idle; touches only dirty shards when non-empty. Returns the
+    /// number of events appended.
     pub fn drain_into(&self, out: &mut Vec<Event>) -> usize {
-        let start_len = out.len();
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !inner.reset && inner.pending.is_empty() {
+        if self.inner.active_bits.0.load(Ordering::Acquire) == 0 {
             return 0;
         }
-        if std::mem::replace(&mut inner.reset, false) {
-            out.push(Event::MooseDepthReset);
+        let start_len = out.len();
+        // Read `reset_epoch` BEFORE checking `MAILBOX_RESET_BIT`: because `push_reset` sets
+        // `MAILBOX_RESET_BIT` before incrementing `reset_epoch`, observing an incremented epoch
+        // guarantees we observe `MAILBOX_RESET_BIT` and emit `Event::MooseDepthReset` first.
+        let mut drain_epoch = self.inner.reset_epoch.0.load(Ordering::Acquire);
+        if (self.inner.active_bits.0.load(Ordering::Acquire) & MAILBOX_RESET_BIT) != 0 {
+            let _rg = self
+                .inner
+                .reset_guard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if (self
+                .inner
+                .active_bits
+                .0
+                .fetch_and(!MAILBOX_RESET_BIT, Ordering::AcqRel)
+                & MAILBOX_RESET_BIT)
+                != 0
+            {
+                out.push(Event::MooseDepthReset);
+            }
+            drain_epoch = self.inner.reset_epoch.0.load(Ordering::Acquire);
         }
+
         let body_start = out.len();
-        out.reserve(inner.pending.len());
-        for (pair, op) in inner.pending.drain() {
-            match op {
-                PendingDepthOp::Unavailable => out.push(Event::MooseDepthUnavailable { pair }),
-                PendingDepthOp::Anchor(upd) => out.push(Event::MooseDepthAnchorUpdated(upd)),
-                PendingDepthOp::Depth { epoch, depth } => {
-                    out.push(Event::MooseDepthUpdated { pair, epoch, depth })
+        let mut dirty = self.inner.active_bits.0.load(Ordering::Acquire) & MAILBOX_SHARD_MASK;
+        while dirty != 0 {
+            let idx = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let mut shard = self.inner.shards[idx]
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if shard.pending.is_empty() {
+                self.inner
+                    .active_bits
+                    .0
+                    .fetch_and(!(1u64 << idx), Ordering::AcqRel);
+                continue;
+            }
+            out.reserve(shard.pending.len());
+            let mut future_epoch_entries = Vec::new();
+            for (pair, stamped) in shard.pending.drain() {
+                if stamped.reset_epoch < drain_epoch {
+                    continue;
+                }
+                if stamped.reset_epoch > drain_epoch {
+                    future_epoch_entries.push((pair, stamped));
+                    continue;
+                }
+                match stamped.op {
+                    PendingDepthOp::Unavailable => out.push(Event::MooseDepthUnavailable { pair }),
+                    PendingDepthOp::Anchor(upd) => out.push(Event::MooseDepthAnchorUpdated(upd)),
+                    PendingDepthOp::Depth { epoch, depth } => {
+                        out.push(Event::MooseDepthUpdated { pair, epoch, depth })
+                    }
                 }
             }
+            for (pair, stamped) in future_epoch_entries {
+                shard.pending.insert(pair, stamped);
+            }
+            if shard.pending.is_empty() {
+                self.inner
+                    .active_bits
+                    .0
+                    .fetch_and(!(1u64 << idx), Ordering::AcqRel);
+            }
         }
-        drop(inner);
 
         // Partition withdrawals ahead of anchors/books in O(N) with zero extra allocations so
         // withdrawn markets are invalidated before any new books in the same wave trigger sizing.
@@ -931,62 +1140,83 @@ enum DepthEventSink {
 
 impl DepthEventSink {
     #[inline]
-    fn emit_depth(
+    async fn emit_depth(
         &self,
         pair: ([u8; 20], [u8; 20]),
         epoch: u64,
         depth: Arc<MooseDepthSnapshot>,
-    ) {
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
         match self {
-            Self::Channel(tx) => {
-                let _ = tx.send(Event::MooseDepthUpdated { pair, epoch, depth });
-            }
+            Self::Channel(tx) => tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown) => false,
+                sent = tx.send_async(Event::MooseDepthUpdated { pair, epoch, depth }) => sent,
+            },
             Self::Mailbox { mailbox, wake_tx } => {
                 if mailbox.push_depth(pair, epoch, depth) {
                     let _ = wake_tx.try_send(Event::Wake);
                 }
+                true
             }
         }
     }
 
     #[inline]
-    fn emit_anchor(&self, upd: MooseDepthAnchorUpdate) {
+    async fn emit_anchor(
+        &self,
+        upd: MooseDepthAnchorUpdate,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
         match self {
-            Self::Channel(tx) => {
-                let _ = tx.send(Event::MooseDepthAnchorUpdated(Box::new(upd)));
-            }
+            Self::Channel(tx) => tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown) => false,
+                sent = tx.send_async(Event::MooseDepthAnchorUpdated(Box::new(upd))) => sent,
+            },
             Self::Mailbox { mailbox, wake_tx } => {
                 if mailbox.push_anchor(upd) {
                     let _ = wake_tx.try_send(Event::Wake);
                 }
+                true
             }
         }
     }
 
     #[inline]
-    fn emit_unavailable(&self, pair: ([u8; 20], [u8; 20])) {
+    async fn emit_unavailable(
+        &self,
+        pair: ([u8; 20], [u8; 20]),
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
         match self {
-            Self::Channel(tx) => {
-                let _ = tx.send(Event::MooseDepthUnavailable { pair });
-            }
+            Self::Channel(tx) => tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown) => false,
+                sent = tx.send_async(Event::MooseDepthUnavailable { pair }) => sent,
+            },
             Self::Mailbox { mailbox, wake_tx } => {
                 if mailbox.push_unavailable(pair) {
                     let _ = wake_tx.try_send(Event::Wake);
                 }
+                true
             }
         }
     }
 
     #[inline]
-    fn emit_reset(&self) {
+    async fn emit_reset(&self, shutdown: &mut watch::Receiver<bool>) -> bool {
         match self {
-            Self::Channel(tx) => {
-                let _ = tx.send(Event::MooseDepthReset);
-            }
+            Self::Channel(tx) => tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown) => false,
+                sent = tx.send_async(Event::MooseDepthReset) => sent,
+            },
             Self::Mailbox { mailbox, wake_tx } => {
                 if mailbox.push_reset() {
                     let _ = wake_tx.try_send(Event::Wake);
                 }
+                true
             }
         }
     }
@@ -1022,12 +1252,273 @@ pub fn spawn_moose_depth_stream_into_mailbox(
     )
 }
 
+/// Maximum raw NDJSON lines decoded together in one parallel wave before yielding back to
+/// Tokio and applying state transitions in strict wire order.
+const MOOSE_DEPTH_DECODE_BATCH_MAX: usize = 64;
+
+#[derive(Clone)]
+struct DepthDecodeContext {
+    chain_id: u64,
+    aggregator: [u8; 20],
+    expected_signer: Option<[u8; 20]>,
+    surplus_fees: Option<(u16, u16)>,
+    exclude_pool: [u8; 20],
+    token_decimals: Arc<HashMap<[u8; 20], u8>>,
+}
+
+enum PreparedDepthEvent {
+    Heartbeat,
+    SnapshotReady,
+    Reset,
+    Unavailable {
+        pair: ([u8; 20], [u8; 20]),
+    },
+    Depth {
+        pair: ([u8; 20], [u8; 20]),
+        material_id: [u8; 32],
+        max_input_be: [u8; 32],
+        plan_deadline: u64,
+        anchor_head_time_unix_ms: u64,
+        snapshot: Option<Arc<MooseDepthSnapshot>>,
+        signer_error: Option<String>,
+    },
+    Anchor {
+        pair: ([u8; 20], [u8; 20]),
+        material_id: [u8; 32],
+        anchor: MooseDepthAnchor,
+        quote_id: [u8; 32],
+        deadline: u64,
+        plan_signature: [u8; 97],
+    },
+}
+
+fn depth_decode_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+fn prepare_raw_depth_line(
+    line: &[u8],
+    ctx: &DepthDecodeContext,
+) -> Result<PreparedDepthEvent> {
+    match parse_depth_stream_line(line)? {
+        MooseDepthStreamEvent::Heartbeat => Ok(PreparedDepthEvent::Heartbeat),
+        MooseDepthStreamEvent::SnapshotReady => Ok(PreparedDepthEvent::SnapshotReady),
+        MooseDepthStreamEvent::Reset => Ok(PreparedDepthEvent::Reset),
+        MooseDepthStreamEvent::Unavailable { pair } => {
+            Ok(PreparedDepthEvent::Unavailable { pair })
+        }
+        MooseDepthStreamEvent::Depth {
+            pair,
+            material_id,
+            anchor,
+            mut book,
+        } => {
+            book.executable_plan.surplus_fees = ctx.surplus_fees;
+            let signer_error = ctx.expected_signer.and_then(|signer| {
+                book.executable_plan
+                    .verify_signer(ctx.chain_id, ctx.aggregator, signer)
+                    .err()
+                    .map(|e| e.to_string())
+            });
+            let max_input_be = book.executable_plan.max_input_be;
+            let plan_deadline = book.executable_plan.deadline;
+            let snapshot = if signer_error.is_none() {
+                let lanes = if let Some(&dec) = ctx.token_decimals.get(&pair.0) {
+                    extract_depth_lanes(&book.routes, dec, ctx.exclude_pool)
+                } else {
+                    warn!("Moose depth lacks input token decimals");
+                    Vec::new()
+                };
+                if lanes.is_empty() {
+                    None
+                } else {
+                    let est_exec = book
+                        .gas_bands
+                        .first()
+                        .map(|b| b.gas_limit)
+                        .unwrap_or(carlo_core::taker::MOOSE_MIN_EXECUTION_GAS);
+                    let est_tx = est_exec
+                        .saturating_add(book.executable_plan.pre_engine_buffer_gas);
+                    Some(Arc::new(MooseDepthSnapshot {
+                        lanes,
+                        routes: book.routes,
+                        simulation_block: anchor.block_number,
+                        est_tx_gas: est_tx,
+                        est_execution_gas: est_exec,
+                        stream: Some(MooseDepthStreamMeta {
+                            material_id,
+                            routes_hash: book.routes_hash,
+                            anchor_block_hash: anchor.block_hash,
+                            anchor_head_time_unix_ms: anchor.head_time_unix_ms,
+                            book_block: anchor.block_number,
+                            max_input_raw: book.max_input_raw,
+                            gas_bands: book.gas_bands,
+                            executable_plan: Some(book.executable_plan),
+                        }),
+                    }))
+                }
+            } else {
+                None
+            };
+            Ok(PreparedDepthEvent::Depth {
+                pair,
+                material_id,
+                max_input_be,
+                plan_deadline,
+                anchor_head_time_unix_ms: anchor.head_time_unix_ms,
+                snapshot,
+                signer_error,
+            })
+        }
+        MooseDepthStreamEvent::Anchor {
+            pair,
+            material_id,
+            anchor,
+            quote_id,
+            deadline,
+            plan_signature,
+        } => Ok(PreparedDepthEvent::Anchor {
+            pair,
+            material_id,
+            anchor,
+            quote_id,
+            deadline,
+            plan_signature,
+        }),
+    }
+}
+
+/// Decodes, ABI-encodes, hashes, and ECDSA-verifies a batch of raw NDJSON lines in parallel
+/// across Tokio's blocking pool (preserving exact wire order) when `raw_lines.len() >= 2`.
+async fn prepare_raw_depth_batch(
+    raw_lines: Vec<Vec<u8>>,
+    ctx: &DepthDecodeContext,
+) -> Vec<Result<PreparedDepthEvent>> {
+    let total = raw_lines.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    if total == 1 && raw_lines[0].len() <= 256 {
+        return vec![prepare_raw_depth_line(&raw_lines[0], ctx)];
+    }
+    if total == 1 {
+        let line = raw_lines.into_iter().next().unwrap();
+        let ctx_c = ctx.clone();
+        let res = match tokio::task::spawn_blocking(move || prepare_raw_depth_line(&line, &ctx_c))
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => Err(anyhow!("depth decode worker panicked: {err}")),
+        };
+        return vec![res];
+    }
+    let workers = depth_decode_parallelism().min(total);
+    let chunk_size = total.div_ceil(workers);
+    let mut handles = Vec::with_capacity(workers);
+    let mut iter = raw_lines.into_iter();
+    while iter.len() > 0 {
+        let chunk: Vec<Vec<u8>> = iter.by_ref().take(chunk_size).collect();
+        let ctx_c = ctx.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            chunk
+                .iter()
+                .map(|line| prepare_raw_depth_line(line, &ctx_c))
+                .collect::<Vec<_>>()
+        }));
+    }
+    let mut out = Vec::with_capacity(total);
+    for h in handles {
+        match h.await {
+            Ok(part) => out.extend(part),
+            Err(err) => out.push(Err(anyhow!("depth decode worker panicked: {err}"))),
+        }
+    }
+    out
+}
+
+struct AnchorVerifyJob {
+    run_offset: usize,
+    cached_depth: Arc<MooseDepthSnapshot>,
+    block_number: u64,
+    block_hash: [u8; 32],
+    quote_id: [u8; 32],
+    deadline: u64,
+    plan_signature: [u8; 97],
+}
+
+/// Parallelizes `secp256k1` ECDSA recovery across a contiguous burst of `Anchor` frames
+/// (common on block boundaries across 100–1,024 pairs), returning per-offset verification results.
+async fn verify_anchor_wave_parallel(
+    jobs: Vec<AnchorVerifyJob>,
+    run_len: usize,
+    chain_id: u64,
+    aggregator: [u8; 20],
+    signer: [u8; 20],
+) -> Vec<Option<std::result::Result<(), String>>> {
+    let mut results: Vec<Option<std::result::Result<(), String>>> = vec![None; run_len];
+    if jobs.is_empty() {
+        return results;
+    }
+    let workers = depth_decode_parallelism().min(jobs.len());
+    let chunk_size = jobs.len().div_ceil(workers);
+    let mut handles = Vec::with_capacity(workers);
+    let mut iter = jobs.into_iter();
+    while iter.len() > 0 {
+        let chunk: Vec<AnchorVerifyJob> = iter.by_ref().take(chunk_size).collect();
+        let offsets: Vec<usize> = chunk.iter().map(|j| j.run_offset).collect();
+        let h = tokio::task::spawn_blocking(move || {
+            chunk
+                .into_iter()
+                .map(|job| {
+                    let res = match job.cached_depth.executable_plan() {
+                        Some(plan) => plan
+                            .verify_anchor_signer(
+                                chain_id,
+                                aggregator,
+                                signer,
+                                job.block_number,
+                                &job.block_hash,
+                                &job.quote_id,
+                                job.deadline,
+                                &job.plan_signature,
+                            )
+                            .map_err(|e| e.to_string()),
+                        None => Ok(()),
+                    };
+                    (job.run_offset, res)
+                })
+                .collect::<Vec<_>>()
+        });
+        handles.push((offsets, h));
+    }
+    for (offsets, h) in handles {
+        match h.await {
+            Ok(part) => {
+                for (off, res) in part {
+                    results[off] = Some(res);
+                }
+            }
+            Err(err) => {
+                let msg = format!("anchor verify worker panicked: {err}");
+                for off in offsets {
+                    results[off] = Some(Err(msg.clone()));
+                }
+            }
+        }
+    }
+    results
+}
+
 fn spawn_moose_depth_stream_with_sink(
     client: MooseClient,
     cfg: MooseDepthStreamConfig,
     sink: DepthEventSink,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    let token_decimals = Arc::new(cfg.token_decimals.clone());
     tokio::spawn(async move {
         let initial_backoff = cfg.initial_backoff.max(Duration::from_millis(25));
         let max_backoff = cfg.max_backoff.max(initial_backoff);
@@ -1061,6 +1552,14 @@ fn spawn_moose_depth_stream_with_sink(
 
             let expected_signer = client.quote_signer();
             let surplus_fees = client.surplus_fee_params();
+            let decode_ctx = DepthDecodeContext {
+                chain_id: client.expected_chain_id(),
+                aggregator: client.expected_aggregator(),
+                expected_signer,
+                surplus_fees,
+                exclude_pool: cfg.exclude_pool,
+                token_decimals: Arc::clone(&token_decimals),
+            };
 
             let open_res = tokio::select! {
                 _ = wait_shutdown(&mut shutdown) => break,
@@ -1113,300 +1612,398 @@ fn spawn_moose_depth_stream_with_sink(
             let connected_at = Instant::now();
             let mut snapshot_ready = false;
 
-            let disconnect_reason: Option<String> = loop {
-                let next = tokio::select! {
-                    _ = wait_shutdown(&mut shutdown) => break None,
-                    ev = stream.next_event() => ev,
+            let disconnect_reason: Option<String> = 'session: loop {
+                let raw_batch_res = tokio::select! {
+                    _ = wait_shutdown(&mut shutdown) => break 'session None,
+                    batch = stream.next_raw_batch(MOOSE_DEPTH_DECODE_BATCH_MAX) => batch,
+                };
+                let raw_batch = match raw_batch_res {
+                    Ok(lines) if lines.is_empty() => {
+                        break 'session Some("stream closed by server (EOF)".to_owned());
+                    }
+                    Ok(lines) => lines,
+                    Err(err) => break 'session Some(err.to_string()),
                 };
 
-                match next {
-                    Ok(Some(MooseDepthStreamEvent::Heartbeat)) => {
-                        if snapshot_ready && connected_at.elapsed() >= Duration::from_secs(10) {
-                            backoff = initial_backoff;
-                        }
-                    }
-                    Ok(Some(MooseDepthStreamEvent::SnapshotReady)) => {
-                        if !snapshot_ready && seen_count != subscribed_len {
-                            break Some(format!(
-                                "incomplete initial Moose depth snapshot: received {seen_count}/{subscribed_len} directions before snapshot_ready"
-                            ));
-                        }
-                        snapshot_ready = true;
-                        debug!(
-                            live_pairs = live_materials.len(),
-                            subscribed_pairs = subscribed_len,
-                            "Moose executable depth stream snapshot ready"
-                        );
-                    }
-                    Ok(Some(MooseDepthStreamEvent::Reset)) => {
-                        snapshot_ready = false;
-                        seen_in_snapshot.fill(false);
-                        seen_count = 0;
-                        live_materials.clear();
-                        if published_any {
-                            sink.emit_reset();
-                            published_any = false;
-                        }
-                    }
-                    Ok(Some(MooseDepthStreamEvent::Unavailable { pair })) => {
-                        let Some(&idx) = pair_to_idx.get(&pair) else {
-                            break Some(format!(
-                                "unsolicited unavailable direction {}->{} on Moose depth stream",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        };
-                        if !snapshot_ready {
-                            if seen_in_snapshot[idx] {
-                                break Some(format!(
-                                    "duplicate initial snapshot direction {}->{} before snapshot_ready",
-                                    format_address(&pair.0),
-                                    format_address(&pair.1)
-                                ));
-                            }
-                            seen_in_snapshot[idx] = true;
-                            seen_count += 1;
-                        }
-                        live_materials.remove(&pair);
-                        sink.emit_unavailable(pair);
-                    }
-                    Ok(Some(MooseDepthStreamEvent::Depth {
-                        pair,
-                        material_id,
-                        anchor,
-                        mut book,
-                    })) => {
-                        let Some(&idx) = pair_to_idx.get(&pair) else {
-                            break Some(format!(
-                                "unsolicited depth direction {}->{} on Moose depth stream",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        };
-                        if !snapshot_ready {
-                            if seen_in_snapshot[idx] {
-                                break Some(format!(
-                                    "duplicate initial snapshot direction {}->{} before snapshot_ready",
-                                    format_address(&pair.0),
-                                    format_address(&pair.1)
-                                ));
-                            }
-                            seen_in_snapshot[idx] = true;
-                            seen_count += 1;
-                        }
-                        book.executable_plan.surplus_fees = surplus_fees;
-                        if let Some(signer) = expected_signer
-                            && let Err(err) = book.executable_plan.verify_signer(
-                                client.expected_chain_id(),
-                                client.expected_aggregator(),
-                                signer,
+                let prepared_batch = tokio::select! {
+                    _ = wait_shutdown(&mut shutdown) => break 'session None,
+                    res = prepare_raw_depth_batch(raw_batch, &decode_ctx) => res,
+                };
+
+                // Apply decoded events in strict wire order; pre-verify contiguous bursts of
+                // `Anchor` signatures concurrently across blocking workers when `expected_signer`
+                // is set.
+                let mut anchor_preverified: Vec<Option<std::result::Result<(), String>>> =
+                    Vec::new();
+                let mut anchor_wave_start: usize = usize::MAX;
+                let mut anchor_wave_end: usize = 0;
+
+                for idx_in_batch in 0..prepared_batch.len() {
+                    if let (Some(signer), Ok(PreparedDepthEvent::Anchor { .. })) =
+                        (expected_signer, &prepared_batch[idx_in_batch])
+                        && idx_in_batch >= anchor_wave_end
+                    {
+                        let mut end = idx_in_batch;
+                        while end < prepared_batch.len()
+                            && matches!(
+                                &prepared_batch[end],
+                                Ok(PreparedDepthEvent::Anchor { .. })
                             )
                         {
-                            client.invalidate_config_verification();
-                            break Some(format!(
-                                "Moose depth plan signature verification failed for {}->{}: {err}",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
+                            end += 1;
                         }
-                        let max_input_be = book.executable_plan.max_input_be;
-                        let plan_deadline = book.executable_plan.deadline;
-                        let lanes = if let Some(&dec) = cfg.token_decimals.get(&pair.0) {
-                            extract_depth_lanes(&book.routes, dec, cfg.exclude_pool)
-                        } else {
-                            warn!("Moose depth lacks input token decimals");
-                            Vec::new()
-                        };
-                        if lanes.is_empty() {
-                            // All liquidity on this direction was locally excluded (e.g. own
-                            // PropAMM only). Preserve Moose's wire `material_id` so valid anchors
-                            // for this market are silently consumed instead of resetting the whole
-                            // 1,024-pair stream.
-                            live_materials.insert(
-                                pair,
-                                TrackedStreamBook {
+                        let run_len = end - idx_in_batch;
+                        if run_len >= 2 {
+                            let mut jobs = Vec::with_capacity(run_len);
+                            for (offset, item) in
+                                prepared_batch[idx_in_batch..end].iter().enumerate()
+                            {
+                                if let Ok(PreparedDepthEvent::Anchor {
+                                    pair,
                                     material_id,
-                                    max_input_be,
-                                    has_usable_depth: false,
-                                    cached_depth: None,
-                                },
-                            );
-                            sink.emit_unavailable(pair);
-                            continue;
+                                    anchor,
+                                    quote_id,
+                                    deadline,
+                                    plan_signature,
+                                }) = item
+                                    && pair_to_idx.contains_key(pair)
+                                    && let Some(tracked) = live_materials.get(pair)
+                                    && tracked.material_id == *material_id
+                                    && plan_signature[..32] == tracked.max_input_be
+                                    && let Some(cached) = tracked.cached_depth.as_ref()
+                                {
+                                    jobs.push(AnchorVerifyJob {
+                                        run_offset: offset,
+                                        cached_depth: Arc::clone(cached),
+                                        block_number: anchor.block_number,
+                                        block_hash: anchor.block_hash,
+                                        quote_id: *quote_id,
+                                        deadline: *deadline,
+                                        plan_signature: *plan_signature,
+                                    });
+                                }
+                            }
+                            if jobs.len() >= 2 {
+                                anchor_preverified = tokio::select! {
+                                    _ = wait_shutdown(&mut shutdown) => break 'session None,
+                                    res = verify_anchor_wave_parallel(
+                                        jobs,
+                                        run_len,
+                                        client.expected_chain_id(),
+                                        client.expected_aggregator(),
+                                        signer,
+                                    ) => res,
+                                };
+                                anchor_wave_start = idx_in_batch;
+                                anchor_wave_end = end;
+                            }
                         }
-                        let est_exec = book
-                            .gas_bands
-                            .first()
-                            .map(|b| b.gas_limit)
-                            .unwrap_or(carlo_core::taker::MOOSE_MIN_EXECUTION_GAS);
-                        let est_tx = est_exec
-                            .saturating_add(book.executable_plan.pre_engine_buffer_gas);
-                        let depth = Arc::new(MooseDepthSnapshot {
-                            lanes,
-                            routes: book.routes,
-                            simulation_block: anchor.block_number,
-                            est_tx_gas: est_tx,
-                            est_execution_gas: est_exec,
-                            stream: Some(MooseDepthStreamMeta {
-                                material_id,
-                                routes_hash: book.routes_hash,
-                                anchor_block_hash: anchor.block_hash,
-                                anchor_head_time_unix_ms: anchor.head_time_unix_ms,
-                                book_block: anchor.block_number,
-                                max_input_raw: book.max_input_raw,
-                                gas_bands: book.gas_bands,
-                                executable_plan: Some(book.executable_plan),
-                            }),
-                        });
-                        let now_ms = unix_now_ns() / 1_000_000;
-                        if !is_depth_version_fresh_unix_ms(
-                            anchor.head_time_unix_ms,
-                            plan_deadline,
-                            now_ms,
-                        ) {
-                            live_materials.insert(
-                                pair,
-                                TrackedStreamBook {
-                                    material_id,
-                                    max_input_be,
-                                    has_usable_depth: false,
-                                    cached_depth: Some(depth),
-                                },
-                            );
-                            sink.emit_unavailable(pair);
-                            continue;
+                    }
+
+                    // Take ownership via index after any wave lookahead finished reading `prepared_batch`.
+                    let item = &prepared_batch[idx_in_batch];
+                    match item {
+                        Err(err) => break 'session Some(err.to_string()),
+                        Ok(PreparedDepthEvent::Heartbeat) => {
+                            if snapshot_ready && connected_at.elapsed() >= Duration::from_secs(10) {
+                                backoff = initial_backoff;
+                            }
                         }
-                        live_materials.insert(
+                        Ok(PreparedDepthEvent::SnapshotReady) => {
+                            if !snapshot_ready && seen_count != subscribed_len {
+                                break 'session Some(format!(
+                                    "incomplete initial Moose depth snapshot: received {seen_count}/{subscribed_len} directions before snapshot_ready"
+                                ));
+                            }
+                            snapshot_ready = true;
+                            debug!(
+                                live_pairs = live_materials.len(),
+                                subscribed_pairs = subscribed_len,
+                                "Moose executable depth stream snapshot ready"
+                            );
+                        }
+                        Ok(PreparedDepthEvent::Reset) => {
+                            snapshot_ready = false;
+                            seen_in_snapshot.fill(false);
+                            seen_count = 0;
+                            live_materials.clear();
+                            if published_any {
+                                if !sink.emit_reset(&mut shutdown).await {
+                                    break 'session None;
+                                }
+                                published_any = false;
+                            }
+                        }
+                        Ok(PreparedDepthEvent::Unavailable { pair }) => {
+                            let pair = *pair;
+                            let Some(&idx) = pair_to_idx.get(&pair) else {
+                                break 'session Some(format!(
+                                    "unsolicited unavailable direction {}->{} on Moose depth stream",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            };
+                            if !snapshot_ready {
+                                if seen_in_snapshot[idx] {
+                                    break 'session Some(format!(
+                                        "duplicate initial snapshot direction {}->{} before snapshot_ready",
+                                        format_address(&pair.0),
+                                        format_address(&pair.1)
+                                    ));
+                                }
+                                seen_in_snapshot[idx] = true;
+                                seen_count += 1;
+                            }
+                            live_materials.remove(&pair);
+                            if !sink.emit_unavailable(pair, &mut shutdown).await {
+                                break 'session None;
+                            }
+                        }
+                        Ok(PreparedDepthEvent::Depth {
                             pair,
-                            TrackedStreamBook {
-                                material_id,
-                                max_input_be,
-                                has_usable_depth: true,
-                                cached_depth: Some(Arc::clone(&depth)),
-                            },
-                        );
-                        published_any = true;
-                        sink.emit_depth(pair, 0, depth);
-                    }
-                    Ok(Some(MooseDepthStreamEvent::Anchor {
-                        pair,
-                        material_id,
-                        anchor,
-                        quote_id,
-                        deadline,
-                        plan_signature,
-                    })) => {
-                        if !pair_to_idx.contains_key(&pair) {
-                            break Some(format!(
-                                "unsolicited anchor direction {}->{} on Moose depth stream",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        }
-                        let Some(tracked) = live_materials.get_mut(&pair) else {
-                            break Some(format!(
-                                "anchor missing prior depth book for {}->{}; reopening for fresh snapshot",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        };
-                        if tracked.material_id != material_id {
-                            break Some(format!(
-                                "anchor materialId mismatch for {}->{}; reopening for fresh snapshot",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        }
-                        if plan_signature[..32] != tracked.max_input_be {
-                            break Some(format!(
-                                "anchor signature maxInput prefix mismatch for {}->{}; reopening for fresh snapshot",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        }
-                        if let Some(signer) = expected_signer
-                            && let Some(cached) = tracked.cached_depth.as_ref()
-                            && let Some(plan) = cached.executable_plan()
-                            && let Err(err) = plan.verify_anchor_signer(
-                                client.expected_chain_id(),
-                                client.expected_aggregator(),
-                                signer,
-                                anchor.block_number,
-                                &anchor.block_hash,
-                                &quote_id,
-                                deadline,
-                                &plan_signature,
-                            )
-                        {
-                            client.invalidate_config_verification();
-                            break Some(format!(
-                                "Moose anchor signature verification failed for {}->{}: {err}",
-                                format_address(&pair.0),
-                                format_address(&pair.1)
-                            ));
-                        }
-                        let now_ms = unix_now_ns() / 1_000_000;
-                        if !is_depth_version_fresh_unix_ms(
-                            anchor.head_time_unix_ms,
-                            deadline,
-                            now_ms,
-                        ) {
-                            if tracked.has_usable_depth {
-                                tracked.has_usable_depth = false;
-                                sink.emit_unavailable(pair);
+                            material_id,
+                            max_input_be,
+                            plan_deadline,
+                            anchor_head_time_unix_ms,
+                            snapshot,
+                            signer_error,
+                        }) => {
+                            let pair = *pair;
+                            let material_id = *material_id;
+                            let max_input_be = *max_input_be;
+                            let plan_deadline = *plan_deadline;
+                            let anchor_head_time_unix_ms = *anchor_head_time_unix_ms;
+                            let Some(&idx) = pair_to_idx.get(&pair) else {
+                                break 'session Some(format!(
+                                    "unsolicited depth direction {}->{} on Moose depth stream",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            };
+                            if !snapshot_ready {
+                                if seen_in_snapshot[idx] {
+                                    break 'session Some(format!(
+                                        "duplicate initial snapshot direction {}->{} before snapshot_ready",
+                                        format_address(&pair.0),
+                                        format_address(&pair.1)
+                                    ));
+                                }
+                                seen_in_snapshot[idx] = true;
+                                seen_count += 1;
                             }
-                            continue;
+                            if let Some(err) = signer_error {
+                                client.invalidate_config_verification();
+                                break 'session Some(format!(
+                                    "Moose depth plan signature verification failed for {}->{}: {err}",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            }
+                            let Some(depth) = snapshot.as_ref().map(Arc::clone) else {
+                                live_materials.insert(
+                                    pair,
+                                    TrackedStreamBook {
+                                        material_id,
+                                        max_input_be,
+                                        has_usable_depth: false,
+                                        cached_depth: None,
+                                    },
+                                );
+                                if !sink.emit_unavailable(pair, &mut shutdown).await {
+                                    break 'session None;
+                                }
+                                continue;
+                            };
+                            let now_ms = unix_now_ns() / 1_000_000;
+                            if !is_depth_version_fresh_unix_ms(
+                                anchor_head_time_unix_ms,
+                                plan_deadline,
+                                now_ms,
+                            ) {
+                                live_materials.insert(
+                                    pair,
+                                    TrackedStreamBook {
+                                        material_id,
+                                        max_input_be,
+                                        has_usable_depth: false,
+                                        cached_depth: Some(depth),
+                                    },
+                                );
+                                if !sink.emit_unavailable(pair, &mut shutdown).await {
+                                    break 'session None;
+                                }
+                                continue;
+                            }
+                            live_materials.insert(
+                                pair,
+                                TrackedStreamBook {
+                                    material_id,
+                                    max_input_be,
+                                    has_usable_depth: true,
+                                    cached_depth: Some(Arc::clone(&depth)),
+                                },
+                            );
+                            published_any = true;
+                            if !sink.emit_depth(pair, 0, depth, &mut shutdown).await {
+                                break 'session None;
+                            }
                         }
-                        if !tracked.has_usable_depth {
-                            if let Some(cached) = tracked.cached_depth.as_ref() {
-                                let mut restored = (**cached).clone();
-                                restored.simulation_block = anchor.block_number;
-                                if let Some(meta) = restored.stream.as_mut() {
-                                    meta.anchor_block_hash = anchor.block_hash;
-                                    meta.anchor_head_time_unix_ms = anchor.head_time_unix_ms;
-                                    if let Some(plan) = meta.executable_plan.as_mut() {
-                                        plan.refresh_anchor(
-                                            anchor.block_number,
-                                            anchor.block_hash,
-                                            quote_id,
-                                            deadline,
-                                            plan_signature,
-                                        );
+                        Ok(PreparedDepthEvent::Anchor {
+                            pair,
+                            material_id,
+                            anchor,
+                            quote_id,
+                            deadline,
+                            plan_signature,
+                        }) => {
+                            let pair = *pair;
+                            let material_id = *material_id;
+                            let anchor = *anchor;
+                            let quote_id = *quote_id;
+                            let deadline = *deadline;
+                            let plan_signature = *plan_signature;
+                            if !pair_to_idx.contains_key(&pair) {
+                                break 'session Some(format!(
+                                    "unsolicited anchor direction {}->{} on Moose depth stream",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            }
+                            let Some(tracked) = live_materials.get_mut(&pair) else {
+                                break 'session Some(format!(
+                                    "anchor missing prior depth book for {}->{}; reopening for fresh snapshot",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            };
+                            if tracked.material_id != material_id {
+                                break 'session Some(format!(
+                                    "anchor materialId mismatch for {}->{}; reopening for fresh snapshot",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            }
+                            if plan_signature[..32] != tracked.max_input_be {
+                                break 'session Some(format!(
+                                    "anchor signature maxInput prefix mismatch for {}->{}; reopening for fresh snapshot",
+                                    format_address(&pair.0),
+                                    format_address(&pair.1)
+                                ));
+                            }
+                            if let Some(signer) = expected_signer {
+                                let preverified = (idx_in_batch >= anchor_wave_start
+                                    && idx_in_batch < anchor_wave_end)
+                                    .then(|| {
+                                        anchor_preverified
+                                            .get(idx_in_batch - anchor_wave_start)
+                                            .and_then(|r| r.as_ref())
+                                    })
+                                    .flatten();
+                                let verify_err: Option<String> = match preverified {
+                                    Some(Ok(())) => None,
+                                    Some(Err(err)) => Some(err.clone()),
+                                    None => tracked
+                                        .cached_depth
+                                        .as_ref()
+                                        .and_then(|cached| cached.executable_plan())
+                                        .and_then(|plan| {
+                                            plan.verify_anchor_signer(
+                                                client.expected_chain_id(),
+                                                client.expected_aggregator(),
+                                                signer,
+                                                anchor.block_number,
+                                                &anchor.block_hash,
+                                                &quote_id,
+                                                deadline,
+                                                &plan_signature,
+                                            )
+                                            .err()
+                                            .map(|e| e.to_string())
+                                        }),
+                                };
+                                if let Some(err) = verify_err {
+                                    client.invalidate_config_verification();
+                                    break 'session Some(format!(
+                                        "Moose anchor signature verification failed for {}->{}: {err}",
+                                        format_address(&pair.0),
+                                        format_address(&pair.1)
+                                    ));
+                                }
+                            }
+                            let now_ms = unix_now_ns() / 1_000_000;
+                            if !is_depth_version_fresh_unix_ms(
+                                anchor.head_time_unix_ms,
+                                deadline,
+                                now_ms,
+                            ) {
+                                if tracked.has_usable_depth {
+                                    tracked.has_usable_depth = false;
+                                    if !sink.emit_unavailable(pair, &mut shutdown).await {
+                                        break 'session None;
                                     }
                                 }
-                                let restored = Arc::new(restored);
-                                tracked.cached_depth = Some(Arc::clone(&restored));
-                                tracked.has_usable_depth = true;
-                                published_any = true;
-                                sink.emit_depth(pair, 0, restored);
+                                continue;
+                            }
+                            if !tracked.has_usable_depth {
+                                if let Some(cached) = tracked.cached_depth.as_ref() {
+                                    let mut restored = (**cached).clone();
+                                    restored.simulation_block = anchor.block_number;
+                                    if let Some(meta) = restored.stream.as_mut() {
+                                        meta.anchor_block_hash = anchor.block_hash;
+                                        meta.anchor_head_time_unix_ms = anchor.head_time_unix_ms;
+                                        if let Some(plan) = meta.executable_plan.as_mut() {
+                                            plan.refresh_anchor(
+                                                anchor.block_number,
+                                                anchor.block_hash,
+                                                quote_id,
+                                                deadline,
+                                                plan_signature,
+                                            );
+                                        }
+                                    }
+                                    let restored = Arc::new(restored);
+                                    tracked.cached_depth = Some(Arc::clone(&restored));
+                                    tracked.has_usable_depth = true;
+                                    published_any = true;
+                                    if !sink.emit_depth(pair, 0, restored, &mut shutdown).await {
+                                        break 'session None;
+                                    }
+                                }
+                                if snapshot_ready
+                                    && connected_at.elapsed() >= Duration::from_secs(10)
+                                {
+                                    backoff = initial_backoff;
+                                }
+                                continue;
+                            }
+                            if !sink
+                                .emit_anchor(
+                                    MooseDepthAnchorUpdate {
+                                        pair,
+                                        epoch: 0,
+                                        material_id,
+                                        quote_id,
+                                        deadline,
+                                        block_number: anchor.block_number,
+                                        block_hash: anchor.block_hash,
+                                        head_time_unix_ms: anchor.head_time_unix_ms,
+                                        plan_signature,
+                                    },
+                                    &mut shutdown,
+                                )
+                                .await
+                            {
+                                break 'session None;
                             }
                             if snapshot_ready && connected_at.elapsed() >= Duration::from_secs(10) {
                                 backoff = initial_backoff;
                             }
-                            continue;
                         }
-                        sink.emit_anchor(MooseDepthAnchorUpdate {
-                            pair,
-                            epoch: 0,
-                            material_id,
-                            quote_id,
-                            deadline,
-                            block_number: anchor.block_number,
-                            block_hash: anchor.block_hash,
-                            head_time_unix_ms: anchor.head_time_unix_ms,
-                            plan_signature,
-                        });
-                        if snapshot_ready && connected_at.elapsed() >= Duration::from_secs(10) {
-                            backoff = initial_backoff;
-                        }
-                    }
-                    Ok(None) => {
-                        break Some("stream closed by server (EOF)".to_owned());
-                    }
-                    Err(err) => {
-                        break Some(err.to_string());
                     }
                 }
+                // Yield cooperatively between multi-line waves so sibling tasks on the same Tokio
+                // runtime remain responsive under sustained stream bursts.
+                tokio::task::yield_now().await;
             };
 
             if *shutdown.borrow() {
@@ -1418,7 +2015,9 @@ fn spawn_moose_depth_stream_with_sink(
             }
             live_materials.clear();
             if published_any {
-                sink.emit_reset();
+                if !sink.emit_reset(&mut shutdown).await {
+                    break;
+                }
                 published_any = false;
             }
 
@@ -2184,5 +2783,263 @@ mod tests {
                 .verify_anchor_signer(143, AGG, signer_addr, 102, &bhash2, &qid2, dl2, &sig2)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sharded_depth_mailbox_concurrent_stress_and_reset_epoch_ordering() {
+        use std::sync::atomic::AtomicBool;
+
+        let mb = MooseDepthMailbox::new();
+        assert!(!mb.has_pending());
+
+        // Single-threaded reset ordering: pre-reset depth is discarded while post-reset depth
+        // drains strictly AFTER `Event::MooseDepthReset`.
+        let p_old = ([0x01; 20], [0x02; 20]);
+        let p_new = ([0x03; 20], [0x04; 20]);
+        let snap_template = Arc::new(MooseDepthSnapshot {
+            lanes: Vec::new(),
+            routes: Vec::new(),
+            simulation_block: 100,
+            est_tx_gas: 300_000,
+            est_execution_gas: 250_000,
+            stream: None,
+        });
+        assert!(mb.push_depth(p_old, 1, Arc::clone(&snap_template)));
+        assert!(!mb.push_reset());
+        assert!(!mb.push_depth(p_new, 2, Arc::clone(&snap_template)));
+        assert!(mb.has_pending());
+        let mut out = Vec::new();
+        let drained = mb.drain_into(&mut out);
+        assert_eq!(drained, 2);
+        assert!(matches!(out[0], Event::MooseDepthReset));
+        assert!(matches!(out[1], Event::MooseDepthUpdated { pair, epoch: 2, .. } if pair == p_new));
+        assert!(!mb.has_pending());
+
+        // Multi-threaded producer + reset stress across 64 pairs spanning all 32 shards.
+        let done = Arc::new(AtomicBool::new(false));
+        let mut producers = Vec::new();
+        for t in 0..4u8 {
+            let mb_c = mb.clone();
+            let snap_c = Arc::clone(&snap_template);
+            producers.push(std::thread::spawn(move || {
+                for iter in 0..200u64 {
+                    let pair = ([t.wrapping_mul(16).wrapping_add((iter % 16) as u8); 20], [0xee; 20]);
+                    match iter % 5 {
+                        0 | 1 => {
+                            let _ = mb_c.push_depth(pair, iter, Arc::clone(&snap_c));
+                        }
+                        2 => {
+                            let _ = mb_c.push_unavailable(pair);
+                        }
+                        3 => {
+                            let _ = mb_c.push_anchor(MooseDepthAnchorUpdate {
+                                pair,
+                                epoch: iter,
+                                material_id: [1u8; 32],
+                                quote_id: [2u8; 32],
+                                deadline: 9_999_999_999,
+                                block_number: iter,
+                                block_hash: [3u8; 32],
+                                head_time_unix_ms: 0,
+                                plan_signature: [0u8; 97],
+                            });
+                        }
+                        _ => {
+                            if t == 0 && iter % 25 == 4 {
+                                let _ = mb_c.push_reset();
+                            } else {
+                                let _ = mb_c.push_depth(pair, iter, Arc::clone(&snap_c));
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        let mb_cons = mb.clone();
+        let done_c = Arc::clone(&done);
+        let consumer = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut total = 0usize;
+            while !done_c.load(Ordering::Acquire) || mb_cons.has_pending() {
+                buf.clear();
+                let n = mb_cons.drain_into(&mut buf);
+                if n > 0 {
+                    // Within any drained wave, withdrawals must always precede anchors/books
+                    // after any leading Reset.
+                    let body_start = usize::from(matches!(buf[0], Event::MooseDepthReset));
+                    let mut saw_non_unavail = false;
+                    for ev in &buf[body_start..] {
+                        assert!(!matches!(ev, Event::MooseDepthReset));
+                        if matches!(ev, Event::MooseDepthUnavailable { .. }) {
+                            assert!(
+                                !saw_non_unavail,
+                                "withdrawals must be partitioned ahead of books/anchors"
+                            );
+                        } else {
+                            saw_non_unavail = true;
+                        }
+                    }
+                    total += n;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            total
+        });
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let total = consumer.join().unwrap();
+        assert!(total > 0);
+        assert!(!mb.has_pending());
+    }
+
+    #[tokio::test]
+    async fn parallel_depth_and_anchor_wave_preserves_order_and_fails_closed_on_forged_sig() {
+        let signer = carlo_core::signer::LocalSigner::from_hex(
+            "0x0000000000000000000000000000000000000000000000000000000000005151",
+        )
+        .unwrap();
+        let signer_addr = signer.address();
+
+        let sign_plan = |token_in: [u8; 20],
+                         token_out: [u8; 20],
+                         max_in: u128,
+                         qid: [u8; 32],
+                         dl: u64,
+                         blk: u64,
+                         bhash: [u8; 32],
+                         rhash: [u8; 32]|
+         -> [u8; 97] {
+            let max_be = parse_uint256_be(&max_in.to_string()).unwrap();
+            let xstocks_hash = keccak256_abi_dynamic_tail(&encode_moose_xstocks_abi_tail(&[]));
+            let ph = compute_moose_direct_plan_hash(
+                143,
+                AGG,
+                token_in,
+                token_out,
+                &max_be,
+                &qid,
+                dl,
+                blk,
+                &bhash,
+                &rhash,
+                &xstocks_hash,
+            );
+            let sig65 = signer.sign_eip191_hash(&ph);
+            let mut sig = [0u8; 97];
+            sig[..32].copy_from_slice(&max_be);
+            sig[32..97].copy_from_slice(&sig65);
+            sig
+        };
+
+        let mut token_decimals = HashMap::new();
+        let mut raw_lines = Vec::new();
+        let mut expected_pairs = Vec::new();
+        let mut rhashes = Vec::new();
+        let ts = now_ms();
+        let max_in = 5_000_000_000u128;
+        let dl1 = (ts / 1_000) + 20;
+
+        for idx in 0..6u8 {
+            let token_in = [0x10 + idx; 20];
+            let token_out = [0x80 + idx; 20];
+            let mat = 0x20 + idx;
+            let blk = 200 + u64::from(idx);
+            let bhash = [blk as u8; 32];
+            token_decimals.insert(token_in, 6);
+            expected_pairs.push((token_in, token_out));
+
+            let rhash = compute_test_routes_hash(token_in, token_out, EXT_POOL, max_in);
+            rhashes.push(rhash);
+            let qid = [0x40 + idx; 32];
+            let sig = sign_plan(token_in, token_out, max_in, qid, dl1, blk, bhash, rhash);
+            let base = depth_line(token_in, token_out, mat, blk, ts, max_in, 600_000);
+            let default_qid = [mat ^ (blk as u8) | 1; 32];
+            let signed_line = base
+                .replace(
+                    &format!("0x{}", hex::encode(default_qid)),
+                    &format!("0x{}", hex::encode(qid)),
+                )
+                .replace(
+                    &format!("0x{}", hex::encode(make_plan_sig(max_in, mat))),
+                    &format!("0x{}", hex::encode(sig)),
+                );
+            raw_lines.push(signed_line.into_bytes());
+        }
+
+        let ctx = DepthDecodeContext {
+            chain_id: 143,
+            aggregator: AGG,
+            expected_signer: Some(signer_addr),
+            surplus_fees: None,
+            exclude_pool: [0u8; 20],
+            token_decimals: Arc::new(token_decimals),
+        };
+        let prepared = prepare_raw_depth_batch(raw_lines, &ctx).await;
+        assert_eq!(prepared.len(), 6);
+
+        let mut jobs = Vec::new();
+        for (idx, item) in prepared.into_iter().enumerate() {
+            let PreparedDepthEvent::Depth {
+                pair,
+                snapshot,
+                signer_error,
+                ..
+            } = item.unwrap()
+            else {
+                panic!("expected PreparedDepthEvent::Depth");
+            };
+            assert_eq!(pair, expected_pairs[idx]);
+            assert!(
+                signer_error.is_none(),
+                "unexpected signer error at {idx}: {signer_error:?}"
+            );
+            let snap = snapshot.expect("valid snapshot");
+            let bhash = [0x70 + idx as u8; 32];
+            let qid = [0x90 + idx as u8; 32];
+            let dl2 = dl1 + 5;
+            let mut sig2 = sign_plan(
+                pair.0,
+                pair.1,
+                max_in,
+                qid,
+                dl2,
+                300 + idx as u64,
+                bhash,
+                rhashes[idx],
+            );
+            if idx == 3 {
+                // Corrupt signature mid-wave to verify exact per-offset fail-closed reporting.
+                sig2[40] ^= 0xff;
+            }
+            jobs.push(AnchorVerifyJob {
+                run_offset: idx,
+                cached_depth: snap,
+                block_number: 300 + idx as u64,
+                block_hash: bhash,
+                quote_id: qid,
+                deadline: dl2,
+                plan_signature: sig2,
+            });
+        }
+
+        let anchor_res = verify_anchor_wave_parallel(jobs, 6, 143, AGG, signer_addr).await;
+        for (idx, res) in anchor_res.iter().enumerate() {
+            if idx == 3 {
+                assert!(
+                    matches!(res, Some(Err(_))),
+                    "corrupted anchor at offset 3 must fail closed"
+                );
+            } else {
+                assert!(
+                    matches!(res, Some(Ok(()))),
+                    "valid anchor at offset {idx} must pass"
+                );
+            }
+        }
     }
 }

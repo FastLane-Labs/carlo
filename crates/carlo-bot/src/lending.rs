@@ -192,22 +192,31 @@ async fn read_lending_snapshot(
     snap: &DecodedPoolSnapshot,
 ) -> Result<LendingSnapshot> {
     let block_tag = head.block_tag();
-    let neverland = if cfg.lending.neverland.enabled
+    let run_neverland = cfg.lending.neverland.enabled
         && snap.neverland_pool != [0u8; 20]
         && snap.neverland_provider != [0u8; 20]
         && snap.neverland_oracle != [0u8; 20]
-        && snap.neverland_collateral != [0u8; 20]
-    {
-        Some(read_neverland_state(cfg, rpc, prop_amm, snap, &block_tag).await?)
-    } else {
-        None
-    };
+        && snap.neverland_collateral != [0u8; 20];
+    let run_euler = cfg.lending.euler.enabled && snap.euler_evc != [0u8; 20];
 
-    let euler = if cfg.lending.euler.enabled && snap.euler_evc != [0u8; 20] {
-        read_euler_states(cfg, rpc, prop_amm, token_prices_usd, snap, &block_tag).await?
-    } else {
-        Vec::new()
-    };
+    let (neverland, euler) = tokio::try_join!(
+        async {
+            if run_neverland {
+                Ok(Some(
+                    read_neverland_state(cfg, rpc, prop_amm, snap, &block_tag).await?,
+                ))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if run_euler {
+                read_euler_states(cfg, rpc, prop_amm, token_prices_usd, snap, &block_tag).await
+            } else {
+                Ok(Vec::new())
+            }
+        },
+    )?;
 
     let mut state = LendingSnapshot { neverland, euler };
     isolate_invalid_targets(&cfg.lending, &mut state);
@@ -268,117 +277,136 @@ async fn read_neverland_state(
             )
         })?;
 
-    let (acct, col_pos, col_price, col_cfg, col_caps, col_tokens, col_wallet) = tokio::try_join!(
-        rpc.read_neverland_account_data_at(prop_amm, block_tag),
-        rpc.read_neverland_reserve_position_at(prop_amm, col_asset, block_tag),
-        rpc.read_neverland_asset_price_at(prop_amm, col_asset, block_tag),
-        rpc.read_neverland_reserve_config_at(provider, col_asset, block_tag),
-        rpc.read_neverland_reserve_caps_at(provider, col_asset, block_tag),
-        rpc.read_neverland_reserve_tokens_at(provider, col_asset, block_tag),
-        rpc.read_erc20_balance_at(col_asset, prop_amm, block_tag),
-    )?;
-    if col_cfg.decimals != col_tok.decimals {
-        bail!(
-            "Neverland collateral decimals mismatch for {}: provider={} registry={}",
-            format_address(&col_asset),
-            col_cfg.decimals,
-            col_tok.decimals
-        );
-    }
-    let total_a_token_supply = if col_tokens.0 != [0u8; 20] {
-        rpc.read_erc20_total_supply_at(col_tokens.0, block_tag).await?
-    } else {
-        0
+    let collateral_fut = async {
+        let (acct, col_pos, col_price, col_cfg, col_caps, col_tokens, col_wallet) = tokio::try_join!(
+            rpc.read_neverland_account_data_at(prop_amm, block_tag),
+            rpc.read_neverland_reserve_position_at(prop_amm, col_asset, block_tag),
+            rpc.read_neverland_asset_price_at(prop_amm, col_asset, block_tag),
+            rpc.read_neverland_reserve_config_at(provider, col_asset, block_tag),
+            rpc.read_neverland_reserve_caps_at(provider, col_asset, block_tag),
+            rpc.read_neverland_reserve_tokens_at(provider, col_asset, block_tag),
+            rpc.read_erc20_balance_at(col_asset, prop_amm, block_tag),
+        )?;
+        if col_cfg.decimals != col_tok.decimals {
+            bail!(
+                "Neverland collateral decimals mismatch for {}: provider={} registry={}",
+                format_address(&col_asset),
+                col_cfg.decimals,
+                col_tok.decimals
+            );
+        }
+        let total_a_token_supply = if col_tokens.0 != [0u8; 20] {
+            rpc.read_erc20_total_supply_at(col_tokens.0, block_tag).await?
+        } else {
+            0
+        };
+        Ok::<_, anyhow::Error>((
+            acct,
+            col_pos,
+            col_price,
+            col_cfg,
+            col_caps,
+            col_wallet,
+            total_a_token_supply,
+        ))
     };
+
+    // Read every Neverland-listed reserve in parallel concurrently with collateral queries.
+    let reserves_fut = async {
+        let mut set: JoinSet<Result<Option<NeverlandReserveState>>> = JoinSet::new();
+        for tok in &snap.tokens {
+            let borrow_allowed = ((snap.neverland_borrow_mask >> tok.index) & 1) != 0;
+            let tok_addr = tok.address;
+            let tok_dec = tok.decimals;
+            let sym = cfg
+                .find_token_by_address(&tok_addr)
+                .map(|t| t.symbol.clone())
+                .unwrap_or_else(|| format_address(&tok_addr));
+            let target_usd = lookup_neverland_target_usd(cfg, &sym, &tok_addr);
+
+            // Always inspect allowed borrow assets, configured targets, or any non-collateral asset that might carry debt.
+            let rpc_c = rpc.clone();
+            let tag = block_tag.to_owned();
+            set.spawn(async move {
+                let (a_tok, s_debt, v_debt) = rpc_c
+                    .read_neverland_reserve_tokens_at(provider, tok_addr, &tag)
+                    .await?;
+                if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
+                    return Ok(None);
+                }
+                let (pos, price_base, r_cfg, r_caps, wallet, avail_liq, v_sup, s_sup) = tokio::try_join!(
+                    rpc_c.read_neverland_reserve_position_at(prop_amm, tok_addr, &tag),
+                    rpc_c.read_neverland_asset_price_at(prop_amm, tok_addr, &tag),
+                    rpc_c.read_neverland_reserve_config_at(provider, tok_addr, &tag),
+                    rpc_c.read_neverland_reserve_caps_at(provider, tok_addr, &tag),
+                    rpc_c.read_erc20_balance_at(tok_addr, prop_amm, &tag),
+                    async {
+                        if a_tok != [0u8; 20] {
+                            rpc_c.read_erc20_balance_at(tok_addr, a_tok, &tag).await
+                        } else {
+                            Ok(0)
+                        }
+                    },
+                    async {
+                        if v_debt != [0u8; 20] {
+                            rpc_c.read_erc20_total_supply_at(v_debt, &tag).await
+                        } else {
+                            Ok(0)
+                        }
+                    },
+                    async {
+                        if s_debt != [0u8; 20] {
+                            rpc_c.read_erc20_total_supply_at(s_debt, &tag).await
+                        } else {
+                            Ok(0)
+                        }
+                    },
+                )?;
+                if r_cfg.decimals != tok_dec {
+                    bail!(
+                        "Neverland reserve decimals mismatch for {sym}: provider={} registry={tok_dec}",
+                        r_cfg.decimals
+                    );
+                }
+                if !borrow_allowed && pos.current_variable_debt == 0 && target_usd.is_none() {
+                    return Ok(None);
+                }
+                let scale = 10u128.pow(u32::from(tok_dec));
+                Ok(Some(NeverlandReserveState {
+                    asset: tok_addr,
+                    symbol: sym,
+                    decimals: tok_dec,
+                    borrow_allowed_onchain: borrow_allowed,
+                    is_active: r_cfg.is_active,
+                    is_frozen: r_cfg.is_frozen,
+                    borrowing_enabled: r_cfg.borrowing_enabled,
+                    price_base,
+                    current_variable_debt: pos.current_variable_debt,
+                    wallet_balance: wallet,
+                    available_liquidity: avail_liq,
+                    total_protocol_debt: v_sup.saturating_add(s_sup),
+                    borrow_cap_raw: r_caps.borrow_cap_whole.saturating_mul(scale),
+                    target_borrow_usd: target_usd,
+                }))
+            });
+        }
+
+        let mut reserves = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Some(res) = joined.context("Neverland reserve reader panicked")?? {
+                reserves.push(res);
+            }
+        }
+        reserves.sort_by_key(|r| r.asset);
+        Ok::<_, anyhow::Error>(reserves)
+    };
+
+    let (
+        (acct, col_pos, col_price, col_cfg, col_caps, col_wallet, total_a_token_supply),
+        reserves,
+    ) = tokio::try_join!(collateral_fut, reserves_fut)?;
     let col_scale = 10u128.pow(u32::from(col_tok.decimals));
     let supply_cap_raw = col_caps.supply_cap_whole.saturating_mul(col_scale);
-
-    // Read every Neverland-listed reserve in parallel pinned to `block_tag`.
-    let mut set: JoinSet<Result<Option<NeverlandReserveState>>> = JoinSet::new();
-    for tok in &snap.tokens {
-        let borrow_allowed = ((snap.neverland_borrow_mask >> tok.index) & 1) != 0;
-        let tok_addr = tok.address;
-        let tok_dec = tok.decimals;
-        let sym = cfg
-            .find_token_by_address(&tok_addr)
-            .map(|t| t.symbol.clone())
-            .unwrap_or_else(|| format_address(&tok_addr));
-        let target_usd = lookup_neverland_target_usd(cfg, &sym, &tok_addr);
-
-        // Always inspect allowed borrow assets, configured targets, or any non-collateral asset that might carry debt.
-        let rpc_c = rpc.clone();
-        let tag = block_tag.to_owned();
-        set.spawn(async move {
-            let (a_tok, s_debt, v_debt) = rpc_c
-                .read_neverland_reserve_tokens_at(provider, tok_addr, &tag)
-                .await?;
-            if a_tok == [0u8; 20] && s_debt == [0u8; 20] && v_debt == [0u8; 20] {
-                return Ok(None);
-            }
-            let (pos, price_base, r_cfg, r_caps, wallet, avail_liq, v_sup, s_sup) = tokio::try_join!(
-                rpc_c.read_neverland_reserve_position_at(prop_amm, tok_addr, &tag),
-                rpc_c.read_neverland_asset_price_at(prop_amm, tok_addr, &tag),
-                rpc_c.read_neverland_reserve_config_at(provider, tok_addr, &tag),
-                rpc_c.read_neverland_reserve_caps_at(provider, tok_addr, &tag),
-                rpc_c.read_erc20_balance_at(tok_addr, prop_amm, &tag),
-                async {
-                    if a_tok != [0u8; 20] {
-                        rpc_c.read_erc20_balance_at(tok_addr, a_tok, &tag).await
-                    } else {
-                        Ok(0)
-                    }
-                },
-                async {
-                    if v_debt != [0u8; 20] {
-                        rpc_c.read_erc20_total_supply_at(v_debt, &tag).await
-                    } else {
-                        Ok(0)
-                    }
-                },
-                async {
-                    if s_debt != [0u8; 20] {
-                        rpc_c.read_erc20_total_supply_at(s_debt, &tag).await
-                    } else {
-                        Ok(0)
-                    }
-                },
-            )?;
-            if r_cfg.decimals != tok_dec {
-                bail!(
-                    "Neverland reserve decimals mismatch for {sym}: provider={} registry={tok_dec}",
-                    r_cfg.decimals
-                );
-            }
-            if !borrow_allowed && pos.current_variable_debt == 0 && target_usd.is_none() {
-                return Ok(None);
-            }
-            let scale = 10u128.pow(u32::from(tok_dec));
-            Ok(Some(NeverlandReserveState {
-                asset: tok_addr,
-                symbol: sym,
-                decimals: tok_dec,
-                borrow_allowed_onchain: borrow_allowed,
-                is_active: r_cfg.is_active,
-                is_frozen: r_cfg.is_frozen,
-                borrowing_enabled: r_cfg.borrowing_enabled,
-                price_base,
-                current_variable_debt: pos.current_variable_debt,
-                wallet_balance: wallet,
-                available_liquidity: avail_liq,
-                total_protocol_debt: v_sup.saturating_add(s_sup),
-                borrow_cap_raw: r_caps.borrow_cap_whole.saturating_mul(scale),
-                target_borrow_usd: target_usd,
-            }))
-        });
-    }
-
-    let mut reserves = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Some(res) = joined.context("Neverland reserve reader panicked")?? {
-            reserves.push(res);
-        }
-    }
-    reserves.sort_by_key(|r| r.asset);
 
     Ok(NeverlandState {
         total_collateral_base: acct.total_collateral_base,
@@ -536,16 +564,17 @@ async fn execute_lending_action(
     };
     let factor = 1.0 + cfg.gas.auto_gas_headroom_pct / 100.0;
     let gas_limit = ((est_gas as f64) * factor).ceil() as u64;
-    if let Err(err) = rpc
-        .eth_call_from_at(from, prop_amm, &calldata, 0, Some(gas_limit), "latest")
-        .await
-    {
+    let (preflight_res, nonce_res) = tokio::join!(
+        rpc.eth_call_from_at(from, prop_amm, &calldata, 0, Some(gas_limit), "latest"),
+        rpc.get_nonce(from, "latest"),
+    );
+    if let Err(err) = preflight_res {
         warn!(reason, error = %err, "lending preflight eth_call reverted; skipping tx (zero gas spent)");
         return Ok(false);
     }
 
     // 2. Sign & broadcast from `lendingManager`
-    let nonce = rpc.get_nonce(from, "latest").await?;
+    let nonce = nonce_res?;
     let tip = compute_priority_fee(
         head.base_fee_wei,
         cfg.gas.priority_fee_pct_of_base_fee,

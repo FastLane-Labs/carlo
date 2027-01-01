@@ -505,3 +505,58 @@ async fn mock_workload_compares_request_counts_and_elapsed_time_for_size_1_vs_ba
         );
     }
 }
+
+#[tokio::test]
+async fn multi_chunk_pool_polls_execute_chunks_concurrently_and_preserve_order() {
+    use tokio::sync::Barrier;
+
+    let block_hash = [0x88; 32];
+    let pool_a = [0x61; 20];
+    // 4 calls with batch_size = 2 -> 2 batch HTTP requests for one pool; barrier passes ONLY if
+    // both chunks are in-flight simultaneously!
+    let barrier = Arc::new(Barrier::new(2));
+    let bar_srv = Arc::clone(&barrier);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let bar = Arc::clone(&bar_srv);
+            tokio::spawn(async move {
+                let Some(body) = read_http_body(&mut sock).await else {
+                    return;
+                };
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let items = parsed.as_array().expect("expected batch request");
+                bar.wait().await;
+                let out: Vec<Value> = items
+                    .iter()
+                    .map(|it| json!({"jsonrpc":"2.0","id":it["id"],"result":result_for_call(it)}))
+                    .collect();
+                let resp_body = Value::Array(out).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let rpc = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+    let req = make_pool_req(0, pool_a, 4);
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        VenueRpcPoller::new(4)
+            .with_batch_size(2)
+            .poll_batch_at_hash(&rpc, block_hash, "0x64", vec![req]),
+    )
+    .await
+    .expect("multi-chunk pool batches must execute concurrently");
+    assert_eq!(out.len(), 1);
+    let tags: Vec<u32> = out[0].responses.iter().map(|(tag, _)| *tag).collect();
+    assert_eq!(tags, vec![100, 101, 102, 103]);
+    srv.abort();
+}

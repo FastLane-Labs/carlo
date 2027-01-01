@@ -91,73 +91,65 @@ impl VenueRpcPoller {
             let tag_str = fallback_block_tag.to_owned();
             let sem_c = Arc::clone(&sem);
             join_set.spawn(async move {
-                let _permit = sem_c.acquire_owned().await.ok()?;
-                let mut responses = Vec::with_capacity(req.calls.len());
-                for chunk in req.calls.chunks(batch_size) {
-                    if chunk.len() == 1 {
-                        let call = &chunk[0];
-                        match rpc_c
-                            .eth_call_at_block_hash(call.to, &call.calldata, block_hash, &tag_str)
-                            .await
-                        {
-                            Ok(bytes) => responses.push((call.tag, bytes)),
-                            Err(err) => {
-                                warn!(
-                                    pool = ?req.pool_key,
-                                    call_tag = call.tag,
-                                    error = %err,
-                                    "venue eth_call poll failed"
-                                );
-                                return None;
-                            }
-                        }
-                    } else {
-                        let call_refs: Vec<([u8; 20], &[u8])> = chunk
-                            .iter()
-                            .map(|c| (c.to, c.calldata.as_slice()))
-                            .collect();
-                        let batch_res = match rpc_c
-                            .eth_call_batch_at_block_hash(&call_refs, block_hash, &tag_str)
-                            .await
-                        {
-                            Ok(items) => items,
-                            Err(err) => {
-                                warn!(
-                                    pool = ?req.pool_key,
-                                    batch_len = chunk.len(),
-                                    error = %err,
-                                    "venue eth_call batch poll failed"
-                                );
-                                return None;
-                            }
-                        };
-                        if batch_res.len() != chunk.len() {
-                            warn!(
-                                pool = ?req.pool_key,
-                                expected = chunk.len(),
-                                actual = batch_res.len(),
-                                "venue eth_call batch returned mismatched response count"
-                            );
-                            return None;
-                        }
-                        for (call, item_res) in chunk.iter().zip(batch_res) {
-                            match item_res {
-                                Ok(bytes) => responses.push((call.tag, bytes)),
-                                Err(err) => {
-                                    warn!(
-                                        pool = ?req.pool_key,
-                                        call_tag = call.tag,
-                                        error = %err,
-                                        "venue eth_call batch item failed"
-                                    );
-                                    return None;
-                                }
-                            }
-                        }
+                let chunks: Vec<Vec<RpcCallSpec>> = req
+                    .calls
+                    .chunks(batch_size)
+                    .map(|c| c.to_vec())
+                    .collect();
+                let pool_key = req.pool_key;
+
+                // Fast path: 1 chunk avoids nested JoinSet overhead while honoring `max_concurrency`.
+                if chunks.len() <= 1 {
+                    let mut responses = Vec::with_capacity(req.calls.len());
+                    if let Some(chunk) = chunks.into_iter().next() {
+                        let _permit = sem_c.acquire_owned().await.ok()?;
+                        let part =
+                            execute_pool_chunk(&rpc_c, pool_key, chunk, block_hash, &tag_str)
+                                .await?;
+                        responses.extend(part);
                     }
+                    return Some(VenuePollOutput {
+                        pool_key,
+                        responses,
+                    });
+                }
+
+                // Multi-chunk pool: execute chunks concurrently against the same pinned block_hash,
+                // acquiring one permit per in-flight chunk so total concurrent RPCs across all
+                // pools and chunks never exceed `self.max_concurrency`.
+                let mut chunk_set = JoinSet::new();
+                for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+                    let rpc_chunk = rpc_c.clone();
+                    let tag_chunk = tag_str.clone();
+                    let sem_chunk = Arc::clone(&sem_c);
+                    chunk_set.spawn(async move {
+                        let _permit = sem_chunk.acquire_owned().await.ok()?;
+                        let res = execute_pool_chunk(
+                            &rpc_chunk,
+                            pool_key,
+                            chunk,
+                            block_hash,
+                            &tag_chunk,
+                        )
+                        .await?;
+                        Some((chunk_idx, res))
+                    });
+                }
+                let mut ordered = Vec::new();
+                while let Some(joined) = chunk_set.join_next().await {
+                    let Ok(Some(item)) = joined else {
+                        chunk_set.abort_all();
+                        return None;
+                    };
+                    ordered.push(item);
+                }
+                ordered.sort_by_key(|(idx, _)| *idx);
+                let mut responses = Vec::with_capacity(req.calls.len());
+                for (_, part) in ordered {
+                    responses.extend(part);
                 }
                 Some(VenuePollOutput {
-                    pool_key: req.pool_key,
+                    pool_key,
                     responses,
                 })
             });
@@ -171,4 +163,76 @@ impl VenueRpcPoller {
         }
         out
     }
+}
+
+async fn execute_pool_chunk(
+    rpc: &RpcClient,
+    pool_key: PoolKey,
+    chunk: Vec<RpcCallSpec>,
+    block_hash: [u8; 32],
+    fallback_block_tag: &str,
+) -> Option<Vec<(u32, Vec<u8>)>> {
+    let mut responses = Vec::with_capacity(chunk.len());
+    if chunk.len() == 1 {
+        let call = &chunk[0];
+        match rpc
+            .eth_call_at_block_hash(call.to, &call.calldata, block_hash, fallback_block_tag)
+            .await
+        {
+            Ok(bytes) => responses.push((call.tag, bytes)),
+            Err(err) => {
+                warn!(
+                    pool = ?pool_key,
+                    call_tag = call.tag,
+                    error = %err,
+                    "venue eth_call poll failed"
+                );
+                return None;
+            }
+        }
+    } else {
+        let call_refs: Vec<([u8; 20], &[u8])> = chunk
+            .iter()
+            .map(|c| (c.to, c.calldata.as_slice()))
+            .collect();
+        let batch_res = match rpc
+            .eth_call_batch_at_block_hash(&call_refs, block_hash, fallback_block_tag)
+            .await
+        {
+            Ok(items) => items,
+            Err(err) => {
+                warn!(
+                    pool = ?pool_key,
+                    batch_len = chunk.len(),
+                    error = %err,
+                    "venue eth_call batch poll failed"
+                );
+                return None;
+            }
+        };
+        if batch_res.len() != chunk.len() {
+            warn!(
+                pool = ?pool_key,
+                expected = chunk.len(),
+                actual = batch_res.len(),
+                "venue eth_call batch returned mismatched response count"
+            );
+            return None;
+        }
+        for (call, item_res) in chunk.iter().zip(batch_res) {
+            match item_res {
+                Ok(bytes) => responses.push((call.tag, bytes)),
+                Err(err) => {
+                    warn!(
+                        pool = ?pool_key,
+                        call_tag = call.tag,
+                        error = %err,
+                        "venue eth_call batch item failed"
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+    Some(responses)
 }

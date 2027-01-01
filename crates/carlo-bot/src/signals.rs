@@ -226,6 +226,9 @@ pub struct SignalState {
     /// Per-valuation-slot flag set by explicit post-rebase invalidation so periodic heartbeats
     /// (`sync_all`) cannot resurrect an invalidated pre-event mark before a genuine fresh update.
     val_awaiting_fresh: Vec<bool>,
+    /// Monotonic timestamp of the most recent explicit post-rebase invalidation per valuation slot
+    /// so async/sharded signal results computed from pre-invalidation packets cannot resurrect it.
+    val_invalidated_at: Vec<Option<Instant>>,
     val_index: HashMap<String, ValSlot>,
 
     aux: Vec<SignalEntry>,
@@ -261,6 +264,7 @@ impl SignalState {
             store_id: NEXT_SIGNAL_STORE_ID.fetch_add(1, Ordering::Relaxed),
             valuations: Vec::new(),
             val_awaiting_fresh: Vec::new(),
+            val_invalidated_at: Vec::new(),
             val_index: HashMap::new(),
             aux: Vec::new(),
             aux_index: HashMap::new(),
@@ -321,6 +325,7 @@ impl SignalState {
         let slot = ValSlot(self.valuations.len());
         self.valuations.push(SignalEntry::default());
         self.val_awaiting_fresh.push(false);
+        self.val_invalidated_at.push(None);
         self.val_index.insert(key, slot);
         slot
     }
@@ -560,6 +565,7 @@ impl SignalState {
         entry.source_timestamp_ns = source_timestamp_ns;
         if ok {
             self.val_awaiting_fresh[slot.0] = false;
+            self.val_invalidated_at[slot.0] = None;
         }
         changed
     }
@@ -570,6 +576,7 @@ impl SignalState {
     pub fn invalidate_valuation_slot_until_update(&mut self, slot: ValSlot, now: Instant) -> bool {
         let changed = self.set_valuation_slot(slot, 0.0, false, now, None);
         self.val_awaiting_fresh[slot.0] = true;
+        self.val_invalidated_at[slot.0] = Some(now);
         changed
     }
 
@@ -586,6 +593,13 @@ impl SignalState {
     #[inline]
     pub fn is_valuation_awaiting_fresh_update(&self, slot: ValSlot) -> bool {
         self.val_awaiting_fresh.get(slot.0).copied().unwrap_or(false)
+    }
+
+    /// Returns the monotonic timestamp at which `slot` was explicitly invalidated while still
+    /// awaiting a genuine fresh update.
+    #[inline]
+    pub fn valuation_invalidated_at(&self, slot: ValSlot) -> Option<Instant> {
+        self.val_invalidated_at.get(slot.0).copied().flatten()
     }
 
     /// Writes an arbitrary finite `f64` (including `0.0` or negative) into `slot` in ~1 ns.

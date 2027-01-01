@@ -55,6 +55,16 @@ pub struct VenueRpcUpdate {
     pub responses: Vec<(u32, Vec<u8>)>,
 }
 
+/// Completed `eth_call` response wave for multiple pools pinned to one block inside
+/// [`carlo_venues::VenueStore`], enabling parallel pool decoding in one Copy-on-Write commit.
+#[derive(Clone, Debug)]
+pub struct VenueRpcBatchUpdate {
+    pub block_number: u64,
+    pub block_timestamp: u64,
+    pub proposal_key: Option<ProposalKey>,
+    pub updates: Vec<carlo_venues::VenueRpcPoolUpdate>,
+}
+
 /// Whether an onchain lending exposure provider was disabled in configuration, enabled without an
 /// onchain registry address on the queried snapshot, or queried onchain successfully.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +234,10 @@ pub enum Event {
     /// Background `eth_call` poll response batch for one pool in `WorldState.venues` (boxed to keep
     /// `size_of::<Event>()` unchanged).
     VenueRpcUpdated(Box<VenueRpcUpdate>),
+    /// Background `eth_call` poll response wave for multiple pools pinned to one block so Core
+    /// decodes all pools concurrently via `VenueStore::apply_rpc_responses_batch` in a single
+    /// Copy-on-Write snapshot commit (boxed to keep `size_of::<Event>()` unchanged).
+    VenueRpcBatchUpdated(Box<VenueRpcBatchUpdate>),
     /// Background venue RPC poll batch finished (clears in-flight guard even if calls failed).
     VenuePollDone,
     /// Periodic / strategy-requested timer wakeup.

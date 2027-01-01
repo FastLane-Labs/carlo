@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 static SEL_BALANCE_OF: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("balanceOf(address)"));
 static SEL_TOTAL_SUPPLY: LazyLock<[u8; 4]> = LazyLock::new(|| function_selector("totalSupply()"));
@@ -328,6 +328,7 @@ pub struct RpcClient {
     high_gas_sem: Option<Arc<Semaphore>>,
     high_gas_threshold: u64,
     quiet_window: Option<Arc<AtomicBool>>,
+    quiet_window_notify: Option<Arc<Notify>>,
     max_quiet_defer: Duration,
     pool_state_decoder: Option<PoolStateDecoder>,
 }
@@ -363,6 +364,7 @@ impl RpcClient {
                 .then(|| Arc::new(Semaphore::new(cfg.max_concurrent_high_gas_calls))),
             high_gas_threshold: cfg.high_gas_threshold,
             quiet_window: cfg.quiet_window,
+            quiet_window_notify: None,
             max_quiet_defer: cfg.max_quiet_defer,
             pool_state_decoder: None,
         })
@@ -372,6 +374,13 @@ impl RpcClient {
     /// [`decode_pool_data_return`] ABI decoder in [`Self::read_prop_amm_state_at`].
     pub fn with_pool_state_decoder(mut self, decoder: PoolStateDecoder) -> Self {
         self.pool_state_decoder = Some(decoder);
+        self
+    }
+
+    /// Attaches an optional [`tokio::sync::Notify`] woken whenever `quiet_window` transitions
+    /// from `true` to `false`, allowing deferred read RPCs to resume immediately without polling.
+    pub fn with_quiet_window_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.quiet_window_notify = Some(notify);
         self
     }
 
@@ -388,8 +397,28 @@ impl RpcClient {
             return;
         }
         let deadline = Instant::now() + self.max_quiet_defer;
-        while flag.load(Ordering::Acquire) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        if let Some(notify) = self.quiet_window_notify.as_ref() {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                if rem.is_zero() {
+                    return;
+                }
+                if tokio::time::timeout(rem, notified).await.is_err() {
+                    return;
+                }
+            }
+        } else {
+            while flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         }
     }
 }
@@ -810,23 +839,28 @@ impl RpcClient {
         Ok((head, control))
     }
 
-    /// Read the inherited spread at bootstrap and resnapshot, never during planning.
-    pub(crate) async fn seed_taker_spread(&self, snap: &mut DecodedPoolSnapshot, tag: &str) {
-        if snap.taker_contract == [0; 20] {
-            return;
+    /// Reads the inherited taker spread for `taker_contract` at `tag` without mutating a snapshot.
+    pub(crate) async fn read_taker_spread_at(
+        &self,
+        taker_contract: [u8; 20],
+        tag: &str,
+    ) -> Option<u64> {
+        if taker_contract == [0; 20] {
+            return None;
         }
         match self
             .eth_call_at(
-                snap.taker_contract,
+                taker_contract,
                 &function_selector("defaultExtraSpreadUnits()"),
                 tag,
             )
             .await
             .and_then(|word| decode_taker_spread(&word))
         {
-            Ok(units) => snap.taker_default_spread_units = Some(units),
+            Ok(units) => Some(units),
             Err(err) => {
-                tracing::warn!(error=%err, "inherited taker spread unavailable at snapshot")
+                tracing::warn!(error=%err, "inherited taker spread unavailable at snapshot");
+                None
             }
         }
     }
@@ -3392,5 +3426,41 @@ mod tests {
             rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
             TxSubmitOutcome::Rejected { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn quiet_window_notify_wakes_deferred_rpc_immediately() {
+        let quiet = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(Notify::new());
+        let rpc = RpcClient::with_config(
+            vec!["http://127.0.0.1:1".to_owned()],
+            RpcClientConfig {
+                quiet_window: Some(Arc::clone(&quiet)),
+                max_quiet_defer: Duration::from_millis(600),
+                ..RpcClientConfig::default()
+            },
+        )
+        .unwrap()
+        .with_quiet_window_notify(Arc::clone(&notify));
+
+        let rpc_c = rpc.clone();
+        let waiter = tokio::spawn(async move {
+            let start = Instant::now();
+            rpc_c.wait_quiet_window_if_needed().await;
+            start.elapsed()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        quiet.store(false, Ordering::Release);
+        notify.notify_waiters();
+
+        let elapsed = tokio::time::timeout(Duration::from_millis(250), waiter)
+            .await
+            .expect("quiet-window waiter must wake immediately on notify")
+            .unwrap();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "expected prompt wake well below max_quiet_defer, got {elapsed:?}"
+        );
     }
 }

@@ -12,6 +12,7 @@
 //!    calldata assembles synchronously in nanoseconds with zero `/v1/quote` HTTP round-trips.
 
 use anyhow::{Context, Result, anyhow, bail};
+use arc_swap::ArcSwap;
 use carlo_core::taker::{
     MOOSE_MAX_EXECUTION_GAS, MOOSE_MIN_EXECUTION_GAS, MOOSE_SHARED_DEPTH_EXECUTION_GAS,
     MooseCurveRaw, MooseLaneDepth, compute_moose_swap_direct_tx_gas,
@@ -26,9 +27,17 @@ use carlo_core::wire::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Clone, Copy, Default)]
+struct MooseVerifiedConfig {
+    surplus_fees: Option<(u16, u16)>,
+    wrapped_native: Option<[u8; 20]>,
+    quote_signer: Option<[u8; 20]>,
+    direct_swap_policy: Option<[u8; 20]>,
+    verified: bool,
+}
 
 #[derive(Clone)]
 pub struct MooseClient {
@@ -38,11 +47,7 @@ pub struct MooseClient {
     http: reqwest::Client,
     stream_http: reqwest::Client,
     header_timeout: Duration,
-    fees: Arc<AtomicU32>,
-    wrapped_native: Arc<Mutex<Option<[u8; 20]>>>,
-    quote_signer: Arc<Mutex<Option<[u8; 20]>>>,
-    direct_swap_policy: Arc<Mutex<Option<[u8; 20]>>>,
-    config_verified: Arc<AtomicBool>,
+    config: Arc<ArcSwap<MooseVerifiedConfig>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -692,11 +697,7 @@ impl MooseClient {
             http,
             stream_http,
             header_timeout,
-            fees: Arc::new(AtomicU32::new(u32::MAX)),
-            wrapped_native: Arc::new(Mutex::new(None)),
-            quote_signer: Arc::new(Mutex::new(None)),
-            direct_swap_policy: Arc::new(Mutex::new(None)),
-            config_verified: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(ArcSwap::from_pointee(MooseVerifiedConfig::default())),
         })
     }
 
@@ -726,41 +727,43 @@ impl MooseClient {
     }
 
     /// Returns the wrapped native token address (WMON) learned from `GET /v1/config`, if available.
+    #[inline]
     pub fn wrapped_native(&self) -> Option<[u8; 20]> {
-        *self
-            .wrapped_native
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.config.load().wrapped_native
     }
 
     /// Returns the authorized `quoteSigner` address learned from `GET /v1/config`, if available.
+    #[inline]
     pub fn quote_signer(&self) -> Option<[u8; 20]> {
-        *self.quote_signer.lock().unwrap_or_else(|p| p.into_inner())
+        self.config.load().quote_signer
     }
 
     /// Returns the `DirectSwapPolicy` address learned from `GET /v1/config`, if available.
+    #[inline]
     pub fn direct_swap_policy(&self) -> Option<[u8; 20]> {
-        *self
-            .direct_swap_policy
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.config.load().direct_swap_policy
     }
 
     /// Returns live `(surplus_fee_bps, surplus_fee_cap_bps)` populated from `GET /v1/config`.
+    #[inline]
     pub fn surplus_fee_params(&self) -> Option<(u16, u16)> {
-        let value = self.fees.load(Ordering::Acquire);
-        (value != u32::MAX).then_some(((value >> 16) as u16, value as u16))
+        self.config.load().surplus_fees
     }
 
+    #[inline]
     pub fn is_config_verified(&self) -> bool {
-        self.config_verified.load(Ordering::Relaxed)
+        self.config.load().verified
     }
 
     /// Clears `config_verified` so the next depth-stream reconnect re-fetches `GET /v1/config`
     /// (for example after a `quoteSigner` rotation).
     pub fn invalidate_config_verification(&self) {
-        self.config_verified.store(false, Ordering::Relaxed);
-        self.fees.store(u32::MAX, Ordering::Release);
+        self.config.rcu(|prev| {
+            let mut next = **prev;
+            next.verified = false;
+            next.surplus_fees = None;
+            next
+        });
     }
 
     pub fn set_surplus_fee_params(&self, fee_bps: u16, cap_bps: u16) {
@@ -768,21 +771,26 @@ impl MooseClient {
             self.invalidate_config_verification();
             return;
         }
-        self.fees.store(
-            u32::from(fee_bps) << 16 | u32::from(cap_bps),
-            Ordering::Release,
-        );
-        self.config_verified.store(true, Ordering::Relaxed);
+        self.config.rcu(|prev| {
+            let mut next = **prev;
+            next.surplus_fees = Some((fee_bps, cap_bps));
+            next.verified = true;
+            next
+        });
     }
 
     /// Sets the expected `quoteSigner` explicitly (primarily for deterministic integration tests).
     pub fn set_quote_signer(&self, signer: Option<[u8; 20]>) {
-        *self.quote_signer.lock().unwrap_or_else(|p| p.into_inner()) = signer;
+        self.config.rcu(|prev| {
+            let mut next = **prev;
+            next.quote_signer = signer;
+            next
+        });
     }
 
     /// Calls `GET /v1/config` and verifies that the live Moose API matches our configured
     /// `chain_id` and `moose_aggregator_address`, caching `wrappedNative`, `quoteSigner`,
-    /// `directSwapPolicy`, and `surplusFee*` parameters.
+    /// `directSwapPolicy`, and `surplusFee*` parameters atomically.
     pub async fn verify_config(&self) -> Result<MooseConfigResponse> {
         self.invalidate_config_verification();
         let url = format!("{}/v1/config", self.base_url);
@@ -824,32 +832,41 @@ impl MooseClient {
         if fee > 10_000 || cap > 10_000 {
             bail!("invalid Moose surplus fee basis points");
         }
-        if let Some(wn) = cfg.wrapped_native.as_ref()
-            && let Ok(addr) = parse_address(&wn.address)
-            && addr != [0u8; 20]
-        {
-            *self
-                .wrapped_native
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(addr);
-        }
-        if let Some(qs) = cfg.quote_signer.as_deref() {
-            let addr = parse_address(qs).context("invalid quoteSigner in Moose /v1/config")?;
-            if addr == [0u8; 20] {
-                bail!("Moose /v1/config returned zero quoteSigner");
+        let parsed_wn = cfg
+            .wrapped_native
+            .as_ref()
+            .and_then(|wn| parse_address(&wn.address).ok())
+            .filter(|&addr| addr != [0u8; 20]);
+        let parsed_qs = match cfg.quote_signer.as_deref() {
+            Some(qs) => {
+                let addr = parse_address(qs).context("invalid quoteSigner in Moose /v1/config")?;
+                if addr == [0u8; 20] {
+                    bail!("Moose /v1/config returned zero quoteSigner");
+                }
+                Some(addr)
             }
-            *self.quote_signer.lock().unwrap_or_else(|p| p.into_inner()) = Some(addr);
-        }
-        if let Some(dsp) = cfg.direct_swap_policy.as_ref()
-            && let Ok(addr) = parse_address(&dsp.address)
-            && addr != [0u8; 20]
-        {
-            *self
-                .direct_swap_policy
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(addr);
-        }
-        self.set_surplus_fee_params(fee, cap);
+            None => None,
+        };
+        let parsed_dsp = cfg
+            .direct_swap_policy
+            .as_ref()
+            .and_then(|dsp| parse_address(&dsp.address).ok())
+            .filter(|&addr| addr != [0u8; 20]);
+        self.config.rcu(|prev| {
+            let mut next = **prev;
+            if let Some(addr) = parsed_wn {
+                next.wrapped_native = Some(addr);
+            }
+            if let Some(addr) = parsed_qs {
+                next.quote_signer = Some(addr);
+            }
+            if let Some(addr) = parsed_dsp {
+                next.direct_swap_policy = Some(addr);
+            }
+            next.surplus_fees = Some((fee, cap));
+            next.verified = true;
+            next
+        });
         Ok(cfg)
     }
 }

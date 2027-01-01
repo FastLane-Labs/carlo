@@ -15388,3 +15388,454 @@ fn lending_exposure_strategy_checks_coverage_epoch_and_registry_generation() {
         )]
     );
 }
+
+#[test]
+fn engine_core_parallel_compute_world_read_view_and_venue_rpc_batch() {
+    use carlo_core::compute::{ComputePool, ComputePoolConfig};
+    use carlo_venues::models::v2::RPC_TAG_GET_RESERVES;
+    use carlo_venues::{
+        ConstantProductV2Pool, PoolKey, QuoteContext, TokenInfo, U256, UpdateMode, VenueStore,
+    };
+    use std::sync::{Arc, Barrier};
+
+    struct CustomValuationModel {
+        scale: f64,
+    }
+
+    struct ParallelEvalStrategy {
+        barrier: Arc<Barrier>,
+        turns: usize,
+        last_score: f64,
+    }
+
+    impl Strategy for ParallelEvalStrategy {
+        fn name(&self) -> &'static str {
+            "parallel-eval-test"
+        }
+
+        fn on_event(&mut self, world: &WorldState, _event: &Event, _out: &mut ActionBuf) {
+            self.turns += 1;
+            let view = world.read_view();
+            let scale = view
+                .sync_extensions
+                .get::<CustomValuationModel>()
+                .map(|m| m.scale)
+                .unwrap_or(1.0);
+            let barrier = &self.barrier;
+            let venues = view.venues.expect("venues attached");
+            // Prove 4-way concurrent strategy evaluation reading WorldReadView + VenueStore +
+            // SyncExtensions simultaneously with zero locks!
+            let total = view.compute.par_fold_reduce_with_min_batch(
+                4,
+                2,
+                || 0.0f64,
+                |acc, idx| {
+                    barrier.wait();
+                    let addr = [0x60 + idx as u8; 20];
+                    let r0 = venues
+                        .curve(
+                            PoolKey::Address(addr),
+                            [0x11; 20],
+                            [0x22; 20],
+                            &QuoteContext::direct(),
+                        )
+                        .map(|c| c.r0)
+                        .unwrap_or(0.0);
+                    *acc += r0 * scale;
+                },
+                |a, b| a + b,
+            );
+            self.last_score = total;
+        }
+    }
+
+    let pool = ComputePool::new(ComputePoolConfig {
+        workers: 4,
+        min_batch: 2,
+        ..ComputePoolConfig::default()
+    });
+    let tok_a = [0x11; 20];
+    let tok_b = [0x22; 20];
+    let mut store = VenueStore::default().with_compute_pool(pool.clone());
+    for i in 0..6u8 {
+        store
+            .register_pool(Box::new(
+                ConstantProductV2Pool::uniswap_v2(
+                    [0x60 + i; 20],
+                    format!("p-{i}"),
+                    TokenInfo::new(tok_a, 6),
+                    TokenInfo::new(tok_b, 6),
+                    UpdateMode::EventsOnly,
+                )
+                .with_reserves(1_000_000_000_000, 10_000_000_000_000, 100),
+            ))
+            .unwrap();
+    }
+
+    let t0 = Instant::now();
+    let now_ns = 1_735_000_000_000_000_000u64;
+    let cfg = base_config();
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::rpc_polling(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap()
+    .with_compute_pool(pool);
+    world.venues = Some(store);
+    world
+        .sync_extensions
+        .insert(CustomValuationModel { scale: 2.0 });
+
+    let strat = ParallelEvalStrategy {
+        barrier: Arc::new(Barrier::new(4)),
+        turns: 0,
+        last_score: 0.0,
+    };
+    let mut core = EngineCore::new(world, strat);
+    let head = ChainBlockHead::new(100, [0xaa; 32], None, 10);
+    core.seed_initial_state(head, Arc::new(DecodedPoolSnapshot::empty_placeholder(100)))
+        .unwrap();
+
+    // Deliver a 6-pool VenueRpcBatchUpdated: all 6 pools decode concurrently in ONE turn and
+    // invoke Strategy::on_event ONCE!
+    let updates: Vec<carlo_venues::VenueRpcPoolUpdate> = (0..6u8)
+        .map(|i| {
+            let mut raw = Vec::with_capacity(96);
+            raw.extend_from_slice(&U256::from_u128(1_000_000_000_000).to_be_bytes());
+            raw.extend_from_slice(
+                &U256::from_u128(20_000_000_000_000 + u128::from(i) * 1_000_000_000_000)
+                    .to_be_bytes(),
+            );
+            raw.extend_from_slice(&U256::from_u128(0).to_be_bytes());
+            (
+                PoolKey::Address([0x60 + i; 20]),
+                vec![(RPC_TAG_GET_RESERVES, raw)],
+            )
+        })
+        .collect();
+    let _ = core.step(
+        Event::VenueRpcBatchUpdated(Box::new(crate::protocol::VenueRpcBatchUpdate {
+            block_number: 100,
+            block_timestamp: 0,
+            proposal_key: None,
+            updates,
+        })),
+        t0 + Duration::from_millis(50),
+        now_ns + 50_000_000,
+    );
+    assert_eq!(core.strategy.turns, 1, "6-pool RPC batch must fire strategy ONCE");
+    assert!(core.strategy.last_score > 160.0);
+}
+
+#[test]
+fn parallel_moose_taker_planner_matches_inline_across_many_pairs() {
+    use crate::moose::{MooseDepthSnapshot, MooseDepthStreamMeta, MooseExecutablePlan, MooseGasBand};
+    use crate::strategy::{
+        DefaultExecutionPricer, DefaultRiskPolicy, DefaultSendScheduler, MooseTakerPlanner,
+        TakerPlanner,
+    };
+    use crate::world::CachedPairDepth;
+    use carlo_core::compute::{ComputePool, ComputePoolConfig};
+    use carlo_core::config::{TakerPairConfig, TokenConfig};
+    use carlo_core::taker::MooseLaneDepth;
+    use carlo_core::wire::format_address;
+
+    let t0 = Instant::now();
+    let now_secs = 1_735_000_000u64;
+    let now_ns = now_secs * 1_000_000_000;
+
+    let build_world = |compute: ComputePool| {
+        let mut cfg = base_config();
+        cfg.taker.enabled = true;
+        cfg.taker.min_trade_usd = 10.0;
+        cfg.taker.max_trade_usd = 500.0;
+        cfg.taker.required_surplus_gas_multiplier = 1.0;
+        cfg.taker.min_net_surplus_usd = 0.01;
+        cfg.taker.bundle_fresh_prices = false;
+        cfg.taker.pairs.clear();
+        cfg.monte.tokens.clear();
+
+        // 8 tokens (USDC fixed $1 + 7 live tokens) -> 7 directed taker pairs.
+        let mut tokens = Vec::new();
+        let usdc_addr = [0x01; 20];
+        cfg.monte.tokens.push(TokenConfig {
+            symbol: "USDC".to_owned(),
+            address: format_address(&usdc_addr),
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            fixed_price_usd: Some(1.0),
+            monte_valuation_key: None,
+            monte_strategy_id: None,
+            monte_position_instrument: None,
+            monte_position_unit_scale: 1.0,
+            bid_spread_bps: 10.0,
+            ask_spread_bps: 10.0,
+            volume_rate_bps_per_1000_usd: 0.0,
+            wrapper_kind: 0,
+            wrapper_refund_permille: 0,
+            wrapper_coeff: 0.0,
+        });
+        tokens.push(DecodedTokenRecord {
+            index: 0,
+            address: usdc_addr,
+            decimals: 6,
+            category: 0,
+            is_rebasing: false,
+            bid_spread_units: 10,
+            ask_spread_units: 10,
+            volume_rate_units: 0,
+            wrapper_kind: 0,
+            wrapper_refund_permille: 0,
+            wrapper_coeff_wad: 0,
+            enabled: true,
+            risk_ready: true,
+            wrapper_ready: true,
+            packed_price: encode_price_usd(1.0).unwrap(),
+            price_usd: Some(1.0),
+            physical_balance: 500_000_000_000,
+            accounted_units: 500_000_000_000,
+            stored_multiplier: 1_000_000_000_000_000_000,
+        });
+
+        for i in 1..=7u8 {
+            let addr = [0x10 + i; 20];
+            let sym = format!("T{i}");
+            let val_key = format!("t{i}_usd");
+            let rate_key = format!("rate_usdc_t{i}");
+            cfg.monte.tokens.push(TokenConfig {
+                symbol: sym.clone(),
+                address: format_address(&addr),
+                decimals: 6,
+                category: 1,
+                is_rebasing: false,
+                fixed_price_usd: None,
+                monte_valuation_key: Some(val_key),
+                monte_strategy_id: None,
+                monte_position_instrument: None,
+                monte_position_unit_scale: 1.0,
+                bid_spread_bps: 10.0,
+                ask_spread_bps: 10.0,
+                volume_rate_bps_per_1000_usd: 0.0,
+                wrapper_kind: 0,
+                wrapper_refund_permille: 0,
+                wrapper_coeff: 0.0,
+            });
+            cfg.taker.pairs.push(TakerPairConfig {
+                token_in: "USDC".to_owned(),
+                token_out: sym,
+                monte_market_rate_key: Some(rate_key),
+                monte_onchain_price_in_key: None,
+                monte_onchain_price_out_key: None,
+                monte_strategy_id: None,
+                invert_rate: false,
+                taker_volume_buffer: Some(0.2),
+                min_trade_usd: Some(10.0),
+                max_trade_usd: Some(500.0),
+            });
+            tokens.push(DecodedTokenRecord {
+                index: i,
+                address: addr,
+                decimals: 6,
+                category: 1,
+                is_rebasing: false,
+                bid_spread_units: 10,
+                ask_spread_units: 10,
+                volume_rate_units: 0,
+                wrapper_kind: 0,
+                wrapper_refund_permille: 0,
+                wrapper_coeff_wad: 0,
+                enabled: true,
+                risk_ready: true,
+                wrapper_ready: true,
+                packed_price: encode_price_usd(10.0).unwrap(),
+                price_usd: Some(10.0),
+                physical_balance: 50_000_000_000,
+                accounted_units: 50_000_000_000,
+                stored_multiplier: 1_000_000_000_000_000_000,
+            });
+        }
+        cfg.taker.mon_valuation_key = Some("t1_usd".to_owned());
+
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            t0,
+            now_ns,
+        )
+        .unwrap()
+        .with_compute_pool(compute);
+
+        let mut snap = DecodedPoolSnapshot::empty_placeholder(100);
+        snap.paused = false;
+        snap.enabled = true;
+        snap.risk_ready = true;
+        snap.wrapper_ready = true;
+        snap.shadow_mode = false;
+        snap.posted_block = 100;
+        snap.price_sequence = 1;
+        snap.registry_generation = 1;
+        snap.risk_sequence = 1;
+        snap.wrapper_sequence = 1;
+        snap.max_age = 20;
+        snap.token_count = tokens.len();
+        snap.category_count = 2;
+        snap.token_enabled_mask = (1u64 << tokens.len()) - 1;
+        snap.token_risk_ready_mask = (1u64 << tokens.len()) - 1;
+        snap.token_wrapper_ready_mask = (1u64 << tokens.len()) - 1;
+        snap.sides_mask = (1u64 << (tokens.len() * 2)) - 1;
+        snap.base_fee_per_gas = 1_000_000_000;
+        snap.taker_contract = [0x99; 20];
+        snap.tokens = tokens;
+        snap.categories = vec![
+            carlo_core::snapshot::DecodedCategoryRecord {
+                category: 0,
+                anchor_token_index: 0,
+                category_spread_units: 0,
+                external_offset_micro: 0,
+                wrapper_target_micro_usd: 0,
+            },
+            carlo_core::snapshot::DecodedCategoryRecord {
+                category: 1,
+                anchor_token_index: 1,
+                category_spread_units: 0,
+                external_offset_micro: 0,
+                wrapper_target_micro_usd: 0,
+            },
+        ];
+        snap.covariance_ticks = vec![vec![0, 0], vec![0, 0]];
+        for slot in [
+            carlo_core::wire::SLOT_TOKEN_CAP,
+            carlo_core::wire::SLOT_TOKEN_CAP + 1,
+            carlo_core::wire::SLOT_CATEGORY_CAP,
+            carlo_core::wire::SLOT_CATEGORY_CAP + 1,
+        ] {
+            snap.page_words[usize::from(slot)] = carlo_core::wire::Word([0xff; 32]);
+        }
+        let mut head = ChainBlockHead::new(100, [0xbb; 32], None, 1_000_000_000);
+        head.timestamp = Some(now_secs);
+        world
+            .chain
+            .seed_canonical(head, Arc::new(snap), None, false)
+            .unwrap();
+
+        for i in 1..=7u8 {
+            let addr = [0x10 + i; 20];
+            let val_slot = world.signals.register_valuation_slot(format!("t{i}_usd"));
+            world
+                .signals
+                .set_valuation_slot(val_slot, 10.0, true, t0, Some(now_ns));
+            // Market rate offers 0.105 + 0.002*i token_out per USDC (worth $1.05+ per $1 -> profitable!)
+            let rate_slot = world.signals.register_rate_slot(format!("rate_usdc_t{i}"));
+            let rate = 0.105 + 0.002 * f64::from(i);
+            world
+                .signals
+                .set_rate_slot(rate_slot, rate, true, t0, Some(now_ns));
+
+            let max_in_raw = 500_000_000u128;
+            let mut max_in_be = [0u8; 32];
+            max_in_be[16..32].copy_from_slice(&max_in_raw.to_be_bytes());
+            let mut sig = [0u8; 97];
+            sig[..32].copy_from_slice(&max_in_be);
+            let plan = MooseExecutablePlan {
+                token_in: usdc_addr,
+                token_out: addr,
+                quote_id: [i; 32],
+                deadline: now_secs + 60,
+                anchor_block_number: 100,
+                anchor_block_hash: [0xbb; 32],
+                routes_hash: [i; 32],
+                xstocks_hash: [0u8; 32],
+                max_input_be: max_in_be,
+                plan_signature: sig,
+                routes_abi_tail: vec![0u8; 64].into(),
+                xstocks_abi_tail: vec![0u8; 32].into(),
+                pre_engine_buffer_gas: 100_000,
+                shared_depth_trigger_raw: None,
+                surplus_fees: Some((0, 0)),
+            };
+            world.moose_depths.insert(
+                (usdc_addr, addr),
+                CachedPairDepth {
+                    epoch: world.chain.chain_epoch(),
+                    depth: Arc::new(MooseDepthSnapshot {
+                        lanes: vec![MooseLaneDepth {
+                            max_input_raw: max_in_raw,
+                            start_offset_wad: 0,
+                            slope_wad_per_input: 0,
+                            quad_wad_per_input2: 0,
+                        }],
+                        routes: Vec::new(),
+                        simulation_block: 100,
+                        est_tx_gas: 800_000,
+                        est_execution_gas: 500_000,
+                        stream: Some(MooseDepthStreamMeta {
+                            material_id: [i; 32],
+                            routes_hash: [i; 32],
+                            anchor_block_hash: [0xbb; 32],
+                            anchor_head_time_unix_ms: now_secs * 1_000,
+                            book_block: 100,
+                            max_input_raw: max_in_raw,
+                            gas_bands: vec![MooseGasBand {
+                                max_input_raw: max_in_raw,
+                                gas_limit: 600_000,
+                            }],
+                            executable_plan: Some(plan),
+                        }),
+                    }),
+                    updated_at: t0,
+                },
+            );
+        }
+        world.rebind_signals();
+        world
+    };
+
+    let world_seq = build_world(ComputePool::inline());
+    let world_par = build_world(ComputePool::new(ComputePoolConfig {
+        workers: 4,
+        min_batch: 2,
+        ..ComputePoolConfig::default()
+    }));
+
+    let mut planner_seq = MooseTakerPlanner::new();
+    let mut planner_par = MooseTakerPlanner::new();
+    let mut risk_s = DefaultRiskPolicy::new();
+    let mut pricer_s = DefaultExecutionPricer::new();
+    let mut sched_s = DefaultSendScheduler::new();
+    let mut out_seq = ActionBuf::with_capacity(4);
+    planner_seq.plan(&world_seq, &mut risk_s, &mut pricer_s, &mut sched_s, &mut out_seq);
+
+    let mut risk_p = DefaultRiskPolicy::new();
+    let mut pricer_p = DefaultExecutionPricer::new();
+    let mut sched_p = DefaultSendScheduler::new();
+    let mut out_par = ActionBuf::with_capacity(4);
+    planner_par.plan(&world_par, &mut risk_p, &mut pricer_p, &mut sched_p, &mut out_par);
+
+    let seq_actions: Vec<_> = out_seq.drain().collect();
+    let par_actions: Vec<_> = out_par.drain().collect();
+    assert_eq!(seq_actions.len(), 1);
+    assert_eq!(par_actions.len(), 1);
+    let (Action::ExecuteTakerBatch(bs), Action::ExecuteTakerBatch(bp)) =
+        (&seq_actions[0], &par_actions[0])
+    else {
+        panic!("expected ExecuteTakerBatch from both inline and parallel planners");
+    };
+    assert_eq!(bs.len(), 7);
+    assert_eq!(bp.len(), 7);
+    for (a, b) in bs.iter().zip(bp.iter()) {
+        assert_eq!(a.pair_key, b.pair_key);
+        assert_eq!(a.amount_in_raw, b.amount_in_raw);
+        assert_eq!(a.planned_min_amount_out_raw, b.planned_min_amount_out_raw);
+        assert_eq!(a.outer_gas_limit, b.outer_gas_limit);
+        assert_eq!(a.taker_calldata, b.taker_calldata);
+    }
+}

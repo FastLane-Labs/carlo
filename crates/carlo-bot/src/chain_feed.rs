@@ -25,7 +25,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -122,20 +122,28 @@ pub trait ChainFeed: Send + 'static {
                                 } else if matches!(ev, ChainEvent::Disconnected { .. }) {
                                     primary_disconnected.store(true, Ordering::Release);
                                 }
-                                let _ = event_tx.send_high(Event::Chain {
-                                    event: ev,
-                                    from_fallback: false,
-                                });
+                                tokio::select! {
+                                    biased;
+                                    _ = sd.changed() => if *sd.borrow() { break; },
+                                    sent = event_tx.send_high_async(Event::Chain {
+                                        event: ev,
+                                        from_fallback: false,
+                                    }) => if !sent { break; },
+                                }
                             }
                             None => {
                                 if !is_rpc_primary {
                                     primary_disconnected.store(true, Ordering::Release);
-                                    let _ = event_tx.send_high(Event::Chain {
-                                        event: ChainEvent::Disconnected {
-                                            reason: "primary chain feed channel closed".to_owned(),
-                                        },
-                                        from_fallback: true,
-                                    });
+                                    tokio::select! {
+                                        biased;
+                                        _ = sd.changed() => {}
+                                        _ = event_tx.send_high_async(Event::Chain {
+                                            event: ChainEvent::Disconnected {
+                                                reason: "primary chain feed channel closed".to_owned(),
+                                            },
+                                            from_fallback: true,
+                                        }) => {}
+                                    }
                                 }
                                 break;
                             }
@@ -273,10 +281,11 @@ impl XStockRpcLogFilter {
                     }
                 }
             }
-            let logs = match rpc
-                .get_logs_range(&self.addresses, &self.topics0, from_block, to_block)
-                .await
-            {
+            let (logs_res, filter_res) = tokio::join!(
+                rpc.get_logs_range(&self.addresses, &self.topics0, from_block, to_block),
+                rpc.new_log_filter(&self.addresses, &self.topics0, to_block.saturating_add(1)),
+            );
+            let logs = match logs_res {
                 Ok(logs) => logs,
                 Err(err) => {
                     warn!(
@@ -288,10 +297,7 @@ impl XStockRpcLogFilter {
                     Vec::new()
                 }
             };
-            match rpc
-                .new_log_filter(&self.addresses, &self.topics0, to_block.saturating_add(1))
-                .await
-            {
+            match filter_res {
                 Ok(id) => self.filter_id = Some(id),
                 Err(err) => {
                     warn!(
@@ -500,19 +506,31 @@ impl ChainFeed for NatsExecEventsFeed {
                 if *shutdown.borrow() {
                     break;
                 }
-                match run_nats_exec_session(&addr, &subjects, &tx, &mut shutdown).await {
+                let res = tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                    res = run_nats_exec_session(&addr, &subjects, &tx) => res,
+                };
+                match res {
                     Ok(()) => break,
                     Err(err) => {
                         let redacted = crate::monte_nats::redact_nats_addr(&addr);
                         let reason = format!("exec-events NATS error: {err}");
                         warn!(addr = %redacted, error = %err, "exec-events NATS disconnected; triggering RPC fallback and reconnecting");
-                        if tx.send(ChainEvent::Disconnected { reason }).await.is_err() {
-                            break;
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.wait_for(|stop| *stop) => break,
+                            sent = tx.send(ChainEvent::Disconnected { reason }) => {
+                                if sent.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
                 tokio::select! {
-                    _ = shutdown.changed() => break,
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => break,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
@@ -982,15 +1000,27 @@ fn parse_hex_32(s: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+const EXEC_NATS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const EXEC_NATS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const EXEC_NATS_IDLE_PING_TIMEOUT: Duration = Duration::from_secs(15);
+const EXEC_NATS_PONG_TIMEOUT: Duration = Duration::from_secs(5);
+const EXEC_NATS_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_EXEC_EVENT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 async fn run_nats_exec_session(
     addr: &str,
     subjects: &[String],
     tx: &mpsc::Sender<ChainEvent>,
-    shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let endpoint = crate::monte_nats::parse_nats_endpoint(addr)?;
-    let stream = TcpStream::connect(&endpoint.host)
+    let stream = tokio::time::timeout(EXEC_NATS_CONNECT_TIMEOUT, TcpStream::connect(&endpoint.host))
         .await
+        .map_err(|_| {
+            anyhow!(
+                "timed out connecting to exec-events NATS at {}",
+                endpoint.redacted
+            )
+        })?
         .with_context(|| {
             format!(
                 "failed to connect to exec-events NATS at {}",
@@ -1001,51 +1031,131 @@ async fn run_nats_exec_session(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    crate::monte_nats::complete_nats_connect_handshake(
-        &mut reader,
-        &mut write_half,
-        &endpoint,
-        "prop-amm-exec-events",
-    )
-    .await?;
-    for (idx, subj) in subjects.iter().enumerate() {
-        write_half
-            .write_all(format!("SUB {subj} {}\r\n", idx + 1).as_bytes())
-            .await?;
-    }
-    write_half.flush().await?;
+    tokio::time::timeout(EXEC_NATS_HANDSHAKE_TIMEOUT, async {
+        crate::monte_nats::complete_nats_connect_handshake(
+            &mut reader,
+            &mut write_half,
+            &endpoint,
+            "prop-amm-exec-events",
+        )
+        .await?;
+        for (idx, subj) in subjects.iter().enumerate() {
+            write_half
+                .write_all(format!("SUB {subj} {}\r\n", idx + 1).as_bytes())
+                .await?;
+        }
+        write_half.write_all(b"PING\r\n").await?;
+        write_half.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("exec-events NATS handshake timed out"))??;
+
     info!(
         host = %endpoint.redacted,
         subjects = ?subjects,
         "connected to external execution-events NATS feed"
     );
 
-    let mut line = String::new();
+    run_nats_exec_session_loop(
+        &mut reader,
+        &mut write_half,
+        tx,
+        EXEC_NATS_IDLE_PING_TIMEOUT,
+        EXEC_NATS_PONG_TIMEOUT,
+        EXEC_NATS_PAYLOAD_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_nats_exec_session_loop(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    tx: &mpsc::Sender<ChainEvent>,
+    idle_ping_timeout: Duration,
+    pong_timeout: Duration,
+    payload_timeout: Duration,
+) -> Result<()> {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut awaiting_pong = false;
 
     loop {
-        line.clear();
-        let n = tokio::select! {
-            _ = shutdown.changed() => return Ok(()),
-            res = reader.read_line(&mut line) => res?,
+        let read_timeout = if awaiting_pong {
+            pong_timeout
+        } else {
+            idle_ping_timeout
         };
-        if n == 0 {
+        let got_line = match crate::monte_nats::read_nats_line_preserving_partial(
+            reader,
+            &mut line_buf,
+            read_timeout,
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(()) if !awaiting_pong => {
+                awaiting_pong = true;
+                tokio::time::timeout(pong_timeout, async {
+                    write_half.write_all(b"PING\r\n").await?;
+                    write_half.flush().await
+                })
+                .await
+                .map_err(|_| anyhow!("exec-events NATS keepalive PING write timed out"))??;
+                continue;
+            }
+            Err(()) => {
+                bail!("exec-events NATS keepalive PONG timed out after {pong_timeout:?}");
+            }
+        };
+        if !got_line {
             return Err(anyhow!("exec-events NATS server closed connection"));
         }
-        if line.starts_with("PING") {
-            write_half.write_all(b"PONG\r\n").await?;
-            write_half.flush().await?;
+        awaiting_pong = false;
+        let line_str = std::str::from_utf8(&line_buf)
+            .context("invalid UTF-8 in exec-events NATS protocol header line")?;
+        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed == "PING" {
+            line_buf.clear();
+            tokio::time::timeout(pong_timeout, async {
+                write_half.write_all(b"PONG\r\n").await?;
+                write_half.flush().await
+            })
+            .await
+            .map_err(|_| anyhow!("exec-events NATS PONG write timed out"))??;
             continue;
         }
-        if line.starts_with("MSG ") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let byte_len: usize = parts
+        if trimmed == "PONG" || trimmed == "+OK" || trimmed.starts_with("INFO ") {
+            line_buf.clear();
+            continue;
+        }
+        if trimmed.starts_with("-ERR") {
+            let err_msg = trimmed.to_owned();
+            line_buf.clear();
+            bail!("exec-events NATS server error: {err_msg}");
+        }
+        let byte_len = if trimmed.starts_with("MSG ") {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let parsed: usize = parts
                 .last()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| anyhow!("malformed NATS MSG header: {}", line.trim()))?;
-            let mut payload = vec![0u8; byte_len];
-            reader.read_exact(&mut payload).await?;
-            let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).await?;
+                .ok_or_else(|| anyhow!("malformed NATS MSG header: {trimmed}"))?;
+            if parsed > MAX_EXEC_EVENT_PAYLOAD_BYTES {
+                bail!(
+                    "exec-events NATS MSG payload length {parsed} exceeds maximum {MAX_EXEC_EVENT_PAYLOAD_BYTES}"
+                );
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        line_buf.clear();
+
+        if let Some(byte_len) = byte_len {
+            let mut payload = vec![0u8; byte_len + 2];
+            tokio::time::timeout(payload_timeout, reader.read_exact(&mut payload))
+                .await
+                .map_err(|_| anyhow!("exec-events NATS MSG payload read timed out"))??;
+            payload.truncate(byte_len);
 
             match parse_exec_event_json(&payload) {
                 Ok(ev) => {
@@ -1324,5 +1434,91 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn nats_exec_session_times_out_on_stalled_payload_and_cancels_on_shutdown() {
+        use tokio::net::TcpListener;
+
+        // 1. Stalled MSG payload must time out cleanly instead of hanging forever.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock
+                .write_all(b"MSG exec.test 1 32\r\n{\"type\":")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (rh, mut wh) = stream.into_split();
+        let mut reader = BufReader::new(rh);
+        let (tx, _rx) = mpsc::channel(8);
+        let err = run_nats_exec_session_loop(
+            &mut reader,
+            &mut wh,
+            &tx,
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_millis(80),
+        )
+        .await
+        .expect_err("stalled MSG payload must time out");
+        assert!(
+            err.to_string().contains("payload read timed out"),
+            "unexpected error: {err}"
+        );
+        srv.abort();
+
+        // 2. Shutdown watch must immediately cancel `NatsExecEventsFeed` even mid-payload!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let srv2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let _ = sock.write_all(b"INFO {\"version\":\"2.10.0\"}\r\n").await;
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"PONG\r\nMSG exec.test 1 64\r\n{\"partial\":")
+                .await;
+            let _ = sock.flush().await;
+            accepted_srv.notify_one();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let feed = Box::new(NatsExecEventsFeed::new(
+            format!("nats://{addr2}"),
+            vec!["exec.test".to_owned()],
+            ChainFeedCapabilities::full_exec_events(),
+        ));
+        let mut rx = feed.spawn(
+            ChainFeedContext {
+                chain_id: 143,
+                prop_amm: [0u8; 20],
+                tracked_senders: vec![],
+                tracked_xstocks: vec![],
+                initial_head: ChainBlockHead::new(1, [0u8; 32], None, 1),
+                synthetic_local: false,
+                offline_clock: false,
+                block_time_ms: 400,
+            },
+            sd_rx,
+        );
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .unwrap();
+        let started = Instant::now();
+        sd_tx.send(true).unwrap();
+        let closed = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("shutdown must cancel stalled exec-events NATS session promptly");
+        assert!(closed.is_none());
+        assert!(started.elapsed() < Duration::from_millis(500));
+        srv2.abort();
     }
 }

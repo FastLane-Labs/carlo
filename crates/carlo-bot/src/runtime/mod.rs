@@ -13,8 +13,9 @@ pub use broadcaster::{
 pub use carlo_core::execution::{TxFailureKind, TxSubmitOutcome};
 pub use workers::{
     AsyncWorkers, CapitalCycleInput, CapitalCycleOutcome, CapitalManager,
-    DefaultLendingCapitalManager, EffectHandler, NoopCapitalManager, NoopEffectHandler,
-    OnchainLendingExposures, read_onchain_lending_exposures_rpc,
+    DEFAULT_WORKER_MAILBOX_CAPACITY, DEFAULT_WORKER_MAX_IN_FLIGHT, DefaultLendingCapitalManager,
+    EffectHandler, NoopCapitalManager, NoopEffectHandler, OnchainLendingExposures,
+    WorkerActorHandle, read_onchain_lending_exposures_rpc,
     read_onchain_lending_exposures_with_coverage_rpc, rpc_receipt_to_inclusion,
 };
 
@@ -39,6 +40,7 @@ use crate::telemetry::{PrometheusTelemetry, TelemetrySink, spawn_metrics_http_se
 use crate::world::{InFlightTx, WorldState};
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
+use carlo_core::compute::{ComputePool, ComputePoolConfig};
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::signer::LocalSigner;
@@ -49,9 +51,10 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySen
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 /// Returns `true` if a [`SignalDelta`] carries a risk halt, side-control change, or signal
@@ -350,6 +353,59 @@ pub enum CustomSendError<T> {
 ///
 /// **Warning:** Do not call blocking `send*` methods from `Strategy` callbacks, startup hooks,
 /// or Tokio worker threads, as a saturated bounded lane will block the calling OS thread.
+struct SpaceWaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SpaceWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Event-driven async backpressure helper pushing `item` onto a bounded `crossbeam_channel` lane
+/// without blocking a Tokio worker OS thread or busy-spinning `yield_now()`.
+async fn send_lane_async(
+    lane: &Sender<QueuedEvent>,
+    mut item: QueuedEvent,
+    waiters: &AtomicUsize,
+    notify: &Notify,
+    closed: &AtomicBool,
+    enqueued: &AtomicU64,
+) -> bool {
+    // Fast path: zero Notify / waiter-counter overhead when capacity is available.
+    match lane.try_send(item) {
+        Ok(()) => {
+            enqueued.fetch_add(1, Ordering::Release);
+            return true;
+        }
+        Err(TrySendError::Disconnected(_)) => return false,
+        Err(TrySendError::Full(ev)) => item = ev,
+    }
+    loop {
+        if closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = SpaceWaiterGuard(waiters);
+        match lane.try_send(item) {
+            Ok(()) => {
+                enqueued.fetch_add(1, Ordering::Release);
+                return true;
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(ev)) => item = ev,
+        }
+        if closed.load(Ordering::Acquire) {
+            return false;
+        }
+        // Core wakes us in sub-microseconds via `notify_waiters()`; the 1ms ceiling avoids any
+        // store-buffer reorder lost wakeup without placing an `mfence` on Core's hot path.
+        let _ = tokio::time::timeout(Duration::from_millis(1), notified).await;
+    }
+}
+
 #[derive(Clone)]
 pub struct EventSender {
     outcome_tx: Sender<Event>,
@@ -358,6 +414,11 @@ pub struct EventSender {
     overflow_state: Arc<AtomicU8>,
     high_tx: Sender<QueuedEvent>,
     normal_tx: Sender<QueuedEvent>,
+    high_space_waiters: Arc<AtomicUsize>,
+    high_space_notify: Arc<Notify>,
+    normal_space_waiters: Arc<AtomicUsize>,
+    normal_space_notify: Arc<Notify>,
+    closed: Arc<AtomicBool>,
     signal_seq: Arc<AtomicU64>,
     enqueued: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
@@ -382,33 +443,66 @@ impl EventSender {
         }
     }
 
+    /// Non-blocking async delivery onto Core's high-priority lane with event-driven backpressure
+    /// (never blocks a Tokio runtime worker thread).
+    pub async fn send_high_async(&self, ev: Event) -> bool {
+        let item = self.wrap(ev);
+        send_lane_async(
+            &self.high_tx,
+            item,
+            &self.high_space_waiters,
+            &self.high_space_notify,
+            &self.closed,
+            &self.enqueued,
+        )
+        .await
+    }
+
+    /// Non-blocking async delivery onto Core's normal-priority lane (auto-promoting urgent risk
+    /// events onto the high-priority lane) with event-driven backpressure.
+    pub async fn send_async(&self, ev: Event) -> bool {
+        if is_urgent_risk_event(&ev) {
+            return self.send_high_async(ev).await;
+        }
+        let item = self.wrap(ev);
+        send_lane_async(
+            &self.normal_tx,
+            item,
+            &self.normal_space_waiters,
+            &self.normal_space_notify,
+            &self.closed,
+            &self.enqueued,
+        )
+        .await
+    }
+
     /// Routine samples never take space from chain events or shutdown.
     /// The listener polls this future inside its shutdown select.
     pub(crate) async fn deliver_signal(&self, delta: SignalDelta) -> bool {
         let urgent = is_urgent_risk_delta(&delta);
-        let mut item = self.wrap(Event::SignalDelta(delta));
-        let lane = if urgent {
-            &self.high_tx
-        } else {
-            &self.normal_tx
-        };
-        loop {
-            match lane.try_send(item) {
-                Ok(()) => {
-                    self.enqueued.fetch_add(1, Ordering::Release);
-                    return true;
-                }
-                Err(TrySendError::Disconnected(_)) => return false,
-                Err(TrySendError::Full(ev)) if !urgent => {
-                    let Event::SignalDelta(delta) = ev.ev else {
-                        unreachable!()
-                    };
-                    return self.coalesce_signal(ev.seq, delta);
-                }
-                Err(TrySendError::Full(ev)) => {
-                    item = ev;
-                    tokio::task::yield_now().await;
-                }
+        let item = self.wrap(Event::SignalDelta(delta));
+        if urgent {
+            return send_lane_async(
+                &self.high_tx,
+                item,
+                &self.high_space_waiters,
+                &self.high_space_notify,
+                &self.closed,
+                &self.enqueued,
+            )
+            .await;
+        }
+        match self.normal_tx.try_send(item) {
+            Ok(()) => {
+                self.enqueued.fetch_add(1, Ordering::Release);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Full(ev)) => {
+                let Event::SignalDelta(delta) = ev.ev else {
+                    unreachable!()
+                };
+                self.coalesce_signal(ev.seq, delta)
             }
         }
     }
@@ -606,6 +700,11 @@ pub struct EventReceiver {
     overflow_state: Arc<AtomicU8>,
     high_rx: Receiver<QueuedEvent>,
     normal_rx: Receiver<QueuedEvent>,
+    high_space_waiters: Arc<AtomicUsize>,
+    high_space_notify: Arc<Notify>,
+    normal_space_waiters: Arc<AtomicUsize>,
+    normal_space_notify: Arc<Notify>,
+    closed: Arc<AtomicBool>,
     enqueued: Arc<AtomicU64>,
     dequeued: u64,
     consecutive_high: u8,
@@ -615,7 +714,29 @@ pub struct EventReceiver {
     signal_fence: SignalFence,
 }
 
+impl Drop for EventReceiver {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.high_space_notify.notify_waiters();
+        self.normal_space_notify.notify_waiters();
+    }
+}
+
 impl EventReceiver {
+    #[inline]
+    fn notify_high_space(&self) {
+        if self.high_space_waiters.load(Ordering::Relaxed) != 0 {
+            self.high_space_notify.notify_waiters();
+        }
+    }
+
+    #[inline]
+    fn notify_normal_space(&self) {
+        if self.normal_space_waiters.load(Ordering::Relaxed) != 0 {
+            self.normal_space_notify.notify_waiters();
+        }
+    }
+
     #[inline]
     pub fn has_pending(&self) -> bool {
         self.enqueued.load(Ordering::Acquire) != self.dequeued
@@ -768,6 +889,7 @@ impl EventReceiver {
             } else if self.consecutive_high >= 32 {
                 self.consecutive_high = 0;
                 if let Ok(q) = self.normal_rx.try_recv() {
+                    self.notify_normal_space();
                     if let Some(ev) = self.accept_normal(q, false) {
                         return Ok((ev, false));
                     }
@@ -776,6 +898,7 @@ impl EventReceiver {
             }
             match self.high_rx.try_recv() {
                 Ok(q) => {
+                    self.notify_high_space();
                     if let Some(ev) = self.accept_high(q) {
                         return Ok((ev, true));
                     }
@@ -786,6 +909,7 @@ impl EventReceiver {
             }
             self.consecutive_high = 0;
             let q = self.normal_rx.try_recv()?;
+            self.notify_normal_space();
             if let Some(ev) = self.accept_normal(q, false) {
                 return Ok((ev, false));
             }
@@ -830,6 +954,11 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let overflow_state = Arc::new(AtomicU8::new(OVERFLOW_EMPTY));
     let (high_tx, high_rx) = crossbeam_channel::bounded(cap.clamp(256, 4096));
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(cap);
+    let high_space_waiters = Arc::new(AtomicUsize::new(0));
+    let high_space_notify = Arc::new(Notify::new());
+    let normal_space_waiters = Arc::new(AtomicUsize::new(0));
+    let normal_space_notify = Arc::new(Notify::new());
+    let closed = Arc::new(AtomicBool::new(false));
     let signal_seq = Arc::new(AtomicU64::new(0));
     let enqueued = Arc::new(AtomicU64::new(0));
     let dropped = Arc::new(AtomicU64::new(0));
@@ -841,6 +970,11 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
             overflow_state: Arc::clone(&overflow_state),
             high_tx,
             normal_tx,
+            high_space_waiters: Arc::clone(&high_space_waiters),
+            high_space_notify: Arc::clone(&high_space_notify),
+            normal_space_waiters: Arc::clone(&normal_space_waiters),
+            normal_space_notify: Arc::clone(&normal_space_notify),
+            closed: Arc::clone(&closed),
             signal_seq,
             enqueued: Arc::clone(&enqueued),
             dropped,
@@ -854,6 +988,11 @@ pub fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
             deferred_overflow: None,
             high_rx,
             normal_rx,
+            high_space_waiters,
+            high_space_notify,
+            normal_space_waiters,
+            normal_space_notify,
+            closed,
             enqueued,
             dequeued: 0,
             consecutive_high: 0,
@@ -973,6 +1112,8 @@ pub struct RuntimeBuilder<S: Strategy> {
     disable_nats_listener: bool,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
+    compute_workers_override: Option<usize>,
+    compute_pool_override: Option<ComputePool>,
     confirm_maker_disable_on_shutdown_override: Option<bool>,
     confirm_maker_disable_on_startup_override: Option<bool>,
     prepare_shutdown_rx: Option<watch::Receiver<bool>>,
@@ -1017,6 +1158,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
             disable_nats_listener: false,
             pin_cpu_override: None,
             busy_poll_override: None,
+            compute_workers_override: None,
+            compute_pool_override: None,
             confirm_maker_disable_on_shutdown_override: None,
             confirm_maker_disable_on_startup_override: None,
             prepare_shutdown_rx: None,
@@ -1140,6 +1283,19 @@ impl<S: Strategy> RuntimeBuilder<S> {
         self
     }
 
+    /// Overrides `runtime.compute_workers` (`0` = auto cores, `1` = inline, `2..=64` = parallel
+    /// compute workers shared by `VenueStore`, `MooseTakerPlanner`, and custom strategies).
+    pub fn with_compute_workers(mut self, workers: usize) -> Self {
+        self.compute_workers_override = Some(workers);
+        self
+    }
+
+    /// Injects a pre-configured [`ComputePool`] directly (supersedes `runtime.compute_workers`).
+    pub fn with_compute_pool(mut self, pool: ComputePool) -> Self {
+        self.compute_pool_override = Some(pool);
+        self
+    }
+
     /// Overrides `runtime.confirm_maker_disable_on_shutdown` for this runtime instance.
     pub fn with_confirm_maker_disable_on_shutdown(mut self, enabled: bool) -> Self {
         self.confirm_maker_disable_on_shutdown_override = Some(enabled);
@@ -1235,6 +1391,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             );
         }
         let quiet_window = Arc::new(AtomicBool::new(false));
+        let quiet_window_notify = Arc::new(Notify::new());
 
         // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
         // failure, fail-closed Core exit, or host future cancellation/abort ALL cleanly terminate
@@ -1266,7 +1423,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 quiet_window: Some(Arc::clone(&quiet_window)),
                 max_quiet_defer: Duration::from_millis(120),
             },
-        )?;
+        )?
+        .with_quiet_window_notify(Arc::clone(&quiet_window_notify));
         if let Some(decoder) = self.pool_state_decoder {
             rpc = rpc.with_pool_state_decoder(decoder);
         }
@@ -1434,21 +1592,109 @@ impl<S: Strategy> RuntimeBuilder<S> {
             }
         }
 
-        if use_depth && !cfg.taker.pairs.is_empty() && prop_amm_bootstrap {
-            rpc.seed_taker_spread(Arc::make_mut(&mut initial_snap), &initial_head.block_tag())
-                .await;
+        // Collect actively tracked rebasing xStocks and build the optional Moose client up front so
+        // every independent cold-start RPC/HTTP hydration check executes in ONE concurrent wave.
+        let mut tracked_xstocks: Vec<[u8; 20]> = Vec::new();
+        for tok in &initial_snap.tokens {
+            if tok.is_rebasing && !tracked_xstocks.contains(&tok.address) {
+                tracked_xstocks.push(tok.address);
+            }
         }
-        // Seed updater nonces/balances before starting Core.
-        let mut seeded_pool = sender_pool;
-        if let Some(pool) = seeded_pool.as_mut() {
-            for &addr in &updater_addrs {
-                if let Ok(acct) = rpc.get_account_snapshot(addr, initial_head.block_number).await {
-                    pool.reconcile_rpc_snapshot(acct);
-                }
+        for ct in &cfg.monte.tokens {
+            if ct.is_rebasing
+                && let Ok(addr) = parse_address(&ct.address)
+                && !tracked_xstocks.contains(&addr)
+            {
+                tracked_xstocks.push(addr);
             }
         }
 
-        // 3. Assemble telemetry, journal, capital manager, Moose client, and ChainFeed.
+        let moose = if use_depth {
+            let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
+            Some(MooseClient::with_timeout(
+                cfg.taker.moose_api_url.clone(),
+                agg,
+                cfg.chain.chain_id,
+                Duration::from_millis(cfg.taker.moose_timeout_ms),
+            )?)
+        } else {
+            None
+        };
+
+        let init_block_tag = initial_head.block_tag();
+        let fetch_spread = use_depth && !cfg.taker.pairs.is_empty() && prop_amm_bootstrap;
+        let taker_contract = initial_snap.taker_contract;
+        let mut seeded_pool = sender_pool;
+        let seed_senders = seeded_pool.is_some() && !updater_addrs.is_empty();
+        let fetch_xstocks =
+            prop_amm_bootstrap && !synthetic_local && !tracked_xstocks.is_empty();
+
+        let (spread_units, updater_snapshots, (), initial_xstock_schedules) = tokio::join!(
+            async {
+                if fetch_spread {
+                    rpc.read_taker_spread_at(taker_contract, &init_block_tag)
+                        .await
+                } else {
+                    None
+                }
+            },
+            async {
+                let mut snapshots = Vec::new();
+                if !seed_senders {
+                    return snapshots;
+                }
+                let mut set = JoinSet::new();
+                for &addr in &updater_addrs {
+                    let rpc_c = rpc.clone();
+                    let block_num = initial_head.block_number;
+                    set.spawn(async move { rpc_c.get_account_snapshot(addr, block_num).await });
+                }
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(Ok(acct)) = joined {
+                        snapshots.push(acct);
+                    }
+                }
+                snapshots
+            },
+            async {
+                if let Some(client) = moose.as_ref()
+                    && let Err(err) = client.verify_config().await
+                {
+                    warn!(
+                        error = %err,
+                        "Moose /v1/config check failed at startup; depth stream supervisor will retry before publishing executable plans"
+                    );
+                }
+            },
+            async {
+                if fetch_xstocks {
+                    rpc.read_xstock_schedules_at(
+                        &tracked_xstocks,
+                        &init_block_tag,
+                        initial_head.timestamp,
+                    )
+                    .await
+                    .inspect_err(|err| {
+                        tracing::warn!(error = %err, "initial issuer schedules unavailable")
+                    })
+                    .map(crate::rpc::XStockScheduleReads::into_observed)
+                    .ok()
+                } else {
+                    None
+                }
+            },
+        );
+
+        if let Some(units) = spread_units {
+            Arc::make_mut(&mut initial_snap).taker_default_spread_units = Some(units);
+        }
+        if let Some(pool) = seeded_pool.as_mut() {
+            for acct in updater_snapshots {
+                pool.reconcile_rpc_snapshot(acct);
+            }
+        }
+
+        // 3. Assemble telemetry, journal, capital manager, and ChainFeed.
         let telemetry: Arc<dyn TelemetrySink> = self.telemetry.unwrap_or_else(|| {
             if cfg.metrics.enabled {
                 Arc::new(PrometheusTelemetry::new())
@@ -1479,24 +1725,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
             .custom_effects
             .unwrap_or_else(|| Arc::new(NoopEffectHandler));
         let extra_moose_depth_pairs = self.extra_moose_depth_pairs;
-        let moose = if use_depth {
-            let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
-            let client = MooseClient::with_timeout(
-                cfg.taker.moose_api_url.clone(),
-                agg,
-                cfg.chain.chain_id,
-                Duration::from_millis(cfg.taker.moose_timeout_ms),
-            )?;
-            if let Err(err) = client.verify_config().await {
-                warn!(
-                    error = %err,
-                    "Moose /v1/config check failed at startup; depth stream supervisor will retry before publishing executable plans"
-                );
-            }
-            Some(client)
-        } else {
-            None
-        };
 
         let chain_feed: Box<dyn ChainFeed> = match self.chain_feed {
             Some(f) => f,
@@ -1568,7 +1796,12 @@ impl<S: Strategy> RuntimeBuilder<S> {
             custom_effects,
             event_tx: event_tx.clone(),
             rt_handle: rt_handle.clone(),
-        };
+        }
+        .spawn_actor(
+            DEFAULT_WORKER_MAILBOX_CAPACITY,
+            DEFAULT_WORKER_MAX_IN_FLIGHT,
+            internal_sd_rx.clone(),
+        );
 
         // 5. Spawn FastLane leader schedule poller (pushes full LeaderBlockInfo into Core).
         if cfg.cadence.fastlane.enabled {
@@ -1685,39 +1918,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             ));
         }
 
-        // 7. Collect actively tracked rebasing xStocks, seed any pre-existing issuer schedules
-        //    ONCE at startup (zero periodic polling), and spawn primary ChainFeed + RPC fallback.
-        let mut tracked_xstocks: Vec<[u8; 20]> = Vec::new();
-        for tok in &initial_snap.tokens {
-            if tok.is_rebasing && !tracked_xstocks.contains(&tok.address) {
-                tracked_xstocks.push(tok.address);
-            }
-        }
-        for ct in &cfg.monte.tokens {
-            if ct.is_rebasing
-                && let Ok(addr) = parse_address(&ct.address)
-                && !tracked_xstocks.contains(&addr)
-            {
-                tracked_xstocks.push(addr);
-            }
-        }
-        let initial_xstock_schedules = if prop_amm_bootstrap
-            && !synthetic_local
-            && !tracked_xstocks.is_empty()
-        {
-            rpc.read_xstock_schedules_at(
-                &tracked_xstocks,
-                &initial_head.block_tag(),
-                initial_head.timestamp,
-            )
-            .await
-            .inspect_err(|err| tracing::warn!(error=%err, "initial issuer schedules unavailable"))
-            .map(crate::rpc::XStockScheduleReads::into_observed)
-            .ok()
-        } else {
-            None
-        };
-
+        // 7. Spawn primary ChainFeed + automatic RPC fallback watchdog.
         let last_block_ms = Arc::new(AtomicU64::new(0));
         let primary_disconnected = Arc::new(AtomicBool::new(false));
         chain_feed.spawn_direct(
@@ -1768,25 +1969,33 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                             .poll_range(&rpc_c, from_block, h.block_number)
                                             .await;
                                         last_fallback_block = h.block_number;
-                                        let _ = tx_c.send_high(Event::Chain {
-                                            event: ChainEvent::Block {
-                                                head: ChainBlockHead::from(h),
-                                                logs,
-                                                snapshot: Some(Box::new(snap)),
-                                            },
-                                            from_fallback: true,
-                                        });
+                                        tokio::select! {
+                                            biased;
+                                            _ = wait_for_shutdown(&mut sd) => break,
+                                            sent = tx_c.send_high_async(Event::Chain {
+                                                event: ChainEvent::Block {
+                                                    head: ChainBlockHead::from(h),
+                                                    logs,
+                                                    snapshot: Some(Box::new(snap)),
+                                                },
+                                                from_fallback: true,
+                                            }) => if !sent { break; },
+                                        }
                                     }
                                 } else {
                                     last_fallback_block = h.block_number;
-                                    let _ = tx_c.send_high(Event::Chain {
-                                        event: ChainEvent::Block {
-                                            head: ChainBlockHead::from(h),
-                                            logs: Vec::new(),
-                                            snapshot: None,
-                                        },
-                                        from_fallback: true,
-                                    });
+                                    tokio::select! {
+                                        biased;
+                                        _ = wait_for_shutdown(&mut sd) => break,
+                                        sent = tx_c.send_high_async(Event::Chain {
+                                            event: ChainEvent::Block {
+                                                head: ChainBlockHead::from(h),
+                                                logs: Vec::new(),
+                                                snapshot: None,
+                                            },
+                                            from_fallback: true,
+                                        }) => if !sent { break; },
+                                    }
                                 }
                             }
                         }
@@ -1806,10 +2015,40 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let inline_factory = self.inline_processor;
         let venue_store = self.venue_store;
         let venue_mid_block_tx_logs = self.venue_mid_block_tx_logs;
+        let compute_pool = if let Some(pool) = self.compute_pool_override {
+            pool
+        } else {
+            let workers = self
+                .compute_workers_override
+                .unwrap_or(cfg.runtime.compute_workers);
+            let pin_cpus = cfg.runtime.compute_pin_cpus.clone();
+            let pin_hook: Option<Arc<dyn Fn(usize) + Send + Sync>> = (!pin_cpus.is_empty()).then(
+                || {
+                    Arc::new(move |idx: usize| {
+                        if let Some(&cpu) = pin_cpus.get(idx)
+                            && let Err(err) = pin_current_thread(cpu)
+                        {
+                            warn!(worker = idx, cpu, error = %err, "failed pinning compute worker CPU");
+                        }
+                    }) as Arc<dyn Fn(usize) + Send + Sync>
+                },
+            );
+            ComputePool::with_worker_start_hook(
+                ComputePoolConfig {
+                    workers,
+                    min_batch: cfg.runtime.parallel_min_batch,
+                    spin_window: Duration::from_micros(cfg.runtime.compute_spin_us),
+                    thread_name_prefix: "carlo-compute".to_owned(),
+                },
+                pin_hook,
+            )
+        };
+        let compute_workers_active = compute_pool.num_workers();
         let initial_in_flight = self.initial_in_flight;
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
         let quiet_core = Arc::clone(&quiet_window);
+        let quiet_notify_core = Arc::clone(&quiet_window_notify);
         let issued_price_seq = Arc::new(AtomicU16::new(0));
         let issued_price_seq_core = Arc::clone(&issued_price_seq);
         let maker_shutdown_acked = Arc::new(AtomicBool::new(false));
@@ -1828,7 +2067,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
             pin_cpu = ?pin_cpu,
             busy_poll,
             broadcast_workers = cfg.runtime.broadcast_workers,
-            "starting Carlo deterministic Core OS thread"
+            compute_workers = compute_workers_active,
+            "starting Carlo Core OS thread"
         );
 
         let core_thread = std::thread::Builder::new()
@@ -1838,12 +2078,9 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     exited: core_exited_core,
                     notify: Arc::clone(&shutdown_ack_notify_core),
                 };
+                let mut last_quiet = false;
                 type CoreInit<St> = (EngineCore<St>, Option<Box<dyn InlineEventProcessor>>);
                 let init_res = (|| -> Result<CoreInit<S>> {
-                    if let Some(cpu) = pin_cpu {
-                        pin_current_thread(cpu)?;
-                        info!(cpu, "pinned carlo-core OS thread");
-                    }
                     let now = Instant::now();
                     let mut world = WorldState::new(
                         Arc::clone(&cfg_core),
@@ -1855,12 +2092,21 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         unix_now_ns(),
                     )?;
                     world.prop_amm_bootstrap = prop_amm_bootstrap;
-                    world.venues = venue_store;
+                    world.venues = venue_store.map(|v| v.with_compute_pool(compute_pool.clone()));
+                    world.compute = compute_pool;
                     let inline_proc = match inline_factory {
                         Some(f) => Some(f(&mut world)?),
                         None => None,
                     };
                     let strategy = strategy_factory(&cfg_core, shadow_mode)?;
+                    // Pin `carlo-core` AFTER `inline_factory` and `strategy_factory` so any helper
+                    // threads they spawn (e.g. sharded signal workers without explicit
+                    // `signal_pin_cpus`) inherit the process affinity mask instead of colliding on
+                    // Core's dedicated single CPU.
+                    if let Some(cpu) = pin_cpu {
+                        pin_current_thread(cpu)?;
+                        info!(cpu, "pinned carlo-core OS thread");
+                    }
                     let mut core = EngineCore::new(world, strategy)
                         .with_venue_mid_block_tx_logs(venue_mid_block_tx_logs)
                         .with_issued_price_seq_tracker(issued_price_seq_core);
@@ -1874,7 +2120,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             .xstock_multipliers
                             .seed_rpc_schedules(&schedules);
                     }
-                    quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                    sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                     Ok((core, inline_proc))
                 })();
 
@@ -1966,7 +2212,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     coalesced_sig_unix_ns,
                                     &mut cmds_buf,
                                 );
-                                quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                 dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                 if let Some(err) = core.fatal_error() {
                                     error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -1989,7 +2235,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     coalesced_sig_unix_ns,
                                     &mut cmds_buf,
                                 );
-                                quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                 dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                 if let Some(err) = core.fatal_error() {
                                     error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -1999,7 +2245,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             }
                             let is_begin_shutdown = matches!(ev_step, Event::BeginMakerShutdown);
                             core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
-                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if is_begin_shutdown {
                                 maker_shutdown_acked_core.store(true, Ordering::Release);
@@ -2023,7 +2269,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             coalesced_sig_unix_ns,
                             &mut cmds_buf,
                         );
-                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                         if let Some(err) = core.fatal_error() {
                             error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -2059,7 +2305,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 now_u,
                                 &mut cmds_buf,
                             );
-                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if let Some(err) = core.fatal_error() {
                                 broadcaster.shutdown();
@@ -2077,7 +2323,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 core.world.now_unix_ns,
                                 &mut cmds_buf,
                             );
-                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if let Some(err) = core.fatal_error() {
                                 broadcaster.shutdown();
@@ -2112,7 +2358,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 };
                                 if let Some(ev_step) = ev_to_step {
                                     core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
-                                    quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                    sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                     dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                     if let Some(err) = core.fatal_error() {
                                         error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -2139,7 +2385,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         last_timer = now_tick;
                         let now_u = unix_now_ns();
                         core.step_into(Event::TimerTick, now_tick, now_u, &mut cmds_buf);
-                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                         if let Some(err) = core.fatal_error() {
                             broadcaster.shutdown();
@@ -2179,7 +2425,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                             now_u,
                                             &mut cmds_buf,
                                         );
-                                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                         if let Some(err) = core.fatal_error() {
                                             broadcaster.shutdown();
@@ -2230,7 +2476,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                         let is_begin_shutdown =
                                             matches!(ev_step, Event::BeginMakerShutdown);
                                         core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
-                                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                         if is_begin_shutdown {
                                             maker_shutdown_acked_core.store(true, Ordering::Release);
@@ -2503,10 +2749,26 @@ impl Drop for RuntimeStopGuard {
     }
 }
 
+#[inline]
+fn sync_quiet_window(
+    flag: &AtomicBool,
+    notify: &Notify,
+    last_quiet: &mut bool,
+    now_quiet: bool,
+) {
+    if *last_quiet != now_quiet {
+        *last_quiet = now_quiet;
+        flag.store(now_quiet, Ordering::Release);
+        if !now_quiet {
+            notify.notify_waiters();
+        }
+    }
+}
+
 fn dispatch_commands(
     cmds: &mut Vec<Command>,
     broadcaster: &mut TxBroadcaster,
-    workers: &AsyncWorkers,
+    workers: &WorkerActorHandle,
 ) {
     for cmd in cmds.drain(..) {
         match cmd {
@@ -2796,5 +3058,46 @@ mod ingress_tests {
             RpcPollingChainFeed::new(RpcClient::new(vec!["http://localhost".into()]).unwrap(), 0)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn event_sender_async_backpressure_wakes_on_drain_and_receiver_drop() {
+        // Runs on a single-threaded Tokio runtime: blocking `send()` here would deadlock the test!
+        let (tx, mut rx) = event_channel(64);
+        let high_cap = tx.high_tx.capacity().unwrap();
+        let normal_cap = tx.normal_tx.capacity().unwrap();
+
+        // 1. Saturate normal lane and verify `send_async` parks cleanly and wakes on drain.
+        for _ in 0..normal_cap {
+            assert!(tx.try_send(Event::TimerTick));
+        }
+        let tx_norm = tx.clone();
+        let norm_task = tokio::spawn(async move { tx_norm.send_async(Event::TimerTick).await });
+        tokio::task::yield_now().await;
+        assert!(!norm_task.is_finished(), "send_async must wait under backpressure");
+        assert!(matches!(rx.try_recv(), Ok(Event::TimerTick)));
+        let delivered = tokio::time::timeout(Duration::from_secs(1), norm_task)
+            .await
+            .expect("send_async must wake once consumer frees capacity")
+            .unwrap();
+        assert!(delivered);
+
+        // Drain normal lane cleanly.
+        while rx.try_recv().is_ok() {}
+
+        // 2. Saturate high lane and verify `send_high_async` wakes immediately when consumer drops.
+        for _ in 0..high_cap {
+            assert!(tx.try_send_high(Event::Wake));
+        }
+        let tx_high = tx.clone();
+        let high_task = tokio::spawn(async move { tx_high.send_high_async(Event::Wake).await });
+        tokio::task::yield_now().await;
+        assert!(!high_task.is_finished(), "send_high_async must wait under backpressure");
+        drop(rx);
+        let delivered_after_drop = tokio::time::timeout(Duration::from_secs(1), high_task)
+            .await
+            .expect("dropping EventReceiver must wake parked async senders")
+            .unwrap();
+        assert!(!delivered_after_drop);
     }
 }

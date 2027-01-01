@@ -29,6 +29,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 fn load_env_public_addresses(env_name: &str, comma_separated: bool) -> Vec<[u8; 20]> {
     let Ok(raw) = std::env::var(env_name) else {
@@ -90,12 +91,29 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
     let prop_amm = parse_address(&cfg.contract.prop_amm_address)?;
     let head = rpc.latest_block_head().await?;
     let tag = head.block_tag();
+    let factory_opt = cfg
+        .contract
+        .factory_address
+        .as_deref()
+        .and_then(|s| parse_address(s).ok().map(|a| (s, a)))
+        .filter(|(_, a)| *a != [0u8; 20]);
 
-    let (snap, reserve, refiller, manager) = tokio::join!(
+    let (snap, reserve, refiller, manager, factory_status) = tokio::join!(
         rpc.read_prop_amm_state_at(prop_amm, &tag),
         rpc.read_native_reserve_config_at(prop_amm, &tag),
         rpc.read_role_at(prop_amm, "gasRefiller()", &tag),
         rpc.read_role_at(prop_amm, "lendingManager()", &tag),
+        async {
+            if let Some((factory_str, factory)) = factory_opt {
+                Some((
+                    factory_str,
+                    factory,
+                    rpc.read_factory_pool_status_at(factory, prop_amm, &tag).await,
+                ))
+            } else {
+                None
+            }
+        },
     );
     let snap = snap?;
     let unavailable = |err: anyhow::Error| format!("unavailable ({err})");
@@ -176,11 +194,8 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
         }
     }
 
-    if let Some(factory_str) = cfg.contract.factory_address.as_deref()
-        && let Ok(factory) = parse_address(factory_str)
-        && factory != [0u8; 20]
-    {
-        match rpc.read_factory_pool_status_at(factory, prop_amm, &tag).await {
+    if let Some((factory_str, factory, status_res)) = factory_status {
+        match status_res {
             Ok(fs) => {
                 println!(
                     "Factory ({}): isValidPropAMM={} usedUnsupported={} beacon={} currentImpl={}(v{}) latestImpl={}(v{}) supported={} latest={}",
@@ -296,11 +311,26 @@ pub async fn cmd_inspect(config: &Path) -> Result<()> {
             cfg.senders.updater_keys_env,
             env_updaters.len()
         );
-        for addr in env_updaters {
-            let (approved, balance) = tokio::join!(
-                rpc.read_is_approved_updater_at(prop_amm, addr, &tag),
-                rpc.get_balance_at(addr, &tag)
-            );
+        let mut set = JoinSet::new();
+        for (idx, addr) in env_updaters.into_iter().enumerate() {
+            let rpc_c = rpc.clone();
+            let tag_c = tag.clone();
+            set.spawn(async move {
+                let (approved, balance) = tokio::join!(
+                    rpc_c.read_is_approved_updater_at(prop_amm, addr, &tag_c),
+                    rpc_c.get_balance_at(addr, &tag_c)
+                );
+                (idx, addr, approved, balance)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        results.sort_by_key(|(idx, _, _, _)| *idx);
+        for (_, addr, approved, balance) in results {
             println!(
                 "  {}  approved={}  balance={}",
                 format_address(&addr),
@@ -406,11 +436,51 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         );
     } else if let Some(head) = head.as_ref() {
         let tag = head.block_tag();
-        if let Some(factory_str) = cfg.contract.factory_address.as_deref()
-            && let Ok(factory) = parse_address(factory_str)
-            && factory != [0u8; 20]
-        {
-            match rpc.read_factory_pool_status_at(factory, prop_amm, &tag).await {
+        let factory_opt = cfg
+            .contract
+            .factory_address
+            .as_deref()
+            .and_then(|s| parse_address(s).ok())
+            .filter(|&a| a != [0u8; 20]);
+        let updaters = load_env_public_addresses(&cfg.senders.updater_keys_env, true);
+
+        let (factory_res, pool_name_res, snap_res, roles_res, updater_checks) = tokio::join!(
+            async {
+                if let Some(factory) = factory_opt {
+                    Some(rpc.read_factory_pool_status_at(factory, prop_amm, &tag).await)
+                } else {
+                    None
+                }
+            },
+            rpc.read_prop_amm_name_at(prop_amm, &tag),
+            rpc.read_prop_amm_state_at(prop_amm, &tag),
+            rpc.read_prop_amm_roles_at(prop_amm, &tag),
+            async {
+                let mut set = JoinSet::new();
+                for (idx, &addr) in updaters.iter().enumerate() {
+                    let rpc_c = rpc.clone();
+                    let tag_c = tag.clone();
+                    set.spawn(async move {
+                        let (approved, balance) = tokio::join!(
+                            rpc_c.read_is_approved_updater_at(prop_amm, addr, &tag_c),
+                            rpc_c.get_balance_at(addr, &tag_c),
+                        );
+                        (idx, addr, approved, balance)
+                    });
+                }
+                let mut out = Vec::with_capacity(updaters.len());
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(item) = joined {
+                        out.push(item);
+                    }
+                }
+                out.sort_by_key(|(idx, _, _, _)| *idx);
+                out
+            },
+        );
+
+        if let Some(res) = factory_res {
+            match res {
                 Ok(fs) => {
                     if fs.is_valid {
                         rep.pass(format!(
@@ -446,13 +516,13 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
             rep.warn("contract.factory_address not set; skipping canonical factory & upgrade check");
         }
 
-        if let Ok(pool_name) = rpc.read_prop_amm_name_at(prop_amm, &tag).await
+        if let Ok(pool_name) = pool_name_res
             && !pool_name.is_empty()
         {
             rep.pass(format!("PropAMM onchain name (in bytecode): {pool_name:?}"));
         }
 
-        match rpc.read_prop_amm_state_at(prop_amm, &tag).await {
+        match snap_res {
             Ok(snap) => {
                 if snap.paused {
                     rep.fail("PropAMM is PAUSED (`paused == true`); call `setPaused(false)` when ready");
@@ -558,28 +628,25 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
 
                 // 3. Hot Keys & Roles
                 println!("\n3. Hot Keys, Approvals & Roles (.env public addresses only)");
-                let updaters = load_env_public_addresses(&cfg.senders.updater_keys_env, true);
                 if updaters.is_empty() {
                     rep.warn(format!(
                         "{} not set in env/.env (OK for `--shadow-mode local`, REQUIRED for `--shadow-mode onchain` & live mode; run `carlo-bot init-keys`)",
                         cfg.senders.updater_keys_env
                     ));
                 } else {
-                    for addr in &updaters {
-                        if *addr == snap.admin {
+                    for (_, addr, approved, balance) in updater_checks {
+                        if addr == snap.admin {
                             rep.warn(format!(
                                 "Updater {} equals root admin — keep cold admin key offline and use dedicated updater EOAs!",
-                                format_address(addr)
+                                format_address(&addr)
                             ));
                         }
-                        let approved = rpc.read_is_approved_updater_at(prop_amm, *addr, &tag).await;
-                        let balance = rpc.get_balance_at(*addr, &tag).await;
                         let (approved, bal) = match (approved, balance) {
                             (Ok(a), Ok(b)) => (a, b as f64 / 1e18),
                             (a, b) => {
                                 rep.warn(format!(
                                     "Updater {} state unavailable (approval {:?}, balance {:?})",
-                                    format_address(addr),
+                                    format_address(&addr),
                                     a.err(),
                                     b.err()
                                 ));
@@ -587,19 +654,19 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
                             }
                         };
                         if !approved {
-                            rep.fail(format!("Updater {} is not approved", format_address(addr)));
+                            rep.fail(format!("Updater {} is not approved", format_address(&addr)));
                         } else if bal < cfg.runtime.maintenance_low_balance_warn_mon {
-                            rep.warn(format!("Updater {} has {bal:.4} MON", format_address(addr)));
+                            rep.warn(format!("Updater {} has {bal:.4} MON", format_address(&addr)));
                         } else {
                             rep.pass(format!(
                                 "Updater {} approved & funded ({bal:.3} MON)",
-                                format_address(addr)
+                                format_address(&addr)
                             ));
                         }
                     }
                 }
 
-                if let Ok((onchain_refiller, onchain_lending_mgr)) = rpc.read_prop_amm_roles_at(prop_amm, &tag).await {
+                if let Ok((onchain_refiller, onchain_lending_mgr)) = roles_res {
                     if cfg.senders.refill.enabled {
                         let ref_addrs = load_env_public_addresses(&cfg.senders.gas_refiller_key_env, false);
                         if let Some(local_ref) = ref_addrs.first().copied() {
@@ -667,9 +734,41 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
 
     // 4. FastLane Leader API & Moose Taker API
     println!("\n4. FastLane & Moose APIs");
-    if cfg.cadence.fastlane.enabled {
-        let leader = FastLaneLeaderClient::new(cfg.cadence.fastlane.leader_api_url.clone())?;
-        match leader.refresh().await {
+    let leader_client = if cfg.cadence.fastlane.enabled {
+        Some(FastLaneLeaderClient::new(
+            cfg.cadence.fastlane.leader_api_url.clone(),
+        )?)
+    } else {
+        None
+    };
+    let moose_client = if cfg.taker.enabled && !cfg.taker.pairs.is_empty() {
+        let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
+        Some(MooseClient::with_timeout(
+            cfg.taker.moose_api_url.clone(),
+            agg,
+            cfg.chain.chain_id,
+            Duration::from_millis(cfg.taker.moose_timeout_ms),
+        )?)
+    } else {
+        None
+    };
+    let (leader_res, moose_verify_res) = tokio::join!(
+        async {
+            match leader_client.as_ref() {
+                Some(l) => Some(l.refresh().await),
+                None => None,
+            }
+        },
+        async {
+            match moose_client.as_ref() {
+                Some(m) => Some(m.verify_config().await),
+                None => None,
+            }
+        },
+    );
+
+    if let (Some(leader), Some(res)) = (leader_client.as_ref(), leader_res) {
+        match res {
             Ok(slots) => {
                 let fl_status = head.as_ref().and_then(|h| {
                     leader.is_fastlane_enabled(
@@ -692,15 +791,8 @@ pub async fn cmd_doctor(config: &Path, listen_secs: u64, allow_template: bool) -
         rep.pass(
             "Moose taker module active (default) with 0 [[taker.pairs]] configured — idling cleanly until pairs are added",
         );
-    } else if cfg.taker.enabled {
-        let agg = parse_address(&cfg.taker.moose_aggregator_address)?;
-        let moose = MooseClient::with_timeout(
-            cfg.taker.moose_api_url.clone(),
-            agg,
-            cfg.chain.chain_id,
-            Duration::from_millis(cfg.taker.moose_timeout_ms),
-        )?;
-        match moose.verify_config().await {
+    } else if let (Some(moose), Some(verify_res)) = (moose_client, moose_verify_res) {
+        match verify_res {
             Ok(mcfg) => {
                 let (sf, sfc) = moose
                     .surplus_fee_params()
@@ -1290,31 +1382,50 @@ pub async fn cmd_plan_setup(config: &Path, opts: SetupPlanOptions) -> Result<()>
             .await
             .context("plan-setup RPC head read failed (fix RPC or pass --offline to emit a fresh-deploy script)")?;
         let tag = head.block_tag();
-        let snap = rpc.read_prop_amm_state_at(prop_amm, &tag).await.with_context(|| {
-            format!(
-                "plan-setup failed reading getPoolData(0, 20) on {} (fix RPC/address or pass --offline)",
-                format_address(&prop_amm)
-            )
-        })?;
-        let mut approved = BTreeSet::new();
-        for addr in &env_updaters {
-            let is_app = rpc
-                .read_is_approved_updater_at(prop_amm, *addr, &tag)
-                .await
-                .with_context(|| {
-                    format!(
-                        "plan-setup failed reading isApprovedUpdater({}) (fix RPC or pass --offline)",
-                        format_address(addr)
-                    )
-                })?;
-            if is_app {
-                approved.insert(*addr);
-            }
-        }
-        let roles = rpc
-            .read_prop_amm_roles_at(prop_amm, &tag)
-            .await
-            .context("plan-setup failed reading gasRefiller/lendingManager roles (fix RPC or pass --offline)")?;
+        let (snap, approved, roles) = tokio::try_join!(
+            async {
+                rpc.read_prop_amm_state_at(prop_amm, &tag)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "plan-setup failed reading getPoolData(0, 20) on {} (fix RPC/address or pass --offline)",
+                            format_address(&prop_amm)
+                        )
+                    })
+            },
+            async {
+                let mut set = JoinSet::new();
+                for &addr in &env_updaters {
+                    let rpc_c = rpc.clone();
+                    let tag_c = tag.clone();
+                    set.spawn(async move {
+                        let is_app = rpc_c
+                            .read_is_approved_updater_at(prop_amm, addr, &tag_c)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "plan-setup failed reading isApprovedUpdater({}) (fix RPC or pass --offline)",
+                                    format_address(&addr)
+                                )
+                            })?;
+                        Ok::<_, anyhow::Error>((addr, is_app))
+                    });
+                }
+                let mut approved = BTreeSet::new();
+                while let Some(joined) = set.join_next().await {
+                    let (addr, is_app) = joined.context("plan-setup updater task panicked")??;
+                    if is_app {
+                        approved.insert(addr);
+                    }
+                }
+                Ok::<_, anyhow::Error>(approved)
+            },
+            async {
+                rpc.read_prop_amm_roles_at(prop_amm, &tag)
+                    .await
+                    .context("plan-setup failed reading gasRefiller/lendingManager roles (fix RPC or pass --offline)")
+            },
+        )?;
         (Some(snap), approved, Some(roles))
     } else {
         (None, BTreeSet::new(), None)
@@ -1827,15 +1938,13 @@ pub async fn cmd_plan_upgrade(config: &Path, factory_override: Option<&str>) -> 
 
     let rpc = RpcClient::new(cfg.chain.rpc_urls.clone())?;
     let head = rpc.latest_block_head().await?;
-    let fs: FactoryPoolStatus = rpc
-        .read_factory_pool_status_at(factory, prop_amm, &head.block_tag())
-        .await?;
-
-    let pool_name = rpc
-        .read_prop_amm_name_at(prop_amm, &head.block_tag())
-        .await
-        .ok()
-        .filter(|n| !n.is_empty());
+    let tag = head.block_tag();
+    let (fs_res, name_res) = tokio::join!(
+        rpc.read_factory_pool_status_at(factory, prop_amm, &tag),
+        rpc.read_prop_amm_name_at(prop_amm, &tag),
+    );
+    let fs: FactoryPoolStatus = fs_res?;
+    let pool_name = name_res.ok().filter(|n| !n.is_empty());
 
     println!("=== PropAMM Beacon Upgrade Check ===");
     println!("Factory:        {}", format_address(&factory));

@@ -68,14 +68,23 @@ pub struct DirectMarketPacket {
     pub stale_override: Option<bool>,
 }
 
+#[derive(Clone)]
+enum DirectPacketTarget {
+    Inline {
+        direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
+        event_tx: EventSender,
+        wake_armed: Arc<AtomicBool>,
+        dropped: Arc<AtomicU64>,
+    },
+    Sharded(Arc<crate::sharded_processor::ShardedDirectRouter>),
+}
+
 /// Zero-allocation, lock-free sender pushing [`DirectMarketPacket`]s straight into Core's inline
-/// Monte ring buffer (no `Box<dyn Any>` allocation per packet, micro-batch coalesced by Core).
+/// Monte ring buffer or directly into the owning [`crate::ShardedMonteSignalProcessor`] shard
+/// thread(s) (no `Box<dyn Any>` allocation per packet, micro-batch coalesced).
 #[derive(Clone)]
 pub struct DirectPacketSender {
-    direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
-    event_tx: EventSender,
-    wake_armed: Arc<AtomicBool>,
-    dropped: Arc<AtomicU64>,
+    target: DirectPacketTarget,
 }
 
 impl DirectPacketSender {
@@ -85,10 +94,20 @@ impl DirectPacketSender {
         wake_armed: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            direct_tx,
-            event_tx,
-            wake_armed,
-            dropped: Arc::new(AtomicU64::new(0)),
+            target: DirectPacketTarget::Inline {
+                direct_tx,
+                event_tx,
+                wake_armed,
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+        }
+    }
+
+    pub(crate) fn from_sharded(
+        router: Arc<crate::sharded_processor::ShardedDirectRouter>,
+    ) -> Self {
+        Self {
+            target: DirectPacketTarget::Sharded(router),
         }
     }
 
@@ -101,19 +120,26 @@ impl DirectPacketSender {
     /// book snapshot).
     #[inline]
     pub fn try_send(&self, msg: DirectMarketPacket) -> bool {
-        match self.direct_tx.try_send(msg) {
-            Ok(()) => {
-                if self.wake_armed.load(Ordering::SeqCst)
-                    && self.wake_armed.swap(false, Ordering::SeqCst)
-                {
-                    let _ = self.event_tx.try_send(Event::Wake);
+        match &self.target {
+            DirectPacketTarget::Inline {
+                direct_tx,
+                event_tx,
+                wake_armed,
+                dropped,
+            } => match direct_tx.try_send(msg) {
+                Ok(()) => {
+                    if wake_armed.load(Ordering::SeqCst) && wake_armed.swap(false, Ordering::SeqCst)
+                    {
+                        let _ = event_tx.try_send(Event::Wake);
+                    }
+                    true
                 }
-                true
-            }
-            Err(_) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+                Err(_) => {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            },
+            DirectPacketTarget::Sharded(router) => router.route_direct(msg),
         }
     }
 
@@ -128,7 +154,10 @@ impl DirectPacketSender {
 
     #[inline]
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        match &self.target {
+            DirectPacketTarget::Inline { dropped, .. } => dropped.load(Ordering::Relaxed),
+            DirectPacketTarget::Sharded(router) => router.dropped_count(),
+        }
     }
 }
 
@@ -386,11 +415,18 @@ fn sync_output_in_engine(
     }
 }
 
+/// Per-output sync provenance flags recorded by [`MonteSignalProcessor`] so sharded workers
+/// preserve exact per-slot genuine-update, heartbeat, and repeated-impulse semantics.
+pub(crate) const OUT_FLAG_GENUINE: u8 = 1 << 0;
+pub(crate) const OUT_FLAG_IMPULSE_REPEAT: u8 = 1 << 1;
+pub(crate) const OUT_FLAG_HEARTBEAT: u8 = 1 << 2;
+
 struct GraphApplyHandler<'a> {
     engine: &'a mut MarketDataEngine,
     world: &'a mut WorldState,
     outputs: &'a [ResolvedOutput],
     outputs_by_sig_idx: &'a [Vec<usize>],
+    output_sync_flags: &'a mut [u8],
     step_dirty: &'a mut DirtyTracker,
     batch_synced: &'a mut DirtyTracker,
     batch_obs_dirty: &'a mut DirtyTracker,
@@ -430,8 +466,13 @@ impl GraphApplyHandler<'_> {
                         ts_ns,
                         false,
                     );
-                    if wrote || (was_reset && snap.is_valid && deps_valid_in_engine(self.engine, out))
-                    {
+                    self.output_sync_flags[p] |= OUT_FLAG_GENUINE;
+                    let impulse_repeat =
+                        was_reset && snap.is_valid && deps_valid_in_engine(self.engine, out);
+                    if impulse_repeat {
+                        self.output_sync_flags[p] |= OUT_FLAG_IMPULSE_REPEAT;
+                    }
+                    if wrote || impulse_repeat {
                         self.changed += 1;
                     }
                 }
@@ -543,6 +584,9 @@ pub struct MonteSignalProcessor {
     last_full_refresh: Instant,
     /// Unified table of all watched outputs (valuations, market rates, and auxiliary signals).
     outputs: Vec<ResolvedOutput>,
+    /// Per-output provenance bitflags (`OUT_FLAG_*`) accumulated since the last
+    /// [`Self::take_output_sync_flags`] drain.
+    output_sync_flags: Vec<u8>,
     /// Dense `signal_index -> output indices` table replacing 3 separate per-role HashMaps with
     /// a single O(1) array lookup on every dirty signal notification.
     outputs_by_sig_idx: Vec<Vec<usize>>,
@@ -764,6 +808,7 @@ impl MonteSignalProcessor {
             feed_health_indices,
             heartbeat_interval: cfg.heartbeat_interval,
             last_full_refresh: world.now,
+            output_sync_flags: vec![0u8; outputs.len()],
             outputs,
             outputs_by_sig_idx,
             index_to_id,
@@ -783,6 +828,13 @@ impl MonteSignalProcessor {
         // Publish any immediately-valid feed-independent signals (e.g. `Constant`) at startup.
         processor.sync_all(world, world.now_unix_ns);
         Ok(processor)
+    }
+
+    /// Copies and resets per-output sync provenance flags (`OUT_FLAG_*`) for sharded runners.
+    pub(crate) fn take_output_sync_flags(&mut self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.output_sync_flags.len());
+        dst.copy_from_slice(&self.output_sync_flags);
+        self.output_sync_flags.fill(0);
     }
 
     /// Read-only access to the underlying inline Monte [`MarketDataEngine`].
@@ -846,6 +898,15 @@ impl MonteSignalProcessor {
     #[inline]
     fn feed_healthy_at(&self, idx: FeedIndex, requires_book: bool) -> bool {
         feed_healthy_in_engine(&self.engine, idx, requires_book)
+    }
+
+    pub(crate) fn output_local_slots(&self) -> Vec<ResolvedSlot> {
+        self.outputs.iter().map(|o| o.slot).collect()
+    }
+
+    pub(crate) fn feed_healthy_by_pos(&self, pos: usize) -> Option<bool> {
+        let &(idx_opt, req_book) = self.feed_health_indices.get(pos)?;
+        Some(idx_opt.is_some_and(|idx| self.feed_healthy_at(idx, req_book)))
     }
 
     #[inline]
@@ -1016,6 +1077,7 @@ impl MonteSignalProcessor {
             world,
             outputs: &self.outputs,
             outputs_by_sig_idx: &self.outputs_by_sig_idx,
+            output_sync_flags: &mut self.output_sync_flags,
             step_dirty: &mut self.dirty,
             batch_synced: &mut self.batch_synced,
             batch_obs_dirty: &mut self.batch_obs_dirty,
@@ -1120,6 +1182,7 @@ impl MonteSignalProcessor {
                 world,
                 outputs: &self.outputs,
                 outputs_by_sig_idx: &self.outputs_by_sig_idx,
+                output_sync_flags: &mut self.output_sync_flags,
                 step_dirty: &mut self.dirty,
                 batch_synced: &mut self.batch_synced,
                 batch_obs_dirty: &mut self.batch_obs_dirty,
@@ -1303,6 +1366,7 @@ impl MonteSignalProcessor {
                 world,
                 outputs: &self.outputs,
                 outputs_by_sig_idx: &self.outputs_by_sig_idx,
+                output_sync_flags: &mut self.output_sync_flags,
                 step_dirty: &mut self.dirty,
                 batch_synced: &mut self.batch_synced,
                 batch_obs_dirty: &mut self.batch_obs_dirty,
@@ -1357,6 +1421,7 @@ impl MonteSignalProcessor {
                     ) {
                         changed += 1;
                     }
+                    self.output_sync_flags[p] |= OUT_FLAG_GENUINE;
                 }
             }
             if let Some(obs) = &self.signal_observer
@@ -1406,7 +1471,7 @@ impl MonteSignalProcessor {
         let now = world.now;
         let mut changed = 0usize;
 
-        for out in &self.outputs {
+        for (p, out) in self.outputs.iter().enumerate() {
             if preserve_batch_synced
                 && self.batch_synced.contains(out.signal_index)
                 && self.deps_valid(out)
@@ -1417,6 +1482,7 @@ impl MonteSignalProcessor {
             if sync_output_in_engine(&self.engine, out, snap, world, now, now_ns, true) {
                 changed += 1;
             }
+            self.output_sync_flags[p] |= OUT_FLAG_HEARTBEAT;
         }
 
         let obs_notified = if preserve_batch_synced {
@@ -1613,6 +1679,27 @@ pub(crate) fn accepts_expected_subject(
 /// recorder snapshots on already-seeded feeds, filters envelopes against `expected_subjects`,
 /// and redacts any NATS credentials from logs.
 #[cfg(feature = "nats-market-data")]
+fn send_high_until_stop<T: std::any::Any + Send + 'static>(
+    event_tx: &EventSender,
+    mut payload: T,
+    stop_flag: &AtomicBool,
+) -> bool {
+    loop {
+        match event_tx.try_send_custom_high_result(payload) {
+            Ok(()) => return true,
+            Err(carlo_bot::runtime::CustomSendError::Disconnected(_)) => return false,
+            Err(carlo_bot::runtime::CustomSendError::Full(returned)) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    return false;
+                }
+                payload = returned;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "nats-market-data")]
 pub(crate) fn spawn_monte_nats_reader(
     nats_addr: String,
     subjects: Vec<String>,
@@ -1641,11 +1728,13 @@ pub(crate) fn spawn_monte_nats_reader(
                     Ok(mut client) => {
                         info!(addr = %redacted_addr, subjects = subjects.len(), "connected to Monte NATS market data");
                         if connected_once {
-                            let _ = event_tx.send_high(Event::Custom(Box::new(
+                            let _ = send_high_until_stop(
+                                &event_tx,
                                 MonteInbound::Reconnected {
                                     generation: stream_gen,
                                 },
-                            )));
+                                &stop_flag,
+                            );
                         }
                         connected_once = true;
                         let mut decode_errors: u64 = 0;
@@ -1703,11 +1792,13 @@ pub(crate) fn spawn_monte_nats_reader(
                                                     last_drop_warn = Some(now);
                                                 }
                                                 stream_gen = stream_gen.saturating_add(1);
-                                                let _ = event_tx.send_high(Event::Custom(Box::new(
+                                                let _ = send_high_until_stop(
+                                                    &event_tx,
                                                     MonteInbound::Disconnected {
                                                         generation: stream_gen,
                                                     },
-                                                )));
+                                                    &stop_flag,
+                                                );
                                             }
                                         }
                                         Ok(None) => {}
@@ -1748,11 +1839,13 @@ pub(crate) fn spawn_monte_nats_reader(
                                         );
                                     }
                                     stream_gen = stream_gen.saturating_add(1);
-                                    let _ = event_tx.send_high(Event::Custom(Box::new(
+                                    let _ = send_high_until_stop(
+                                        &event_tx,
                                         MonteInbound::Disconnected {
                                             generation: stream_gen,
                                         },
-                                    )));
+                                        &stop_flag,
+                                    );
                                     break;
                                 }
                             }
@@ -1770,4 +1863,32 @@ pub(crate) fn spawn_monte_nats_reader(
             }
         })
         .expect("failed spawning carlo-monte-nats reader thread")
+}
+
+#[cfg(all(test, feature = "nats-market-data"))]
+mod nats_reader_tests {
+    use super::*;
+    use carlo_bot::runtime::event_channel;
+
+    #[test]
+    fn send_high_until_stop_exits_promptly_when_queue_saturated() {
+        let (tx, _rx) = event_channel(2);
+        // Saturate the high-priority lane completely.
+        while tx.try_send_custom_high(0u32) {}
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let tx_c = tx.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || send_high_until_stop(&tx_c, 123u32, &stop_c));
+
+        std::thread::sleep(Duration::from_millis(15));
+        stop.store(true, Ordering::Release);
+        let sent = handle.join().unwrap();
+        assert!(!sent, "must abort when stop_flag flips on saturated high lane");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "reader thread must exit promptly on stop_flag"
+        );
+    }
 }

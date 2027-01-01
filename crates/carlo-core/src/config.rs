@@ -64,6 +64,35 @@ pub struct RuntimeTuningConfig {
     /// Optional per-worker Linux CPU core IDs for pinning `TxBroadcaster` OS threads (empty = unpinned).
     #[serde(default)]
     pub broadcast_pin_cpus: Vec<usize>,
+    /// Total worker concurrency for Core's elastic scoped [`crate::compute::ComputePool`]
+    /// (shared across parallel `VenueStore` DeFi state updates, multi-pair curve/quote queries,
+    /// `MooseTakerPlanner`, and custom `Strategy` compute):
+    /// - `1` (default): strictly inline execution (zero extra threads, zero overhead).
+    /// - `0`: auto-detect available CPU cores (`1..=64`).
+    /// - `2..=64`: spawn `compute_workers - 1` persistent OS compute workers alongside Core.
+    #[serde(default = "default_compute_workers")]
+    pub compute_workers: usize,
+    /// Optional Linux CPU core pins for the background OS threads in `ComputePool`.
+    #[serde(default)]
+    pub compute_pin_cpus: Vec<usize>,
+    /// Brief spin window (microseconds) before idle `ComputePool` workers park on a `Condvar`
+    /// (default: 50 us; `0` disables spinning).
+    #[serde(default = "default_compute_spin_us")]
+    pub compute_spin_us: u64,
+    /// Minimum batch size required before fanning out a DeFi/strategy batch across `ComputePool`
+    /// workers (default: 4; smaller batches run inline even when `compute_workers > 1`).
+    #[serde(default = "default_parallel_min_batch")]
+    pub parallel_min_batch: usize,
+    /// Number of dedicated Monte signal/valuation shards in `carlo-inprocess`:
+    /// - `1` (default): zero-hop inline `MonteSignalProcessor` on Core's thread.
+    /// - `0`: auto-detect available CPU cores (clamped to independent signal output groups).
+    /// - `2..=64`: partition the `SignalGraph` & feeds across parallel OS shard actor threads
+    ///   running concurrently with Core.
+    #[serde(default = "default_signal_workers")]
+    pub signal_workers: usize,
+    /// Optional Linux CPU core pins for sharded `carlo-inprocess` Monte signal threads.
+    #[serde(default)]
+    pub signal_pin_cpus: Vec<usize>,
     /// Final tight CPU spin window (microseconds) before a scheduled `send_at` release deadline
     /// (default: 500 us).
     #[serde(default = "default_precision_spin_window_us")]
@@ -153,6 +182,12 @@ impl Default for RuntimeTuningConfig {
             max_events_per_turn: default_max_events_per_turn(),
             broadcast_workers: default_broadcast_workers(),
             broadcast_pin_cpus: Vec::new(),
+            compute_workers: default_compute_workers(),
+            compute_pin_cpus: Vec::new(),
+            compute_spin_us: default_compute_spin_us(),
+            parallel_min_batch: default_parallel_min_batch(),
+            signal_workers: default_signal_workers(),
+            signal_pin_cpus: Vec::new(),
             precision_spin_window_us: default_precision_spin_window_us(),
             spin_before_timer_us: 0,
             max_signal_coalesce: default_max_signal_coalesce(),
@@ -199,6 +234,18 @@ fn default_max_events_per_turn() -> usize {
 }
 fn default_broadcast_workers() -> usize {
     4
+}
+fn default_compute_workers() -> usize {
+    1
+}
+fn default_compute_spin_us() -> u64 {
+    crate::compute::DEFAULT_COMPUTE_SPIN_US
+}
+fn default_parallel_min_batch() -> usize {
+    crate::compute::DEFAULT_PARALLEL_MIN_BATCH
+}
+fn default_signal_workers() -> usize {
+    1
 }
 fn default_precision_spin_window_us() -> u64 {
     500
@@ -1494,6 +1541,21 @@ impl BotConfig {
         }
         if !(1..=32).contains(&self.runtime.broadcast_workers) {
             bail!("runtime.broadcast_workers must be in 1..=32");
+        }
+        if self.runtime.compute_workers > crate::compute::MAX_COMPUTE_WORKERS {
+            bail!(
+                "runtime.compute_workers must be in 0..={}",
+                crate::compute::MAX_COMPUTE_WORKERS
+            );
+        }
+        if self.runtime.parallel_min_batch < 2 {
+            bail!("runtime.parallel_min_batch must be >= 2");
+        }
+        if self.runtime.signal_workers > crate::compute::MAX_COMPUTE_WORKERS {
+            bail!(
+                "runtime.signal_workers must be in 0..={}",
+                crate::compute::MAX_COMPUTE_WORKERS
+            );
         }
         if self.runtime.proposal_tree_capacity < 4 {
             bail!("runtime.proposal_tree_capacity must be >= 4");
