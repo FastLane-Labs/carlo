@@ -13659,9 +13659,9 @@ fn feed_disconnect_and_resync_reach_strategy_cancel_scheduled_tx_and_require_pri
         fn send_raw_tx<'a>(
             &'a self,
             _env: &'a SignedTxEnvelope,
-        ) -> crate::protocol::BoxFuture<'a, Result<carlo_core::execution::TxSubmitOutcome, anyhow::Error>> {
+        ) -> crate::protocol::BoxFuture<'a, carlo_core::execution::TxSubmitOutcome> {
             self.0.fetch_add(1, Ordering::AcqRel);
-            Box::pin(async { Ok(carlo_core::execution::TxSubmitOutcome::Accepted) })
+            Box::pin(async { carlo_core::execution::TxSubmitOutcome::Accepted })
         }
     }
 
@@ -13936,6 +13936,30 @@ fn feed_disconnect_and_resync_reach_strategy_cancel_scheduled_tx_and_require_pri
         "ignored stale lower primary block must not clear using_fallback_rpc"
     );
 
+    // Stale lower primary block carrying a full snapshot MUST also be ignored while in fallback
+    // (neither rewinding active tip from 102 to 101 nor clearing using_fallback_rpc).
+    let _ = strict.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(407)),
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(101, 1))),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(407),
+        now_ns + 407_000_000,
+    );
+    assert_eq!(
+        strict.world.head().map(|h| h.block_number),
+        Some(102),
+        "stale lower full-snapshot primary block must not rewind active tip while in fallback"
+    );
+    assert!(
+        strict.world.using_fallback_rpc,
+        "stale lower full-snapshot primary block must not clear using_fallback_rpc"
+    );
+
     let _ = strict.step(
         Event::Chain {
             event: ChainEvent::Block {
@@ -14081,5 +14105,187 @@ fn feed_disconnect_and_resync_reach_strategy_cancel_scheduled_tx_and_require_pri
             .iter()
             .any(|c| matches!(c, Command::SubmitTx(_))),
         "fallback-tolerant strategy must remain able to trade after Disconnected"
+    );
+}
+
+#[test]
+fn heads_only_primary_feed_and_same_height_reorg_recover_from_fallback_safely() {
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let cfg = base_config();
+    let (pool, _) = sender_pool(1, 0, 100);
+    let caps = ChainFeedCapabilities {
+        provides_heads: true,
+        provides_pool_events: false,
+        provides_tx_receipts: false,
+        provides_account_updates: false,
+    };
+    let mut world = WorldState::new(
+        Arc::new(cfg.clone()),
+        ShadowMode::Local,
+        Some(pool),
+        caps,
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    seed_mon_val(&mut world, 0.06, t0, now_ns);
+    let mut core = EngineCore::new(world, StandardStrategy::defaults(&cfg));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x0f, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+    assert!(!core.world.using_fallback_rpc);
+
+    // 1. Disconnect -> fallback active.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Disconnected {
+                reason: "heads-only stream dropped".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    assert!(core.world.using_fallback_rpc);
+
+    // 2. Primary head 101 arrives -> Core marks unsynced and requests a pinned resnapshot for 101.
+    let h101 = head_id(101, 0x11, 0x10, t0 + Duration::from_millis(400));
+    let cmds101 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h101.clone(),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(400),
+        now_ns + 400_000_000,
+    );
+    assert!(!core.world.is_chain_ready());
+    assert!(core.world.using_fallback_rpc);
+    let (ep101, target101) = cmds101
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Resnapshot {
+                epoch,
+                target_head: Some(th),
+                from_fallback: false,
+                ..
+            } => Some((epoch, th)),
+            _ => None,
+        })
+        .expect("heads-only primary head 101 must request pinned primary resnapshot");
+    assert_eq!(target101.block_number, 101);
+
+    // Matching pinned snapshot 101 completes -> restores readiness AND clears using_fallback_rpc!
+    let _ = core.step(
+        Event::ResnapshotLoaded {
+            epoch: ep101,
+            head: h101,
+            snap: Arc::new(two_token_snap(101, 1)),
+            from_fallback: false,
+            refresh_senders: false,
+            allow_lower_height: false,
+        },
+        t0 + Duration::from_millis(420),
+        now_ns + 420_000_000,
+    );
+    assert!(core.world.is_chain_ready());
+    assert!(
+        !core.world.using_fallback_rpc,
+        "accepted pinned snapshot for newer heads-only primary head must clear fallback"
+    );
+
+    // 3. Intervening disconnect while pinned primary resnapshot 102 is in flight MUST prevent
+    //    that stale resnapshot from clearing using_fallback_rpc!
+    let h102 = head_id(102, 0x12, 0x11, t0 + Duration::from_millis(800));
+    let cmds102 = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h102.clone(),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(800),
+        now_ns + 800_000_000,
+    );
+    let ep102 = cmds102
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Resnapshot { epoch, .. } => Some(epoch),
+            _ => None,
+        })
+        .unwrap();
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Disconnected {
+                reason: "dropped mid-resnap".to_owned(),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(805),
+        now_ns + 805_000_000,
+    );
+    assert!(core.world.using_fallback_rpc);
+    let _ = core.step(
+        Event::ResnapshotLoaded {
+            epoch: ep102,
+            head: h102,
+            snap: Arc::new(two_token_snap(102, 1)),
+            from_fallback: false,
+            refresh_senders: false,
+            allow_lower_height: false,
+        },
+        t0 + Duration::from_millis(820),
+        now_ns + 820_000_000,
+    );
+    assert!(core.world.is_chain_ready());
+    assert!(
+        core.world.using_fallback_rpc,
+        "resnapshot started before a Disconnected event must not clear using_fallback_rpc"
+    );
+
+    // 4. Stale lower primary head 101 while in fallback at 102 is ignored cleanly without unsyncing.
+    let stale_cmds = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: head_id(101, 0x11, 0x10, t0 + Duration::from_millis(830)),
+                logs: vec![],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(830),
+        now_ns + 830_000_000,
+    );
+    assert!(core.world.is_chain_ready());
+    assert!(core.world.using_fallback_rpc);
+    assert!(!stale_cmds.iter().any(|c| matches!(c, Command::Resnapshot { .. })));
+
+    // 5. Same-height competing primary proposal 102B (full snapshot) switches branch & clears fallback.
+    let h102_b = head_id(102, 0x22, 0x11, t0 + Duration::from_millis(850));
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h102_b,
+                logs: vec![],
+                snapshot: Some(Box::new(two_token_snap(102, 1))),
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(850),
+        now_ns + 850_000_000,
+    );
+    assert_eq!(core.world.head().map(|h| h.block_hash), Some([0x22; 32]));
+    assert!(
+        !core.world.using_fallback_rpc,
+        "legitimate same-height competing primary proposal must clear using_fallback_rpc"
     );
 }
