@@ -40,6 +40,7 @@ use crate::telemetry::{PrometheusTelemetry, TelemetrySink, spawn_metrics_http_se
 use crate::world::{InFlightTx, WorldState};
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent};
+use carlo_core::compute::{ComputePool, ComputePoolConfig};
 use carlo_core::config::{BotConfig, ShadowMode};
 use carlo_core::sender_pool::SenderPool;
 use carlo_core::signer::LocalSigner;
@@ -1111,6 +1112,8 @@ pub struct RuntimeBuilder<S: Strategy> {
     disable_nats_listener: bool,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
+    compute_workers_override: Option<usize>,
+    compute_pool_override: Option<ComputePool>,
     confirm_maker_disable_on_shutdown_override: Option<bool>,
     confirm_maker_disable_on_startup_override: Option<bool>,
     prepare_shutdown_rx: Option<watch::Receiver<bool>>,
@@ -1155,6 +1158,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
             disable_nats_listener: false,
             pin_cpu_override: None,
             busy_poll_override: None,
+            compute_workers_override: None,
+            compute_pool_override: None,
             confirm_maker_disable_on_shutdown_override: None,
             confirm_maker_disable_on_startup_override: None,
             prepare_shutdown_rx: None,
@@ -1275,6 +1280,19 @@ impl<S: Strategy> RuntimeBuilder<S> {
 
     pub fn with_busy_poll(mut self, busy_poll: Option<bool>) -> Self {
         self.busy_poll_override = busy_poll;
+        self
+    }
+
+    /// Overrides `runtime.compute_workers` (`0` = auto cores, `1` = inline, `2..=64` = parallel
+    /// compute workers shared by `VenueStore`, `MooseTakerPlanner`, and custom strategies).
+    pub fn with_compute_workers(mut self, workers: usize) -> Self {
+        self.compute_workers_override = Some(workers);
+        self
+    }
+
+    /// Injects a pre-configured [`ComputePool`] directly (supersedes `runtime.compute_workers`).
+    pub fn with_compute_pool(mut self, pool: ComputePool) -> Self {
+        self.compute_pool_override = Some(pool);
         self
     }
 
@@ -1997,6 +2015,35 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let inline_factory = self.inline_processor;
         let venue_store = self.venue_store;
         let venue_mid_block_tx_logs = self.venue_mid_block_tx_logs;
+        let compute_pool = if let Some(pool) = self.compute_pool_override {
+            pool
+        } else {
+            let workers = self
+                .compute_workers_override
+                .unwrap_or(cfg.runtime.compute_workers);
+            let pin_cpus = cfg.runtime.compute_pin_cpus.clone();
+            let pin_hook: Option<Arc<dyn Fn(usize) + Send + Sync>> = (!pin_cpus.is_empty()).then(
+                || {
+                    Arc::new(move |idx: usize| {
+                        if let Some(&cpu) = pin_cpus.get(idx)
+                            && let Err(err) = pin_current_thread(cpu)
+                        {
+                            warn!(worker = idx, cpu, error = %err, "failed pinning compute worker CPU");
+                        }
+                    }) as Arc<dyn Fn(usize) + Send + Sync>
+                },
+            );
+            ComputePool::with_worker_start_hook(
+                ComputePoolConfig {
+                    workers,
+                    min_batch: cfg.runtime.parallel_min_batch,
+                    spin_window: Duration::from_micros(cfg.runtime.compute_spin_us),
+                    thread_name_prefix: "carlo-compute".to_owned(),
+                },
+                pin_hook,
+            )
+        };
+        let compute_workers_active = compute_pool.num_workers();
         let initial_in_flight = self.initial_in_flight;
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
@@ -2020,7 +2067,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
             pin_cpu = ?pin_cpu,
             busy_poll,
             broadcast_workers = cfg.runtime.broadcast_workers,
-            "starting Carlo deterministic Core OS thread"
+            compute_workers = compute_workers_active,
+            "starting Carlo Core OS thread"
         );
 
         let core_thread = std::thread::Builder::new()
@@ -2048,7 +2096,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         unix_now_ns(),
                     )?;
                     world.prop_amm_bootstrap = prop_amm_bootstrap;
-                    world.venues = venue_store;
+                    world.venues = venue_store.map(|v| v.with_compute_pool(compute_pool.clone()));
+                    world.compute = compute_pool;
                     let inline_proc = match inline_factory {
                         Some(f) => Some(f(&mut world)?),
                         None => None,

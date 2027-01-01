@@ -7,6 +7,7 @@ use crate::signals::{RateSlot, SignalState, ValSlot};
 use crate::telemetry::{NoopTelemetry, TelemetrySink};
 use crate::tracker::{ConfirmedRiskMeta, PublicationTracker};
 use carlo_core::chain_feed::{ChainBlockHead, ChainFeedCapabilities};
+use carlo_core::compute::ComputePool;
 use carlo_core::config::{BotConfig, ShadowMode, TakerPairConfig};
 use carlo_core::execution::TxKind;
 use carlo_core::gas_scaler::GasScaler;
@@ -492,6 +493,161 @@ impl Extensions {
     }
 }
 
+/// Thread-safe (`Send + Sync`) typed extension container stored on [`WorldState`] and exposed
+/// through [`WorldReadView`] so parallel compute workers inside [`ComputePool`] can read custom
+/// domain state (e.g. valuation models, custom DeFi caches) concurrently with zero locks.
+#[derive(Default)]
+pub struct SyncExtensions {
+    map: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+}
+
+impl SyncExtensions {
+    pub fn insert<T: Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+        self.map
+            .insert(TypeId::of::<T>(), Box::new(val))
+            .and_then(|old| old.downcast::<T>().ok())
+            .map(|b| *b)
+    }
+
+    #[inline]
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref::<T>())
+    }
+
+    #[inline]
+    pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
+        self.map
+            .get_mut(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_mut::<T>())
+    }
+}
+
+/// Zero-copy, `Copy + Sync` read-only view of [`WorldState`] safe to share across
+/// [`ComputePool`] worker threads during parallel strategy evaluation, valuation adjustments, or
+/// multi-venue routing queries (zero locks, zero `Arc` clones).
+#[derive(Clone, Copy)]
+pub struct WorldReadView<'a> {
+    pub cfg: &'a BotConfig,
+    pub shadow_mode: ShadowMode,
+    pub prop_amm: [u8; 20],
+    pub wmon: [u8; 20],
+    pub now: Instant,
+    pub now_unix_ns: u64,
+    pub chain: &'a ProposalTree,
+    pub signals: &'a SignalState,
+    pub signal_bindings: &'a SignalBindings,
+    pub leader: &'a FastLaneSchedule,
+    pub publications: &'a PublicationTracker,
+    pub gas_scaler: &'a GasScaler,
+    pub in_flight: &'a InFlightTracker,
+    pub moose_depths: &'a HashMap<([u8; 20], [u8; 20]), CachedPairDepth>,
+    pub virtual_shadow: &'a VirtualShadowState,
+    pub feed_caps: ChainFeedCapabilities,
+    pub using_fallback_rpc: bool,
+    pub prop_amm_bootstrap: bool,
+    pub venues: Option<&'a VenueStore>,
+    pub venue_triggers: &'a [VenueTriggerEvent],
+    pub xstock_multipliers: &'a XStockMultiplierTracker,
+    pub sync_extensions: &'a SyncExtensions,
+    pub telemetry: &'a dyn TelemetrySink,
+    pub compute: &'a ComputePool,
+}
+
+impl<'a> WorldReadView<'a> {
+    #[inline]
+    pub fn head(&self) -> Option<&'a ChainBlockHead> {
+        self.chain.active_head()
+    }
+
+    #[inline]
+    pub fn pool(&self) -> Option<&'a Arc<DecodedPoolSnapshot>> {
+        self.chain.active_pool()
+    }
+
+    #[inline]
+    pub fn is_chain_ready(&self) -> bool {
+        self.chain.is_synced() && self.chain.active().is_some()
+    }
+
+    #[inline]
+    pub fn current_block_timestamp_secs(&self) -> u64 {
+        self.head()
+            .and_then(|h| h.timestamp)
+            .unwrap_or(self.now_unix_ns / 1_000_000_000)
+    }
+
+    #[inline]
+    pub fn is_xstock_held(&self, snap: &DecodedPoolSnapshot, idx: usize) -> bool {
+        let Some(tok) = snap.tokens.get(idx) else {
+            return false;
+        };
+        if !tok.is_rebasing {
+            return false;
+        }
+        self.xstock_multipliers.is_held(
+            &tok.address,
+            tok.stored_multiplier,
+            self.current_block_timestamp_secs(),
+        )
+    }
+
+    #[inline]
+    pub fn is_fastlane_enabled(&self, target_block: u64) -> Option<bool> {
+        if !self.cfg.cadence.fastlane.enabled {
+            return Some(false);
+        }
+        let max_stale = Duration::from_millis(self.cfg.runtime.leader_max_age_ms);
+        self.leader
+            .is_fastlane_enabled(target_block, self.now, max_stale)
+    }
+
+    #[inline]
+    pub fn resolve_pair_market_rate_idx(&self, pair_idx: usize) -> Option<f64> {
+        let max_age = Duration::from_millis(self.cfg.taker.stale_market_rate_ms);
+        if self.signal_bindings.matches_store(self.signals)
+            && let Some(binding) = self.signal_bindings.pair_binding(pair_idx)
+        {
+            return self
+                .signal_bindings
+                .resolve_pair_binding(binding, self.signals, self.now, max_age);
+        }
+        let pair = self.cfg.taker.pairs.get(pair_idx)?;
+        resolve_pair_market_rate_slow_parts(self.cfg, self.signals, self.now, pair, max_age)
+    }
+
+    pub fn fresh_moose_depth(&self, pair_key: PairKey) -> Option<&'a CachedPairDepth> {
+        fresh_moose_depth_parts(
+            self.moose_depths,
+            self.chain,
+            self.now,
+            self.now_unix_ns,
+            pair_key,
+        )
+    }
+
+    pub fn fresh_executable_moose_depth(
+        &self,
+        pair_key: PairKey,
+        max_local_age: Duration,
+    ) -> Option<(&'a CachedPairDepth, &'a MooseExecutablePlan)> {
+        fresh_executable_moose_depth_parts(
+            self.moose_depths,
+            self.chain,
+            self.now,
+            self.now_unix_ns,
+            pair_key,
+            max_local_age,
+        )
+    }
+}
+
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<WorldReadView<'_>>();
+};
+
 /// Pre-resolved O(1) valuation slot handle for one configured token (`BotConfig.monte.tokens`).
 ///
 /// Tagged with the owning [`SignalState::store_id`] so a cached handle copied before
@@ -833,6 +989,12 @@ pub struct WorldState {
     /// Per issuer and expected multiplier, scoped to the chain epoch.
     pub(crate) multiplier_syncs: HashMap<[u8; 20], (u64, u128, SyncProgress)>,
     pub extensions: Extensions,
+    /// Thread-safe typed extension map readable concurrently across [`Self::compute`] workers via
+    /// [`Self::read_view`].
+    pub sync_extensions: SyncExtensions,
+    /// Elastic scoped fork-join compute pool (`ComputePool::inline()` by default — zero extra
+    /// threads or overhead until configured via `runtime.compute_workers > 1` or `0`).
+    pub compute: ComputePool,
     pub telemetry: Arc<dyn TelemetrySink>,
 }
 
@@ -883,8 +1045,52 @@ impl WorldState {
             xstock_multipliers: XStockMultiplierTracker::new(),
             multiplier_syncs: HashMap::new(),
             extensions: Extensions::default(),
+            sync_extensions: SyncExtensions::default(),
+            compute: ComputePool::inline(),
             telemetry: telemetry.unwrap_or_else(|| Arc::new(NoopTelemetry)),
         })
+    }
+
+    /// Attaches an elastic [`ComputePool`] to this [`WorldState`] (and propagates it to
+    /// `self.venues` if already present).
+    pub fn with_compute_pool(mut self, compute: ComputePool) -> Self {
+        if let Some(venues) = self.venues.as_mut() {
+            venues.set_compute_pool(compute.clone());
+        }
+        self.compute = compute;
+        self
+    }
+
+    /// Returns a zero-copy `Copy + Sync` read-only view of all thread-safe world state suitable
+    /// for parallel evaluation across [`Self::compute`] workers.
+    #[inline]
+    pub fn read_view(&self) -> WorldReadView<'_> {
+        WorldReadView {
+            cfg: &self.cfg,
+            shadow_mode: self.shadow_mode,
+            prop_amm: self.prop_amm,
+            wmon: self.wmon,
+            now: self.now,
+            now_unix_ns: self.now_unix_ns,
+            chain: &self.chain,
+            signals: &self.signals,
+            signal_bindings: &self.signal_bindings,
+            leader: &self.leader,
+            publications: &self.publications,
+            gas_scaler: &self.gas_scaler,
+            in_flight: &self.in_flight,
+            moose_depths: &self.moose_depths,
+            virtual_shadow: &self.virtual_shadow,
+            feed_caps: self.feed_caps,
+            using_fallback_rpc: self.using_fallback_rpc,
+            prop_amm_bootstrap: self.prop_amm_bootstrap,
+            venues: self.venues.as_ref(),
+            venue_triggers: &self.venue_triggers,
+            xstock_multipliers: &self.xstock_multipliers,
+            sync_extensions: &self.sync_extensions,
+            telemetry: self.telemetry.as_ref(),
+            compute: &self.compute,
+        }
     }
 
     #[inline]
@@ -1092,46 +1298,7 @@ impl WorldState {
         pair: &TakerPairConfig,
         max_age: Duration,
     ) -> Option<f64> {
-        let sid = pair.monte_strategy_id.as_deref();
-        if let Some(direct_key) = pair
-            .monte_market_rate_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let raw = self
-                .signals
-                .get_market_rate_scoped(sid, direct_key, self.now, max_age)
-                .filter(|r| r.is_finite() && *r > 0.0)?;
-            let rate = if pair.invert_rate { 1.0 / raw } else { raw };
-            return (rate.is_finite() && rate > 0.0).then_some(rate);
-        }
-        let px_in = match pair
-            .monte_onchain_price_in_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(k) => self.signals.get_market_rate_scoped(sid, k, self.now, max_age)?,
-            None => self
-                .cfg
-                .find_token_config(&pair.token_in)
-                .and_then(|t| t.fixed_price_usd)?,
-        };
-        let px_out = match pair
-            .monte_onchain_price_out_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(k) => self.signals.get_market_rate_scoped(sid, k, self.now, max_age)?,
-            None => self
-                .cfg
-                .find_token_config(&pair.token_out)
-                .and_then(|t| t.fixed_price_usd)?,
-        };
-        if !px_in.is_finite() || !px_out.is_finite() || px_in <= 0.0 || px_out <= 0.0 {
-            return None;
-        }
-        let rate = px_in / px_out;
-        (rate.is_finite() && rate > 0.0).then_some(rate)
+        resolve_pair_market_rate_slow_parts(&self.cfg, &self.signals, self.now, pair, max_age)
     }
 
     /// Use the configured MON mark, or live WMON only if no key is selected.
@@ -1159,34 +1326,13 @@ impl WorldState {
     ///   most 2s of positive clock skew); and
     /// - the signed `DirectPlan` execution `deadline` (`now_ms < deadline * 1000`, when present).
     pub fn fresh_moose_depth(&self, pair_key: ([u8; 20], [u8; 20])) -> Option<&CachedPairDepth> {
-        let entry = self.moose_depths.get(&pair_key)?;
-        if entry.epoch != self.chain.chain_epoch() {
-            return None;
-        }
-        let max_local = Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
-        if self.now.saturating_duration_since(entry.updated_at) > max_local {
-            return None;
-        }
-        if let Some(stream) = entry.depth.stream.as_ref() {
-            let now_ms = self.now_unix_ns / 1_000_000;
-            if now_ms > 0 {
-                if let Some(plan) = stream.executable_plan.as_ref()
-                    && plan.deadline > 0
-                    && now_ms >= plan.deadline.saturating_mul(1_000)
-                {
-                    return None;
-                }
-                if stream.anchor_head_time_unix_ms > 0
-                    && !crate::moose_stream::is_anchor_fresh_unix_ms(
-                        stream.anchor_head_time_unix_ms,
-                        now_ms,
-                    )
-                {
-                    return None;
-                }
-            }
-        }
-        Some(entry)
+        fresh_moose_depth_parts(
+            &self.moose_depths,
+            &self.chain,
+            self.now,
+            self.now_unix_ns,
+            pair_key,
+        )
     }
 
     /// Returns a fresh, protocol-valid cached Moose depth and signed [`MooseExecutablePlan`] for
@@ -1211,43 +1357,143 @@ impl WorldState {
         pair_key: PairKey,
         max_local_age: Duration,
     ) -> Option<(&CachedPairDepth, &MooseExecutablePlan)> {
-        let entry = self.fresh_moose_depth(pair_key)?;
-        let protocol_max_local = Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
-        let effective_max_local = max_local_age.min(protocol_max_local);
-        if self.now.saturating_duration_since(entry.updated_at) > effective_max_local {
-            return None;
-        }
-        let plan = entry.depth.executable_plan()?;
-        if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
-            return None;
-        }
-        let head = self.head()?;
-        let next = head.block_number.saturating_add(1);
-        let anchor_end = plan
-            .anchor_block_number
-            .saturating_add(carlo_core::taker::MOOSE_MAX_ANCHOR_LAG_BLOCKS);
-        if next > anchor_end {
-            return None;
-        }
-        if self
-            .chain
-            .active_block_hash_at(plan.anchor_block_number)
-            .is_some_and(|h| h != plan.anchor_block_hash)
-        {
-            return None;
-        }
-        if plan.deadline == 0
-            || head.timestamp.is_some_and(|ts| ts >= plan.deadline)
-            || (self.now_unix_ns > 0 && (self.now_unix_ns / 1_000_000_000) >= plan.deadline)
-        {
-            return None;
-        }
-        let (fee, cap) = plan.surplus_fees?;
-        if fee > 10_000 || cap > 10_000 {
-            return None;
-        }
-        Some((entry, plan))
+        fresh_executable_moose_depth_parts(
+            &self.moose_depths,
+            &self.chain,
+            self.now,
+            self.now_unix_ns,
+            pair_key,
+            max_local_age,
+        )
     }
+}
+
+fn resolve_pair_market_rate_slow_parts(
+    cfg: &BotConfig,
+    signals: &SignalState,
+    now: Instant,
+    pair: &TakerPairConfig,
+    max_age: Duration,
+) -> Option<f64> {
+    let sid = pair.monte_strategy_id.as_deref();
+    if let Some(direct_key) = pair
+        .monte_market_rate_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let raw = signals
+            .get_market_rate_scoped(sid, direct_key, now, max_age)
+            .filter(|r| r.is_finite() && *r > 0.0)?;
+        let rate = if pair.invert_rate { 1.0 / raw } else { raw };
+        return (rate.is_finite() && rate > 0.0).then_some(rate);
+    }
+    let px_in = match pair
+        .monte_onchain_price_in_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(k) => signals.get_market_rate_scoped(sid, k, now, max_age)?,
+        None => cfg
+            .find_token_config(&pair.token_in)
+            .and_then(|t| t.fixed_price_usd)?,
+    };
+    let px_out = match pair
+        .monte_onchain_price_out_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(k) => signals.get_market_rate_scoped(sid, k, now, max_age)?,
+        None => cfg
+            .find_token_config(&pair.token_out)
+            .and_then(|t| t.fixed_price_usd)?,
+    };
+    if !px_in.is_finite() || !px_out.is_finite() || px_in <= 0.0 || px_out <= 0.0 {
+        return None;
+    }
+    let rate = px_in / px_out;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+fn fresh_moose_depth_parts<'a>(
+    moose_depths: &'a HashMap<([u8; 20], [u8; 20]), CachedPairDepth>,
+    chain: &ProposalTree,
+    now: Instant,
+    now_unix_ns: u64,
+    pair_key: ([u8; 20], [u8; 20]),
+) -> Option<&'a CachedPairDepth> {
+    let entry = moose_depths.get(&pair_key)?;
+    if entry.epoch != chain.chain_epoch() {
+        return None;
+    }
+    let max_local = Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
+    if now.saturating_duration_since(entry.updated_at) > max_local {
+        return None;
+    }
+    if let Some(stream) = entry.depth.stream.as_ref() {
+        let now_ms = now_unix_ns / 1_000_000;
+        if now_ms > 0 {
+            if let Some(plan) = stream.executable_plan.as_ref()
+                && plan.deadline > 0
+                && now_ms >= plan.deadline.saturating_mul(1_000)
+            {
+                return None;
+            }
+            if stream.anchor_head_time_unix_ms > 0
+                && !crate::moose_stream::is_anchor_fresh_unix_ms(
+                    stream.anchor_head_time_unix_ms,
+                    now_ms,
+                )
+            {
+                return None;
+            }
+        }
+    }
+    Some(entry)
+}
+
+fn fresh_executable_moose_depth_parts<'a>(
+    moose_depths: &'a HashMap<([u8; 20], [u8; 20]), CachedPairDepth>,
+    chain: &ProposalTree,
+    now: Instant,
+    now_unix_ns: u64,
+    pair_key: PairKey,
+    max_local_age: Duration,
+) -> Option<(&'a CachedPairDepth, &'a MooseExecutablePlan)> {
+    let entry = fresh_moose_depth_parts(moose_depths, chain, now, now_unix_ns, pair_key)?;
+    let protocol_max_local = Duration::from_millis(crate::moose_stream::MOOSE_DEPTH_LIFETIME_MS);
+    let effective_max_local = max_local_age.min(protocol_max_local);
+    if now.saturating_duration_since(entry.updated_at) > effective_max_local {
+        return None;
+    }
+    let plan = entry.depth.executable_plan()?;
+    if plan.token_in != pair_key.0 || plan.token_out != pair_key.1 {
+        return None;
+    }
+    let head = chain.active_head()?;
+    let next = head.block_number.saturating_add(1);
+    let anchor_end = plan
+        .anchor_block_number
+        .saturating_add(carlo_core::taker::MOOSE_MAX_ANCHOR_LAG_BLOCKS);
+    if next > anchor_end {
+        return None;
+    }
+    if chain
+        .active_block_hash_at(plan.anchor_block_number)
+        .is_some_and(|h| h != plan.anchor_block_hash)
+    {
+        return None;
+    }
+    if plan.deadline == 0
+        || head.timestamp.is_some_and(|ts| ts >= plan.deadline)
+        || (now_unix_ns > 0 && (now_unix_ns / 1_000_000_000) >= plan.deadline)
+    {
+        return None;
+    }
+    let (fee, cap) = plan.surplus_fees?;
+    if fee > 10_000 || cap > 10_000 {
+        return None;
+    }
+    Some((entry, plan))
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -14,6 +14,7 @@ pub mod feed_guard;
 mod monte_processor;
 pub mod plan;
 pub mod replay;
+pub mod sharded_processor;
 
 pub use monte_processor::{
     BatchFlushObserver, DirectMarketPacket, DirectPacketSender, MonteProcessorConfig,
@@ -24,6 +25,7 @@ pub use plan::{
     SignalReadiness, ValidatedMontePlan,
 };
 pub use replay::{InProcessReplayRunner, ReplayStepInput, ReplaySummary};
+pub use sharded_processor::{ShardedMonteSignalProcessor, ShardedSignalTopology};
 
 use anyhow::{Result, anyhow, bail};
 use carlo_bot::runtime::{
@@ -98,6 +100,8 @@ pub struct InProcessApp<S: Strategy> {
     max_feed_silence_override: Option<f64>,
     pin_cpu_override: Option<usize>,
     busy_poll_override: Option<bool>,
+    compute_workers_override: Option<usize>,
+    signal_workers_override: Option<usize>,
     prepare_shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
@@ -136,6 +140,8 @@ impl<S: Strategy> InProcessApp<S> {
             max_feed_silence_override: None,
             pin_cpu_override: None,
             busy_poll_override: None,
+            compute_workers_override: None,
+            signal_workers_override: None,
             prepare_shutdown_rx: None,
         }
     }
@@ -163,6 +169,8 @@ impl<S: Strategy> InProcessApp<S> {
             max_feed_silence_override: None,
             pin_cpu_override: None,
             busy_poll_override: None,
+            compute_workers_override: None,
+            signal_workers_override: None,
             prepare_shutdown_rx: None,
         }
     }
@@ -333,6 +341,20 @@ impl<S: Strategy> InProcessApp<S> {
         self
     }
 
+    /// Overrides `runtime.compute_workers` forwarded to [`RuntimeBuilder::with_compute_workers`]
+    /// (`0` = auto cores, `1` = inline, `2..=64` = parallel DeFi/strategy compute pool).
+    pub fn with_compute_workers(mut self, workers: usize) -> Self {
+        self.compute_workers_override = Some(workers);
+        self
+    }
+
+    /// Overrides `runtime.signal_workers` (`0` = auto cores, `1` = inline zero-hop on Core,
+    /// `2..=64` = partition Monte's `SignalGraph` across parallel OS shard actor threads).
+    pub fn with_signal_workers(mut self, workers: usize) -> Self {
+        self.signal_workers_override = Some(workers);
+        self
+    }
+
     /// Attaches a two-phase prepare-shutdown receiver (e.g. from Unix `SIGUSR1`) forwarded to
     /// [`RuntimeBuilder::with_prepare_shutdown`].
     pub fn with_prepare_shutdown(mut self, rx: watch::Receiver<bool>) -> Self {
@@ -452,6 +474,8 @@ impl<S: Strategy> InProcessApp<S> {
             self.disable_control_nats,
             self.pin_cpu_override,
             self.busy_poll_override,
+            self.compute_workers_override,
+            self.signal_workers_override,
             self.prepare_shutdown_rx,
             None,
         )
@@ -493,6 +517,8 @@ impl<S: Strategy> InProcessApp<S> {
             self.disable_control_nats,
             self.pin_cpu_override,
             self.busy_poll_override,
+            self.compute_workers_override,
+            self.signal_workers_override,
             self.prepare_shutdown_rx,
             None,
         )
@@ -523,6 +549,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.batch_observer,
             self.disable_nats_market_data,
             self.busy_poll_override.unwrap_or(false),
+            self.signal_workers_override,
         )
     }
 
@@ -554,6 +581,7 @@ impl<S: Strategy> InProcessApp<S> {
             self.batch_observer,
             self.disable_nats_market_data,
             self.busy_poll_override.unwrap_or(false),
+            self.signal_workers_override,
         )
     }
 
@@ -572,11 +600,15 @@ impl<S: Strategy> InProcessApp<S> {
         disable_control_nats: bool,
         pin_cpu_override: Option<usize>,
         busy_poll_override: Option<bool>,
+        compute_workers_override: Option<usize>,
+        signal_workers_override: Option<usize>,
         prepare_shutdown_rx: Option<watch::Receiver<bool>>,
         force_cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<()> {
         let pin_cpu = pin_cpu_override.or(cfg.runtime.pin_cpu);
         let busy_poll = busy_poll_override.unwrap_or(cfg.runtime.busy_poll);
+        let signal_workers = signal_workers_override.unwrap_or(cfg.runtime.signal_workers);
+        let signal_pin_cpus = cfg.runtime.signal_pin_cpus.clone();
 
         info!(
             source = plan.source_kind,
@@ -586,7 +618,8 @@ impl<S: Strategy> InProcessApp<S> {
             aux = plan.aux_count(),
             channel = %plan.channel,
             nats_enabled = !disable_nats_market_data,
-            "configured inline Monte SignalGraph"
+            signal_workers,
+            "configured Monte SignalGraph"
         );
 
         #[cfg(not(feature = "nats-market-data"))]
@@ -596,9 +629,8 @@ impl<S: Strategy> InProcessApp<S> {
             );
         }
 
-        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
-            cfg.runtime.event_queue_capacity.max(256),
-        );
+        let queue_cap = cfg.runtime.event_queue_capacity.max(256);
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(queue_cap);
         let wake_armed = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "nats-market-data")]
         let expected_subjects = plan.expected_subjects().clone();
@@ -609,6 +641,17 @@ impl<S: Strategy> InProcessApp<S> {
             Some(direct_rx),
             Arc::clone(&wake_armed),
         );
+
+        let sharded_or_inline = ShardedSignalTopology::plan(
+            proc_cfg,
+            Arc::new(cfg.clone()),
+            signal_workers,
+            queue_cap,
+        )?;
+        let (sharded_direct, sharded_wake_slot) = match &sharded_or_inline {
+            Ok(topo) => (Some(topo.direct_sender()), Some(topo.wake_tx_slot())),
+            Err(_) => (None, None),
+        };
 
         let stop_nats = Arc::new(AtomicBool::new(false));
         let _stop_nats_guard = StopAtomicGuard(Arc::clone(&stop_nats));
@@ -622,11 +665,20 @@ impl<S: Strategy> InProcessApp<S> {
             .with_disable_nats_listener(disable_control_nats)
             .with_pin_cpu(pin_cpu)
             .with_busy_poll(Some(busy_poll))
-            .with_inline_processor(move |world| {
-                let proc = MonteSignalProcessor::build(proc_cfg, world)?;
-                Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
+            .with_inline_processor(move |world| match sharded_or_inline {
+                Ok(topo) => {
+                    let proc = ShardedMonteSignalProcessor::start(topo, signal_pin_cpus, world)?;
+                    Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
+                }
+                Err(inline_cfg) => {
+                    let proc = MonteSignalProcessor::build(inline_cfg, world)?;
+                    Ok(Box::new(proc) as Box<dyn InlineEventProcessor>)
+                }
             })
             .with_on_started_ctx(move |ctx| {
+                if let Some(slot) = sharded_wake_slot {
+                    let _ = slot.set(ctx.event_tx.clone());
+                }
                 #[cfg(feature = "nats-market-data")]
                 let mut nats_handle = if !disable_nats_market_data && !nats_subjects.is_empty() {
                     Some(spawn_monte_nats_reader(
@@ -643,12 +695,11 @@ impl<S: Strategy> InProcessApp<S> {
                 #[cfg(not(feature = "nats-market-data"))]
                 let _ = (&nats_subjects, disable_nats_market_data, &stop_nats_c);
                 if !feed_starters.is_empty() {
+                    let direct_packets = sharded_direct.unwrap_or_else(|| {
+                        DirectPacketSender::from_parts(direct_tx, ctx.event_tx.clone(), wake_armed)
+                    });
                     let handles = FeedHandles {
-                        direct_packets: DirectPacketSender::from_parts(
-                            direct_tx,
-                            ctx.event_tx.clone(),
-                            wake_armed,
-                        ),
+                        direct_packets,
                         events: ctx.event_tx.clone(),
                         runtime: Some(ctx),
                     };
@@ -666,6 +717,9 @@ impl<S: Strategy> InProcessApp<S> {
                 Ok(())
             });
 
+        if let Some(cw) = compute_workers_override {
+            builder = builder.with_compute_workers(cw);
+        }
         if let Some(rx) = force_cancel_rx {
             builder = builder.with_shutdown_cancellation(rx);
         }
@@ -689,6 +743,7 @@ impl<S: Strategy> InProcessApp<S> {
         batch_observer: Option<BatchFlushObserver>,
         disable_nats: bool,
         busy_poll: bool,
+        signal_workers_override: Option<usize>,
     ) -> Result<DoctorReport> {
         #[cfg(not(feature = "nats-market-data"))]
         if !disable_nats && !plan.feed_instruments.is_empty() {
@@ -697,9 +752,8 @@ impl<S: Strategy> InProcessApp<S> {
             );
         }
 
-        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(
-            cfg.runtime.event_queue_capacity.max(256),
-        );
+        let queue_cap = cfg.runtime.event_queue_capacity.max(256);
+        let (direct_tx, direct_rx) = crossbeam_channel::bounded::<DirectMarketPacket>(queue_cap);
         let wake_armed = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "nats-market-data")]
         let expected_subjects = plan.expected_subjects().clone();
@@ -722,7 +776,55 @@ impl<S: Strategy> InProcessApp<S> {
             Instant::now(),
             unix_now_ns(),
         )?;
-        let mut proc = MonteSignalProcessor::build(proc_cfg, &mut world)?;
+
+        let signal_workers = signal_workers_override.unwrap_or(cfg.runtime.signal_workers);
+        enum DoctorProc {
+            Inline(Box<MonteSignalProcessor>),
+            Sharded(ShardedMonteSignalProcessor),
+        }
+        impl DoctorProc {
+            fn as_inline_mut(&mut self) -> &mut dyn InlineEventProcessor {
+                match self {
+                    Self::Inline(p) => p.as_mut(),
+                    Self::Sharded(p) => p,
+                }
+            }
+            fn evaluate_readiness(
+                &self,
+                world: &WorldState,
+                val_max_age: Duration,
+                rate_max_age: Duration,
+            ) -> DoctorReport {
+                match self {
+                    Self::Inline(p) => p.evaluate_readiness(world, val_max_age, rate_max_age),
+                    Self::Sharded(p) => p.evaluate_readiness(world, val_max_age, rate_max_age),
+                }
+            }
+        }
+
+        let (mut proc, direct_sender) = match ShardedSignalTopology::plan(
+            proc_cfg,
+            Arc::new(cfg.clone()),
+            signal_workers,
+            queue_cap,
+        )? {
+            Ok(topo) => {
+                let sender = topo.direct_sender();
+                let _ = topo.wake_tx_slot().set(ev_tx.clone());
+                let sharded = ShardedMonteSignalProcessor::start(
+                    topo,
+                    cfg.runtime.signal_pin_cpus.clone(),
+                    &mut world,
+                )?;
+                (DoctorProc::Sharded(sharded), sender)
+            }
+            Err(inline_cfg) => {
+                let inline = MonteSignalProcessor::build(inline_cfg, &mut world)?;
+                let sender =
+                    DirectPacketSender::from_parts(direct_tx, ev_tx.clone(), wake_armed);
+                (DoctorProc::Inline(Box::new(inline)), sender)
+            }
+        };
         let max_coalesce = cfg.runtime.max_signal_coalesce.max(1);
 
         #[cfg(feature = "nats-market-data")]
@@ -745,11 +847,7 @@ impl<S: Strategy> InProcessApp<S> {
         let _ = (&nats_subjects, disable_nats, busy_poll, &stop);
         if !feed_starters.is_empty() {
             let handles = FeedHandles {
-                direct_packets: DirectPacketSender::from_parts(
-                    direct_tx,
-                    ev_tx.clone(),
-                    wake_armed,
-                ),
+                direct_packets: direct_sender,
                 events: ev_tx.clone(),
                 runtime: None,
             };
@@ -763,30 +861,30 @@ impl<S: Strategy> InProcessApp<S> {
             world.now = Instant::now();
             world.now_unix_ns = unix_now_ns();
             world.signals.set_clock_unix_ns(world.now_unix_ns);
-            if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
+            if proc.as_inline_mut().poll_direct(&mut world, max_coalesce).consumed > 0 {
                 continue;
             }
             if let Ok(ev) = ev_rx.try_recv() {
-                let _ = proc.preprocess(&mut world, ev);
+                let _ = proc.as_inline_mut().preprocess(&mut world, ev);
                 continue;
             }
-            let _ = proc.on_tick(&mut world);
-            proc.arm_wake(true);
-            if proc.poll_direct(&mut world, max_coalesce).consumed > 0 {
-                proc.arm_wake(false);
+            let _ = proc.as_inline_mut().on_tick(&mut world);
+            proc.as_inline_mut().arm_wake(true);
+            if proc.as_inline_mut().poll_direct(&mut world, max_coalesce).consumed > 0 {
+                proc.as_inline_mut().arm_wake(false);
                 continue;
             }
             let rem = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(50));
             if let Ok(ev) = ev_rx.recv_timeout(rem) {
-                proc.arm_wake(false);
+                proc.as_inline_mut().arm_wake(false);
                 world.now = Instant::now();
                 world.now_unix_ns = unix_now_ns();
                 world.signals.set_clock_unix_ns(world.now_unix_ns);
-                let _ = proc.preprocess(&mut world, ev);
+                let _ = proc.as_inline_mut().preprocess(&mut world, ev);
             } else {
-                proc.arm_wake(false);
+                proc.as_inline_mut().arm_wake(false);
             }
         }
         #[cfg(feature = "nats-market-data")]
@@ -795,7 +893,7 @@ impl<S: Strategy> InProcessApp<S> {
         world.now = Instant::now();
         world.now_unix_ns = unix_now_ns();
         world.signals.set_clock_unix_ns(world.now_unix_ns);
-        let _ = proc.on_tick(&mut world);
+        let _ = proc.as_inline_mut().on_tick(&mut world);
         let val_max_age = Duration::from_millis(cfg.risk.stale_valuation_ms);
         let rate_max_age = Duration::from_millis(cfg.taker.stale_market_rate_ms);
         Ok(proc.evaluate_readiness(&world, val_max_age, rate_max_age))
@@ -865,6 +963,7 @@ impl<S: Strategy> InProcessApp<S> {
                 self.batch_observer,
                 self.disable_nats_market_data,
                 self.busy_poll_override.unwrap_or(cfg.runtime.busy_poll),
+                self.signal_workers_override,
             )?;
             print_doctor_report(&cfg, &report);
             if !report.is_healthy() {
@@ -896,6 +995,8 @@ impl<S: Strategy> InProcessApp<S> {
                 self.disable_control_nats,
                 self.pin_cpu_override,
                 self.busy_poll_override,
+                self.compute_workers_override,
+                self.signal_workers_override,
                 Some(prepare_rx),
                 Some(force_rx),
             )

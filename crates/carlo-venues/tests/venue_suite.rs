@@ -2331,3 +2331,317 @@ fn concentrated_swap_stops_at_loaded_tick_bound_and_invalidates_capacity_cache()
         cap_after.max_input_raw
     );
 }
+
+#[test]
+fn parallel_venue_store_block_tx_rpc_batch_and_pair_queries() {
+    use carlo_core::compute::{ComputePool, ComputePoolConfig};
+    use carlo_venues::models::v2::{RPC_TAG_GET_RESERVES, TOPIC_V2_SYNC};
+    use std::sync::{Arc, Barrier};
+
+    let tok_a = [0xaa; 20];
+    let tok_b = [0xbb; 20];
+    let tok_c = [0xcc; 20];
+
+    let sync_log = |addr: [u8; 20], r0: u128, r1: u128| ChainLog {
+        address: addr,
+        topics: vec![*TOPIC_V2_SYNC],
+        data: [u256_word(r0).as_slice(), u256_word(r1).as_slice()].concat(),
+    };
+    let rpc_reserves = |r0: u128, r1: u128| {
+        let mut raw = Vec::with_capacity(96);
+        raw.extend_from_slice(&u256_word(r0));
+        raw.extend_from_slice(&u256_word(r1));
+        raw.extend_from_slice(&u256_word(12345));
+        raw
+    };
+
+    let build_store = |pool: ComputePool| {
+        let mut store = VenueStore::default().with_compute_pool(pool);
+        for i in 0..12u8 {
+            let addr = [0x20 + i; 20];
+            let (t0, t1) = match i % 3 {
+                0 => (tok_a, tok_b),
+                1 => (tok_b, tok_c),
+                _ => (tok_a, tok_c),
+            };
+            let r0 = 1_000_000_000_000u128 + u128::from(i) * 50_000_000_000;
+            let r1 = 2_000_000_000_000u128 + u128::from(i) * 75_000_000_000;
+            store
+                .register_pool(Box::new(
+                    ConstantProductV2Pool::uniswap_v2(
+                        addr,
+                        format!("v2-{i}"),
+                        TokenInfo::new(t0, 6),
+                        TokenInfo::new(t1, 6),
+                        UpdateMode::EventsOnly,
+                    )
+                    .with_reserves(r0, r1, 100),
+                ))
+                .unwrap();
+        }
+        let h100 = ChainBlockHead::new(100, [0x01; 32], None, 10);
+        store.seed_canonical(&h100);
+        store
+    };
+
+    let mut seq = build_store(ComputePool::inline());
+    let mut par = build_store(ComputePool::new(ComputePoolConfig {
+        workers: 4,
+        min_batch: 2,
+        ..ComputePoolConfig::default()
+    }));
+
+    // 1. Block touching all 12 pools, including TWO sequential logs for pool 0 & pool 3 to prove
+    //    exact intra-pool chronological ordering is preserved while distinct pools run in parallel!
+    let mut logs = Vec::new();
+    for i in 0..12u8 {
+        logs.push(sync_log(
+            [0x20 + i; 20],
+            1_100_000_000_000 + u128::from(i) * 10_000_000_000,
+            2_500_000_000_000 + u128::from(i) * 20_000_000_000,
+        ));
+    }
+    // Second mutations on pool 0 and pool 3 MUST overwrite their first logs.
+    logs.push(sync_log([0x20; 20], 900_000_000_000, 3_600_000_000_000));
+    logs.push(sync_log([0x23; 20], 800_000_000_000, 4_000_000_000_000));
+
+    let h101 = ChainBlockHead::new(101, [0x02; 32], Some([0x01; 32]), 10);
+    let out_seq = seq.apply_block(&h101, &logs);
+    let out_par = par.apply_block(&h101, &logs);
+    assert_eq!(out_seq.updated_pools.len(), 12);
+    assert_eq!(out_par.updated_pools.len(), 12);
+
+    let ctx = QuoteContext::direct();
+    let amt = 10_000_000u128;
+    for i in 0..12u8 {
+        let key = PoolKey::Address([0x20 + i; 20]);
+        let (t0, t1) = match i % 3 {
+            0 => (tok_a, tok_b),
+            1 => (tok_b, tok_c),
+            _ => (tok_a, tok_c),
+        };
+        let qs = seq.quote(key, &QuoteRequest::new(t0, t1, amt, ctx)).unwrap();
+        let qp = par.quote(key, &QuoteRequest::new(t0, t1, amt, ctx)).unwrap();
+        assert_eq!(qs.amount_out_raw, qp.amount_out_raw);
+    }
+
+    // 2. Mid-block apply_tx_logs touching 8 pools in parallel matches inline bit-for-bit.
+    let h102 = ChainBlockHead::new(102, [0x03; 32], Some([0x02; 32]), 10);
+    seq.begin_mid_block(&h102);
+    par.begin_mid_block(&h102);
+    let tx_logs: Vec<ChainLog> = (0..8u8)
+        .map(|i| {
+            sync_log(
+                [0x20 + i; 20],
+                1_500_000_000_000,
+                3_000_000_000_000 + u128::from(i) * 50_000_000_000,
+            )
+        })
+        .collect();
+    let blk102 = BlockContext {
+        block_number: 102,
+        proposal_key: Some(ProposalKey::from_head(&h102)),
+        timestamp: 0,
+        base_fee_wei: 10,
+    };
+    let _ = seq.apply_tx_logs(&blk102, Some(ProposalKey::from_head(&h101)), Some(1), &tx_logs);
+    let _ = par.apply_tx_logs(&blk102, Some(ProposalKey::from_head(&h101)), Some(1), &tx_logs);
+    let vs = seq.proposal_view(ProposalKey::from_head(&h102)).unwrap();
+    let vp = par.proposal_view(ProposalKey::from_head(&h102)).unwrap();
+    for i in 0..8u8 {
+        let key = PoolKey::Address([0x20 + i; 20]);
+        let (t0, t1) = match i % 3 {
+            0 => (tok_a, tok_b),
+            1 => (tok_b, tok_c),
+            _ => (tok_a, tok_c),
+        };
+        assert_eq!(
+            vs.quote(key, &QuoteRequest::new(t0, t1, amt, ctx))
+                .unwrap()
+                .amount_out_raw,
+            vp.quote(key, &QuoteRequest::new(t0, t1, amt, ctx))
+                .unwrap()
+                .amount_out_raw
+        );
+    }
+
+    // 3. Parallel apply_rpc_responses_batch commits 10 pools in one CoW snapshot generation.
+    let gen_before = par.generation();
+    let rpc_batch: Vec<carlo_venues::VenueRpcPoolUpdate> = (0..10u8)
+        .map(|i| {
+            (
+                PoolKey::Address([0x20 + i; 20]),
+                vec![(
+                    RPC_TAG_GET_RESERVES,
+                    rpc_reserves(
+                        2_000_000_000_000,
+                        4_000_000_000_000 + u128::from(i) * 100_000_000_000,
+                    ),
+                )],
+            )
+        })
+        .collect();
+    let blk101 = BlockContext {
+        block_number: 101,
+        proposal_key: Some(ProposalKey::from_head(&h101)),
+        timestamp: 0,
+        base_fee_wei: 10,
+    };
+    let res_seq = seq.apply_rpc_responses_batch(&blk101, &rpc_batch, 1_000);
+    let res_par = par.apply_rpc_responses_batch(&blk101, &rpc_batch, 1_000);
+    assert_eq!(res_seq.len(), 10);
+    assert_eq!(res_par.len(), 10);
+    assert!(res_par.iter().all(|(_, r)| matches!(r, Ok(true))));
+    assert_eq!(
+        par.generation(),
+        gen_before + 1,
+        "batch RPC commit should publish a single CoW generation"
+    );
+
+    // 4. Parallel pair queries (unordered + sorted + batch multi-pair) match inline results.
+    for &(ti, to) in &[(tok_a, tok_b), (tok_b, tok_c), (tok_a, tok_c)] {
+        let bs = seq.best_quote_for_pair(ti, to, amt, &ctx).unwrap();
+        let bp = par.best_quote_for_pair(ti, to, amt, &ctx).unwrap();
+        assert_eq!(bs.quote.amount_out_raw, bp.quote.amount_out_raw);
+        let cs = seq.curves_for_pair(ti, to, &ctx);
+        let cp = par.curves_for_pair(ti, to, &ctx);
+        let cu = par.curves_for_pair_unordered(ti, to, &ctx);
+        assert_eq!(cs.len(), cp.len());
+        assert_eq!(cs.len(), cu.len());
+        assert!((cs[0].1.r0 - cp[0].1.r0).abs() < 1e-12);
+    }
+    let reqs = [(tok_a, tok_b, amt), (tok_b, tok_c, amt), (tok_a, tok_c, amt)];
+    let multi_seq = seq.best_quotes_for_pairs_par(&reqs, &ctx);
+    let multi_par = par.best_quotes_for_pairs_par(&reqs, &ctx);
+    for (a, b) in multi_seq.iter().zip(multi_par.iter()) {
+        assert_eq!(
+            a.unwrap().quote.amount_out_raw,
+            b.unwrap().quote.amount_out_raw
+        );
+    }
+    let pairs = [(tok_a, tok_b), (tok_b, tok_c), (tok_a, tok_c)];
+    let curves_multi = par.curves_for_pairs_par(&pairs, &ctx);
+    assert_eq!(curves_multi.len(), 3);
+    assert!(curves_multi.iter().all(|v| v.len() == 4));
+
+    // 5. Prove genuine concurrent multi-thread execution across 4 pools in apply_block via Barrier.
+    #[derive(Clone)]
+    struct BarrierPool {
+        meta: PoolMetadata,
+        barrier: Arc<Barrier>,
+        hits: u64,
+        last_block: u64,
+    }
+    impl VenuePool for BarrierPool {
+        fn metadata(&self) -> &PoolMetadata {
+            &self.meta
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn last_updated_block(&self) -> u64 {
+            self.last_block
+        }
+        fn quote(&self, req: &QuoteRequest) -> anyhow::Result<VenueQuote> {
+            Ok(VenueQuote {
+                amount_in_raw: req.amount_in_raw,
+                consumed_in_raw: req.amount_in_raw,
+                amount_out_raw: req.amount_in_raw,
+                effective_rate: 1.0,
+                marginal_rate: 1.0,
+                fee_bps: 0.0,
+                gas_estimate: 50_000,
+                steps_crossed: 0,
+                partial_fill: false,
+            })
+        }
+        fn curve(
+            &self,
+            _token_in: [u8; 20],
+            _token_out: [u8; 20],
+            _ctx: &QuoteContext,
+        ) -> anyhow::Result<PoolCurve> {
+            Ok(PoolCurve {
+                r0: 1.0,
+                r1: 0.0,
+                r2: 0.0,
+                max_input_raw: 1_000_000,
+                max_input_human: 1.0,
+                max_output_raw: 1_000_000,
+                input_decimals: 6,
+                output_decimals: 6,
+                gas_base: 50_000,
+                gas_per_step: 0,
+            })
+        }
+        fn capacity(
+            &self,
+            _token_in: [u8; 20],
+            _token_out: [u8; 20],
+            _ctx: &QuoteContext,
+        ) -> anyhow::Result<PoolCapacity> {
+            Ok(PoolCapacity {
+                max_input_raw: 1_000_000,
+                max_input_human: 1.0,
+                max_output_raw: 1_000_000,
+                max_output_human: 1.0,
+                virtual_reserve_in: 1.0,
+                virtual_reserve_out: 1.0,
+                spot_rate: 1.0,
+            })
+        }
+        fn apply_log(&mut self, _log: &ChainLog, block: &BlockContext) -> VenueDeltaOutcome {
+            self.barrier.wait();
+            self.hits += 1;
+            self.last_block = block.block_number;
+            VenueDeltaOutcome::Updated { event_tag: None }
+        }
+        fn clone_box(&self) -> Box<dyn VenuePool> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut conc_store = VenueStore::default().with_compute_pool(ComputePool::new(
+        ComputePoolConfig {
+            workers: 4,
+            min_batch: 2,
+            ..ComputePoolConfig::default()
+        },
+    ));
+    let mut barrier_logs = Vec::new();
+    for i in 0..4u8 {
+        let addr = [0x90 + i; 20];
+        let meta = PoolMetadata::new(
+            PoolKey::Address(addr),
+            VenueKind::Custom("barrier".to_owned()),
+            format!("barrier-{i}"),
+            vec![TokenInfo::new(tok_a, 6), TokenInfo::new(tok_b, 6)],
+        );
+        conc_store
+            .register_pool(Box::new(BarrierPool {
+                meta,
+                barrier: Arc::clone(&barrier),
+                hits: 0,
+                last_block: 1,
+            }))
+            .unwrap();
+        barrier_logs.push(ChainLog {
+            address: addr,
+            topics: vec![[0x55; 32]],
+            data: vec![],
+        });
+    }
+    let b1 = ChainBlockHead::new(2, [0x44; 32], None, 10);
+    let res = conc_store.apply_block(&b1, &barrier_logs);
+    assert_eq!(res.updated_pools.len(), 4);
+    for i in 0..4u8 {
+        let p = conc_store
+            .get_as::<BarrierPool>(PoolKey::Address([0x90 + i; 20]))
+            .unwrap();
+        assert_eq!(p.hits, 1);
+    }
+}

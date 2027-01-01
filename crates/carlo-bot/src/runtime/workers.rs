@@ -8,7 +8,8 @@
 use crate::lending::run_lending_cycle;
 use crate::planning::{build_risk_input_from_slices, token_symbol_for_addr};
 use crate::protocol::{
-    BoxFuture, Command, Event, LendingExposureCoverage, ProviderReadStatus, VenueRpcUpdate,
+    BoxFuture, Command, Event, LendingExposureCoverage, ProviderReadStatus, VenueRpcBatchUpdate,
+    VenueRpcUpdate,
 };
 use crate::refill_worker::run_refill_cycle;
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
@@ -750,10 +751,11 @@ async fn execute_worker_command(w: Arc<AsyncWorkers>, cmd: Command) {
         } => {
             let poller =
                 VenueRpcPoller::default().with_batch_size(w.cfg.chain.venue_rpc_batch_size);
-            let outputs = poller
+            let mut outputs = poller
                 .poll_batch_at_hash(&w.rpc, block_hash, &block_tag, requests)
                 .await;
-            for item in outputs {
+            if outputs.len() == 1 {
+                let item = outputs.pop().unwrap();
                 let _ = w
                     .event_tx
                     .send_async(Event::VenueRpcUpdated(Box::new(VenueRpcUpdate {
@@ -763,6 +765,22 @@ async fn execute_worker_command(w: Arc<AsyncWorkers>, cmd: Command) {
                         proposal_key,
                         responses: item.responses,
                     })))
+                    .await;
+            } else if outputs.len() > 1 {
+                let updates = outputs
+                    .into_iter()
+                    .map(|item| (item.pool_key, item.responses))
+                    .collect();
+                let _ = w
+                    .event_tx
+                    .send_async(Event::VenueRpcBatchUpdated(Box::new(
+                        VenueRpcBatchUpdate {
+                            block_number,
+                            block_timestamp,
+                            proposal_key,
+                            updates,
+                        },
+                    )))
                     .await;
             }
             let _ = w.event_tx.send_async(Event::VenuePollDone).await;

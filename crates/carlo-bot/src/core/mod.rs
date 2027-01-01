@@ -487,6 +487,37 @@ impl<S: Strategy> EngineCore<S> {
                 changed || !self.world.venue_triggers.is_empty()
             }
 
+            Event::VenueRpcBatchUpdated(batch) => {
+                let mut changed = false;
+                let base_fee_wei = self.world.head().map(|h| h.base_fee_wei).unwrap_or(0);
+                let now_ms = self.world.now_unix_ns / 1_000_000;
+                if let Some(venues) = self.world.venues.as_mut() {
+                    let block_ctx = carlo_venues::BlockContext {
+                        block_number: batch.block_number,
+                        proposal_key: batch.proposal_key,
+                        timestamp: batch.block_timestamp,
+                        base_fee_wei,
+                    };
+                    for (pool_key, res) in
+                        venues.apply_rpc_responses_batch(&block_ctx, &batch.updates, now_ms)
+                    {
+                        match res {
+                            Ok(c) => changed |= c,
+                            Err(err) => {
+                                warn!(
+                                    pool = ?pool_key,
+                                    block = batch.block_number,
+                                    error = %err,
+                                    "failed applying venue RPC response in batch"
+                                );
+                            }
+                        }
+                    }
+                    venues.drain_triggers_into(&mut self.world.venue_triggers);
+                }
+                changed || !self.world.venue_triggers.is_empty()
+            }
+
             Event::VenuePollDone => {
                 self.venue_poll_in_flight = false;
                 false

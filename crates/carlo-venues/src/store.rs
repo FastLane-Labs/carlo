@@ -22,6 +22,7 @@ use crate::types::{
 use anyhow::{Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog};
+use carlo_core::compute::ComputePool;
 use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::taker::MooseLaneDepth;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,6 +30,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type PairPoolIndex = HashMap<([u8; 20], [u8; 20]), Vec<PoolIdx>>;
+
+/// Tagged `(call_tag, return_data)` RPC responses bundled for a single pool in a batch update.
+pub type VenueRpcPoolUpdate = (PoolKey, Vec<(u32, Vec<u8>)>);
+
+type RpcHookCommit = (PoolIdx, PoolKey, Arc<dyn VenuePool>, Arc<dyn VenuePool>);
 
 /// Configuration knobs for [`VenueStore`].
 #[derive(Clone, Debug)]
@@ -298,6 +304,19 @@ impl VenueBranchSnapshot {
             .best_quote_for_pair(token_in, token_out, amount_in_raw, ctx)
     }
 
+    /// Parallel variant of [`Self::best_quote_for_pair`] using `pool` (zero sorting overhead).
+    pub fn best_quote_for_pair_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in_raw: u128,
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Option<RankedVenueQuote> {
+        self.pair_view()
+            .best_quote_for_pair_with_pool(token_in, token_out, amount_in_raw, ctx, pool)
+    }
+
     /// Populates `out` with all ready, non-stale `(PoolKey, PoolCurve)` entries for
     /// `(token_in -> token_out)` sorted by descending spot rate `r0`.
     ///
@@ -312,6 +331,53 @@ impl VenueBranchSnapshot {
     ) {
         self.pair_view()
             .curves_for_pair_into(token_in, token_out, ctx, out);
+    }
+
+    /// Evaluates all ready, non-stale `(PoolKey, PoolCurve)` entries for `(token_in -> token_out)`
+    /// in parallel across `pool` without sorting (avoids unnecessary sorting when callers only
+    /// scan or aggregate curves).
+    pub fn curves_for_pair_unordered_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Vec<(PoolKey, PoolCurve)> {
+        let mut out = Vec::new();
+        self.pair_view().curves_for_pair_unordered_into_with_pool(
+            token_in, token_out, ctx, pool, &mut out,
+        );
+        out
+    }
+
+    /// Evaluates `best_quote_for_pair` across multiple `(token_in, token_out, amount_in_raw)`
+    /// requests in parallel via `pool`.
+    pub fn best_quotes_for_pairs_par(
+        &self,
+        requests: &[([u8; 20], [u8; 20], u128)],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Vec<Option<RankedVenueQuote>> {
+        let pv = self.pair_view();
+        pool.par_map(requests, |&(ti, to, amt)| {
+            pv.best_quote_for_pair(ti, to, amt, ctx)
+        })
+    }
+
+    /// Evaluates unordered pool curves across multiple `(token_in, token_out)` pairs in parallel
+    /// via `pool` (no cross-pool sorting).
+    pub fn curves_for_pairs_par(
+        &self,
+        pairs: &[([u8; 20], [u8; 20])],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Vec<Vec<(PoolKey, PoolCurve)>> {
+        let pv = self.pair_view();
+        pool.par_map(pairs, |&(ti, to)| {
+            let mut out = Vec::new();
+            pv.curves_for_pair_unordered_into_with_pool(ti, to, ctx, &ComputePool::inline(), &mut out);
+            out
+        })
     }
 
     /// Returns all ready, non-stale `(PoolKey, PoolCurve)` entries for `(token_in -> token_out)`
@@ -646,6 +712,65 @@ impl<'a> VenueQueryView<'a> {
         self.pair_view()
             .moose_lanes_for_pair(token_in, token_out, ctx, exclude_address)
     }
+
+    /// Parallel variant of [`Self::best_quote_for_pair`] using `pool` (zero sorting overhead).
+    pub fn best_quote_for_pair_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in_raw: u128,
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Option<RankedVenueQuote> {
+        self.pair_view()
+            .best_quote_for_pair_with_pool(token_in, token_out, amount_in_raw, ctx, pool)
+    }
+
+    /// Evaluates all ready, non-stale `(PoolKey, PoolCurve)` entries for `(token_in -> token_out)`
+    /// in parallel across `pool` without sorting.
+    pub fn curves_for_pair_unordered_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Vec<(PoolKey, PoolCurve)> {
+        let mut out = Vec::new();
+        self.pair_view().curves_for_pair_unordered_into_with_pool(
+            token_in, token_out, ctx, pool, &mut out,
+        );
+        out
+    }
+
+    /// Evaluates `best_quote_for_pair` across multiple `(token_in, token_out, amount_in_raw)`
+    /// requests in parallel via `pool`.
+    pub fn best_quotes_for_pairs_par(
+        &self,
+        requests: &[([u8; 20], [u8; 20], u128)],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Vec<Option<RankedVenueQuote>> {
+        let pv = self.pair_view();
+        pool.par_map(requests, |&(ti, to, amt)| {
+            pv.best_quote_for_pair(ti, to, amt, ctx)
+        })
+    }
+
+    /// Evaluates unordered pool curves across multiple `(token_in, token_out)` pairs in parallel
+    /// via `pool` (no cross-pool sorting).
+    pub fn curves_for_pairs_par(
+        &self,
+        pairs: &[([u8; 20], [u8; 20])],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Vec<Vec<(PoolKey, PoolCurve)>> {
+        let pv = self.pair_view();
+        pool.par_map(pairs, |&(ti, to)| {
+            let mut out = Vec::new();
+            pv.curves_for_pair_unordered_into_with_pool(ti, to, ctx, &ComputePool::inline(), &mut out);
+            out
+        })
+    }
 }
 
 struct SnapshotBus {
@@ -848,6 +973,7 @@ pub struct VenueStore {
     overrides: Arc<OverridePipeline>,
     hooks: HookRegistry,
     snapshot_bus: Option<Arc<SnapshotBus>>,
+    compute: ComputePool,
 }
 
 impl Default for VenueStore {
@@ -886,7 +1012,26 @@ impl VenueStore {
             overrides: Arc::new(OverridePipeline::new()),
             hooks: HookRegistry::default(),
             snapshot_bus: None,
+            compute: ComputePool::inline(),
         }
+    }
+
+    /// Attaches an elastic [`ComputePool`] used to parallelize multi-pool block/tx/RPC state
+    /// ingestion and multi-pool/multi-pair quoting & curve evaluations.
+    pub fn with_compute_pool(mut self, compute: ComputePool) -> Self {
+        self.compute = compute;
+        self
+    }
+
+    /// Replaces the [`ComputePool`] used by this store.
+    pub fn set_compute_pool(&mut self, compute: ComputePool) {
+        self.compute = compute;
+    }
+
+    /// Returns a reference to this store's configured [`ComputePool`].
+    #[inline]
+    pub fn compute_pool(&self) -> &ComputePool {
+        &self.compute
     }
 
     #[inline]
@@ -1668,8 +1813,44 @@ impl VenueStore {
         amount_in_raw: u128,
         ctx: &QuoteContext,
     ) -> Option<RankedVenueQuote> {
-        self.pair_view()
-            .best_quote_for_pair(token_in, token_out, amount_in_raw, ctx)
+        self.pair_view().best_quote_for_pair_with_pool(
+            token_in,
+            token_out,
+            amount_in_raw,
+            ctx,
+            &self.compute,
+        )
+    }
+
+    /// Populates `out` with all ready, non-stale `(PoolKey, PoolCurve)` entries for
+    /// `(token_in -> token_out)` without sorting (zero unnecessary ordering overhead).
+    pub fn curves_for_pair_unordered_into(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        self.pair_view().curves_for_pair_unordered_into_with_pool(
+            token_in,
+            token_out,
+            ctx,
+            &self.compute,
+            out,
+        );
+    }
+
+    /// Returns all ready, non-stale `(PoolKey, PoolCurve)` entries for `(token_in -> token_out)`
+    /// without sorting.
+    pub fn curves_for_pair_unordered(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+    ) -> Vec<(PoolKey, PoolCurve)> {
+        let mut out = Vec::new();
+        self.curves_for_pair_unordered_into(token_in, token_out, ctx, &mut out);
+        out
     }
 
     /// Populates `out` with all ready, non-stale `(PoolKey, PoolCurve)` entries for
@@ -1684,8 +1865,13 @@ impl VenueStore {
         ctx: &QuoteContext,
         out: &mut Vec<(PoolKey, PoolCurve)>,
     ) {
-        self.pair_view()
-            .curves_for_pair_into(token_in, token_out, ctx, out);
+        self.pair_view().curves_for_pair_into_with_pool(
+            token_in,
+            token_out,
+            ctx,
+            &self.compute,
+            out,
+        );
     }
 
     pub fn curves_for_pair(
@@ -1706,8 +1892,47 @@ impl VenueStore {
         ctx: &QuoteContext,
         exclude_address: Option<[u8; 20]>,
     ) -> Vec<MooseLaneDepth> {
-        self.pair_view()
-            .moose_lanes_for_pair(token_in, token_out, ctx, exclude_address)
+        self.pair_view().moose_lanes_for_pair_with_pool(
+            token_in,
+            token_out,
+            ctx,
+            exclude_address,
+            &self.compute,
+        )
+    }
+
+    /// Evaluates `best_quote_for_pair` across multiple `(token_in, token_out, amount_in_raw)`
+    /// requests in parallel using this store's [`ComputePool`].
+    pub fn best_quotes_for_pairs_par(
+        &self,
+        requests: &[([u8; 20], [u8; 20], u128)],
+        ctx: &QuoteContext,
+    ) -> Vec<Option<RankedVenueQuote>> {
+        let pv = self.pair_view();
+        self.compute.par_map(requests, |&(ti, to, amt)| {
+            pv.best_quote_for_pair(ti, to, amt, ctx)
+        })
+    }
+
+    /// Evaluates unordered pool curves across multiple `(token_in, token_out)` pairs in parallel
+    /// using this store's [`ComputePool`] (no cross-pool sorting).
+    pub fn curves_for_pairs_par(
+        &self,
+        pairs: &[([u8; 20], [u8; 20])],
+        ctx: &QuoteContext,
+    ) -> Vec<Vec<(PoolKey, PoolCurve)>> {
+        let pv = self.pair_view();
+        self.compute.par_map(pairs, |&(ti, to)| {
+            let mut out = Vec::new();
+            pv.curves_for_pair_unordered_into_with_pool(
+                ti,
+                to,
+                ctx,
+                &ComputePool::inline(),
+                &mut out,
+            );
+            out
+        })
     }
 
     // ── Fork-safe ChainEvent & RPC Ingestion ─────────────────────────────────────────────────────
@@ -1950,21 +2175,182 @@ impl VenueStore {
             updated_pools: Vec::new(),
             rpc_refresh_needed: Vec::new(),
         };
-        // Clone each touched pool AT MOST ONCE per block (even across many logs/storage writes).
-        let mut working: HashMap<PoolIdx, Box<dyn VenuePool>> = HashMap::new();
         let mut commit_indices: Vec<PoolIdx> = Vec::new();
         let mut hook_events: Vec<(PoolIdx, TriggerCause)> = Vec::new();
         let check_hooks = !self.hooks.is_empty();
+        let buffered = self.buffered_storage.remove(&key);
+        let buffered_slice: &[(u64, StorageUpdate)] = buffered.as_deref().unwrap_or(&[]);
+        let active_logs: &[ChainLog] = if skip_logs { &[] } else { logs };
 
-        // 1. Replay any pre-Block buffered storage updates scoped to this proposal.
-        if let Some(buffered) = self.buffered_storage.remove(&key) {
-            for (_, upd) in buffered {
+        let try_parallel = self.compute.is_parallel()
+            && buffered_slice.len().saturating_add(active_logs.len())
+                >= self.compute.parallel_min_batch();
+
+        if try_parallel {
+            struct PoolBlockJob {
+                idx: PoolIdx,
+                pool: Box<dyn VenuePool>,
+                storage_indices: Vec<usize>,
+                log_indices: Vec<usize>,
+                track_hooks: bool,
+                updated: bool,
+                committed: bool,
+                stale_override: Option<bool>,
+                rpc_refreshes: Vec<&'static str>,
+                hooks: Vec<TriggerCause>,
+            }
+
+            let mut job_by_pool: HashMap<PoolIdx, usize> = HashMap::new();
+            let mut jobs: Vec<PoolBlockJob> = Vec::new();
+
+            for (s_idx, (_, upd)) in buffered_slice.iter().enumerate() {
+                if let Some(candidates) = self.addr_to_pools.get(&upd.address) {
+                    for &idx in candidates {
+                        let pos = *job_by_pool.entry(idx).or_insert_with(|| {
+                            let p = jobs.len();
+                            jobs.push(PoolBlockJob {
+                                idx,
+                                pool: next_pools[idx.0 as usize].clone_box(),
+                                storage_indices: Vec::new(),
+                                log_indices: Vec::new(),
+                                track_hooks: check_hooks && self.hooks.has_hooks_for(idx),
+                                updated: false,
+                                committed: false,
+                                stale_override: None,
+                                rpc_refreshes: Vec::new(),
+                                hooks: Vec::new(),
+                            });
+                            p
+                        });
+                        jobs[pos].storage_indices.push(s_idx);
+                    }
+                }
+            }
+            for (l_idx, log) in active_logs.iter().enumerate() {
+                let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+                let (slice_a, slice_b) = self.matching_pool_slices(log);
+                if slice_a.is_empty() && slice_b.is_empty() {
+                    continue;
+                }
+                for &idx in slice_a.iter().chain(slice_b.iter()) {
+                    let meta = &self.metas[idx.0 as usize];
+                    if !meta.subscribed_topics.is_empty()
+                        && !meta.subscribed_topics.contains(&topic0)
+                    {
+                        continue;
+                    }
+                    let pos = *job_by_pool.entry(idx).or_insert_with(|| {
+                        let p = jobs.len();
+                        jobs.push(PoolBlockJob {
+                            idx,
+                            pool: next_pools[idx.0 as usize].clone_box(),
+                            storage_indices: Vec::new(),
+                            log_indices: Vec::new(),
+                            track_hooks: check_hooks && self.hooks.has_hooks_for(idx),
+                            updated: false,
+                            committed: false,
+                            stale_override: None,
+                            rpc_refreshes: Vec::new(),
+                            hooks: Vec::new(),
+                        });
+                        p
+                    });
+                    jobs[pos].log_indices.push(l_idx);
+                }
+            }
+
+            // Distinct pools are 100% independent; each pool preserves its own exact intra-pool
+            // storage/log order while distinct pools execute concurrently across ComputePool!
+            self.compute.par_for_each_mut(&mut jobs, |_, job| {
+                for &s_idx in &job.storage_indices {
+                    let upd = &buffered_slice[s_idx].1;
+                    match job.pool.apply_storage_update(upd, &block_ctx) {
+                        VenueDeltaOutcome::Ignored => {}
+                        VenueDeltaOutcome::Updated { .. } => {
+                            job.updated = true;
+                            job.committed = true;
+                            if job.track_hooks {
+                                job.hooks.push(TriggerCause::StorageWrite { slot: upd.slot });
+                            }
+                        }
+                        VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                            job.stale_override = Some(true);
+                            job.committed = true;
+                            job.rpc_refreshes.push(reason);
+                        }
+                    }
+                }
+                for &l_idx in &job.log_indices {
+                    let log = &active_logs[l_idx];
+                    let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+                    match job.pool.apply_log(log, &block_ctx) {
+                        VenueDeltaOutcome::Ignored => {}
+                        VenueDeltaOutcome::Updated { event_tag } => {
+                            job.updated = true;
+                            job.committed = true;
+                            if job.pool.is_authoritative_log_event(event_tag)
+                                && job.pool.is_ready()
+                            {
+                                job.stale_override = Some(false);
+                            }
+                            if job.track_hooks {
+                                job.hooks.push(TriggerCause::Log { topic0, event_tag });
+                            }
+                        }
+                        VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                            job.stale_override = Some(true);
+                            job.committed = true;
+                            job.rpc_refreshes.push(reason);
+                        }
+                    }
+                }
+            });
+
+            let any_committed = jobs.iter().any(|j| j.committed);
+            let mut pools_slice = any_committed.then(|| Arc::make_mut(&mut next_pools));
+            for job in jobs {
+                let idx = job.idx;
+                let i = idx.0 as usize;
+                if job.updated {
+                    outcome.updated_pools.push(idx);
+                }
+                if job.committed {
+                    commit_indices.push(idx);
+                    if let Some(slice) = pools_slice.as_deref_mut() {
+                        slice[i] = Arc::from(job.pool);
+                    }
+                }
+                if let Some(is_stale) = job.stale_override {
+                    if next_stale[i] != is_stale {
+                        Arc::make_mut(&mut next_stale)[i] = is_stale;
+                    }
+                    if activate && let Some(ps) = self.poll_states.get_mut(i) {
+                        ps.needs_refresh = is_stale;
+                        if is_stale {
+                            ps.last_polled_ms = 0;
+                        }
+                    }
+                }
+                for reason in job.rpc_refreshes {
+                    outcome.rpc_refresh_needed.push((idx, reason));
+                }
+                for cause in job.hooks {
+                    hook_events.push((idx, cause));
+                }
+            }
+        } else {
+            // Single-threaded inline fast path (zero grouping overhead when compute_workers == 1
+            // or below parallel_min_batch).
+            let mut working: HashMap<PoolIdx, Box<dyn VenuePool>> = HashMap::new();
+
+            // 1. Replay any pre-Block buffered storage updates scoped to this proposal.
+            for (_, upd) in buffered_slice {
                 if let Some(candidates) = self.addr_to_pools.get(&upd.address) {
                     for &idx in candidates {
                         let pool = working
                             .entry(idx)
                             .or_insert_with(|| next_pools[idx.0 as usize].clone_box());
-                        match pool.apply_storage_update(&upd, &block_ctx) {
+                        match pool.apply_storage_update(upd, &block_ctx) {
                             VenueDeltaOutcome::Ignored => {}
                             VenueDeltaOutcome::Updated { .. } => {
                                 if !outcome.updated_pools.contains(&idx) {
@@ -1999,13 +2385,9 @@ impl VenueStore {
                     }
                 }
             }
-        }
 
-        // 2. Apply matching block logs via single-clone Copy-on-Write (untouched pools share Arc!).
-        //    For logs carrying `topics[1]`, dispatch singleton pools by `(manager, topics[1])` in
-        //    O(1) BEFORE cloning so multi-pool managers only clone the single matching pool.
-        if !skip_logs {
-            for log in logs {
+            // 2. Apply matching block logs via single-clone Copy-on-Write (untouched pools share Arc!).
+            for log in active_logs {
                 let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
                 let (slice_a, slice_b): (&[PoolIdx], &[PoolIdx]) = if log.topics.len() >= 2 {
                     let standalone = self
@@ -2067,8 +2449,6 @@ impl VenueStore {
                             }
                         }
                         VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
-                            // Fail closed immediately and retain any structural invalidation (e.g.
-                            // graduation or pause) applied by the model before returning.
                             if !next_stale[idx.0 as usize] {
                                 Arc::make_mut(&mut next_stale)[idx.0 as usize] = true;
                             }
@@ -2086,14 +2466,14 @@ impl VenueStore {
                     }
                 }
             }
-        }
 
-        // Commit pools that mutated (including structural invalidations returning NeedsRpcRefresh).
-        if !commit_indices.is_empty() {
-            let slice = Arc::make_mut(&mut next_pools);
-            for &idx in &commit_indices {
-                if let Some(boxed) = working.remove(&idx) {
-                    slice[idx.0 as usize] = Arc::from(boxed);
+            // Commit pools that mutated (including structural invalidations returning NeedsRpcRefresh).
+            if !commit_indices.is_empty() {
+                let slice = Arc::make_mut(&mut next_pools);
+                for &idx in &commit_indices {
+                    if let Some(boxed) = working.remove(&idx) {
+                        slice[idx.0 as usize] = Arc::from(boxed);
+                    }
                 }
             }
         }
@@ -2532,64 +2912,150 @@ impl VenueStore {
         };
         let mut next_pools = Arc::clone(&overlay.pools);
         let mut next_stale = Arc::clone(&overlay.stale_flags);
-        let mut working: HashMap<PoolIdx, Box<dyn VenuePool>> = HashMap::new();
-        let mut commit_indices: Vec<PoolIdx> = Vec::new();
         let mut outcome = VenueBlockApplyOutcome {
             proposal_key: Some(proposal_key),
             updated_pools: Vec::new(),
             rpc_refresh_needed: Vec::new(),
         };
 
-        for log in logs {
-            let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
-            let (slice_a, slice_b) = self.matching_pool_slices(log);
-            if slice_a.is_empty() && slice_b.is_empty() {
-                continue;
+        if self.compute.is_parallel() && logs.len() >= self.compute.parallel_min_batch() {
+            struct TxPoolJob {
+                idx: PoolIdx,
+                pool: Box<dyn VenuePool>,
+                log_indices: Vec<usize>,
+                updated: bool,
+                committed: bool,
+                stale_override: Option<bool>,
+                rpc_refreshes: Vec<&'static str>,
             }
-            for &idx in slice_a.iter().chain(slice_b.iter()) {
-                let meta = &self.metas[idx.0 as usize];
-                if !meta.subscribed_topics.is_empty()
-                    && !meta.subscribed_topics.contains(&topic0)
-                {
+            let mut job_by_pool: HashMap<PoolIdx, usize> = HashMap::new();
+            let mut jobs: Vec<TxPoolJob> = Vec::new();
+            for (l_idx, log) in logs.iter().enumerate() {
+                let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+                let (slice_a, slice_b) = self.matching_pool_slices(log);
+                if slice_a.is_empty() && slice_b.is_empty() {
                     continue;
                 }
-                let pool = working
-                    .entry(idx)
-                    .or_insert_with(|| next_pools[idx.0 as usize].clone_box());
-                match pool.apply_log(log, &effective_block) {
-                    VenueDeltaOutcome::Ignored => {}
-                    VenueDeltaOutcome::Updated { event_tag } => {
-                        if !outcome.updated_pools.contains(&idx) {
-                            outcome.updated_pools.push(idx);
+                for &idx in slice_a.iter().chain(slice_b.iter()) {
+                    let meta = &self.metas[idx.0 as usize];
+                    if !meta.subscribed_topics.is_empty()
+                        && !meta.subscribed_topics.contains(&topic0)
+                    {
+                        continue;
+                    }
+                    let pos = *job_by_pool.entry(idx).or_insert_with(|| {
+                        let p = jobs.len();
+                        jobs.push(TxPoolJob {
+                            idx,
+                            pool: next_pools[idx.0 as usize].clone_box(),
+                            log_indices: Vec::new(),
+                            updated: false,
+                            committed: false,
+                            stale_override: None,
+                            rpc_refreshes: Vec::new(),
+                        });
+                        p
+                    });
+                    jobs[pos].log_indices.push(l_idx);
+                }
+            }
+            self.compute.par_for_each_mut(&mut jobs, |_, job| {
+                for &l_idx in &job.log_indices {
+                    match job.pool.apply_log(&logs[l_idx], &effective_block) {
+                        VenueDeltaOutcome::Ignored => {}
+                        VenueDeltaOutcome::Updated { event_tag } => {
+                            job.updated = true;
+                            job.committed = true;
+                            if job.pool.is_authoritative_log_event(event_tag)
+                                && job.pool.is_ready()
+                            {
+                                job.stale_override = Some(false);
+                            }
                         }
-                        if !commit_indices.contains(&idx) {
-                            commit_indices.push(idx);
-                        }
-                        if pool.is_authoritative_log_event(event_tag)
-                            && pool.is_ready()
-                            && next_stale[idx.0 as usize]
-                        {
-                            Arc::make_mut(&mut next_stale)[idx.0 as usize] = false;
+                        VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                            job.stale_override = Some(true);
+                            job.committed = true;
+                            job.rpc_refreshes.push(reason);
                         }
                     }
-                    VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
-                        if !next_stale[idx.0 as usize] {
-                            Arc::make_mut(&mut next_stale)[idx.0 as usize] = true;
+                }
+            });
+            let any_committed = jobs.iter().any(|j| j.committed);
+            let mut pools_slice = any_committed.then(|| Arc::make_mut(&mut next_pools));
+            for job in jobs {
+                let idx = job.idx;
+                let i = idx.0 as usize;
+                if job.updated {
+                    outcome.updated_pools.push(idx);
+                }
+                if job.committed
+                    && let Some(slice) = pools_slice.as_deref_mut()
+                {
+                    slice[i] = Arc::from(job.pool);
+                }
+                if let Some(is_stale) = job.stale_override
+                    && next_stale[i] != is_stale
+                {
+                    Arc::make_mut(&mut next_stale)[i] = is_stale;
+                }
+                for reason in job.rpc_refreshes {
+                    outcome.rpc_refresh_needed.push((idx, reason));
+                }
+            }
+        } else {
+            let mut working: HashMap<PoolIdx, Box<dyn VenuePool>> = HashMap::new();
+            let mut commit_indices: Vec<PoolIdx> = Vec::new();
+            for log in logs {
+                let topic0 = log.topics.first().copied().unwrap_or([0u8; 32]);
+                let (slice_a, slice_b) = self.matching_pool_slices(log);
+                if slice_a.is_empty() && slice_b.is_empty() {
+                    continue;
+                }
+                for &idx in slice_a.iter().chain(slice_b.iter()) {
+                    let meta = &self.metas[idx.0 as usize];
+                    if !meta.subscribed_topics.is_empty()
+                        && !meta.subscribed_topics.contains(&topic0)
+                    {
+                        continue;
+                    }
+                    let pool = working
+                        .entry(idx)
+                        .or_insert_with(|| next_pools[idx.0 as usize].clone_box());
+                    match pool.apply_log(log, &effective_block) {
+                        VenueDeltaOutcome::Ignored => {}
+                        VenueDeltaOutcome::Updated { event_tag } => {
+                            if !outcome.updated_pools.contains(&idx) {
+                                outcome.updated_pools.push(idx);
+                            }
+                            if !commit_indices.contains(&idx) {
+                                commit_indices.push(idx);
+                            }
+                            if pool.is_authoritative_log_event(event_tag)
+                                && pool.is_ready()
+                                && next_stale[idx.0 as usize]
+                            {
+                                Arc::make_mut(&mut next_stale)[idx.0 as usize] = false;
+                            }
                         }
-                        if !commit_indices.contains(&idx) {
-                            commit_indices.push(idx);
+                        VenueDeltaOutcome::NeedsRpcRefresh(reason) => {
+                            if !next_stale[idx.0 as usize] {
+                                Arc::make_mut(&mut next_stale)[idx.0 as usize] = true;
+                            }
+                            if !commit_indices.contains(&idx) {
+                                commit_indices.push(idx);
+                            }
+                            outcome.rpc_refresh_needed.push((idx, reason));
                         }
-                        outcome.rpc_refresh_needed.push((idx, reason));
                     }
                 }
             }
-        }
 
-        if !commit_indices.is_empty() {
-            let slice = Arc::make_mut(&mut next_pools);
-            for &idx in &commit_indices {
-                if let Some(boxed) = working.remove(&idx) {
-                    slice[idx.0 as usize] = Arc::from(boxed);
+            if !commit_indices.is_empty() {
+                let slice = Arc::make_mut(&mut next_pools);
+                for &idx in &commit_indices {
+                    if let Some(boxed) = working.remove(&idx) {
+                        slice[idx.0 as usize] = Arc::from(boxed);
+                    }
                 }
             }
         }
@@ -2930,6 +3396,245 @@ impl VenueStore {
             self.hooks.evaluate_state(&transition);
         }
         Ok(true)
+    }
+
+    /// Applies a batch of RPC response payloads for multiple pools pinned to the same `block`,
+    /// decoding distinct pools concurrently via this store's [`ComputePool`] and committing the
+    /// entire wave in a single Copy-on-Write snapshot publication.
+    ///
+    /// Preserves all active-lineage, monotonic-height, registration-coverage, and fail-closed
+    /// decoding invariants of [`Self::apply_rpc_responses`].
+    pub fn apply_rpc_responses_batch(
+        &mut self,
+        block: &BlockContext,
+        updates: &[VenueRpcPoolUpdate],
+        now_ms: u64,
+    ) -> Vec<(PoolKey, Result<bool>)> {
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        if !self.compute.is_parallel() || updates.len() < self.compute.parallel_min_batch() {
+            return updates
+                .iter()
+                .map(|(k, resps)| (*k, self.apply_rpc_responses(*k, block, resps, now_ms)))
+                .collect();
+        }
+        if let Some(pk) = block.proposal_key {
+            if self.rejected_keys.contains(&pk) {
+                return updates.iter().map(|(k, _)| (*k, Ok(false))).collect();
+            }
+            let Some(active_k) = self.active_key else {
+                return updates.iter().map(|(k, _)| (*k, Ok(false))).collect();
+            };
+            if !self.nodes.contains_key(&pk) || !self.is_contiguous_descendant(active_k, pk) {
+                return updates.iter().map(|(k, _)| (*k, Ok(false))).collect();
+            }
+        }
+
+        let effective_block = if block.timestamp == 0 {
+            let ts = block
+                .proposal_key
+                .and_then(|pk| self.nodes.get(&pk))
+                .map(|n| n.block_timestamp)
+                .unwrap_or(self.active_timestamp);
+            BlockContext {
+                timestamp: ts,
+                ..*block
+            }
+        } else {
+            *block
+        };
+
+        struct RpcDecodeJob<'a> {
+            out_pos: usize,
+            idx: PoolIdx,
+            pool_key: PoolKey,
+            prev_pool: Arc<dyn VenuePool>,
+            cloned: Box<dyn VenuePool>,
+            was_stale: bool,
+            responses: &'a [(u32, Vec<u8>)],
+            result: Option<Result<(bool, bool, bool)>>,
+        }
+
+        let mut results: Vec<Option<(PoolKey, Result<bool>)>> =
+            (0..updates.len()).map(|_| None).collect();
+        let mut seen_pools: HashSet<PoolIdx> = HashSet::with_capacity(updates.len());
+        let mut duplicate_positions: Vec<usize> = Vec::new();
+        let mut jobs: Vec<RpcDecodeJob<'_>> = Vec::with_capacity(updates.len());
+
+        for (out_pos, (pool_key, responses)) in updates.iter().enumerate() {
+            let Some(idx) = self.index_of(*pool_key) else {
+                results[out_pos] = Some((*pool_key, Err(anyhow!("unknown pool key {pool_key:?}"))));
+                continue;
+            };
+            if !seen_pools.insert(idx) {
+                duplicate_positions.push(out_pos);
+                continue;
+            }
+            let prev_pool = Arc::clone(&self.active_pools[idx.0 as usize]);
+            let was_stale = self.is_pool_stale(idx);
+            let prev_updated = prev_pool.last_updated_block();
+            if prev_updated > 0 && block.block_number < prev_updated {
+                if was_stale {
+                    let ps = &mut self.poll_states[idx.0 as usize];
+                    ps.needs_refresh = true;
+                    ps.last_polled_ms = 0;
+                }
+                results[out_pos] = Some((*pool_key, Ok(false)));
+                continue;
+            }
+            if !self.snapshot_covers_registration(idx, block) {
+                if was_stale {
+                    let ps = &mut self.poll_states[idx.0 as usize];
+                    ps.needs_refresh = true;
+                    ps.last_polled_ms = 0;
+                }
+                results[out_pos] = Some((*pool_key, Ok(false)));
+                continue;
+            }
+            if let Some(pk) = block.proposal_key
+                && let Some(origin) = self.nodes.get(&pk)
+                && !Arc::ptr_eq(&origin.pools[idx.0 as usize], &prev_pool)
+            {
+                if was_stale {
+                    let ps = &mut self.poll_states[idx.0 as usize];
+                    ps.needs_refresh = true;
+                    ps.last_polled_ms = 0;
+                }
+                results[out_pos] = Some((*pool_key, Ok(false)));
+                continue;
+            }
+            if was_stale
+                && block.proposal_key.is_none()
+                && block.block_number > 0
+                && block.block_number < self.active_block_number
+            {
+                results[out_pos] = Some((*pool_key, Ok(false)));
+                continue;
+            }
+            jobs.push(RpcDecodeJob {
+                out_pos,
+                idx,
+                pool_key: *pool_key,
+                cloned: prev_pool.clone_box(),
+                prev_pool,
+                was_stale,
+                responses: responses.as_slice(),
+                result: None,
+            });
+        }
+
+        // Decode all eligible distinct pools concurrently across ComputePool.
+        self.compute.par_for_each_mut(&mut jobs, |_, job| {
+            let res = job
+                .cloned
+                .apply_rpc_responses(job.responses, &effective_block)
+                .map(|changed| {
+                    let now_ready = job.cloned.is_ready();
+                    let authoritative = job.cloned.is_authoritative_rpc_refresh(job.responses);
+                    (changed, now_ready, authoritative)
+                });
+            job.result = Some(res);
+        });
+
+        let mut any_published = false;
+        let mut need_meta_sync = false;
+        let mut hook_commits: Vec<RpcHookCommit> = Vec::new();
+
+        for job in jobs {
+            let idx = job.idx;
+            let i = idx.0 as usize;
+            match job.result.expect("every rpc decode job evaluated") {
+                Err(err) => {
+                    let ps = &mut self.poll_states[i];
+                    ps.last_polled_block = effective_block.block_number;
+                    ps.last_polled_ms = now_ms;
+                    ps.needs_refresh = true;
+                    let updated: Arc<dyn VenuePool> = if !job.cloned.is_ready() {
+                        Arc::from(job.cloned)
+                    } else {
+                        Arc::clone(&job.prev_pool)
+                    };
+                    self.commit_pool_update_on_lineage(
+                        idx,
+                        &job.prev_pool,
+                        &updated,
+                        true,
+                        effective_block.proposal_key,
+                    );
+                    any_published = true;
+                    results[job.out_pos] = Some((job.pool_key, Err(err)));
+                }
+                Ok((changed, now_ready, authoritative)) => {
+                    let new_stale = if job.was_stale {
+                        !(now_ready && authoritative)
+                    } else {
+                        !now_ready
+                    };
+                    let ps = &mut self.poll_states[i];
+                    ps.last_polled_block = effective_block.block_number;
+                    ps.last_polled_ms = now_ms;
+                    ps.needs_refresh = new_stale || !now_ready;
+
+                    let stale_changed = job.was_stale != new_stale;
+                    if !changed && !stale_changed {
+                        results[job.out_pos] = Some((job.pool_key, Ok(false)));
+                        continue;
+                    }
+                    let updated: Arc<dyn VenuePool> = Arc::from(job.cloned);
+                    self.commit_pool_update_on_lineage(
+                        idx,
+                        &job.prev_pool,
+                        &updated,
+                        new_stale,
+                        effective_block.proposal_key,
+                    );
+                    if updated.metadata().tokens != self.metas[i].tokens {
+                        need_meta_sync = true;
+                    }
+                    any_published = true;
+                    if changed && self.hooks.has_hooks_for(idx) {
+                        hook_commits.push((idx, job.pool_key, job.prev_pool, updated));
+                    }
+                    results[job.out_pos] = Some((job.pool_key, Ok(true)));
+                }
+            }
+        }
+
+        if need_meta_sync {
+            self.sync_metadata_and_pair_index();
+        }
+        if any_published {
+            self.bump_and_publish();
+        }
+        for (idx, pool_key, prev_pool, updated) in hook_commits {
+            let transition = PoolTransition {
+                pool_idx: idx,
+                pool_key,
+                block_number: effective_block.block_number,
+                block_timestamp: effective_block.timestamp,
+                proposal_key: effective_block.proposal_key.or(self.active_key),
+                cause: TriggerCause::RpcSnapshot,
+                prev: Some(prev_pool.as_ref()),
+                current: updated.as_ref(),
+                overrides: &self.overrides,
+            };
+            self.hooks.evaluate_state(&transition);
+        }
+
+        // Apply any duplicate updates for an already-seen pool sequentially in original order.
+        for pos in duplicate_positions {
+            let (pool_key, responses) = &updates[pos];
+            results[pos] = Some((
+                *pool_key,
+                self.apply_rpc_responses(*pool_key, block, responses, now_ms),
+            ));
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.expect("every batch item resolved"))
+            .collect()
     }
 
     /// Replaces a registered pool with an externally bootstrapped authoritative snapshot (e.g.,
@@ -3765,31 +4470,143 @@ impl<'a> PairQueryView<'a> {
         amount_in_raw: u128,
         ctx: &QuoteContext,
     ) -> Option<RankedVenueQuote> {
-        let req = QuoteRequest::new(token_in, token_out, amount_in_raw, *ctx);
-        let mut best: Option<RankedVenueQuote> = None;
-        for &idx in self.pools_for_pair(token_in, token_out) {
-            if self.is_pool_stale(idx) {
-                continue;
-            }
-            let Some(pool) = self.get_by_idx(idx) else {
-                continue;
-            };
-            if !pool.is_ready() {
-                continue;
-            }
-            if let Ok(quote) =
-                eval_quote_on(pool, false, self.active_clock, self.overrides, &req)
-                && quote.amount_out_raw > 0
-                && best.is_none_or(|b| quote.amount_out_raw > b.quote.amount_out_raw)
-            {
-                best = Some(RankedVenueQuote {
-                    pool_idx: idx,
-                    pool_key: pool.metadata().key,
-                    quote,
-                });
-            }
+        self.best_quote_for_pair_with_pool(
+            token_in,
+            token_out,
+            amount_in_raw,
+            ctx,
+            &ComputePool::inline(),
+        )
+    }
+
+    fn best_quote_for_pair_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        amount_in_raw: u128,
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+    ) -> Option<RankedVenueQuote> {
+        let candidates = self.pools_for_pair(token_in, token_out);
+        if candidates.is_empty() {
+            return None;
         }
-        best
+        let req = QuoteRequest::new(token_in, token_out, amount_in_raw, *ctx);
+        pool.par_fold_reduce(
+            candidates.len(),
+            || None::<RankedVenueQuote>,
+            |best, pos| {
+                let idx = candidates[pos];
+                if self.is_pool_stale(idx) {
+                    return;
+                }
+                let Some(venue) = self.get_by_idx(idx) else {
+                    return;
+                };
+                if !venue.is_ready() {
+                    return;
+                }
+                if let Ok(quote) =
+                    eval_quote_on(venue, false, self.active_clock, self.overrides, &req)
+                    && quote.amount_out_raw > 0
+                    && best.is_none_or(|b| quote.amount_out_raw > b.quote.amount_out_raw)
+                {
+                    *best = Some(RankedVenueQuote {
+                        pool_idx: idx,
+                        pool_key: venue.metadata().key,
+                        quote,
+                    });
+                }
+            },
+            |a, b| match (a, b) {
+                (Some(x), Some(y)) => {
+                    if y.quote.amount_out_raw > x.quote.amount_out_raw {
+                        Some(y)
+                    } else {
+                        Some(x)
+                    }
+                }
+                (Some(x), None) => Some(x),
+                (None, Some(y)) => Some(y),
+                (None, None) => None,
+            },
+        )
+    }
+
+    fn curves_for_pair_unordered_into_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        out.clear();
+        let candidates = self.pools_for_pair(token_in, token_out);
+        if candidates.is_empty() {
+            return;
+        }
+        if !pool.is_parallel() || candidates.len() < pool.parallel_min_batch() {
+            for &idx in candidates {
+                if self.is_pool_stale(idx) {
+                    continue;
+                }
+                let Some(venue) = self.get_by_idx(idx) else {
+                    continue;
+                };
+                if !venue.is_ready() {
+                    continue;
+                }
+                if let Ok(c) = eval_curve_on(
+                    venue,
+                    false,
+                    self.active_clock,
+                    self.overrides,
+                    token_in,
+                    token_out,
+                    ctx,
+                ) && c.r0 > 0.0
+                    && c.max_input_raw > 0
+                {
+                    out.push((venue.metadata().key, c));
+                }
+            }
+            return;
+        }
+        let collected = pool.par_fold_reduce(
+            candidates.len(),
+            Vec::new,
+            |acc, pos| {
+                let idx = candidates[pos];
+                if self.is_pool_stale(idx) {
+                    return;
+                }
+                let Some(venue) = self.get_by_idx(idx) else {
+                    return;
+                };
+                if !venue.is_ready() {
+                    return;
+                }
+                if let Ok(c) = eval_curve_on(
+                    venue,
+                    false,
+                    self.active_clock,
+                    self.overrides,
+                    token_in,
+                    token_out,
+                    ctx,
+                ) && c.r0 > 0.0
+                    && c.max_input_raw > 0
+                {
+                    acc.push((venue.metadata().key, c));
+                }
+            },
+            |mut a, b| {
+                a.extend(b);
+                a
+            },
+        );
+        out.extend(collected);
     }
 
     fn curves_for_pair_into(
@@ -3799,31 +4616,18 @@ impl<'a> PairQueryView<'a> {
         ctx: &QuoteContext,
         out: &mut Vec<(PoolKey, PoolCurve)>,
     ) {
-        out.clear();
-        for &idx in self.pools_for_pair(token_in, token_out) {
-            if self.is_pool_stale(idx) {
-                continue;
-            }
-            let Some(pool) = self.get_by_idx(idx) else {
-                continue;
-            };
-            if !pool.is_ready() {
-                continue;
-            }
-            if let Ok(c) = eval_curve_on(
-                pool,
-                false,
-                self.active_clock,
-                self.overrides,
-                token_in,
-                token_out,
-                ctx,
-            ) && c.r0 > 0.0
-                && c.max_input_raw > 0
-            {
-                out.push((pool.metadata().key, c));
-            }
-        }
+        self.curves_for_pair_into_with_pool(token_in, token_out, ctx, &ComputePool::inline(), out);
+    }
+
+    fn curves_for_pair_into_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        pool: &ComputePool,
+        out: &mut Vec<(PoolKey, PoolCurve)>,
+    ) {
+        self.curves_for_pair_unordered_into_with_pool(token_in, token_out, ctx, pool, out);
         out.sort_by(|a, b| b.1.r0.total_cmp(&a.1.r0));
     }
 
@@ -3834,38 +4638,63 @@ impl<'a> PairQueryView<'a> {
         ctx: &QuoteContext,
         exclude_address: Option<[u8; 20]>,
     ) -> Vec<MooseLaneDepth> {
+        self.moose_lanes_for_pair_with_pool(
+            token_in,
+            token_out,
+            ctx,
+            exclude_address,
+            &ComputePool::inline(),
+        )
+    }
+
+    fn moose_lanes_for_pair_with_pool(
+        &self,
+        token_in: [u8; 20],
+        token_out: [u8; 20],
+        ctx: &QuoteContext,
+        exclude_address: Option<[u8; 20]>,
+        pool: &ComputePool,
+    ) -> Vec<MooseLaneDepth> {
         let candidates = self.pools_for_pair(token_in, token_out);
         if candidates.is_empty() {
             return Vec::new();
         }
-        let mut curves = Vec::new();
-        for &idx in candidates {
-            if self.is_pool_stale(idx) {
-                continue;
-            }
-            let Some(pool) = self.get_by_idx(idx) else {
-                continue;
-            };
-            if exclude_address.is_some_and(|ex| pool.metadata().key.primary_address() == ex) {
-                continue;
-            }
-            if !pool.is_ready() {
-                continue;
-            }
-            if let Ok(c) = eval_curve_on(
-                pool,
-                false,
-                self.active_clock,
-                self.overrides,
-                token_in,
-                token_out,
-                ctx,
-            ) && c.r0 > 0.0
-                && c.max_input_raw > 0
-            {
-                curves.push(c);
-            }
-        }
+        let mut curves = pool.par_fold_reduce(
+            candidates.len(),
+            Vec::new,
+            |acc, pos| {
+                let idx = candidates[pos];
+                if self.is_pool_stale(idx) {
+                    return;
+                }
+                let Some(venue) = self.get_by_idx(idx) else {
+                    return;
+                };
+                if exclude_address.is_some_and(|ex| venue.metadata().key.primary_address() == ex) {
+                    return;
+                }
+                if !venue.is_ready() {
+                    return;
+                }
+                if let Ok(c) = eval_curve_on(
+                    venue,
+                    false,
+                    self.active_clock,
+                    self.overrides,
+                    token_in,
+                    token_out,
+                    ctx,
+                ) && c.r0 > 0.0
+                    && c.max_input_raw > 0
+                {
+                    acc.push(c);
+                }
+            },
+            |mut a, b| {
+                a.extend(b);
+                a
+            },
+        );
         if curves.is_empty() {
             return Vec::new();
         }

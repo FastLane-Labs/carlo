@@ -68,14 +68,23 @@ pub struct DirectMarketPacket {
     pub stale_override: Option<bool>,
 }
 
+#[derive(Clone)]
+enum DirectPacketTarget {
+    Inline {
+        direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
+        event_tx: EventSender,
+        wake_armed: Arc<AtomicBool>,
+        dropped: Arc<AtomicU64>,
+    },
+    Sharded(Arc<crate::sharded_processor::ShardedDirectRouter>),
+}
+
 /// Zero-allocation, lock-free sender pushing [`DirectMarketPacket`]s straight into Core's inline
-/// Monte ring buffer (no `Box<dyn Any>` allocation per packet, micro-batch coalesced by Core).
+/// Monte ring buffer or directly into the owning [`crate::ShardedMonteSignalProcessor`] shard
+/// thread(s) (no `Box<dyn Any>` allocation per packet, micro-batch coalesced).
 #[derive(Clone)]
 pub struct DirectPacketSender {
-    direct_tx: crossbeam_channel::Sender<DirectMarketPacket>,
-    event_tx: EventSender,
-    wake_armed: Arc<AtomicBool>,
-    dropped: Arc<AtomicU64>,
+    target: DirectPacketTarget,
 }
 
 impl DirectPacketSender {
@@ -85,10 +94,20 @@ impl DirectPacketSender {
         wake_armed: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            direct_tx,
-            event_tx,
-            wake_armed,
-            dropped: Arc::new(AtomicU64::new(0)),
+            target: DirectPacketTarget::Inline {
+                direct_tx,
+                event_tx,
+                wake_armed,
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+        }
+    }
+
+    pub(crate) fn from_sharded(
+        router: Arc<crate::sharded_processor::ShardedDirectRouter>,
+    ) -> Self {
+        Self {
+            target: DirectPacketTarget::Sharded(router),
         }
     }
 
@@ -101,19 +120,26 @@ impl DirectPacketSender {
     /// book snapshot).
     #[inline]
     pub fn try_send(&self, msg: DirectMarketPacket) -> bool {
-        match self.direct_tx.try_send(msg) {
-            Ok(()) => {
-                if self.wake_armed.load(Ordering::SeqCst)
-                    && self.wake_armed.swap(false, Ordering::SeqCst)
-                {
-                    let _ = self.event_tx.try_send(Event::Wake);
+        match &self.target {
+            DirectPacketTarget::Inline {
+                direct_tx,
+                event_tx,
+                wake_armed,
+                dropped,
+            } => match direct_tx.try_send(msg) {
+                Ok(()) => {
+                    if wake_armed.load(Ordering::SeqCst) && wake_armed.swap(false, Ordering::SeqCst)
+                    {
+                        let _ = event_tx.try_send(Event::Wake);
+                    }
+                    true
                 }
-                true
-            }
-            Err(_) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+                Err(_) => {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            },
+            DirectPacketTarget::Sharded(router) => router.route_direct(msg),
         }
     }
 
@@ -128,7 +154,10 @@ impl DirectPacketSender {
 
     #[inline]
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        match &self.target {
+            DirectPacketTarget::Inline { dropped, .. } => dropped.load(Ordering::Relaxed),
+            DirectPacketTarget::Sharded(router) => router.dropped_count(),
+        }
     }
 }
 
@@ -846,6 +875,15 @@ impl MonteSignalProcessor {
     #[inline]
     fn feed_healthy_at(&self, idx: FeedIndex, requires_book: bool) -> bool {
         feed_healthy_in_engine(&self.engine, idx, requires_book)
+    }
+
+    pub(crate) fn output_local_slots(&self) -> Vec<ResolvedSlot> {
+        self.outputs.iter().map(|o| o.slot).collect()
+    }
+
+    pub(crate) fn feed_healthy_by_pos(&self, pos: usize) -> Option<bool> {
+        let &(idx_opt, req_book) = self.feed_health_indices.get(pos)?;
+        Some(idx_opt.is_some_and(|idx| self.feed_healthy_at(idx, req_book)))
     }
 
     #[inline]
