@@ -57,16 +57,18 @@ impl Drop for InWaveGuard {
 struct CachePadded<T>(T);
 
 /// Resolves a configured worker count into an effective total concurrency (`1..=MAX_COMPUTE_WORKERS`):
-/// - `0` auto-detects `std::thread::available_parallelism()`,
+/// - `0` auto-detects available parallelism while reserving half of logical cores as headroom for
+///   Tokio I/O, broadcaster, and OS scheduling (`1` on 1–2 core hosts, `(cores / 2).max(2)` above),
 /// - `1` selects strictly inline single-threaded execution,
 /// - `2..=64` selects explicit multi-threaded execution (including the caller thread).
 #[inline]
 pub fn resolve_worker_count(configured: usize) -> usize {
     if configured == 0 {
-        std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, MAX_COMPUTE_WORKERS)
+            .unwrap_or(1);
+        let auto = if avail <= 2 { 1 } else { (avail / 2).max(2) };
+        auto.clamp(1, MAX_COMPUTE_WORKERS)
     } else {
         configured.clamp(1, MAX_COMPUTE_WORKERS)
     }
@@ -108,20 +110,54 @@ struct WaveDescriptor {
 unsafe impl Send for WaveDescriptor {}
 unsafe impl Sync for WaveDescriptor {}
 
-struct WakeState {
-    closed: bool,
+const FAST_SPIN_POLLS_PER_CLOCK_CHECK: usize = 64;
+
+/// Per-worker cache-line-padded wake slot so small waves only wake the exact subset of background
+/// workers needed (`active_bg <= bg_workers`) with zero false sharing or global wake-lock
+/// contention.
+#[repr(align(64))]
+struct WorkerWakeSlot {
+    gen_num: AtomicU64,
+    parked: AtomicBool,
+    lock: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WorkerWakeSlot {
+    fn new() -> Self {
+        Self {
+            gen_num: AtomicU64::new(0),
+            parked: AtomicBool::new(false),
+            lock: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn wake_for_wave(&self) {
+        let next = self.gen_num.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        self.gen_num.store(next, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) {
+            let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut closed = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        *closed = true;
+        self.cv.notify_one();
+    }
 }
 
 struct ComputePoolShared {
     total_workers: usize,
     bg_workers: usize,
     spin_window: Duration,
+    closed: CachePadded<AtomicBool>,
     caller_lock: Mutex<()>,
     wave: UnsafeCell<WaveDescriptor>,
-    fast_gen: CachePadded<AtomicU64>,
-    parked_workers: CachePadded<AtomicUsize>,
-    wake_lock: Mutex<WakeState>,
-    wake_cv: Condvar,
+    worker_slots: Box<[WorkerWakeSlot]>,
     remaining_bg: CachePadded<AtomicUsize>,
     caller_parked: CachePadded<AtomicBool>,
     done_lock: Mutex<()>,
@@ -129,7 +165,7 @@ struct ComputePoolShared {
 }
 
 // SAFETY: Access to `wave` is strictly synchronized by `caller_lock` on the writer side and the
-// `fast_gen` (Release/SeqCst -> Acquire) + `remaining_bg` (SeqCst -> Acquire) wave barrier.
+// per-worker `gen_num` (SeqCst -> Acquire) + `remaining_bg` (SeqCst -> Acquire) wave barrier.
 unsafe impl Sync for ComputePoolShared {}
 unsafe impl Send for ComputePoolShared {}
 
@@ -139,12 +175,21 @@ impl ComputePoolShared {
             return;
         }
         if !self.spin_window.is_zero() {
-            let spin_until = Instant::now() + self.spin_window;
-            while Instant::now() < spin_until {
+            // Fast syscall-free burst covers sub-microsecond waves without touching `Instant::now()`.
+            for _ in 0..FAST_SPIN_POLLS_PER_CLOCK_CHECK {
                 if self.remaining_bg.0.load(Ordering::Acquire) == 0 {
                     return;
                 }
                 std::hint::spin_loop();
+            }
+            let spin_until = Instant::now() + self.spin_window;
+            while Instant::now() < spin_until {
+                for _ in 0..FAST_SPIN_POLLS_PER_CLOCK_CHECK {
+                    if self.remaining_bg.0.load(Ordering::Acquire) == 0 {
+                        return;
+                    }
+                    std::hint::spin_loop();
+                }
             }
         }
         let mut guard = self.done_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -158,43 +203,59 @@ impl ComputePoolShared {
         self.caller_parked.0.store(false, Ordering::SeqCst);
     }
 
-    fn worker_loop(&self, worker_id: usize) {
+    fn worker_loop(&self, bg_idx: usize) {
         let _in_wave = InWaveGuard::enter();
+        let worker_id = bg_idx + 1;
+        let slot = &self.worker_slots[bg_idx];
         let mut seen_gen: u64 = 0;
 
         loop {
-            let mut cur_gen = self.fast_gen.0.load(Ordering::Acquire);
+            let mut cur_gen = slot.gen_num.load(Ordering::Acquire);
             if cur_gen == seen_gen {
                 if !self.spin_window.is_zero() {
-                    let spin_until = Instant::now() + self.spin_window;
-                    while Instant::now() < spin_until {
-                        cur_gen = self.fast_gen.0.load(Ordering::Acquire);
-                        if cur_gen != seen_gen {
+                    for _ in 0..FAST_SPIN_POLLS_PER_CLOCK_CHECK {
+                        cur_gen = slot.gen_num.load(Ordering::Acquire);
+                        if cur_gen != seen_gen || self.closed.0.load(Ordering::Acquire) {
                             break;
                         }
                         std::hint::spin_loop();
                     }
+                    if cur_gen == seen_gen && !self.closed.0.load(Ordering::Acquire) {
+                        let spin_until = Instant::now() + self.spin_window;
+                        while Instant::now() < spin_until {
+                            for _ in 0..FAST_SPIN_POLLS_PER_CLOCK_CHECK {
+                                cur_gen = slot.gen_num.load(Ordering::Acquire);
+                                if cur_gen != seen_gen || self.closed.0.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            if cur_gen != seen_gen || self.closed.0.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
                 }
                 if cur_gen == seen_gen {
-                    let mut st = self.wake_lock.lock().unwrap_or_else(|p| p.into_inner());
-                    self.parked_workers.0.fetch_add(1, Ordering::SeqCst);
+                    let mut closed = slot.lock.lock().unwrap_or_else(|p| p.into_inner());
+                    slot.parked.store(true, Ordering::SeqCst);
                     loop {
-                        cur_gen = self.fast_gen.0.load(Ordering::SeqCst);
-                        if cur_gen != seen_gen || st.closed {
+                        cur_gen = slot.gen_num.load(Ordering::SeqCst);
+                        if cur_gen != seen_gen || *closed {
                             break;
                         }
-                        st = self.wake_cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                        closed = slot.cv.wait(closed).unwrap_or_else(|p| p.into_inner());
                     }
-                    self.parked_workers.0.fetch_sub(1, Ordering::SeqCst);
-                    let closed = st.closed;
-                    drop(st);
-                    if cur_gen == seen_gen && closed {
+                    slot.parked.store(false, Ordering::Relaxed);
+                    let is_closed = *closed;
+                    drop(closed);
+                    if cur_gen == seen_gen && is_closed {
                         return;
                     }
                 }
             }
 
-            // SAFETY: `cur_gen != seen_gen` synchronized-with caller's `fast_gen.store(SeqCst)`
+            // SAFETY: `cur_gen != seen_gen` synchronized-with caller's `gen_num.store(SeqCst)`
             // after writing `self.wave`. Caller will not overwrite `self.wave` or drop the pointee
             // until `remaining_bg` reaches `0`.
             let desc = unsafe { *self.wave.get() };
@@ -220,14 +281,9 @@ struct ComputePoolInner {
 
 impl Drop for ComputePoolInner {
     fn drop(&mut self) {
-        {
-            let mut st = self
-                .shared
-                .wake_lock
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            st.closed = true;
-            self.shared.wake_cv.notify_all();
+        self.shared.closed.0.store(true, Ordering::Release);
+        for slot in &self.shared.worker_slots {
+            slot.close();
         }
         for h in self.handles.drain(..) {
             let _ = h.join();
@@ -299,42 +355,67 @@ impl ComputePool {
             };
         }
         let bg_workers = total_workers - 1;
+        let worker_slots: Box<[WorkerWakeSlot]> =
+            (0..bg_workers).map(|_| WorkerWakeSlot::new()).collect();
         let shared = Arc::new(ComputePoolShared {
             total_workers,
             bg_workers,
             spin_window: cfg.spin_window,
+            closed: CachePadded(AtomicBool::new(false)),
             caller_lock: Mutex::new(()),
             wave: UnsafeCell::new(WaveDescriptor {
                 run_fn: noop_wave,
                 ctx_ptr: std::ptr::null(),
             }),
-            fast_gen: CachePadded(AtomicU64::new(0)),
-            parked_workers: CachePadded(AtomicUsize::new(0)),
-            wake_lock: Mutex::new(WakeState { closed: false }),
-            wake_cv: Condvar::new(),
+            worker_slots,
             remaining_bg: CachePadded(AtomicUsize::new(0)),
             caller_parked: CachePadded(AtomicBool::new(false)),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
         });
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::thread::Result<()>>(bg_workers);
         let mut handles = Vec::with_capacity(bg_workers);
         for idx in 0..bg_workers {
             let shared_c = Arc::clone(&shared);
             let hook_c = on_worker_start.clone();
+            let tx_c = ready_tx.clone();
             let name = format!("{}-{idx}", cfg.thread_name_prefix);
             let jh = std::thread::Builder::new()
                 .name(name)
                 .spawn(move || {
-                    if let Some(hook) = hook_c {
-                        hook(idx);
+                    let init_res = match hook_c {
+                        Some(hook) => std::panic::catch_unwind(AssertUnwindSafe(|| hook(idx))),
+                        None => Ok(()),
+                    };
+                    let ok = init_res.is_ok();
+                    let _ = tx_c.send(init_res);
+                    if ok {
+                        shared_c.worker_loop(idx);
                     }
-                    shared_c.worker_loop(idx + 1);
                 })
                 .expect("failed spawning carlo compute worker thread");
             handles.push(jh);
         }
+        drop(ready_tx);
+        let inner = ComputePoolInner { shared, handles };
+        let mut startup_panic: Option<Box<dyn Any + Send + 'static>> = None;
+        for _ in 0..bg_workers {
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(payload)) if startup_panic.is_none() => startup_panic = Some(payload),
+                Ok(Err(_)) => {}
+                Err(_) if startup_panic.is_none() => {
+                    startup_panic = Some(Box::new("carlo compute worker exited during startup"));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(payload) = startup_panic {
+            drop(inner);
+            std::panic::resume_unwind(payload);
+        }
         Self {
-            inner: Some(Arc::new(ComputePoolInner { shared, handles })),
+            inner: Some(Arc::new(inner)),
             min_batch,
         }
     }
@@ -357,12 +438,14 @@ impl ComputePool {
         self.min_batch
     }
 
-    /// Dispatches a type-erased wave across `shared` + caller, or runs inline if nested/busy.
+    /// Dispatches a type-erased wave across up to `requested_bg` background workers + caller, or
+    /// runs inline if nested/busy or `requested_bg == 0`.
     ///
     /// # Safety
     /// `ctx_ptr` must point to a `Sync` context valid for the entire duration of this call.
     unsafe fn dispatch_wave<FInline>(
         &self,
+        requested_bg: usize,
         run_fn: fn(*const (), usize),
         ctx_ptr: *const (),
         inline_fallback: FInline,
@@ -373,7 +456,8 @@ impl ComputePool {
             inline_fallback();
             return;
         };
-        if IN_COMPUTE_WAVE.with(Cell::get) {
+        let active_bg = requested_bg.min(inner.shared.bg_workers);
+        if active_bg == 0 || IN_COMPUTE_WAVE.with(Cell::get) {
             inline_fallback();
             return;
         }
@@ -391,15 +475,12 @@ impl ComputePool {
         shared
             .remaining_bg
             .0
-            .store(shared.bg_workers, Ordering::Release);
-        let next_gen = shared.fast_gen.0.load(Ordering::Relaxed).wrapping_add(1).max(1);
-        shared.fast_gen.0.store(next_gen, Ordering::SeqCst);
-        if shared.parked_workers.0.load(Ordering::SeqCst) > 0 {
-            let _g = shared.wake_lock.lock().unwrap_or_else(|p| p.into_inner());
-            shared.wake_cv.notify_all();
+            .store(active_bg, Ordering::Release);
+        for slot in &shared.worker_slots[..active_bg] {
+            slot.wake_for_wave();
         }
 
-        // Guard guarantees all background workers finish reading `ctx_ptr` even if caller unwinds.
+        // Guard guarantees all woken background workers finish reading `ctx_ptr` even on unwind.
         let _barrier = WaveBarrierGuard(shared);
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             run_fn(ctx_ptr, 0);
@@ -436,8 +517,9 @@ impl ComputePool {
         let chunk_size = if len <= total_workers.saturating_mul(2) {
             1
         } else {
-            (len / total_workers.saturating_mul(4)).max(1)
+            (len / total_workers.saturating_mul(2)).max(1)
         };
+        let requested_bg = len.div_ceil(chunk_size).saturating_sub(1);
 
         struct SliceWaveCtx<'a, T, F> {
             ptr: *mut T,
@@ -493,6 +575,7 @@ impl ComputePool {
         // SAFETY: `ctx` lives on the stack until `dispatch_wave` completes its `WaveBarrierGuard`.
         unsafe {
             self.dispatch_wave(
+                requested_bg,
                 run_slice_wave::<T, F>,
                 (&raw const ctx).cast::<()>(),
                 || {
@@ -608,14 +691,74 @@ impl ComputePool {
         let chunk_size = if len <= total_workers.saturating_mul(2) {
             1
         } else {
-            (len / total_workers.saturating_mul(4)).max(1)
+            (len / total_workers.saturating_mul(2)).max(1)
         };
+        let active_bg = len
+            .div_ceil(chunk_size)
+            .saturating_sub(1)
+            .min(total_workers.saturating_sub(1));
+        let active_total = active_bg + 1;
+
+        struct StackAccSlots<Acc> {
+            slots: [std::mem::MaybeUninit<CachePadded<UnsafeCell<Option<Acc>>>>;
+                MAX_COMPUTE_WORKERS],
+            init_count: usize,
+        }
+        impl<Acc> StackAccSlots<Acc> {
+            #[inline]
+            fn new(count: usize) -> Self {
+                debug_assert!(count <= MAX_COMPUTE_WORKERS);
+                let mut slots = [const { std::mem::MaybeUninit::uninit() }; MAX_COMPUTE_WORKERS];
+                for slot in &mut slots[..count] {
+                    slot.write(CachePadded(UnsafeCell::new(None)));
+                }
+                Self {
+                    slots,
+                    init_count: count,
+                }
+            }
+            #[inline]
+            unsafe fn slot_ptr(&self, idx: usize) -> *mut Option<Acc> {
+                debug_assert!(idx < self.init_count);
+                // SAFETY: `0..self.init_count` are initialized in `new` and valid until `Drop`.
+                unsafe { self.slots[idx].assume_init_ref().0.get() }
+            }
+            #[inline]
+            fn fold_into<I: Fn() -> Acc, R: Fn(Acc, Acc) -> Acc>(
+                self,
+                identity: I,
+                reduce: R,
+            ) -> Acc {
+                let mut merged: Option<Acc> = None;
+                for slot in &self.slots[..self.init_count] {
+                    // SAFETY: `0..self.init_count` are initialized and all workers have exited.
+                    let taken = unsafe { (*slot.assume_init_ref().0.get()).take() };
+                    if let Some(acc) = taken {
+                        merged = Some(match merged {
+                            Some(cur) => reduce(cur, acc),
+                            None => acc,
+                        });
+                    }
+                }
+                merged.unwrap_or_else(identity)
+            }
+        }
+        impl<Acc> Drop for StackAccSlots<Acc> {
+            fn drop(&mut self) {
+                let count = self.init_count;
+                self.init_count = 0;
+                for slot in &mut self.slots[..count] {
+                    // SAFETY: `0..count` were initialized in `new` and are dropped once here.
+                    unsafe { slot.assume_init_drop() };
+                }
+            }
+        }
 
         struct FoldWaveCtx<'a, Acc, I, F> {
             len: usize,
             chunk_size: usize,
             next_idx: CachePadded<AtomicUsize>,
-            worker_accs: Vec<CachePadded<UnsafeCell<Option<Acc>>>>,
+            worker_accs: StackAccSlots<Acc>,
             identity: &'a I,
             fold: &'a F,
             panic_slot: Mutex<Option<Box<dyn Any + Send + 'static>>>,
@@ -647,9 +790,9 @@ impl ComputePool {
                     }
                 }
                 if let Some(acc) = local {
-                    // SAFETY: `worker_id` is unique (`0` for caller, `1..total_workers` for bg).
+                    // SAFETY: `worker_id` is unique (`0` for caller, `1..=active_bg` for bg).
                     unsafe {
-                        *ctx.worker_accs[worker_id].0.get() = Some(acc);
+                        *ctx.worker_accs.slot_ptr(worker_id) = Some(acc);
                     }
                 }
             }));
@@ -662,15 +805,11 @@ impl ComputePool {
             }
         }
 
-        let mut worker_accs = Vec::with_capacity(total_workers);
-        for _ in 0..total_workers {
-            worker_accs.push(CachePadded(UnsafeCell::new(None)));
-        }
         let ctx = FoldWaveCtx {
             len,
             chunk_size,
             next_idx: CachePadded(AtomicUsize::new(0)),
-            worker_accs,
+            worker_accs: StackAccSlots::new(active_total),
             identity: &identity,
             fold: &fold,
             panic_slot: Mutex::new(None),
@@ -679,6 +818,7 @@ impl ComputePool {
         // SAFETY: `ctx` stays pinned on stack until `WaveBarrierGuard` finishes all bg workers.
         unsafe {
             self.dispatch_wave(
+                active_bg,
                 run_fold_wave::<Acc, I, F>,
                 (&raw const ctx).cast::<()>(),
                 || {
@@ -700,16 +840,7 @@ impl ComputePool {
         if let Some(acc) = fallback_acc {
             return acc;
         }
-        let mut merged: Option<Acc> = None;
-        for cell in ctx.worker_accs {
-            if let Some(acc) = cell.0.into_inner() {
-                merged = Some(match merged {
-                    Some(cur) => reduce(cur, acc),
-                    None => acc,
-                });
-            }
-        }
-        merged.unwrap_or_else(identity)
+        ctx.worker_accs.fold_into(identity, reduce)
     }
 
     /// Runs `op_a` on the calling thread concurrently with `op_b` on a background compute worker
@@ -788,21 +919,9 @@ impl ComputePool {
                 ctx_ptr: (&raw const ctx).cast::<()>(),
             };
         }
-        shared
-            .remaining_bg
-            .0
-            .store(shared.bg_workers, Ordering::Release);
-        let next_gen = shared
-            .fast_gen
-            .0
-            .load(Ordering::Relaxed)
-            .wrapping_add(1)
-            .max(1);
-        shared.fast_gen.0.store(next_gen, Ordering::SeqCst);
-        if shared.parked_workers.0.load(Ordering::SeqCst) > 0 {
-            let _g = shared.wake_lock.lock().unwrap_or_else(|p| p.into_inner());
-            shared.wake_cv.notify_all();
-        }
+        // `join` only needs 1 background worker (`worker_slots[0]`); keep all other workers asleep!
+        shared.remaining_bg.0.store(1, Ordering::Release);
+        shared.worker_slots[0].wake_for_wave();
 
         {
             let _barrier = WaveBarrierGuard(shared);
@@ -1018,5 +1137,28 @@ mod tests {
             |a, b| a + b,
         );
         assert_eq!(sum, (0..100).sum::<usize>());
+    }
+
+    #[test]
+    fn worker_start_hook_panic_propagates_cleanly_without_deadlock() {
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            ComputePool::with_worker_start_hook(
+                ComputePoolConfig {
+                    workers: 4,
+                    min_batch: 2,
+                    spin_window: Duration::from_micros(10),
+                    ..ComputePoolConfig::default()
+                },
+                Some(Arc::new(|idx| {
+                    if idx == 1 {
+                        panic!("intentional worker start hook failure");
+                    }
+                })),
+            )
+        }));
+        assert!(
+            caught.is_err(),
+            "panicking startup hook must fail pool construction instead of returning a broken pool"
+        );
     }
 }

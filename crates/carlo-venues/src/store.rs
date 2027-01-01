@@ -3413,11 +3413,9 @@ impl VenueStore {
         if updates.is_empty() {
             return Vec::new();
         }
-        if !self.compute.is_parallel() || updates.len() < self.compute.parallel_min_batch() {
-            return updates
-                .iter()
-                .map(|(k, resps)| (*k, self.apply_rpc_responses(*k, block, resps, now_ms)))
-                .collect();
+        if updates.len() == 1 {
+            let (k, resps) = &updates[0];
+            return vec![(*k, self.apply_rpc_responses(*k, block, resps, now_ms))];
         }
         if let Some(pk) = block.proposal_key {
             if self.rejected_keys.contains(&pk) {
@@ -4491,9 +4489,14 @@ impl<'a> PairQueryView<'a> {
         if candidates.is_empty() {
             return None;
         }
+        // Single-pair read-only quote evaluations can be sub-microsecond per pool (e.g. V2), so
+        // scale the fan-out floor above `parallel_min_batch` (default 4 * 8 = 32 pools) to avoid
+        // paying cross-core dispatch latency on small candidate lists.
+        let min_batch = pool.parallel_min_batch().saturating_mul(8);
         let req = QuoteRequest::new(token_in, token_out, amount_in_raw, *ctx);
-        pool.par_fold_reduce(
+        pool.par_fold_reduce_with_min_batch(
             candidates.len(),
+            min_batch,
             || None::<RankedVenueQuote>,
             |best, pos| {
                 let idx = candidates[pos];
@@ -4520,7 +4523,10 @@ impl<'a> PairQueryView<'a> {
             },
             |a, b| match (a, b) {
                 (Some(x), Some(y)) => {
-                    if y.quote.amount_out_raw > x.quote.amount_out_raw {
+                    if y.quote.amount_out_raw > x.quote.amount_out_raw
+                        || (y.quote.amount_out_raw == x.quote.amount_out_raw
+                            && y.pool_idx.0 < x.pool_idx.0)
+                    {
                         Some(y)
                     } else {
                         Some(x)
@@ -4546,7 +4552,8 @@ impl<'a> PairQueryView<'a> {
         if candidates.is_empty() {
             return;
         }
-        if !pool.is_parallel() || candidates.len() < pool.parallel_min_batch() {
+        let min_batch = pool.parallel_min_batch().saturating_mul(8);
+        if !pool.is_parallel() || candidates.len() < min_batch {
             for &idx in candidates {
                 if self.is_pool_stale(idx) {
                     continue;
@@ -4573,8 +4580,9 @@ impl<'a> PairQueryView<'a> {
             }
             return;
         }
-        let collected = pool.par_fold_reduce(
+        let collected = pool.par_fold_reduce_with_min_batch(
             candidates.len(),
+            min_batch,
             Vec::new,
             |acc, pos| {
                 let idx = candidates[pos];

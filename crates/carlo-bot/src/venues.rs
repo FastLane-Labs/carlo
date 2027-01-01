@@ -91,7 +91,6 @@ impl VenueRpcPoller {
             let tag_str = fallback_block_tag.to_owned();
             let sem_c = Arc::clone(&sem);
             join_set.spawn(async move {
-                let _permit = sem_c.acquire_owned().await.ok()?;
                 let chunks: Vec<Vec<RpcCallSpec>> = req
                     .calls
                     .chunks(batch_size)
@@ -99,10 +98,11 @@ impl VenueRpcPoller {
                     .collect();
                 let pool_key = req.pool_key;
 
-                // Fast path: 1 chunk avoids nested JoinSet overhead.
+                // Fast path: 1 chunk avoids nested JoinSet overhead while honoring `max_concurrency`.
                 if chunks.len() <= 1 {
                     let mut responses = Vec::with_capacity(req.calls.len());
                     if let Some(chunk) = chunks.into_iter().next() {
+                        let _permit = sem_c.acquire_owned().await.ok()?;
                         let part =
                             execute_pool_chunk(&rpc_c, pool_key, chunk, block_hash, &tag_str)
                                 .await?;
@@ -114,13 +114,16 @@ impl VenueRpcPoller {
                     });
                 }
 
-                // Multi-chunk pool: execute chunks concurrently against the same pinned block_hash
-                // and reassemble responses in deterministic declaration order.
+                // Multi-chunk pool: execute chunks concurrently against the same pinned block_hash,
+                // acquiring one permit per in-flight chunk so total concurrent RPCs across all
+                // pools and chunks never exceed `self.max_concurrency`.
                 let mut chunk_set = JoinSet::new();
                 for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
                     let rpc_chunk = rpc_c.clone();
                     let tag_chunk = tag_str.clone();
+                    let sem_chunk = Arc::clone(&sem_c);
                     chunk_set.spawn(async move {
+                        let _permit = sem_chunk.acquire_owned().await.ok()?;
                         let res = execute_pool_chunk(
                             &rpc_chunk,
                             pool_key,

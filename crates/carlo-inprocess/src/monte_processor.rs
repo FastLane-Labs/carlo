@@ -415,11 +415,18 @@ fn sync_output_in_engine(
     }
 }
 
+/// Per-output sync provenance flags recorded by [`MonteSignalProcessor`] so sharded workers
+/// preserve exact per-slot genuine-update, heartbeat, and repeated-impulse semantics.
+pub(crate) const OUT_FLAG_GENUINE: u8 = 1 << 0;
+pub(crate) const OUT_FLAG_IMPULSE_REPEAT: u8 = 1 << 1;
+pub(crate) const OUT_FLAG_HEARTBEAT: u8 = 1 << 2;
+
 struct GraphApplyHandler<'a> {
     engine: &'a mut MarketDataEngine,
     world: &'a mut WorldState,
     outputs: &'a [ResolvedOutput],
     outputs_by_sig_idx: &'a [Vec<usize>],
+    output_sync_flags: &'a mut [u8],
     step_dirty: &'a mut DirtyTracker,
     batch_synced: &'a mut DirtyTracker,
     batch_obs_dirty: &'a mut DirtyTracker,
@@ -459,8 +466,13 @@ impl GraphApplyHandler<'_> {
                         ts_ns,
                         false,
                     );
-                    if wrote || (was_reset && snap.is_valid && deps_valid_in_engine(self.engine, out))
-                    {
+                    self.output_sync_flags[p] |= OUT_FLAG_GENUINE;
+                    let impulse_repeat =
+                        was_reset && snap.is_valid && deps_valid_in_engine(self.engine, out);
+                    if impulse_repeat {
+                        self.output_sync_flags[p] |= OUT_FLAG_IMPULSE_REPEAT;
+                    }
+                    if wrote || impulse_repeat {
                         self.changed += 1;
                     }
                 }
@@ -572,6 +584,9 @@ pub struct MonteSignalProcessor {
     last_full_refresh: Instant,
     /// Unified table of all watched outputs (valuations, market rates, and auxiliary signals).
     outputs: Vec<ResolvedOutput>,
+    /// Per-output provenance bitflags (`OUT_FLAG_*`) accumulated since the last
+    /// [`Self::take_output_sync_flags`] drain.
+    output_sync_flags: Vec<u8>,
     /// Dense `signal_index -> output indices` table replacing 3 separate per-role HashMaps with
     /// a single O(1) array lookup on every dirty signal notification.
     outputs_by_sig_idx: Vec<Vec<usize>>,
@@ -793,6 +808,7 @@ impl MonteSignalProcessor {
             feed_health_indices,
             heartbeat_interval: cfg.heartbeat_interval,
             last_full_refresh: world.now,
+            output_sync_flags: vec![0u8; outputs.len()],
             outputs,
             outputs_by_sig_idx,
             index_to_id,
@@ -812,6 +828,13 @@ impl MonteSignalProcessor {
         // Publish any immediately-valid feed-independent signals (e.g. `Constant`) at startup.
         processor.sync_all(world, world.now_unix_ns);
         Ok(processor)
+    }
+
+    /// Copies and resets per-output sync provenance flags (`OUT_FLAG_*`) for sharded runners.
+    pub(crate) fn take_output_sync_flags(&mut self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.output_sync_flags.len());
+        dst.copy_from_slice(&self.output_sync_flags);
+        self.output_sync_flags.fill(0);
     }
 
     /// Read-only access to the underlying inline Monte [`MarketDataEngine`].
@@ -1054,6 +1077,7 @@ impl MonteSignalProcessor {
             world,
             outputs: &self.outputs,
             outputs_by_sig_idx: &self.outputs_by_sig_idx,
+            output_sync_flags: &mut self.output_sync_flags,
             step_dirty: &mut self.dirty,
             batch_synced: &mut self.batch_synced,
             batch_obs_dirty: &mut self.batch_obs_dirty,
@@ -1158,6 +1182,7 @@ impl MonteSignalProcessor {
                 world,
                 outputs: &self.outputs,
                 outputs_by_sig_idx: &self.outputs_by_sig_idx,
+                output_sync_flags: &mut self.output_sync_flags,
                 step_dirty: &mut self.dirty,
                 batch_synced: &mut self.batch_synced,
                 batch_obs_dirty: &mut self.batch_obs_dirty,
@@ -1341,6 +1366,7 @@ impl MonteSignalProcessor {
                 world,
                 outputs: &self.outputs,
                 outputs_by_sig_idx: &self.outputs_by_sig_idx,
+                output_sync_flags: &mut self.output_sync_flags,
                 step_dirty: &mut self.dirty,
                 batch_synced: &mut self.batch_synced,
                 batch_obs_dirty: &mut self.batch_obs_dirty,
@@ -1395,6 +1421,7 @@ impl MonteSignalProcessor {
                     ) {
                         changed += 1;
                     }
+                    self.output_sync_flags[p] |= OUT_FLAG_GENUINE;
                 }
             }
             if let Some(obs) = &self.signal_observer
@@ -1444,7 +1471,7 @@ impl MonteSignalProcessor {
         let now = world.now;
         let mut changed = 0usize;
 
-        for out in &self.outputs {
+        for (p, out) in self.outputs.iter().enumerate() {
             if preserve_batch_synced
                 && self.batch_synced.contains(out.signal_index)
                 && self.deps_valid(out)
@@ -1455,6 +1482,7 @@ impl MonteSignalProcessor {
             if sync_output_in_engine(&self.engine, out, snap, world, now, now_ns, true) {
                 changed += 1;
             }
+            self.output_sync_flags[p] |= OUT_FLAG_HEARTBEAT;
         }
 
         let obs_notified = if preserve_batch_synced {

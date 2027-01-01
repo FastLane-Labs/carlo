@@ -2081,10 +2081,6 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 let mut last_quiet = false;
                 type CoreInit<St> = (EngineCore<St>, Option<Box<dyn InlineEventProcessor>>);
                 let init_res = (|| -> Result<CoreInit<S>> {
-                    if let Some(cpu) = pin_cpu {
-                        pin_current_thread(cpu)?;
-                        info!(cpu, "pinned carlo-core OS thread");
-                    }
                     let now = Instant::now();
                     let mut world = WorldState::new(
                         Arc::clone(&cfg_core),
@@ -2103,6 +2099,14 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         None => None,
                     };
                     let strategy = strategy_factory(&cfg_core, shadow_mode)?;
+                    // Pin `carlo-core` AFTER `inline_factory` and `strategy_factory` so any helper
+                    // threads they spawn (e.g. sharded signal workers without explicit
+                    // `signal_pin_cpus`) inherit the process affinity mask instead of colliding on
+                    // Core's dedicated single CPU.
+                    if let Some(cpu) = pin_cpu {
+                        pin_current_thread(cpu)?;
+                        info!(cpu, "pinned carlo-core OS thread");
+                    }
                     let mut core = EngineCore::new(world, strategy)
                         .with_venue_mid_block_tx_logs(venue_mid_block_tx_logs)
                         .with_issued_price_seq_tracker(issued_price_seq_core);

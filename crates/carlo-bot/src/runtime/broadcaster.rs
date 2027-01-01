@@ -690,6 +690,19 @@ impl TxBroadcaster {
     }
 }
 
+impl Drop for TxBroadcaster {
+    fn drop(&mut self) {
+        // Ensure the dedicated `carlo-tx-release` thread and signer workers always wake, abort
+        // pending work, and exit cleanly even if a caller drops `TxBroadcaster` without calling
+        // `shutdown()`. Explicit joins remain in `shutdown()` to avoid blocking `Drop` on
+        // slow/mock transports.
+        self.shutdown.store(true, Ordering::Release);
+        self.active_epoch.store(u64::MAX, Ordering::Release);
+        self.queue_tx.take();
+        self.release_queue.close();
+    }
+}
+
 #[inline]
 fn is_aborted_flags(
     job_epoch: u64,

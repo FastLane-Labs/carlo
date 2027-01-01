@@ -282,13 +282,15 @@ impl WorkerActorHandle {
                 tx_hash,
                 sender,
                 nonce,
-                timed_out,
+                ..
             } => Event::RpcReceiptResolved {
                 tx_hash,
                 sender,
                 nonce,
                 inclusion: None,
-                timed_out,
+                // No receipt RPC ran; clear `receipt_poll_in_flight` so the sweeper retries
+                // instead of retiring a potentially live transaction.
+                timed_out: false,
             },
             Command::BuildRiskPayload { epoch, .. } => Event::RiskBuildFailed {
                 epoch,
@@ -1958,5 +1960,188 @@ mod tests {
         assert_eq!(res.coverage.neverland, ProviderReadStatus::Loaded);
         assert_eq!(res.coverage.euler, ProviderReadStatus::Loaded);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn saturated_priority_check_receipt_clears_poll_flag_without_retiring_live_tx() {
+        let (ev_tx, mut ev_rx) = event_channel(16);
+        let (prio_tx, _prio_rx) = mpsc::channel::<Command>(1);
+        let (norm_tx, _norm_rx) = mpsc::channel::<Command>(1);
+        // Saturate the single-slot priority mailbox so the CheckReceipt command is rejected.
+        prio_tx
+            .try_send(Command::PollSenders {
+                targets: Vec::new(),
+                block_number: 100,
+            })
+            .unwrap();
+        let actor = WorkerActorHandle {
+            priority_tx: prio_tx,
+            normal_tx: norm_tx,
+            event_tx: ev_tx,
+            capital_name: "noop",
+            rejected: Arc::new(AtomicU64::new(0)),
+        };
+
+        let tx_hash = [0xab; 32];
+        let sender = [0xcd; 20];
+        actor.dispatch(Command::CheckReceipt {
+            tx_hash,
+            sender,
+            nonce: 7,
+            timed_out: true,
+        });
+        assert_eq!(actor.rejected_count(), 1);
+        match ev_rx.try_recv().expect("backpressure event emitted") {
+            Event::RpcReceiptResolved {
+                tx_hash: h,
+                sender: s,
+                nonce: n,
+                inclusion,
+                timed_out,
+            } => {
+                assert_eq!(h, tx_hash);
+                assert_eq!(s, sender);
+                assert_eq!(n, 7);
+                assert!(inclusion.is_none());
+                assert!(
+                    !timed_out,
+                    "mailbox rejection must NOT set timed_out=true and retire a live transaction"
+                );
+            }
+            _ => panic!("unexpected backpressure event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn venue_rpc_poller_enforces_max_concurrency_across_multi_chunk_pools() {
+        use carlo_venues::{PoolIdx, PoolKey, PoolPollRequest, RpcCallSpec};
+        use std::sync::atomic::AtomicUsize;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_seen_srv = Arc::clone(&max_seen);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let inf = Arc::clone(&in_flight_srv);
+                let mx = Arc::clone(&max_seen_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    mx.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                    let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let resp_body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let rpc = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+        // batch_size = 1 forces 3 distinct chunks for one pool while max_concurrency = 1!
+        let poller = crate::venues::VenueRpcPoller::new(1).with_batch_size(1);
+        let req = PoolPollRequest {
+            pool_idx: PoolIdx(0),
+            pool_key: PoolKey::Address([0x55; 20]),
+            calls: vec![
+                RpcCallSpec {
+                    tag: 1,
+                    to: [0x55; 20],
+                    calldata: vec![0xaa, 0xbb, 0xcc, 0xdd],
+                },
+                RpcCallSpec {
+                    tag: 2,
+                    to: [0x55; 20],
+                    calldata: vec![0xaa, 0xbb, 0xcc, 0xde],
+                },
+                RpcCallSpec {
+                    tag: 3,
+                    to: [0x55; 20],
+                    calldata: vec![0xaa, 0xbb, 0xcc, 0xdf],
+                },
+            ],
+        };
+        let outs = poller
+            .poll_batch_at_hash(&rpc, [0x11; 32], "latest", vec![req])
+            .await;
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].responses.len(), 3);
+        assert_eq!(
+            outs[0].responses.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            1,
+            "multi-chunk pool polling must not exceed max_concurrency"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn broadcaster_drop_without_shutdown_exits_release_thread_and_releases_transport() {
+        use crate::protocol::{SignedTxEnvelope, TxSubmitOutcome};
+        use crate::runtime::broadcaster::{TxBroadcaster, TxTransport};
+
+        struct HoldTransport;
+        impl TxTransport for HoldTransport {
+            fn name(&self) -> &'static str {
+                "hold-transport"
+            }
+            fn send_raw_tx<'a>(
+                &'a self,
+                _envelope: &'a SignedTxEnvelope,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TxSubmitOutcome> + Send + 'a>>
+            {
+                Box::pin(async { TxSubmitOutcome::Accepted })
+            }
+        }
+
+        let transport: Arc<dyn TxTransport> = Arc::new(HoldTransport);
+        let weak_transport = Arc::downgrade(&transport);
+        let (ev_tx, _ev_rx) = event_channel(8);
+        let broadcaster = TxBroadcaster::spawn(
+            1,
+            std::time::Duration::from_micros(50),
+            Arc::new(AtomicU64::new(1)),
+            transport,
+            ev_tx,
+            tokio::runtime::Handle::current(),
+        );
+        // Drop WITHOUT calling `.shutdown()`.
+        drop(broadcaster);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while weak_transport.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "carlo-tx-release thread leaked and retained TxTransport after TxBroadcaster drop"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 }

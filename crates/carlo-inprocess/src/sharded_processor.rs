@@ -16,7 +16,8 @@
 
 use crate::monte_processor::{
     BatchFlushObserver, DirectMarketPacket, DirectPacketSender, MonteProcessorConfig,
-    MonteSignalProcessor, ResolvedSlot, SignalObserver, WatchedOutputSpec, WatchedRole,
+    MonteSignalProcessor, OUT_FLAG_GENUINE, OUT_FLAG_HEARTBEAT, OUT_FLAG_IMPULSE_REPEAT,
+    ResolvedSlot, SignalObserver, WatchedOutputSpec, WatchedRole,
 };
 #[cfg(feature = "nats-market-data")]
 use crate::monte_processor::MonteInbound;
@@ -43,25 +44,35 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+/// Reliable lock-free NATS disconnect/reconnect control plane shared between Core and all shard
+/// threads so control transitions are never dropped by a saturated data mailbox and pre-disconnect
+/// shard output batches are strictly fenced by `disconnect_seq`.
+#[cfg(feature = "nats-market-data")]
+#[derive(Default)]
+struct NatsControlState {
+    disconnect_seq: AtomicU64,
+    disconnect_gen: AtomicU64,
+    reconnect_seq: AtomicU64,
+    reconnect_gen: AtomicU64,
+}
+
 /// Message routed from feed producers or Core into a dedicated signal shard OS thread.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ShardInbound {
-    Direct(DirectMarketPacket),
+    Direct {
+        pkt: DirectMarketPacket,
+        enqueued_at: Instant,
+    },
     #[cfg(feature = "nats-market-data")]
     NatsEnvelope {
         generation: u64,
         env: ParsedEnvelope,
         deferred_payload: Option<Vec<u8>>,
         received_ns: u64,
+        enqueued_at: Instant,
     },
     #[cfg(feature = "nats-market-data")]
-    NatsDisconnected {
-        generation: u64,
-    },
-    #[cfg(feature = "nats-market-data")]
-    NatsReconnected {
-        generation: u64,
-    },
+    NatsControlWake,
     SetOwnRestingOrders {
         instrument: InstrumentId,
         orders: OwnRestingOrders,
@@ -87,9 +98,16 @@ impl ShardedDirectRouter {
         let Some(route) = self.routes.get(msg.packet.instrument()) else {
             return true;
         };
+        let enqueued_at = Instant::now();
         match route {
             ShardRoute::Single(idx) => {
-                if self.shards[*idx].try_send(ShardInbound::Direct(msg)).is_ok() {
+                if self.shards[*idx]
+                    .try_send(ShardInbound::Direct {
+                        pkt: msg,
+                        enqueued_at,
+                    })
+                    .is_ok()
+                {
                     true
                 } else {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -101,7 +119,10 @@ impl ShardedDirectRouter {
                 if let Some((&last, rest)) = indices.split_last() {
                     for &idx in rest {
                         if self.shards[idx]
-                            .try_send(ShardInbound::Direct(msg.clone()))
+                            .try_send(ShardInbound::Direct {
+                                pkt: msg.clone(),
+                                enqueued_at,
+                            })
                             .is_err()
                         {
                             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -109,7 +130,10 @@ impl ShardedDirectRouter {
                         }
                     }
                     if self.shards[last]
-                        .try_send(ShardInbound::Direct(msg))
+                        .try_send(ShardInbound::Direct {
+                            pkt: msg,
+                            enqueued_at,
+                        })
                         .is_err()
                     {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -122,71 +146,69 @@ impl ShardedDirectRouter {
     }
 
     #[cfg(feature = "nats-market-data")]
-    fn route_nats(&self, inbound: MonteInbound) {
-        match inbound {
-            MonteInbound::Envelope {
-                generation,
-                env,
-                deferred_payload,
-                received_ns,
-            } => {
-                let Some(route) = self.routes.get(&env.meta.instrument) else {
-                    return;
-                };
-                match route {
-                    ShardRoute::Single(idx) => {
-                        if self.shards[*idx]
+    fn route_nats_envelope(
+        &self,
+        generation: u64,
+        env: ParsedEnvelope,
+        deferred_payload: Option<Vec<u8>>,
+        received_ns: u64,
+        enqueued_at: Instant,
+    ) {
+        let Some(route) = self.routes.get(&env.meta.instrument) else {
+            return;
+        };
+        match route {
+            ShardRoute::Single(idx) => {
+                if self.shards[*idx]
+                    .try_send(ShardInbound::NatsEnvelope {
+                        generation,
+                        env,
+                        deferred_payload,
+                        received_ns,
+                        enqueued_at,
+                    })
+                    .is_err()
+                {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ShardRoute::Multi(indices) => {
+                if let Some((&last, rest)) = indices.split_last() {
+                    for &idx in rest {
+                        if self.shards[idx]
                             .try_send(ShardInbound::NatsEnvelope {
                                 generation,
-                                env,
-                                deferred_payload,
+                                env: env.clone(),
+                                deferred_payload: deferred_payload.clone(),
                                 received_ns,
+                                enqueued_at,
                             })
                             .is_err()
                         {
                             self.dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    ShardRoute::Multi(indices) => {
-                        if let Some((&last, rest)) = indices.split_last() {
-                            for &idx in rest {
-                                if self.shards[idx]
-                                    .try_send(ShardInbound::NatsEnvelope {
-                                        generation,
-                                        env: env.clone(),
-                                        deferred_payload: deferred_payload.clone(),
-                                        received_ns,
-                                    })
-                                    .is_err()
-                                {
-                                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            if self.shards[last]
-                                .try_send(ShardInbound::NatsEnvelope {
-                                    generation,
-                                    env,
-                                    deferred_payload,
-                                    received_ns,
-                                })
-                                .is_err()
-                            {
-                                self.dropped.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
+                    if self.shards[last]
+                        .try_send(ShardInbound::NatsEnvelope {
+                            generation,
+                            env,
+                            deferred_payload,
+                            received_ns,
+                            enqueued_at,
+                        })
+                        .is_err()
+                    {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
-            MonteInbound::Disconnected { generation } => {
-                for tx in &self.shards {
-                    let _ = tx.try_send(ShardInbound::NatsDisconnected { generation });
-                }
-            }
-            MonteInbound::Reconnected { generation } => {
-                for tx in &self.shards {
-                    let _ = tx.try_send(ShardInbound::NatsReconnected { generation });
-                }
-            }
+        }
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    fn wake_all_for_nats_control(&self) {
+        for tx in &self.shards {
+            let _ = tx.try_send(ShardInbound::NatsControlWake);
         }
     }
 
@@ -225,6 +247,8 @@ struct SlotUpdate {
     valid: bool,
     source_ts_ns: Option<u64>,
     from_heartbeat: bool,
+    force_dirty: bool,
+    event_at: Instant,
 }
 
 struct ObserverEntry {
@@ -238,6 +262,8 @@ struct ShardOutputBatch {
     updates: Vec<SlotUpdate>,
     observers: Vec<ObserverEntry>,
     rx_unix_ns: u64,
+    #[cfg(feature = "nats-market-data")]
+    disconnect_seq: u64,
 }
 
 struct ShardPlanSpec {
@@ -250,6 +276,9 @@ struct ShardPlanSpec {
     watched_outputs: Vec<WatchedOutputSpec>,
     per_instrument_silence_secs: BTreeMap<InstrumentId, f64>,
     feed_overrides: BTreeMap<InstrumentId, monte_config::FeedRuntimeOverride>,
+    /// Subset of global `SignalId`s owned by this shard for `SignalObserver` delivery so shared
+    /// replicated signals invoke observers at most once per update.
+    owned_observer_signals: HashSet<SignalId>,
 }
 
 /// Pre-partitioned topology for [`ShardedMonteSignalProcessor`] allowing [`DirectPacketSender`]
@@ -418,7 +447,31 @@ impl ShardedSignalTopology {
                 watched_outputs: shard_outputs,
                 per_instrument_silence_secs,
                 feed_overrides,
+                owned_observer_signals: HashSet::new(),
             });
+        }
+
+        // Assign each global signal a single observer owner shard (preferring the shard that owns
+        // it as a watched output, else the first shard whose pruned subgraph includes it).
+        if proc_cfg.signal_observer.is_some() {
+            let mut owner_by_sig: HashMap<SignalId, usize> = HashMap::new();
+            for spec in &shard_specs {
+                for out in &spec.watched_outputs {
+                    owner_by_sig
+                        .entry(out.signal_id.clone())
+                        .or_insert(spec.shard_idx);
+                }
+            }
+            for spec in &shard_specs {
+                for sig in &spec.strategy.signals {
+                    if let Some(id) = &sig.id {
+                        owner_by_sig.entry(id.clone()).or_insert(spec.shard_idx);
+                    }
+                }
+            }
+            for (sig_id, owner_shard) in owner_by_sig {
+                shard_specs[owner_shard].owned_observer_signals.insert(sig_id);
+            }
         }
 
         let routes: HashMap<InstrumentId, ShardRoute> = inst_to_shards
@@ -505,6 +558,12 @@ pub struct ShardedMonteSignalProcessor {
     signal_observer: Option<SignalObserver>,
     batch_observer: Option<BatchFlushObserver>,
     shard_count: usize,
+    #[cfg(feature = "nats-market-data")]
+    nats_control: Arc<NatsControlState>,
+    #[cfg(feature = "nats-market-data")]
+    min_nats_gen: u64,
+    #[cfg(feature = "nats-market-data")]
+    min_disconnect_seq: u64,
 }
 
 impl ShardedMonteSignalProcessor {
@@ -579,6 +638,8 @@ impl ShardedMonteSignalProcessor {
             crossbeam_channel::bounded::<ShardOutputBatch>(shard_count.saturating_mul(256).max(512));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let has_signal_observer = topology.signal_observer.is_some();
+        #[cfg(feature = "nats-market-data")]
+        let nats_control = Arc::new(NatsControlState::default());
 
         let mut ready_rxs = Vec::with_capacity(shard_count);
         let mut handles = Vec::with_capacity(shard_count);
@@ -605,6 +666,8 @@ impl ShardedMonteSignalProcessor {
             let wake_armed_c = Arc::clone(&topology.wake_armed);
             let wake_tx_c = Arc::clone(&topology.wake_tx);
             let stop_c = Arc::clone(&stop_flag);
+            #[cfg(feature = "nats-market-data")]
+            let nats_control_c = Arc::clone(&nats_control);
             let pin_cpu = pin_cpus.get(shard_idx).copied();
             let max_coalesce = topology.max_coalesce;
             let default_max_book_depth_bps = topology.default_max_book_depth_bps;
@@ -644,6 +707,8 @@ impl ShardedMonteSignalProcessor {
                         wake_armed_c,
                         wake_tx_c,
                         stop_c,
+                        #[cfg(feature = "nats-market-data")]
+                        nats_control_c,
                         ready_tx,
                     );
                 })
@@ -686,6 +751,12 @@ impl ShardedMonteSignalProcessor {
             signal_observer: topology.signal_observer,
             batch_observer: topology.batch_observer,
             shard_count,
+            #[cfg(feature = "nats-market-data")]
+            nats_control,
+            #[cfg(feature = "nats-market-data")]
+            min_nats_gen: 0,
+            #[cfg(feature = "nats-market-data")]
+            min_disconnect_seq: 0,
         };
         // Apply any initial feed-independent signal values (e.g. `Constant`) emitted on build.
         let _ = proc.drain_shard_outputs(world, shard_count.saturating_mul(2));
@@ -815,17 +886,35 @@ impl ShardedMonteSignalProcessor {
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             };
             consumed += 1;
+            #[cfg(feature = "nats-market-data")]
+            if batch.disconnect_seq < self.min_disconnect_seq {
+                // Fence out pre-disconnect shard batches that were computed before Core observed
+                // the newer NATS disconnect.
+                continue;
+            }
             if batch.rx_unix_ns > latest_ns {
                 latest_ns = batch.rx_unix_ns;
             }
             for upd in batch.updates {
                 let changed = match upd.target {
                     ResolvedSlot::Valuation(slot) => {
-                        if upd.from_heartbeat
-                            && upd.valid
-                            && world.signals.is_valuation_awaiting_fresh_update(slot)
-                        {
-                            false
+                        if upd.valid && world.signals.is_valuation_awaiting_fresh_update(slot) {
+                            let stale_pre_invalidation = upd.from_heartbeat
+                                || world
+                                    .signals
+                                    .valuation_invalidated_at(slot)
+                                    .is_some_and(|inv_at| upd.event_at <= inv_at);
+                            if stale_pre_invalidation {
+                                false
+                            } else {
+                                world.signals.set_valuation_slot(
+                                    slot,
+                                    upd.value,
+                                    upd.valid,
+                                    now,
+                                    upd.source_ts_ns,
+                                ) || upd.force_dirty
+                            }
                         } else {
                             world.signals.set_valuation_slot(
                                 slot,
@@ -833,23 +922,27 @@ impl ShardedMonteSignalProcessor {
                                 upd.valid,
                                 now,
                                 upd.source_ts_ns,
-                            )
+                            ) || upd.force_dirty
                         }
                     }
-                    ResolvedSlot::MarketRate(slot) => world.signals.set_rate_slot(
-                        slot,
-                        upd.value,
-                        upd.valid,
-                        now,
-                        upd.source_ts_ns,
-                    ),
-                    ResolvedSlot::Aux(slot) => world.signals.set_aux_slot(
-                        slot,
-                        upd.value,
-                        upd.valid,
-                        now,
-                        upd.source_ts_ns,
-                    ),
+                    ResolvedSlot::MarketRate(slot) => {
+                        world.signals.set_rate_slot(
+                            slot,
+                            upd.value,
+                            upd.valid,
+                            now,
+                            upd.source_ts_ns,
+                        ) || upd.force_dirty
+                    }
+                    ResolvedSlot::Aux(slot) => {
+                        world.signals.set_aux_slot(
+                            slot,
+                            upd.value,
+                            upd.valid,
+                            now,
+                            upd.source_ts_ns,
+                        ) || upd.force_dirty
+                    }
                 };
                 if changed {
                     dirty += 1;
@@ -895,12 +988,122 @@ impl InlineEventProcessor for ShardedMonteSignalProcessor {
             Ok(b) => *b,
             Err(orig) => return Some(Event::Custom(orig)),
         };
-        self.router.route_nats(inbound);
+        let mut disconnect_dirty = 0usize;
+        match inbound {
+            MonteInbound::Envelope {
+                generation,
+                env,
+                deferred_payload,
+                received_ns,
+            } => {
+                if generation < self.min_nats_gen {
+                    return None;
+                }
+                self.router.route_nats_envelope(
+                    generation,
+                    env,
+                    deferred_payload,
+                    received_ns,
+                    Instant::now(),
+                );
+            }
+            MonteInbound::Disconnected { generation } => {
+                if generation < self.min_nats_gen {
+                    return None;
+                }
+                self.min_nats_gen = generation;
+                self.nats_control
+                    .disconnect_gen
+                    .fetch_max(generation, Ordering::Release);
+                let seq = self
+                    .nats_control
+                    .disconnect_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1;
+                self.min_disconnect_seq = seq;
+                for h in self.feed_health.iter() {
+                    h.store(false, Ordering::Release);
+                }
+                // Immediately invalidate all feed-dependent slots on Core (preserving constants),
+                // matching inline `MonteSignalProcessor::preprocess(Disconnected)`.
+                let now = world.now;
+                let now_ns = world.now_unix_ns;
+                for item in &self.outputs {
+                    if item.spec.feed_deps.is_empty() {
+                        continue;
+                    }
+                    let changed = match item.slot {
+                        ResolvedSlot::Valuation(slot) => {
+                            if world
+                                .signals
+                                .get_valuation_entry(slot)
+                                .is_some_and(|e| e.updated_at.is_some())
+                            {
+                                world
+                                    .signals
+                                    .set_valuation_slot(slot, 0.0, false, now, Some(now_ns))
+                            } else {
+                                false
+                            }
+                        }
+                        ResolvedSlot::MarketRate(slot) => {
+                            if world
+                                .signals
+                                .get_rate_entry(slot)
+                                .is_some_and(|e| e.updated_at.is_some())
+                            {
+                                world
+                                    .signals
+                                    .set_rate_slot(slot, 0.0, false, now, Some(now_ns))
+                            } else {
+                                false
+                            }
+                        }
+                        ResolvedSlot::Aux(slot) => {
+                            if world
+                                .signals
+                                .get_aux_entry(slot)
+                                .is_some_and(|e| e.updated_at.is_some())
+                            {
+                                world
+                                    .signals
+                                    .set_aux_slot(slot, 0.0, false, now, Some(now_ns))
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if changed {
+                        disconnect_dirty += 1;
+                    }
+                }
+                self.router.wake_all_for_nats_control();
+                if disconnect_dirty > 0 {
+                    let generation = world.signals.advance_generation();
+                    if let Some(batch_obs) = &self.batch_observer {
+                        batch_obs(world, generation, now_ns);
+                    }
+                }
+            }
+            MonteInbound::Reconnected { generation } => {
+                if generation < self.min_nats_gen {
+                    return None;
+                }
+                self.nats_control
+                    .reconnect_gen
+                    .fetch_max(generation, Ordering::Release);
+                self.nats_control
+                    .reconnect_seq
+                    .fetch_add(1, Ordering::SeqCst);
+                self.router.wake_all_for_nats_control();
+            }
+        }
         let res = self.drain_shard_outputs(world, 64);
-        if res.dirty > 0 {
+        let total_dirty = disconnect_dirty + res.dirty;
+        if total_dirty > 0 {
             Some(Event::SignalsUpdated {
                 generation: world.signals.generation(),
-                dirty_count: res.dirty,
+                dirty_count: total_dirty,
             })
         } else {
             None
@@ -951,6 +1154,8 @@ fn run_signal_shard_thread(
     wake_armed: Arc<AtomicBool>,
     wake_tx: Arc<OnceLock<EventSender>>,
     stop_flag: Arc<AtomicBool>,
+    #[cfg(feature = "nats-market-data")]
+    nats_control: Arc<NatsControlState>,
     ready_tx: Sender<Result<()>>,
 ) {
     if let Some(cpu) = pin_cpu
@@ -977,7 +1182,26 @@ fn run_signal_shard_thread(
         }
     };
 
+    let local_feed_pos: HashMap<InstrumentId, usize> = spec
+        .feed_instruments
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| (inst.clone(), i))
+        .collect();
+    let output_local_feed_deps: Vec<Vec<usize>> = spec
+        .watched_outputs
+        .iter()
+        .map(|o| {
+            o.feed_deps
+                .iter()
+                .filter_map(|inst| local_feed_pos.get(inst).copied())
+                .collect()
+        })
+        .collect();
+    let mut feed_enqueued_at: Vec<Instant> = vec![now; spec.feed_instruments.len()];
+
     let staged_observers: Arc<Mutex<Vec<ObserverEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let owned_observer_signals = spec.owned_observer_signals;
     let shard_signal_observer: Option<SignalObserver> = signal_index_map.map(|idx_map| {
         let staged = Arc::clone(&staged_observers);
         Arc::new(
@@ -986,6 +1210,9 @@ fn run_signal_shard_thread(
                   local_idx: usize,
                   snap: &SignalSnapshot,
                   ts_ns: u64| {
+                if !owned_observer_signals.contains(sig_id) {
+                    return;
+                }
                 let global_idx = idx_map.get(sig_id).copied().unwrap_or(local_idx);
                 staged
                     .lock()
@@ -1034,43 +1261,103 @@ fn run_signal_shard_thread(
         .zip(global_targets)
         .collect();
     let mut prev_entries: Vec<SignalEntry> = vec![SignalEntry::default(); slot_pairs.len()];
-    let mut prev_gen: u64 = 0;
+    let mut sync_flags_buf: Vec<u8> = vec![0u8; slot_pairs.len()];
+    #[cfg(feature = "nats-market-data")]
+    let mut local_disconnect_seq: u64 = 0;
+    #[cfg(feature = "nats-market-data")]
+    let mut local_disconnect_gen: u64 = 0;
+    #[cfg(feature = "nats-market-data")]
+    let mut local_reconnect_seq: u64 = 0;
+
+    #[cfg(feature = "nats-market-data")]
+    let sync_nats_control = |shard_world: &mut WorldState,
+                             proc: &mut MonteSignalProcessor,
+                             staged_observers: &Mutex<Vec<ObserverEntry>>,
+                             local_disconnect_seq: &mut u64,
+                             local_disconnect_gen: &mut u64,
+                             local_reconnect_seq: &mut u64| {
+        let dseq = nats_control.disconnect_seq.load(Ordering::Acquire);
+        if dseq > *local_disconnect_seq {
+            let dgen = nats_control.disconnect_gen.load(Ordering::Acquire);
+            *local_disconnect_seq = dseq;
+            *local_disconnect_gen = (*local_disconnect_gen).max(dgen);
+            staged_observers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            let _ = proc.preprocess(
+                shard_world,
+                Event::Custom(Box::new(MonteInbound::Disconnected { generation: dgen })),
+            );
+        }
+        let rseq = nats_control.reconnect_seq.load(Ordering::Acquire);
+        if rseq > *local_reconnect_seq {
+            let rgen = nats_control.reconnect_gen.load(Ordering::Acquire);
+            *local_reconnect_seq = rseq;
+            if rgen >= *local_disconnect_gen {
+                let _ = proc.preprocess(
+                    shard_world,
+                    Event::Custom(Box::new(MonteInbound::Reconnected { generation: rgen })),
+                );
+            }
+        }
+    };
 
     let emit_changes = |shard_world: &WorldState,
-                        proc: &MonteSignalProcessor,
+                        proc: &mut MonteSignalProcessor,
                         prev_entries: &mut [SignalEntry],
-                        prev_gen: &mut u64,
+                        sync_flags_buf: &mut [u8],
+                        feed_enqueued_at: &[Instant],
                         staged_observers: &Mutex<Vec<ObserverEntry>>,
-                        is_heartbeat_only: bool,
-                        rx_unix_ns: u64| {
-        let cur_gen = shard_world.signals.generation();
-        let gen_changed = cur_gen != *prev_gen;
-        *prev_gen = cur_gen;
+                        rx_unix_ns: u64,
+                        #[cfg(feature = "nats-market-data")] disconnect_seq: u64| {
+        proc.take_output_sync_flags(sync_flags_buf);
         let turn_now = shard_world.now;
-        // Mirror feed health lock-free.
-        for (local_f, &global_f) in spec.global_feed_indices.iter().enumerate() {
-            if let Some(valid) = proc.feed_healthy_by_pos(local_f) {
-                feed_health[global_f].store(valid, Ordering::Release);
+        // Mirror feed health lock-free (guarded by disconnect_seq on Core; skip stale overwrites
+        // if a newer disconnect arrived concurrently).
+        #[cfg(feature = "nats-market-data")]
+        let mirror_health = nats_control.disconnect_seq.load(Ordering::Acquire) == disconnect_seq;
+        #[cfg(not(feature = "nats-market-data"))]
+        let mirror_health = true;
+        if mirror_health {
+            for (local_f, &global_f) in spec.global_feed_indices.iter().enumerate() {
+                if let Some(valid) = proc.feed_healthy_by_pos(local_f) {
+                    feed_health[global_f].store(valid, Ordering::Release);
+                }
             }
         }
         let mut updates = Vec::new();
         for (i, &(local_slot, global_slot)) in slot_pairs.iter().enumerate() {
             let entry = read_signal_entry(&shard_world.signals, local_slot);
             let prev = prev_entries[i];
-            let updated_this_turn = gen_changed && entry.updated_at == Some(turn_now);
-            if entry.updated_at != prev.updated_at
-                || updated_this_turn
-                || entry.valid != prev.valid
-                || entry.value.to_bits() != prev.value.to_bits()
+            let flags = sync_flags_buf[i];
+            let genuine = (flags & OUT_FLAG_GENUINE) != 0;
+            let impulse_repeat = (flags & OUT_FLAG_IMPULSE_REPEAT) != 0;
+            let heartbeat = (flags & OUT_FLAG_HEARTBEAT) != 0;
+            let val_or_valid_changed =
+                entry.valid != prev.valid || entry.value.to_bits() != prev.value.to_bits();
+            if genuine
+                || impulse_repeat
+                || val_or_valid_changed
+                || (heartbeat && entry.updated_at != prev.updated_at)
             {
-                let unchanged_val =
-                    entry.valid == prev.valid && entry.value.to_bits() == prev.value.to_bits();
+                let deps = &output_local_feed_deps[i];
+                let event_at = if deps.is_empty() {
+                    turn_now
+                } else {
+                    deps.iter()
+                        .map(|&fi| feed_enqueued_at[fi])
+                        .max()
+                        .unwrap_or(turn_now)
+                };
                 updates.push(SlotUpdate {
                     target: global_slot,
                     value: entry.value,
                     valid: entry.valid,
                     source_ts_ns: entry.source_timestamp_ns,
-                    from_heartbeat: is_heartbeat_only && unchanged_val,
+                    from_heartbeat: !genuine,
+                    force_dirty: impulse_repeat,
+                    event_at,
                 });
                 prev_entries[i] = entry;
             }
@@ -1090,6 +1377,8 @@ fn run_signal_shard_thread(
             updates,
             observers,
             rx_unix_ns,
+            #[cfg(feature = "nats-market-data")]
+            disconnect_seq,
         };
         // Never silently drop a valuation/signal update unless shutting down.
         loop {
@@ -1118,12 +1407,14 @@ fn run_signal_shard_thread(
     // Emit initial startup snapshot (captures feed-independent `Constant` signals).
     emit_changes(
         &shard_world,
-        &proc,
+        &mut proc,
         &mut prev_entries,
-        &mut prev_gen,
+        &mut sync_flags_buf,
+        &feed_enqueued_at,
         &staged_observers,
-        false,
         shard_world.now_unix_ns,
+        #[cfg(feature = "nats-market-data")]
+        local_disconnect_seq,
     );
     let _ = ready_tx.send(Ok(()));
 
@@ -1153,6 +1444,16 @@ fn run_signal_shard_thread(
         shard_world.now_unix_ns = turn_ns;
         shard_world.signals.set_clock_unix_ns(turn_ns);
 
+        #[cfg(feature = "nats-market-data")]
+        sync_nats_control(
+            &mut shard_world,
+            &mut proc,
+            &staged_observers,
+            &mut local_disconnect_seq,
+            &mut local_disconnect_gen,
+            &mut local_reconnect_seq,
+        );
+
         if let Some(first_msg) = first {
             let mut should_exit = false;
             let mut pending = Some(first_msg);
@@ -1167,12 +1468,24 @@ fn run_signal_shard_thread(
                     },
                 };
                 processed += 1;
+                #[cfg(feature = "nats-market-data")]
+                sync_nats_control(
+                    &mut shard_world,
+                    &mut proc,
+                    &staged_observers,
+                    &mut local_disconnect_seq,
+                    &mut local_disconnect_gen,
+                    &mut local_reconnect_seq,
+                );
                 match msg {
                     ShardInbound::Shutdown => {
                         should_exit = true;
                         break;
                     }
-                    ShardInbound::Direct(pkt) => {
+                    ShardInbound::Direct { pkt, enqueued_at } => {
+                        if let Some(&fi) = local_feed_pos.get(pkt.packet.instrument()) {
+                            feed_enqueued_at[fi] = feed_enqueued_at[fi].max(enqueued_at);
+                        }
                         direct_batch.push(pkt);
                     }
                     #[cfg(feature = "nats-market-data")]
@@ -1181,12 +1494,19 @@ fn run_signal_shard_thread(
                         env,
                         deferred_payload,
                         received_ns,
+                        enqueued_at,
                     } => {
+                        if generation < local_disconnect_gen {
+                            continue;
+                        }
                         if !direct_batch.is_empty() {
                             let _ = proc.ingest_and_flush_direct(
                                 &mut shard_world,
                                 direct_batch.drain(..),
                             );
+                        }
+                        if let Some(&fi) = local_feed_pos.get(&env.meta.instrument) {
+                            feed_enqueued_at[fi] = feed_enqueued_at[fi].max(enqueued_at);
                         }
                         let _ = proc.preprocess(
                             &mut shard_world,
@@ -1199,31 +1519,7 @@ fn run_signal_shard_thread(
                         );
                     }
                     #[cfg(feature = "nats-market-data")]
-                    ShardInbound::NatsDisconnected { generation } => {
-                        if !direct_batch.is_empty() {
-                            let _ = proc.ingest_and_flush_direct(
-                                &mut shard_world,
-                                direct_batch.drain(..),
-                            );
-                        }
-                        let _ = proc.preprocess(
-                            &mut shard_world,
-                            Event::Custom(Box::new(MonteInbound::Disconnected { generation })),
-                        );
-                    }
-                    #[cfg(feature = "nats-market-data")]
-                    ShardInbound::NatsReconnected { generation } => {
-                        if !direct_batch.is_empty() {
-                            let _ = proc.ingest_and_flush_direct(
-                                &mut shard_world,
-                                direct_batch.drain(..),
-                            );
-                        }
-                        let _ = proc.preprocess(
-                            &mut shard_world,
-                            Event::Custom(Box::new(MonteInbound::Reconnected { generation })),
-                        );
-                    }
+                    ShardInbound::NatsControlWake => {}
                     ShardInbound::SetOwnRestingOrders { instrument, orders } => {
                         if !direct_batch.is_empty() {
                             let _ = proc.ingest_and_flush_direct(
@@ -1238,14 +1534,25 @@ fn run_signal_shard_thread(
             if !direct_batch.is_empty() {
                 let _ = proc.ingest_and_flush_direct(&mut shard_world, direct_batch.drain(..));
             }
+            #[cfg(feature = "nats-market-data")]
+            sync_nats_control(
+                &mut shard_world,
+                &mut proc,
+                &staged_observers,
+                &mut local_disconnect_seq,
+                &mut local_disconnect_gen,
+                &mut local_reconnect_seq,
+            );
             emit_changes(
                 &shard_world,
-                &proc,
+                &mut proc,
                 &mut prev_entries,
-                &mut prev_gen,
+                &mut sync_flags_buf,
+                &feed_enqueued_at,
                 &staged_observers,
-                false,
                 turn_ns,
+                #[cfg(feature = "nats-market-data")]
+                local_disconnect_seq,
             );
             if should_exit {
                 break;
@@ -1254,12 +1561,14 @@ fn run_signal_shard_thread(
             let _ = proc.on_tick(&mut shard_world);
             emit_changes(
                 &shard_world,
-                &proc,
+                &mut proc,
                 &mut prev_entries,
-                &mut prev_gen,
+                &mut sync_flags_buf,
+                &feed_enqueued_at,
                 &staged_observers,
-                true,
                 turn_ns,
+                #[cfg(feature = "nats-market-data")]
+                local_disconnect_seq,
             );
         }
     }
@@ -1779,5 +2088,454 @@ mod tests {
                 ref other => panic!("expected {key} Ready, got {other:?}"),
             }
         }
+    }
+
+    #[cfg(feature = "nats-market-data")]
+    #[test]
+    fn sharded_nats_disconnect_invalidates_immediately_and_fences_stale_batches_under_full_inbox() {
+        use monte_market_data::live_consume::{EnvelopeMeta, ParsedEnvelope};
+
+        let mut cfg = test_cfg_four_tokens();
+        cfg.monte.tokens.truncate(2);
+        let json = r#"{
+            "feeds": [
+                {"instrument": "BINANCE.BTCUSD"},
+                {"instrument": "BINANCE.ETHUSD"}
+            ],
+            "signals": [
+                {"id": "btc_fair", "type": "Midpoint", "instrument": "BINANCE.BTCUSD"},
+                {"id": "eth_fair", "type": "Midpoint", "instrument": "BINANCE.ETHUSD"}
+            ]
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let (_, proc_cfg) = plan.into_processor_config(
+            &cfg,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        // Tiny inbox capacity (2) so we can deliberately saturate the shard inbox.
+        let topo = ShardedSignalTopology::plan(proc_cfg, Arc::new(cfg.clone()), 2, 2)
+            .unwrap()
+            .ok()
+            .expect("2 independent clusters must form 2 shards");
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            Instant::now(),
+            unix_now_ns(),
+        )
+        .unwrap();
+        let mut proc = ShardedMonteSignalProcessor::start(topo, Vec::new(), &mut world).unwrap();
+
+        let make_env = |inst: &str, seq: u64, mid: f64, ts_ns: u64| ParsedEnvelope {
+            meta: EnvelopeMeta {
+                feed_id: format!("{inst}.default"),
+                exchange: "BINANCE".to_owned(),
+                instrument: InstrumentId::from(inst),
+                channel: "default".to_owned(),
+                market_type: None,
+                source_sequence: None,
+                publisher_sequence: Some(seq),
+                publisher_session_id: Some("sess-1".to_owned()),
+                event_ts_ns: Some(ts_ns),
+                received_ts_ns: Some(ts_ns),
+                normalized_ts_ns: Some(ts_ns),
+                published_ts_ns: Some(ts_ns),
+            },
+            packet: Some(MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    ts_ns,
+                    InstrumentId::from(inst),
+                    vec![BookLevel::new(mid - 1.0, 100.0)],
+                    vec![BookLevel::new(mid + 1.0, 100.0)],
+                ),
+            )])),
+        };
+
+        let max_age = Duration::from_secs(5);
+        // 1. Seed a valid gen-1 BTC valuation = 101.0 and confirm Core sees it.
+        let ts1 = unix_now_ns();
+        let _ = proc.preprocess(
+            &mut world,
+            Event::Custom(Box::new(MonteInbound::Envelope {
+                generation: 1,
+                env: make_env("BINANCE.BTCUSD", 1, 101.0, ts1),
+                deferred_payload: None,
+                received_ns: ts1,
+            })),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            if world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 2. Flood gen-1 envelopes to saturate shard inbox & queue gen-1 output batches, then
+        //    deliver a gen-2 Disconnected event on Core WITHOUT draining first!
+        for seq in 2..=12u64 {
+            let ts = unix_now_ns();
+            let _ = proc.preprocess(
+                &mut world,
+                Event::Custom(Box::new(MonteInbound::Envelope {
+                    generation: 1,
+                    env: make_env("BINANCE.BTCUSD", seq, 101.0 + seq as f64, ts),
+                    deferred_payload: None,
+                    received_ns: ts,
+                })),
+            );
+        }
+        world.now = Instant::now();
+        world.now_unix_ns = unix_now_ns();
+        world.signals.set_clock_unix_ns(world.now_unix_ns);
+        let ev = proc.preprocess(
+            &mut world,
+            Event::Custom(Box::new(MonteInbound::Disconnected { generation: 2 })),
+        );
+        assert!(
+            matches!(ev, Some(Event::SignalsUpdated { .. })),
+            "disconnect must immediately emit SignalsUpdated invalidating stale prices"
+        );
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+                .is_none(),
+            "BTC valuation must be invalidated immediately on disconnect"
+        );
+
+        // Give shards time to finish any already-in-flight gen-1 work and drain Core repeatedly:
+        // stale gen-1 batches MUST NEVER resurrect the pre-disconnect valuation!
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            assert!(
+                world
+                    .signals
+                    .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+                    .is_none(),
+                "stale pre-disconnect shard output must never resurrect invalidated valuation"
+            );
+        }
+
+        // 3. Reconnect + fresh gen-2 envelope cleanly restores BTC valuation to 202.0.
+        let _ = proc.preprocess(
+            &mut world,
+            Event::Custom(Box::new(MonteInbound::Reconnected { generation: 2 })),
+        );
+        let ts2 = unix_now_ns();
+        let _ = proc.preprocess(
+            &mut world,
+            Event::Custom(Box::new(MonteInbound::Envelope {
+                generation: 2,
+                env: make_env("BINANCE.BTCUSD", 1, 202.0, ts2),
+                deferred_payload: None,
+                received_ns: ts2,
+            })),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            if let Some(v) = world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+            {
+                assert!((v - 202.0).abs() < 1e-6);
+                break;
+            }
+            assert!(Instant::now() < deadline, "gen-2 reconnect update did not restore valuation");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn sharded_cross_instrument_refresh_cannot_resurrect_invalidated_valuation() {
+        let cfg = test_cfg_four_tokens();
+        // 4 tokens across 2 shards -> each shard owns 2 distinct instruments (so a first packet on
+        // the sibling instrument triggers `sync_all_inner` on the same shard!).
+        let json = r#"{
+            "feeds": [
+                {"instrument": "BINANCE.BTCUSD"},
+                {"instrument": "BINANCE.ETHUSD"},
+                {"instrument": "BINANCE.SOLUSD"},
+                {"instrument": "BINANCE.MONUSD"}
+            ],
+            "signals": [
+                {"id": "btc_fair", "type": "Midpoint", "instrument": "BINANCE.BTCUSD"},
+                {"id": "eth_fair", "type": "Midpoint", "instrument": "BINANCE.ETHUSD"},
+                {"id": "sol_fair", "type": "Midpoint", "instrument": "BINANCE.SOLUSD"},
+                {"id": "mon_fair", "type": "Midpoint", "instrument": "BINANCE.MONUSD"}
+            ]
+        }"#;
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let (_, proc_cfg) = plan.into_processor_config(
+            &cfg,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let topo = ShardedSignalTopology::plan(proc_cfg, Arc::new(cfg.clone()), 2, 256)
+            .unwrap()
+            .ok()
+            .expect("4 outputs on 2 shards");
+        let direct = topo.direct_sender();
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            Instant::now(),
+            unix_now_ns(),
+        )
+        .unwrap();
+        let mut proc = ShardedMonteSignalProcessor::start(topo, Vec::new(), &mut world).unwrap();
+
+        let max_age = Duration::from_secs(5);
+        // 1. BTC gets valid valuation 101.0.
+        send_book(&direct, "BINANCE.BTCUSD", 100.0, 102.0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            if world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 2. Core invalidates BTC (e.g. post-rebase multiplier change).
+        std::thread::sleep(Duration::from_millis(2));
+        world.now = Instant::now();
+        let btc_addr = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        world.invalidate_token_valuation(btc_addr);
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+                .is_none()
+        );
+
+        // 3. All 3 OTHER instruments receive their first book update (triggering `sync_all_inner`
+        //    on whichever shard shares BTC). BTC MUST remain invalidated!
+        send_book(&direct, "BINANCE.ETHUSD", 2999.0, 3001.0);
+        send_book(&direct, "BINANCE.SOLUSD", 199.0, 201.0);
+        send_book(&direct, "BINANCE.MONUSD", 0.99, 1.01);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            let others_ready = ["eth_fair", "sol_fair", "mon_fair"].iter().all(|k| {
+                world
+                    .signals
+                    .get_valuation_scoped(None, k, world.now, max_age)
+                    .is_some()
+            });
+            if others_ready {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+                .is_none(),
+            "cross-instrument refresh on the same shard must NOT resurrect invalidated BTC valuation"
+        );
+
+        // 4. Genuine post-invalidation BTC update restores BTC cleanly.
+        send_book(&direct, "BINANCE.BTCUSD", 49.0, 51.0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            if let Some(v) = world
+                .signals
+                .get_valuation_scoped(None, "btc_fair", world.now, max_age)
+            {
+                assert!((v - 50.0).abs() < 1e-6);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn sharded_repeated_identical_impulse_and_shared_signal_observer_single_delivery() {
+        use monte_core::Side;
+        use monte_feed::TradeUpdate;
+
+        let mut cfg = test_cfg_four_tokens();
+        cfg.monte.tokens.truncate(2);
+        let json = r#"{
+            "feeds": [
+                {"instrument": "BINANCE.REFUSD"},
+                {"instrument": "BINANCE.BTCUSD"},
+                {"instrument": "BINANCE.ETHUSD"}
+            ],
+            "signals": [
+                {"id": "ref_mid", "type": "Midpoint", "instrument": "BINANCE.REFUSD"},
+                {"id": "btc_mid", "type": "Midpoint", "instrument": "BINANCE.BTCUSD"},
+                {"id": "btc_fair", "type": "LinearCombination", "signals": ["btc_mid", "ref_mid"], "weights": [1.0, 1.0]},
+                {"id": "eth_mid", "type": "Midpoint", "instrument": "BINANCE.ETHUSD"},
+                {"id": "eth_fair", "type": "LinearCombination", "signals": ["eth_mid", "ref_mid"], "weights": [1.0, 1.0]},
+                {"id": "btc_trade_qty", "type": "TradeAttrImpulse", "instrument": "BINANCE.BTCUSD", "attr": "quantity"}
+            ]
+        }"#;
+
+        let ref_obs_hits = Arc::new(AtomicU64::new(0));
+        let ref_obs_c = Arc::clone(&ref_obs_hits);
+        let plan = MontePlan::from_json(&cfg, json, SignalRegistry::with_builtins())
+            .unwrap()
+            .bind_aux("btc_trade_qty", "btc_trade_qty")
+            .validate()
+            .unwrap();
+        let (_, mut proc_cfg) = plan.into_processor_config(
+            &cfg,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        proc_cfg.signal_observer = Some(Arc::new(move |_w, sig_id, _idx, _snap, _ts| {
+            if sig_id.as_str() == "ref_mid" {
+                ref_obs_c.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let topo = ShardedSignalTopology::plan(proc_cfg, Arc::new(cfg.clone()), 2, 256)
+            .unwrap()
+            .ok()
+            .expect("shared hub splits across 2 shards");
+        assert_eq!(topo.shard_count(), 2);
+        let direct = topo.direct_sender();
+        let mut world = WorldState::new(
+            Arc::new(cfg),
+            ShadowMode::Local,
+            None,
+            ChainFeedCapabilities::rpc_polling(),
+            None,
+            Instant::now(),
+            unix_now_ns(),
+        )
+        .unwrap();
+        let mut proc = ShardedMonteSignalProcessor::start(topo, Vec::new(), &mut world).unwrap();
+
+        // 1. One shared `ref_mid` update replicated to both shards must invoke SignalObserver ONCE!
+        send_book(&direct, "BINANCE.REFUSD", 9.0, 11.0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ref_obs_hits.load(Ordering::Relaxed) == 0 {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Drain a bit more to prove the second shard does NOT deliver a duplicate callback.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = proc.poll_direct(&mut world, 64);
+        }
+        assert_eq!(
+            ref_obs_hits.load(Ordering::Relaxed),
+            1,
+            "shared replicated signal must invoke SignalObserver exactly once per update"
+        );
+
+        // 2. Two distinct trade impulses with IDENTICAL quantity must BOTH advance generation!
+        send_book(&direct, "BINANCE.BTCUSD", 99.0, 101.0);
+        let send_trade = |qty: f64| {
+            let tu = TradeUpdate::new(unix_now_ns(), Side::Buy, 100.0, qty);
+            assert!(direct.try_send(DirectMarketPacket {
+                packet: MarketDataPacket::new(vec![MarketDataUpdate::trade_update(
+                    InstrumentId::from("BINANCE.BTCUSD"),
+                    tu,
+                )]),
+                received_ns: None,
+                stale_override: Some(false),
+            }));
+        };
+
+        // First trade impulse (qty = 42.0).
+        send_trade(42.0);
+        let max_age = Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let _ = proc.poll_direct(&mut world, 64);
+            if world
+                .signals
+                .get_aux("btc_trade_qty", world.now, max_age)
+                .is_some_and(|v| (v - 42.0).abs() < 1e-6)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let gen_after_first = world.signals.generation();
+
+        // Second distinct trade impulse with the EXACT SAME quantity (42.0)!
+        send_trade(42.0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            world.now = Instant::now();
+            world.now_unix_ns = unix_now_ns();
+            world.signals.set_clock_unix_ns(world.now_unix_ns);
+            let res = proc.poll_direct(&mut world, 64);
+            if res.dirty > 0 && world.signals.generation() > gen_after_first {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second identical trade impulse must still emit dirty update and advance generation"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(world.signals.generation() > gen_after_first);
     }
 }

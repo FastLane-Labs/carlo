@@ -1833,7 +1833,7 @@ broadcast_workers = 4
 # compute_workers — Elastic scoped fork-join ComputePool concurrency shared by parallel DeFi
 #   VenueStore updates/queries, MooseTakerPlanner pair evaluation, and custom Strategy compute.
 #   - 1 (default): strictly inline execution (zero extra threads, zero synchronization overhead).
-#   - 0: auto-detect available CPU cores (1..=64).
+#   - 0: auto-detect available CPU cores while reserving half for Core I/O/Tokio/OS headroom.
 #   - 2..=64: spawn (compute_workers - 1) persistent OS compute threads alongside Core.
 compute_workers = 1
 
@@ -1850,7 +1850,7 @@ parallel_min_batch = 4
 
 # signal_workers — Elastic sharded Monte signal/valuation actor concurrency in `carlo-inprocess`:
 #   - 1 (default): zero-hop inline MonteSignalProcessor on Core's thread.
-#   - 0: auto-detect available CPU cores (clamped to independent signal output groups).
+#   - 0: auto-detect available CPU cores with I/O headroom (clamped to independent signal output groups).
 #   - 2..=64: partition the SignalGraph & feeds across parallel OS shard actor threads running
 #     concurrently with Core.
 signal_workers = 1

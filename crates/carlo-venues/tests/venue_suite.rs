@@ -2645,3 +2645,108 @@ fn parallel_venue_store_block_tx_rpc_batch_and_pair_queries() {
         assert_eq!(p.hits, 1);
     }
 }
+
+#[test]
+fn inline_rpc_batch_commits_single_generation_and_parallel_best_quote_tie_breaks() {
+    use carlo_core::compute::{ComputePool, ComputePoolConfig};
+    use carlo_venues::models::v2::RPC_TAG_GET_RESERVES;
+
+    let tok_a = [0xaa; 20];
+    let tok_b = [0xbb; 20];
+    let rpc_reserves = |r0: u128, r1: u128| -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(&U256::from_u128(r0).to_be_bytes());
+        out.extend_from_slice(&U256::from_u128(r1).to_be_bytes());
+        out.extend_from_slice(&U256::from_u128(0).to_be_bytes());
+        out
+    };
+
+    // 1. Default inline VenueStore::apply_rpc_responses_batch across 10 pools publishes EXACTLY 1
+    //    CoW snapshot generation (not 10 partial publications).
+    let mut inline_store = VenueStore::default();
+    let mut rpc_batch: Vec<carlo_venues::VenueRpcPoolUpdate> = Vec::new();
+    for i in 0..10u8 {
+        let addr = [0x30 + i; 20];
+        inline_store
+            .register_pool(Box::new(
+                ConstantProductV2Pool::uniswap_v2(
+                    addr,
+                    format!("inline-v2-{i}"),
+                    TokenInfo::new(tok_a, 6),
+                    TokenInfo::new(tok_b, 6),
+                    UpdateMode::EventsOnly,
+                )
+                .with_reserves(1_000_000_000_000, 1_000_000_000_000, 100),
+            ))
+            .unwrap();
+        rpc_batch.push((
+            PoolKey::Address(addr),
+            vec![(
+                RPC_TAG_GET_RESERVES,
+                rpc_reserves(2_000_000_000_000, 3_000_000_000_000),
+            )],
+        ));
+    }
+    inline_store.seed_canonical(&ChainBlockHead::new(100, [0x01; 32], None, 10));
+    let gen_before = inline_store.generation();
+    let blk101 = BlockContext {
+        block_number: 101,
+        timestamp: 101,
+        proposal_key: None,
+        base_fee_wei: 10,
+    };
+    let outcomes = inline_store.apply_rpc_responses_batch(&blk101, &rpc_batch, 101_000);
+    assert_eq!(outcomes.len(), 10);
+    assert!(outcomes.iter().all(|(_, r)| matches!(r, Ok(true))));
+    assert_eq!(
+        inline_store.generation(),
+        gen_before + 1,
+        "inline apply_rpc_responses_batch must publish all updated pools in one CoW generation"
+    );
+
+    // 2. Parallel best_quote_for_pair across 40 equal-rate pools breaks ties deterministically by
+    //    lowest PoolIdx, matching VenueBranchSnapshot::best_quote_for_pair on every run.
+    let mut par_store = VenueStore::default().with_compute_pool(ComputePool::new(
+        ComputePoolConfig {
+            workers: 4,
+            min_batch: 4,
+            ..ComputePoolConfig::default()
+        },
+    ));
+    for i in 0..40u8 {
+        let addr = [0x60 + i; 20];
+        // Pools 0..7 are slightly worse; pools 8..39 all tie with identical best reserves!
+        let r1 = if i < 8 {
+            1_000_000_000_000
+        } else {
+            5_000_000_000_000
+        };
+        par_store
+            .register_pool(Box::new(
+                ConstantProductV2Pool::uniswap_v2(
+                    addr,
+                    format!("tie-v2-{i}"),
+                    TokenInfo::new(tok_a, 6),
+                    TokenInfo::new(tok_b, 6),
+                    UpdateMode::EventsOnly,
+                )
+                .with_reserves(1_000_000_000_000, r1, 100),
+            ))
+            .unwrap();
+    }
+    par_store.seed_canonical(&ChainBlockHead::new(100, [0x02; 32], None, 10));
+    let snap = par_store.snapshot_reader().load();
+    let ctx = QuoteContext::default();
+    let expected = snap
+        .best_quote_for_pair(tok_a, tok_b, 1_000_000, &ctx)
+        .unwrap();
+    assert_eq!(expected.pool_idx, PoolIdx(8));
+    for _ in 0..16 {
+        let got = par_store
+            .best_quote_for_pair(tok_a, tok_b, 1_000_000, &ctx)
+            .unwrap();
+        assert_eq!(got.pool_idx, expected.pool_idx);
+        assert_eq!(got.pool_key, expected.pool_key);
+        assert_eq!(got.quote.amount_out_raw, expected.quote.amount_out_raw);
+    }
+}
