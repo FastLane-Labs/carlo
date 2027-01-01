@@ -1373,6 +1373,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
             );
         }
         let quiet_window = Arc::new(AtomicBool::new(false));
+        let quiet_window_notify = Arc::new(Notify::new());
 
         // Internal shutdown watch + RAII drop guard so normal shutdown, closed watch, startup
         // failure, fail-closed Core exit, or host future cancellation/abort ALL cleanly terminate
@@ -1404,7 +1405,8 @@ impl<S: Strategy> RuntimeBuilder<S> {
                 quiet_window: Some(Arc::clone(&quiet_window)),
                 max_quiet_defer: Duration::from_millis(120),
             },
-        )?;
+        )?
+        .with_quiet_window_notify(Arc::clone(&quiet_window_notify));
         if let Some(decoder) = self.pool_state_decoder {
             rpc = rpc.with_pool_state_decoder(decoder);
         }
@@ -1999,6 +2001,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
         let cfg_core = Arc::clone(&cfg);
         let telemetry_core = Arc::clone(&telemetry);
         let quiet_core = Arc::clone(&quiet_window);
+        let quiet_notify_core = Arc::clone(&quiet_window_notify);
         let issued_price_seq = Arc::new(AtomicU16::new(0));
         let issued_price_seq_core = Arc::clone(&issued_price_seq);
         let maker_shutdown_acked = Arc::new(AtomicBool::new(false));
@@ -2027,6 +2030,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                     exited: core_exited_core,
                     notify: Arc::clone(&shutdown_ack_notify_core),
                 };
+                let mut last_quiet = false;
                 type CoreInit<St> = (EngineCore<St>, Option<Box<dyn InlineEventProcessor>>);
                 let init_res = (|| -> Result<CoreInit<S>> {
                     if let Some(cpu) = pin_cpu {
@@ -2063,7 +2067,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             .xstock_multipliers
                             .seed_rpc_schedules(&schedules);
                     }
-                    quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                    sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                     Ok((core, inline_proc))
                 })();
 
@@ -2155,7 +2159,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     coalesced_sig_unix_ns,
                                     &mut cmds_buf,
                                 );
-                                quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                 dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                 if let Some(err) = core.fatal_error() {
                                     error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -2178,7 +2182,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                     coalesced_sig_unix_ns,
                                     &mut cmds_buf,
                                 );
-                                quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                 dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                 if let Some(err) = core.fatal_error() {
                                     error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -2188,7 +2192,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             }
                             let is_begin_shutdown = matches!(ev_step, Event::BeginMakerShutdown);
                             core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
-                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if is_begin_shutdown {
                                 maker_shutdown_acked_core.store(true, Ordering::Release);
@@ -2212,7 +2216,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                             coalesced_sig_unix_ns,
                             &mut cmds_buf,
                         );
-                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                         if let Some(err) = core.fatal_error() {
                             error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -2248,7 +2252,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 now_u,
                                 &mut cmds_buf,
                             );
-                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if let Some(err) = core.fatal_error() {
                                 broadcaster.shutdown();
@@ -2266,7 +2270,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 core.world.now_unix_ns,
                                 &mut cmds_buf,
                             );
-                            quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                            sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                             dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                             if let Some(err) = core.fatal_error() {
                                 broadcaster.shutdown();
@@ -2301,7 +2305,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                 };
                                 if let Some(ev_step) = ev_to_step {
                                     core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
-                                    quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                    sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                     dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                     if let Some(err) = core.fatal_error() {
                                         error!(error = %err, "carlo-core exiting on fail-closed violation");
@@ -2328,7 +2332,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                         last_timer = now_tick;
                         let now_u = unix_now_ns();
                         core.step_into(Event::TimerTick, now_tick, now_u, &mut cmds_buf);
-                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                         if let Some(err) = core.fatal_error() {
                             broadcaster.shutdown();
@@ -2368,7 +2372,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                             now_u,
                                             &mut cmds_buf,
                                         );
-                                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                         if let Some(err) = core.fatal_error() {
                                             broadcaster.shutdown();
@@ -2419,7 +2423,7 @@ impl<S: Strategy> RuntimeBuilder<S> {
                                         let is_begin_shutdown =
                                             matches!(ev_step, Event::BeginMakerShutdown);
                                         core.step_into(ev_step, now_inst, now_u, &mut cmds_buf);
-                                        quiet_core.store(core.is_quiet_window(), Ordering::Release);
+                                        sync_quiet_window(&quiet_core, &quiet_notify_core, &mut last_quiet, core.is_quiet_window());
                                         dispatch_commands(&mut cmds_buf, &mut broadcaster, &workers);
                                         if is_begin_shutdown {
                                             maker_shutdown_acked_core.store(true, Ordering::Release);
@@ -2689,6 +2693,22 @@ impl RuntimeStopGuard {
 impl Drop for RuntimeStopGuard {
     fn drop(&mut self) {
         self.trigger();
+    }
+}
+
+#[inline]
+fn sync_quiet_window(
+    flag: &AtomicBool,
+    notify: &Notify,
+    last_quiet: &mut bool,
+    now_quiet: bool,
+) {
+    if *last_quiet != now_quiet {
+        *last_quiet = now_quiet;
+        flag.store(now_quiet, Ordering::Release);
+        if !now_quiet {
+            notify.notify_waiters();
+        }
     }
 }
 

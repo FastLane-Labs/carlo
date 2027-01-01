@@ -203,23 +203,40 @@ pub struct AsyncWorkers {
 /// Non-blocking bounded message-passing handle to the cold-path worker actor.
 ///
 /// Decouples Core's pinned OS thread from cold-path cloning and Tokio task spawning: dispatching
-/// a cold-path [`Command`] is a single lock-free `mpsc::Sender::try_send`, while the actor loop
-/// enforces bounded mailbox capacity and bounded concurrency (`Semaphore`) with explicit
-/// fail-closed backpressure notifications back to Core on saturation.
+/// a cold-path [`Command`] is a single lock-free `mpsc::Sender::try_send`, while two isolated
+/// actor lanes — **priority** (`Resnapshot`, `CheckReceipt`, `PollSenders`) and **normal**
+/// (capital, refill, risk builds, lending reads, shadow probes, venue polls, custom effects) —
+/// enforce independent bounded mailboxes and bounded concurrency (`Semaphore`) so maintenance or
+/// custom-effect bursts can never starve recovery or receipt resolution. Saturated lanes emit
+/// explicit fail-closed completion/failure notifications back to Core on its wait-free outcome
+/// lane.
 #[derive(Clone)]
 pub struct WorkerActorHandle {
-    tx: mpsc::Sender<Command>,
+    priority_tx: mpsc::Sender<Command>,
+    normal_tx: mpsc::Sender<Command>,
     event_tx: EventSender,
     capital_name: &'static str,
     rejected: Arc<AtomicU64>,
 }
 
+#[inline]
+fn is_priority_worker_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Resnapshot { .. }
+            | Command::CheckReceipt { .. }
+            | Command::PollSenders { .. }
+    )
+}
+
 impl WorkerActorHandle {
     /// Non-blocking bounded dispatch from Core's OS thread into the cold-path worker actor.
     ///
-    /// If the actor mailbox is saturated or closed, increments [`Self::rejected_count`] and emits
-    /// the matching fail-closed completion/failure [`Event`] on Core's wait-free outcome lane so
-    /// single-flight in-flight flags in `EngineCore` can never leak.
+    /// Routes recovery/receipt commands (`Resnapshot`, `CheckReceipt`, `PollSenders`) to the
+    /// isolated priority lane and routine/custom commands to the normal lane. If the target lane
+    /// mailbox is saturated or closed, increments [`Self::rejected_count`] and emits the matching
+    /// fail-closed completion/failure [`Event`] on Core's wait-free outcome lane so single-flight
+    /// in-flight flags in `EngineCore` can never leak.
     #[inline]
     pub fn dispatch(&self, cmd: Command) {
         if matches!(
@@ -228,7 +245,12 @@ impl WorkerActorHandle {
         ) {
             return;
         }
-        if let Err(err) = self.tx.try_send(cmd) {
+        let target_tx = if is_priority_worker_command(&cmd) {
+            &self.priority_tx
+        } else {
+            &self.normal_tx
+        };
+        if let Err(err) = target_tx.try_send(cmd) {
             let dropped_cmd = match err {
                 mpsc::error::TrySendError::Full(c) => c,
                 mpsc::error::TrySendError::Closed(c) => c,
@@ -236,6 +258,7 @@ impl WorkerActorHandle {
             let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
             warn!(
                 rejected = count,
+                priority_lane = is_priority_worker_command(&dropped_cmd),
                 "cold-path worker actor mailbox saturated or closed; failing command closed"
             );
             self.emit_backpressure_failure(dropped_cmd);
@@ -294,70 +317,37 @@ impl WorkerActorHandle {
 }
 
 impl AsyncWorkers {
-    /// Spawns a single bounded message-passing worker actor on `self.rt_handle` with explicit
-    /// mailbox capacity (`mailbox_capacity`) and bounded task concurrency (`max_in_flight`),
+    /// Spawns a two-lane bounded message-passing worker actor on `self.rt_handle` with
+    /// independent priority (`Resnapshot`, `CheckReceipt`, `PollSenders`) and normal mailboxes
+    /// (`mailbox_capacity` each) and independent concurrency bounds (`max_in_flight` each),
     /// returning a lightweight lock-free [`WorkerActorHandle`] for Core's pinned OS thread.
     pub fn spawn_actor(
         self,
         mailbox_capacity: usize,
         max_in_flight: usize,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> WorkerActorHandle {
         let cap = mailbox_capacity.max(1);
         let concurrency = max_in_flight.max(1);
-        let (tx, mut rx) = mpsc::channel::<Command>(cap);
+        let (priority_tx, priority_rx) = mpsc::channel::<Command>(cap);
+        let (normal_tx, normal_rx) = mpsc::channel::<Command>(cap);
         let event_tx = self.event_tx.clone();
         let capital_name = self.capital.name();
         let rt_handle = self.rt_handle.clone();
         let workers = Arc::new(self);
-        let sem = Arc::new(Semaphore::new(concurrency));
 
-        rt_handle.spawn(async move {
-            loop {
-                let cmd = tokio::select! {
-                    biased;
-                    _ = async {
-                        if *shutdown.borrow_and_update() {
-                            return;
-                        }
-                        while shutdown.changed().await.is_ok() {
-                            if *shutdown.borrow() {
-                                return;
-                            }
-                        }
-                    } => break,
-                    maybe_cmd = rx.recv() => match maybe_cmd {
-                        Some(cmd) => cmd,
-                        None => break,
-                    },
-                };
-                let permit = tokio::select! {
-                    biased;
-                    _ = async {
-                        if *shutdown.borrow_and_update() {
-                            return;
-                        }
-                        while shutdown.changed().await.is_ok() {
-                            if *shutdown.borrow() {
-                                return;
-                            }
-                        }
-                    } => break,
-                    p = Arc::clone(&sem).acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    },
-                };
-                let w = Arc::clone(&workers);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    execute_worker_command(w, cmd).await;
-                });
-            }
-        });
+        spawn_worker_lane_actor(
+            &rt_handle,
+            Arc::clone(&workers),
+            priority_rx,
+            concurrency,
+            shutdown.clone(),
+        );
+        spawn_worker_lane_actor(&rt_handle, workers, normal_rx, concurrency, shutdown);
 
         WorkerActorHandle {
-            tx,
+            priority_tx,
+            normal_tx,
             event_tx,
             capital_name,
             rejected: Arc::new(AtomicU64::new(0)),
@@ -375,6 +365,41 @@ impl AsyncWorkers {
         let w = Arc::new(self.clone());
         self.rt_handle.spawn(execute_worker_command(w, cmd));
     }
+}
+
+fn spawn_worker_lane_actor(
+    rt_handle: &tokio::runtime::Handle,
+    workers: Arc<AsyncWorkers>,
+    mut rx: mpsc::Receiver<Command>,
+    concurrency: usize,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let sem = Arc::new(Semaphore::new(concurrency));
+    rt_handle.spawn(async move {
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                maybe_cmd = rx.recv() => match maybe_cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                p = Arc::clone(&sem).acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+            let w = Arc::clone(&workers);
+            tokio::spawn(async move {
+                let _permit = permit;
+                execute_worker_command(w, cmd).await;
+            });
+        }
+    });
 }
 
 async fn execute_worker_command(w: Arc<AsyncWorkers>, cmd: Command) {
@@ -746,7 +771,16 @@ async fn execute_worker_command(w: Arc<AsyncWorkers>, cmd: Command) {
         Command::Custom(payload) => {
             let handler = Arc::clone(&w.custom_effects);
             let tx = w.event_tx.clone();
-            handler.handle(payload, tx);
+            // `EffectHandler::handle` is synchronous and downstream implementations may perform
+            // CPU work or blocking I/O; execute on Tokio's blocking pool (preserving the Tokio
+            // runtime context so `Handle::current()` / `tokio::spawn` inside handlers still work).
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                handler.handle(payload, tx);
+            })
+            .await
+            {
+                warn!(error = %err, "custom EffectHandler task panicked");
+            }
         }
 
         Command::SubmitTx(_) | Command::SubmitBatch(_) | Command::BumpEpoch(_) => {}
@@ -1661,7 +1695,9 @@ mod tests {
             snap: Arc::clone(&snap),
         });
 
-        // Now mailbox is saturated: subsequent commands must fail closed synchronously!
+        // Now the normal lane is saturated: additional normal commands must fail closed
+        // synchronously while priority commands (`Resnapshot`) STILL execute immediately on the
+        // isolated priority lane without starvation!
         handle.dispatch(Command::Resnapshot {
             epoch: 77,
             target_head: Some(head.clone()),
@@ -1684,23 +1720,120 @@ mod tests {
             snap: Arc::clone(&snap),
         });
 
-        assert_eq!(handle.rejected_count(), 3);
-        let mut saw_resnap_fail = false;
+        assert_eq!(handle.rejected_count(), 2);
+        let mut saw_resnap_loaded = false;
         let mut saw_venue_done = false;
         let mut saw_lending_fail = false;
-        while let Ok(ev) = ev_rx.try_recv() {
-            match ev {
-                Event::ResnapshotFailed { epoch: 77, .. } => saw_resnap_fail = true,
-                Event::VenuePollDone => saw_venue_done = true,
-                Event::LendingExposuresFailed { epoch: 78, .. } => saw_lending_fail = true,
-                _ => {}
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !(saw_resnap_loaded && saw_venue_done && saw_lending_fail) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected priority ResnapshotLoaded and fail-closed normal completions"
+            );
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    Event::ResnapshotLoaded { epoch: 77, .. } => saw_resnap_loaded = true,
+                    Event::VenuePollDone => saw_venue_done = true,
+                    Event::LendingExposuresFailed { epoch: 78, .. } => saw_lending_fail = true,
+                    _ => {}
+                }
             }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!(saw_resnap_fail && saw_venue_done && saw_lending_fail);
+        assert!(saw_resnap_loaded && saw_venue_done && saw_lending_fail);
 
         // Release blocked worker and shut down cleanly.
         let _ = sd_tx.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), gate.wait()).await;
+    }
+
+    #[tokio::test]
+    async fn custom_effect_handler_runs_on_blocking_pool_without_stalling_single_threaded_tokio() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        struct BlockingEffect {
+            entered: Arc<AtomicBool>,
+            had_tokio_handle: Arc<AtomicBool>,
+            gate: Arc<Barrier>,
+        }
+
+        impl EffectHandler for BlockingEffect {
+            fn handle(&self, _payload: Box<dyn Any + Send>, event_tx: EventSender) {
+                self.had_tokio_handle
+                    .store(tokio::runtime::Handle::try_current().is_ok(), Ordering::Release);
+                self.entered.store(true, Ordering::Release);
+                self.gate.wait();
+                let _ = event_tx.try_send_custom(99u32);
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let had_tokio_handle = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Barrier::new(2));
+        let cfg = Arc::new(sample_cfg(
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+        ));
+        let rpc = RpcClient::new(cfg.chain.rpc_urls.clone()).unwrap();
+        let (ev_tx, mut ev_rx) = event_channel(16);
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let workers = AsyncWorkers {
+            cfg,
+            rpc,
+            prop_amm: [0x11; 20],
+            prop_amm_bootstrap: false,
+            wmon: [0x22; 20],
+            gas_refiller: None,
+            updater_addrs: vec![],
+            capital: Arc::new(NoopCapitalManager),
+            telemetry: Arc::new(NoopTelemetry),
+            custom_effects: Arc::new(BlockingEffect {
+                entered: Arc::clone(&entered),
+                had_tokio_handle: Arc::clone(&had_tokio_handle),
+                gate: Arc::clone(&gate),
+            }),
+            event_tx: ev_tx,
+            rt_handle: tokio::runtime::Handle::current(),
+        };
+        let handle = workers.spawn_actor(4, 2, sd_rx);
+        handle.dispatch(Command::Custom(Box::new(1u8)));
+
+        // This test runs on Tokio's default single-threaded runtime: if `EffectHandler::handle`
+        // ran inline on the async worker thread, this loop would deadlock immediately.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "custom effect handler never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            had_tokio_handle.load(Ordering::Acquire),
+            "spawn_blocking must preserve Tokio runtime context for EffectHandler::handle"
+        );
+
+        let gate_c = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            gate_c.wait();
+        });
+
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_custom = false;
+        while !saw_custom {
+            assert!(std::time::Instant::now() < wait_deadline);
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let Event::Custom(b) = ev
+                    && b.downcast_ref::<u32>() == Some(&99)
+                {
+                    saw_custom = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = sd_tx.send(true);
     }
 
     #[tokio::test]

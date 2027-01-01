@@ -1613,6 +1613,27 @@ pub(crate) fn accepts_expected_subject(
 /// recorder snapshots on already-seeded feeds, filters envelopes against `expected_subjects`,
 /// and redacts any NATS credentials from logs.
 #[cfg(feature = "nats-market-data")]
+fn send_high_until_stop<T: std::any::Any + Send + 'static>(
+    event_tx: &EventSender,
+    mut payload: T,
+    stop_flag: &AtomicBool,
+) -> bool {
+    loop {
+        match event_tx.try_send_custom_high_result(payload) {
+            Ok(()) => return true,
+            Err(carlo_bot::runtime::CustomSendError::Disconnected(_)) => return false,
+            Err(carlo_bot::runtime::CustomSendError::Full(returned)) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    return false;
+                }
+                payload = returned;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "nats-market-data")]
 pub(crate) fn spawn_monte_nats_reader(
     nats_addr: String,
     subjects: Vec<String>,
@@ -1641,11 +1662,13 @@ pub(crate) fn spawn_monte_nats_reader(
                     Ok(mut client) => {
                         info!(addr = %redacted_addr, subjects = subjects.len(), "connected to Monte NATS market data");
                         if connected_once {
-                            let _ = event_tx.send_high(Event::Custom(Box::new(
+                            let _ = send_high_until_stop(
+                                &event_tx,
                                 MonteInbound::Reconnected {
                                     generation: stream_gen,
                                 },
-                            )));
+                                &stop_flag,
+                            );
                         }
                         connected_once = true;
                         let mut decode_errors: u64 = 0;
@@ -1703,11 +1726,13 @@ pub(crate) fn spawn_monte_nats_reader(
                                                     last_drop_warn = Some(now);
                                                 }
                                                 stream_gen = stream_gen.saturating_add(1);
-                                                let _ = event_tx.send_high(Event::Custom(Box::new(
+                                                let _ = send_high_until_stop(
+                                                    &event_tx,
                                                     MonteInbound::Disconnected {
                                                         generation: stream_gen,
                                                     },
-                                                )));
+                                                    &stop_flag,
+                                                );
                                             }
                                         }
                                         Ok(None) => {}
@@ -1748,11 +1773,13 @@ pub(crate) fn spawn_monte_nats_reader(
                                         );
                                     }
                                     stream_gen = stream_gen.saturating_add(1);
-                                    let _ = event_tx.send_high(Event::Custom(Box::new(
+                                    let _ = send_high_until_stop(
+                                        &event_tx,
                                         MonteInbound::Disconnected {
                                             generation: stream_gen,
                                         },
-                                    )));
+                                        &stop_flag,
+                                    );
                                     break;
                                 }
                             }
@@ -1770,4 +1797,32 @@ pub(crate) fn spawn_monte_nats_reader(
             }
         })
         .expect("failed spawning carlo-monte-nats reader thread")
+}
+
+#[cfg(all(test, feature = "nats-market-data"))]
+mod nats_reader_tests {
+    use super::*;
+    use carlo_bot::runtime::event_channel;
+
+    #[test]
+    fn send_high_until_stop_exits_promptly_when_queue_saturated() {
+        let (tx, _rx) = event_channel(2);
+        // Saturate the high-priority lane completely.
+        while tx.try_send_custom_high(0u32) {}
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let tx_c = tx.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || send_high_until_stop(&tx_c, 123u32, &stop_c));
+
+        std::thread::sleep(Duration::from_millis(15));
+        stop.store(true, Ordering::Release);
+        let sent = handle.join().unwrap();
+        assert!(!sent, "must abort when stop_flag flips on saturated high lane");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "reader thread must exit promptly on stop_flag"
+        );
+    }
 }

@@ -13,10 +13,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tracing::{info, warn};
+
+const MAX_CONCURRENT_METRICS_CONNS: usize = 32;
+const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pluggable telemetry & metrics sink.
 pub trait TelemetrySink: Send + Sync + 'static {
@@ -753,7 +757,24 @@ fn escape_prom(s: &str) -> String {
 pub async fn spawn_metrics_http_server(
     bind_addr: String,
     telemetry: Arc<dyn TelemetrySink>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+) {
+    spawn_metrics_http_server_with_limits(
+        bind_addr,
+        telemetry,
+        shutdown,
+        MAX_CONCURRENT_METRICS_CONNS,
+        METRICS_IO_TIMEOUT,
+    )
+    .await;
+}
+
+async fn spawn_metrics_http_server_with_limits(
+    bind_addr: String,
+    telemetry: Arc<dyn TelemetrySink>,
+    shutdown: watch::Receiver<bool>,
+    max_concurrent_conns: usize,
+    io_timeout: Duration,
 ) {
     let listener = match TcpListener::bind(&bind_addr).await {
         Ok(l) => {
@@ -765,25 +786,52 @@ pub async fn spawn_metrics_http_server(
             return;
         }
     };
+    serve_metrics_listener(listener, telemetry, shutdown, max_concurrent_conns, io_timeout).await;
+}
+
+async fn serve_metrics_listener(
+    listener: TcpListener,
+    telemetry: Arc<dyn TelemetrySink>,
+    mut shutdown: watch::Receiver<bool>,
+    max_concurrent_conns: usize,
+    io_timeout: Duration,
+) {
+    let conn_sem = Arc::new(Semaphore::new(max_concurrent_conns.max(1)));
 
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => break,
             accepted = listener.accept() => {
                 let Ok((mut stream, _)) = accepted else { continue };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let sink = Arc::clone(&telemetry);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let mut buf = [0u8; 1024];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let n = match tokio::time::timeout(io_timeout, stream.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => return,
+                    };
                     let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
                     let (status, content_type, body) = if req.starts_with("GET /healthz") {
                         ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned())
                     } else if req.starts_with("GET /metrics") {
-                        ("200 OK", "text/plain; version=0.0.4; charset=utf-8", sink.render_snapshot())
+                        match tokio::task::spawn_blocking(move || sink.render_snapshot()).await {
+                            Ok(rendered) => (
+                                "200 OK",
+                                "text/plain; version=0.0.4; charset=utf-8",
+                                rendered,
+                            ),
+                            Err(_) => (
+                                "500 Internal Server Error",
+                                "text/plain; charset=utf-8",
+                                "metrics snapshot error\n".to_owned(),
+                            ),
+                        }
                     } else {
                         ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_owned())
                     };
@@ -791,7 +839,7 @@ pub async fn spawn_metrics_http_server(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = tokio::time::timeout(io_timeout, stream.write_all(resp.as_bytes())).await;
                 });
             }
         }
@@ -934,5 +982,59 @@ mod tests {
         )));
         assert!(text.contains("prop_amm_shadow_probe_spread_bps{pair=\"USDC->WMON\"} 12.5000"));
         assert!(text.contains("prop_amm_shadow_probe_caps_ok{pair=\"USDC->WMON\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn metrics_http_server_enforces_io_timeout_and_connection_bound() {
+        use tokio::net::TcpStream;
+
+        let prom = Arc::new(PrometheusTelemetry::new());
+        prom.on_maker_price_push("fastlane", 300_000, 0, 1_000, 0x1, false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_metrics_listener(
+            listener,
+            prom,
+            sd_rx,
+            2,
+            Duration::from_millis(120),
+        ));
+
+        // Hold both concurrent connection permits open with stalled clients.
+        let _stall1 = TcpStream::connect(addr).await.unwrap();
+        let _stall2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // A 3rd connection exceeds `max_concurrent_conns = 2` and must be dropped immediately.
+        let mut overflow = TcpStream::connect(addr).await.unwrap();
+        let _ = overflow.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").await;
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_millis(200), overflow.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0, "connection over concurrency limit must be rejected immediately");
+
+        // Once the 120ms I/O timeout evicts the two stalled clients, `/metrics` serves normally!
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK"));
+        assert!(text.contains(
+            "prop_amm_maker_price_pushes_total{lane=\"fastlane\",simulated=\"false\"} 1"
+        ));
+
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
     }
 }

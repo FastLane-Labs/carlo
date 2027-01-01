@@ -471,7 +471,7 @@ const MAX_NATS_HEADER_LINE_BYTES: usize = 64 * 1024;
 /// Unlike `AsyncBufReadExt::read_line` wrapped in `tokio::time::timeout`, any bytes already
 /// received before `timeout` elapses are preserved in `line_buf` so an idle keepalive `PING`
 /// never splits or silently drops a partially received `MSG` header.
-async fn read_nats_line_preserving_partial(
+pub(crate) async fn read_nats_line_preserving_partial(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     line_buf: &mut Vec<u8>,
     timeout: Duration,

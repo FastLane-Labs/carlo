@@ -26,14 +26,29 @@ enum RefillReceiptOutcome {
     TimedOut,
 }
 
-fn abandon_refill_plan(plan: &mut RefillPlan, state_path: &Path, reason: &str) -> Result<()> {
+async fn load_refill_plan_async(state_path: &Path) -> Result<Option<RefillPlan>> {
+    let path = state_path.to_path_buf();
+    tokio::task::spawn_blocking(move || RefillPlan::load(&path))
+        .await
+        .map_err(|e| anyhow!("refill state load task panicked: {e}"))?
+}
+
+async fn save_refill_plan_async(plan: &RefillPlan, state_path: &Path) -> Result<()> {
+    let plan = plan.clone();
+    let path = state_path.to_path_buf();
+    tokio::task::spawn_blocking(move || plan.save(&path))
+        .await
+        .map_err(|e| anyhow!("refill state save task panicked: {e}"))?
+}
+
+async fn abandon_refill_plan(plan: &mut RefillPlan, state_path: &Path, reason: &str) -> Result<()> {
     warn!(
         attempt = %plan.attempt_id,
         reason = %reason,
         "abandoning stuck/reverted refill plan; next cycle will re-plan from live balances"
     );
     plan.completed = true;
-    plan.save(state_path)
+    save_refill_plan_async(plan, state_path).await
 }
 
 /// Runs one write-ahead durable `gasRefiller` EOA refill & native-reserve maintenance cycle.
@@ -73,7 +88,9 @@ pub async fn run_refill_cycle(
         );
     }
 
-    let existing = RefillPlan::load(&state_path)?.filter(|p| !p.completed);
+    let existing = load_refill_plan_async(&state_path)
+        .await?
+        .filter(|p| !p.completed);
     if let Some(p) = &existing
         && !p.matches_scope(cfg.chain.chain_id, &prop_amm, &refiller.address())
     {
@@ -145,11 +162,11 @@ pub async fn run_refill_cycle(
         if let Some(rcpt) = rpc.get_receipt(tx_hash).await? {
             if rcpt.status {
                 plan.completed = true;
-                plan.save(&state_path)?;
+                save_refill_plan_async(&plan, &state_path).await?;
                 info!(attempt = %plan.attempt_id, "previous refillUpdaters tx confirmed");
                 return Ok(());
             }
-            abandon_refill_plan(&mut plan, &state_path, "previous refill tx reverted")?;
+            abandon_refill_plan(&mut plan, &state_path, "previous refill tx reverted").await?;
             return Ok(());
         }
     }
@@ -161,7 +178,8 @@ pub async fn run_refill_cycle(
     if let Some(pending) = &plan.pending_tx {
         let tx_hash = parse_bytes32(&pending.tx_hash)?;
         if acct.latest_nonce > pending.nonce {
-            abandon_refill_plan(&mut plan, &state_path, "refiller nonce advanced past pending")?;
+            abandon_refill_plan(&mut plan, &state_path, "refiller nonce advanced past pending")
+                .await?;
             return Ok(());
         }
         if !pending.broadcast_accepted {
@@ -234,7 +252,7 @@ pub async fn run_refill_cycle(
         submitted_at_unix: chrono::Utc::now().timestamp(),
         broadcast_accepted: false,
     });
-    plan.save(&state_path)?;
+    save_refill_plan_async(&plan, &state_path).await?;
 
     broadcast_refill(cfg, rpc, &mut plan, &state_path, signed).await
 }
@@ -259,7 +277,7 @@ async fn broadcast_refill(
                 && let Some(p) = plan.pending_tx.as_mut()
             {
                 p.broadcast_accepted = true;
-                let _ = plan.save(state_path);
+                let _ = save_refill_plan_async(plan, state_path).await;
             }
             return Err(anyhow!(reason));
         }
@@ -281,7 +299,7 @@ async fn broadcast_refill(
 
     if let Some(p) = plan.pending_tx.as_mut() {
         p.broadcast_accepted = true;
-        plan.save(state_path)?;
+        save_refill_plan_async(plan, state_path).await?;
     }
 
     match wait_for_refill_receipt(
@@ -293,7 +311,7 @@ async fn broadcast_refill(
     {
         RefillReceiptOutcome::Confirmed => {
             plan.completed = true;
-            plan.save(state_path)?;
+            save_refill_plan_async(plan, state_path).await?;
             info!(
                 attempt = %plan.attempt_id,
                 recipients = plan.recipients.len(),
@@ -301,7 +319,7 @@ async fn broadcast_refill(
             );
         }
         RefillReceiptOutcome::Reverted => {
-            abandon_refill_plan(plan, state_path, "refillUpdaters reverted onchain")?;
+            abandon_refill_plan(plan, state_path, "refillUpdaters reverted onchain").await?;
         }
         RefillReceiptOutcome::TimedOut => {
             warn!(attempt = %plan.attempt_id, "refillUpdaters pending; will check/replace next cycle");
