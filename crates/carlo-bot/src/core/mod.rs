@@ -32,6 +32,10 @@ pub(super) struct QueuedResnap {
     pub(super) from_fallback: bool,
     pub(super) refresh_senders: bool,
     pub(super) allow_lower_height: bool,
+    /// Set `true` only when a completed primary `ChainEvent::Block` triggered this pinned
+    /// resnapshot (e.g. heads-only primary feed or primary gap recovery), cleared immediately if a
+    /// subsequent `Disconnected` or `ResyncRequired` occurs before completion.
+    pub(super) clears_fallback_on_accept: bool,
     pub(super) reason: &'static str,
 }
 

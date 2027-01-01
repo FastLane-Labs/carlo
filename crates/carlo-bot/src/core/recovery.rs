@@ -203,7 +203,7 @@ impl<S: Strategy> EngineCore<S> {
         cmds: &mut Vec<Command>,
     ) -> bool {
         self.resnap_in_flight = false;
-        self.active_resnap = None;
+        let active_req = self.active_resnap.take();
         if epoch != self.world.chain.chain_epoch() {
             warn!(
                 resnap_epoch = epoch,
@@ -226,27 +226,46 @@ impl<S: Strategy> EngineCore<S> {
             self.fatal_error = Some(err.to_string());
             return false;
         }
+        let prev_active_key = self.world.chain.active_key();
         let sender_overlays = self
             .world
             .senders
             .as_ref()
             .map(|p| p.overlay_snapshot());
-        if let Err(reason) = self.world.chain.seed_canonical(
+        let seeded_key = match self.world.chain.seed_canonical(
             head.clone(),
             Arc::clone(snap),
             sender_overlays,
             allow_lower_height,
         ) {
-            warn!(reason, block = head.block_number, "rejected resnapshot seed");
-            self.flush_queued_resnap(cmds);
-            return false;
-        }
+            Ok(key) => key,
+            Err(reason) => {
+                warn!(reason, block = head.block_number, "rejected resnapshot seed");
+                self.flush_queued_resnap(cmds);
+                return false;
+            }
+        };
         if let Some(venues) = self.world.venues.as_mut() {
             venues.seed_canonical(head);
         }
         self.clear_resnap_retry_state();
         self.world.chain.clear_deferred_updates();
-        self.world.using_fallback_rpc = from_fallback;
+        // A background RPC resnapshot clears an active primary-feed disconnect ONLY when it is the
+        // accepted pinned snapshot requested by a newer/competing completed primary `ChainEvent::Block`
+        // (e.g. heads-only primary feed or primary gap recovery) with no intervening disconnect.
+        let primary_pinned_recovered = !from_fallback
+            && prev_active_key != Some(seeded_key)
+            && active_req.as_ref().is_some_and(|r| {
+                r.clears_fallback_on_accept
+                    && r.target_head
+                        .as_ref()
+                        .is_some_and(|th| ProposalKey::from_head(th) == seeded_key)
+            });
+        if primary_pinned_recovered {
+            self.world.using_fallback_rpc = false;
+        } else {
+            self.world.using_fallback_rpc = from_fallback || self.world.using_fallback_rpc;
+        }
         self.world.xstock_multipliers.seed_from_snapshot(snap);
         self.world.xstock_multipliers.on_block_applied();
         self.on_canonical_head_accepted(head, snap, from_fallback);
@@ -280,6 +299,7 @@ impl<S: Strategy> EngineCore<S> {
                 from_fallback: self.world.using_fallback_rpc,
                 refresh_senders: true,
                 allow_lower_height: true,
+                clears_fallback_on_accept: false,
                 reason: "resnapshot_retry_after_failure",
             }));
             self.next_resnap_retry_at = Some(self.world.now + Duration::from_millis(delay_ms));
@@ -348,7 +368,6 @@ impl<S: Strategy> EngineCore<S> {
                 logs,
                 snapshot,
             } => {
-                self.world.using_fallback_rpc = from_fallback;
                 let snap_arc = snapshot.as_ref().map(|b| Arc::new((**b).clone()));
                 if let Some(s) = &snap_arc
                     && (self.world.prop_amm_bootstrap || is_real_prop_amm_snapshot(s))
@@ -363,12 +382,34 @@ impl<S: Strategy> EngineCore<S> {
                     self.fatal_error = Some(err.to_string());
                     return false;
                 }
+                if !from_fallback
+                    && self.world.using_fallback_rpc
+                    && self
+                        .world
+                        .chain
+                        .active()
+                        .is_some_and(|cur| head.block_number < cur.head.block_number)
+                {
+                    warn!(
+                        block = head.block_number,
+                        active_block = self
+                            .world
+                            .chain
+                            .active()
+                            .map(|n| n.head.block_number)
+                            .unwrap_or(0),
+                        "ignoring stale lower-height primary block while recovering from fallback"
+                    );
+                    return false;
+                }
                 if self.world.prop_amm_bootstrap
                     && snap_arc.is_none()
                     && !self.world.feed_caps.provides_pool_events
                 {
                     // Partial heads-only feed (no pool events and no embedded snapshot): suspend
                     // trading and fetch a pinned `getPoolData(0, 20)` snapshot for this head!
+                    let is_dup_active =
+                        self.world.chain.active_key() == Some(ProposalKey::from_head(head));
                     let epoch = self.world.chain.mark_unsynced();
                     cmds.push(Command::BumpEpoch(epoch));
                     self.request_resnapshot(
@@ -377,6 +418,7 @@ impl<S: Strategy> EngineCore<S> {
                             from_fallback,
                             refresh_senders: false,
                             allow_lower_height: false,
+                            clears_fallback_on_accept: !from_fallback && !is_dup_active,
                             reason: "heads_only_feed_requires_snapshot",
                         },
                         cmds,
@@ -414,6 +456,11 @@ impl<S: Strategy> EngineCore<S> {
                         drained_accounts,
                         ..
                     } => {
+                        if self.world.chain.active_key() == Some(key)
+                            && (from_fallback || head_changed || reorg_detected)
+                        {
+                            self.world.using_fallback_rpc = from_fallback;
+                        }
                         if self.world.is_chain_ready() {
                             self.clear_resnap_retry_state();
                         }
@@ -570,12 +617,19 @@ impl<S: Strategy> EngineCore<S> {
                                 .senders
                                 .as_ref()
                                 .map(|p| p.overlay_snapshot());
-                            let _ = self.world.chain.seed_canonical(
-                                head.clone(),
-                                Arc::clone(&placeholder),
-                                sender_overlays,
-                                reorg_detected,
-                            );
+                            if self
+                                .world
+                                .chain
+                                .seed_canonical(
+                                    head.clone(),
+                                    Arc::clone(&placeholder),
+                                    sender_overlays,
+                                    reorg_detected,
+                                )
+                                .is_ok()
+                            {
+                                self.world.using_fallback_rpc = from_fallback;
+                            }
                             self.clear_resnap_retry_state();
                             if let Some(venues) = self.world.venues.as_mut() {
                                 // Reseed marks pre-gap pools stale fail-closed; applying this
@@ -591,12 +645,15 @@ impl<S: Strategy> EngineCore<S> {
                             self.on_canonical_head_accepted(head, &placeholder, from_fallback);
                             return true;
                         }
+                        let is_dup_active =
+                            self.world.chain.active_key() == Some(ProposalKey::from_head(head));
                         self.request_resnapshot(
                             QueuedResnap {
                                 target_head: Some(head.clone()),
                                 from_fallback,
                                 refresh_senders: reorg_detected,
                                 allow_lower_height: reorg_detected,
+                                clears_fallback_on_accept: !from_fallback && !is_dup_active,
                                 reason,
                             },
                             cmds,
@@ -649,6 +706,7 @@ impl<S: Strategy> EngineCore<S> {
                                 from_fallback,
                                 refresh_senders: true,
                                 allow_lower_height: true,
+                                clears_fallback_on_accept: false,
                                 reason: "proposal_rejected_no_ancestor",
                             },
                             cmds,
@@ -742,6 +800,7 @@ impl<S: Strategy> EngineCore<S> {
                                 from_fallback,
                                 refresh_senders: true,
                                 allow_lower_height: true,
+                                clears_fallback_on_accept: false,
                                 reason: "finalized_branch_conflict",
                             },
                             cmds,
@@ -789,25 +848,28 @@ impl<S: Strategy> EngineCore<S> {
                 if let Some(venues) = self.world.venues.as_mut() {
                     venues.invalidate_all_pools();
                 }
+                self.invalidate_pending_resnap_primary_recovery();
                 let epoch = self.world.chain.mark_unsynced();
                 cmds.push(Command::BumpEpoch(epoch));
                 self.request_resnapshot(
                     QueuedResnap {
                         target_head: None,
-                        from_fallback,
+                        from_fallback: from_fallback || self.world.using_fallback_rpc,
                         refresh_senders: true,
                         allow_lower_height: true,
+                        clears_fallback_on_accept: false,
                         reason: "feed_resync_required",
                     },
                     cmds,
                 );
-                false
+                true
             }
 
             ChainEvent::Disconnected { reason } => {
                 warn!(reason = %reason, "chain feed disconnected; switching to fallback");
                 self.world.using_fallback_rpc = true;
-                false
+                self.invalidate_pending_resnap_primary_recovery();
+                true
             }
         }
     }
@@ -948,6 +1010,19 @@ impl<S: Strategy> EngineCore<S> {
             if let Some(pool) = self.world.senders.as_mut() {
                 pool.reconcile_rpc_snapshot(acct);
             }
+        }
+    }
+
+    #[inline]
+    fn invalidate_pending_resnap_primary_recovery(&mut self) {
+        if let Some(req) = self.active_resnap.as_mut() {
+            req.clears_fallback_on_accept = false;
+        }
+        if let Some(req) = self.queued_resnap.as_mut() {
+            req.clears_fallback_on_accept = false;
+        }
+        if let Some(req) = self.retry_resnap.as_mut() {
+            req.clears_fallback_on_accept = false;
         }
     }
 
