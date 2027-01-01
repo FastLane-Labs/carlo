@@ -14289,3 +14289,450 @@ fn heads_only_primary_feed_and_same_height_reorg_recover_from_fallback_safely() 
         "legitimate same-height competing primary proposal must clear using_fallback_rpc"
     );
 }
+
+// =============================================================================
+// Opt-in transport capacity admission, split write + async ack, and stage timings
+// =============================================================================
+
+#[test]
+fn transport_capacity_admission_preserves_exclusive_sibling_cancellation_and_split_timings() {
+    use crate::protocol::RawTxAction;
+    use crate::runtime::{TxBroadcastTimings, TxJournalSink, TxSubmitPermit, TxWriteStage};
+    use carlo_core::execution::{SenderTier, TxRouteIntent};
+    use std::borrow::Cow;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    struct BoundedSplitTransport {
+        max_in_flight: usize,
+        in_flight: Arc<AtomicUsize>,
+        reserve_attempts: AtomicUsize,
+        writes: AtomicUsize,
+        written_tags: Mutex<Vec<u64>>,
+        hold_acks_until: Arc<Notify>,
+        ack_released: Arc<AtomicBool>,
+        cancel_on_reserve_tag: Option<(u64, Arc<AtomicBool>)>,
+    }
+
+    impl BoundedSplitTransport {
+        fn new(max_in_flight: usize, cancel_on_reserve_tag: Option<(u64, Arc<AtomicBool>)>) -> Self {
+            Self {
+                max_in_flight,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                reserve_attempts: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+                written_tags: Mutex::new(Vec::new()),
+                hold_acks_until: Arc::new(Notify::new()),
+                ack_released: Arc::new(AtomicBool::new(false)),
+                cancel_on_reserve_tag,
+            }
+        }
+    }
+
+    impl TxTransport for BoundedSplitTransport {
+        fn name(&self) -> &'static str {
+            "bounded-split-test"
+        }
+
+        fn send_raw_tx<'a>(
+            &'a self,
+            _env: &'a SignedTxEnvelope,
+        ) -> crate::protocol::BoxFuture<'a, carlo_core::execution::TxSubmitOutcome> {
+            unreachable!("split transport must route through begin_send_raw_tx")
+        }
+
+        fn try_reserve_submit(
+            &self,
+            env: &SignedTxEnvelope,
+        ) -> Result<TxSubmitPermit, Cow<'static, str>> {
+            self.reserve_attempts.fetch_add(1, Ordering::AcqRel);
+            if let Some((tag, flag)) = &self.cancel_on_reserve_tag
+                && env.client_tag == *tag
+            {
+                // Simulate a concurrent cancel landing right as capacity is reserved.
+                flag.store(true, Ordering::Release);
+            }
+            loop {
+                let cur = self.in_flight.load(Ordering::Acquire);
+                if cur >= self.max_in_flight {
+                    return Err(Cow::Borrowed("transport submission capacity exhausted"));
+                }
+                if self
+                    .in_flight
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Ok(TxSubmitPermit::from_atomic_slot(Arc::clone(&self.in_flight)));
+                }
+            }
+        }
+
+        fn supports_split_send(&self, _env: &SignedTxEnvelope) -> bool {
+            true
+        }
+
+        fn begin_send_raw_tx(
+            &self,
+            env: &SignedTxEnvelope,
+            permit: TxSubmitPermit,
+        ) -> TxWriteStage {
+            self.writes.fetch_add(1, Ordering::AcqRel);
+            self.written_tags.lock().unwrap().push(env.client_tag);
+            let written_at = Some(Instant::now());
+            let notify = Arc::clone(&self.hold_acks_until);
+            let released = Arc::clone(&self.ack_released);
+            TxWriteStage::PendingAck {
+                written_at,
+                ack: Box::pin(async move {
+                    let _permit = permit;
+                    while !released.load(Ordering::Acquire) {
+                        notify.notified().await;
+                    }
+                    carlo_core::execution::TxSubmitOutcome::Accepted
+                }),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TimingJournal {
+        dispatched_tags: Mutex<Vec<u64>>,
+        timings: Mutex<Vec<(u64, TxBroadcastTimings, Option<String>)>>,
+    }
+    impl TxJournalSink for TimingJournal {
+        fn wants_timings(&self) -> bool {
+            true
+        }
+        fn on_tx_dispatched(&self, env: &SignedTxEnvelope, _sent_at: Instant) {
+            self.dispatched_tags.lock().unwrap().push(env.client_tag);
+        }
+        fn on_tx_result_with_timings(
+            &self,
+            env: &SignedTxEnvelope,
+            timings: &TxBroadcastTimings,
+            error: Option<&str>,
+        ) {
+            self.timings
+                .lock()
+                .unwrap()
+                .push((env.client_tag, *timings, error.map(str::to_owned)));
+        }
+    }
+
+    // --- Scenario A: Saturated capacity (4/4), exclusive pair sibling stays eligible, parked
+    //     sends consume 0 permits while waiting, and cancel-after-reserve drops permit cleanly.
+    let cfg = base_config();
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let (pool, _) = sender_pool(6, 1, 100);
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct ActionQueue(Vec<Action>);
+    impl Strategy for ActionQueue {
+        fn name(&self) -> &'static str {
+            "action-queue"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if matches!(event, Event::TimerTick) {
+                for a in self.0.drain(..) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, ActionQueue(Vec::new()));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x0f, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let mk_raw = |tag: u64, send_at: Option<Instant>, cancel: Option<Arc<AtomicBool>>| RawTxAction {
+        client_tag: tag,
+        label: "cap-test",
+        to: [0x22; 20],
+        calldata: vec![0xaa, tag as u8],
+        value_wei: 0,
+        gas_limit: 100_000,
+        priority_fee_wei: 1_000_000_000,
+        max_fee_per_gas_wei: 100_000_000_000,
+        max_effective_tip_cap: None,
+        route: TxRouteIntent::DirectPga,
+        access_list: Vec::new(),
+        target_block: 101,
+        send_at,
+        sender_tier: SenderTier::Any,
+        cancel,
+    };
+
+    let race_cancel_flag = Arc::new(AtomicBool::new(false));
+    let transport = Arc::new(BoundedSplitTransport::new(
+        4,
+        Some((300, Arc::clone(&race_cancel_flag))),
+    ));
+    let journal = Arc::new(TimingJournal::default());
+    let (ev_tx, mut ev_rx) = event_channel(64);
+    let epoch = Arc::new(AtomicU64::new(core.world.chain.chain_epoch()));
+    let mut broadcaster = TxBroadcaster::spawn_with_options(
+        1,
+        &[],
+        Duration::from_millis(1),
+        Arc::clone(&epoch),
+        Arc::clone(&transport) as Arc<dyn TxTransport>,
+        Arc::clone(&journal) as Arc<dyn TxJournalSink>,
+        ev_tx,
+        rt.handle().clone(),
+    );
+
+    // 1. Fill all 4 slots with immediate sends whose acknowledgments stay held open.
+    for tag in 1..=4 {
+        core.strategy.0.push(Action::RawTx(mk_raw(tag, None, None)));
+    }
+    let fill_cmds = core.step(Event::TimerTick, t0, now_ns);
+    for cmd in fill_cmds {
+        if let Command::SubmitTx(d) = cmd {
+            broadcaster.submit(*d);
+        }
+    }
+    let wait_start = Instant::now();
+    while transport.writes.load(Ordering::Acquire) < 4 {
+        assert!(wait_start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(transport.in_flight.load(Ordering::Acquire), 4);
+    assert_eq!(transport.reserve_attempts.load(Ordering::Acquire), 4);
+
+    // 2. Submit an exclusive pair where `primary` (tag 101) tries immediately while saturated
+    //    (4/4 full) and `fallback` (tag 102) is parked for +60ms.
+    let fallback_send_at = Instant::now() + Duration::from_millis(60);
+    core.strategy.0.push(Action::SubmitExclusivePair {
+        primary: Box::new(mk_raw(101, None, None)),
+        fallback: Box::new(mk_raw(102, Some(fallback_send_at), None)),
+    });
+    // Also submit a parked tx (tag 200) that will be cancelled while sleeping.
+    let parked_cancel = Arc::new(AtomicBool::new(false));
+    core.strategy.0.push(Action::RawTx(mk_raw(
+        200,
+        Some(Instant::now() + Duration::from_millis(80)),
+        Some(Arc::clone(&parked_cancel)),
+    )));
+    let pair_cmds = core.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    for cmd in pair_cmds {
+        match cmd {
+            Command::SubmitTx(d) => broadcaster.submit(*d),
+            Command::SubmitBatch(batch) => broadcaster.submit_batch(batch),
+            _ => {}
+        }
+    }
+
+    // `primary` (tag 101) must fail capacity admission IMMEDIATELY with sent_at == None,
+    // without touching exclusive_claim or journal.on_tx_dispatched!
+    let ev_primary = ev_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("saturated primary must fail immediately");
+    let primary_sender = match &ev_primary {
+        Event::TxBroadcastFailed {
+            client_tag,
+            aborted_by_epoch,
+            sent_at,
+            sender,
+            error,
+            ..
+        } => {
+            assert_eq!(*client_tag, 101);
+            assert!(!aborted_by_epoch);
+            assert!(sent_at.is_none(), "capacity rejection must be pre-send");
+            assert!(error.contains("capacity exhausted"));
+            *sender
+        }
+        _ => panic!("expected TxBroadcastFailed for saturated primary"),
+    };
+    assert!(
+        !journal.dispatched_tags.lock().unwrap().contains(&101),
+        "capacity-rejected primary must never enter TxJournalSink::on_tx_dispatched"
+    );
+    // Feed primary's failure into Core -> shared EOA MUST stay reserved for fallback sibling 102!
+    let _ = core.step(
+        ev_primary,
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert!(
+        core.world
+            .senders
+            .as_ref()
+            .unwrap()
+            .statuses()
+            .iter()
+            .find(|s| s.address == primary_sender)
+            .unwrap()
+            .in_use,
+        "shared EOA must stay reserved for active exclusive sibling after primary capacity rejection"
+    );
+    // Parked sends (102 and 200) must NOT have called try_reserve_submit while waiting!
+    assert_eq!(
+        transport.reserve_attempts.load(Ordering::Acquire),
+        5,
+        "parked future send_at dispatches must not reserve transport capacity while sleeping"
+    );
+
+    // Cancel parked tx 200 before release, and release the 4 held acknowledgments so capacity opens!
+    parked_cancel.store(true, Ordering::Release);
+    transport.ack_released.store(true, Ordering::Release);
+    transport.hold_acks_until.notify_waiters();
+
+    // Collect the 4 immediate TxBroadcasts + parked 200 abort + fallback 102 TxBroadcast.
+    let mut broadcast_tags = Vec::new();
+    let mut aborted_tags = Vec::new();
+    for _ in 0..6 {
+        let ev = ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected all 6 outcomes");
+        match ev {
+            Event::TxBroadcast { client_tag, .. } => broadcast_tags.push(client_tag),
+            Event::TxBroadcastFailed {
+                client_tag,
+                aborted_by_epoch: true,
+                ..
+            } => aborted_tags.push(client_tag),
+            _ => panic!("unexpected event variant"),
+        }
+    }
+    broadcast_tags.sort_unstable();
+    assert_eq!(broadcast_tags, vec![1, 2, 3, 4, 102]);
+    assert_eq!(aborted_tags, vec![200]);
+    assert_eq!(
+        transport.writes.load(Ordering::Acquire),
+        5,
+        "exactly 4 fills + 1 exclusive fallback sibling must write"
+    );
+    assert_eq!(
+        transport.in_flight.load(Ordering::Acquire),
+        0,
+        "all transport permits must be returned after completion"
+    );
+
+    // Verify cancel-after-reserve race (tag 300): permit acquired -> cancel flips -> permit dropped
+    // without entering journal or writing!
+    let signer = LocalSigner::from_hex(
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    )
+    .unwrap();
+    let mut d300 = dummy_dispatch(300, epoch.load(Ordering::Acquire), None, &signer);
+    d300.client_tag = 300;
+    d300.cancel = Some(Arc::clone(&race_cancel_flag));
+    broadcaster.submit(d300);
+    let ev300 = ev_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("cancel-after-reserve abort");
+    assert!(matches!(
+        ev300,
+        Event::TxBroadcastFailed {
+            client_tag: 300,
+            aborted_by_epoch: true,
+            ..
+        }
+    ));
+    assert_eq!(transport.writes.load(Ordering::Acquire), 5);
+    assert_eq!(
+        transport.in_flight.load(Ordering::Acquire),
+        0,
+        "permit must be released immediately on post-reserve cancel abort"
+    );
+    assert!(!journal.dispatched_tags.lock().unwrap().contains(&300));
+    broadcaster.shutdown();
+
+    // Check stage timings recorded for scheduled fallback tag 102!
+    let timings_guard = journal.timings.lock().unwrap();
+    let (_, t102, err102) = timings_guard
+        .iter()
+        .find(|(tag, _, _)| *tag == 102)
+        .expect("fallback 102 timings must be recorded");
+    assert!(err102.is_none());
+    assert!(t102.queue_wait().is_some());
+    assert!(t102.sign_duration().is_some());
+    assert!(t102.release_to_dispatch().is_some());
+    assert!(t102.dispatch_to_write().is_some());
+    assert!(t102.write_to_ack().is_some());
+    assert!(t102.written_at.unwrap() >= t102.dispatched_at);
+    assert!(t102.returned_at >= t102.written_at.unwrap());
+
+    // --- Scenario B: Split-phase transport with 4 held 40ms acks does NOT stall the single OS
+    //     signer worker when admitting a 5th send!
+    let transport_b = Arc::new(BoundedSplitTransport::new(8, None));
+    let journal_b = Arc::new(TimingJournal::default());
+    let (ev_tx_b, mut ev_rx_b) = event_channel(32);
+    let epoch_b = Arc::new(AtomicU64::new(1));
+    let mut b2 = TxBroadcaster::spawn_with_options(
+        1,
+        &[],
+        Duration::ZERO,
+        Arc::clone(&epoch_b),
+        Arc::clone(&transport_b) as Arc<dyn TxTransport>,
+        Arc::clone(&journal_b) as Arc<dyn TxJournalSink>,
+        ev_tx_b,
+        rt.handle().clone(),
+    );
+    for i in 1..=4u64 {
+        let mut d = dummy_dispatch(i, 1, None, &signer);
+        d.client_tag = i;
+        b2.submit(d);
+    }
+    while transport_b.writes.load(Ordering::Acquire) < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Hold the first 4 acks open for 40ms on a background task, and submit the 5th send NOW.
+    let notify_b = Arc::clone(&transport_b.hold_acks_until);
+    let released_b = Arc::clone(&transport_b.ack_released);
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        released_b.store(true, Ordering::Release);
+        notify_b.notify_waiters();
+    });
+    let t5_submit = Instant::now();
+    let mut d5 = dummy_dispatch(5, 1, None, &signer);
+    d5.client_tag = 5;
+    b2.submit(d5);
+    while transport_b.writes.load(Ordering::Acquire) < 5 {
+        assert!(
+            t5_submit.elapsed() < Duration::from_millis(30),
+            "5th write stalled behind 40ms held acks (elapsed {:?})",
+            t5_submit.elapsed()
+        );
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let fifth_write_latency = t5_submit.elapsed();
+    assert!(
+        fifth_write_latency < Duration::from_millis(25),
+        "split-phase 5th write must not block on 40ms held acknowledgments (took {fifth_write_latency:?})"
+    );
+    for _ in 0..5 {
+        assert!(matches!(
+            ev_rx_b.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::TxBroadcast { .. }
+        ));
+    }
+    assert_eq!(transport_b.in_flight.load(Ordering::Acquire), 0);
+    b2.shutdown();
+}
