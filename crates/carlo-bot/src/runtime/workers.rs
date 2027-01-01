@@ -574,6 +574,21 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
     } else if snap.neverland_provider == [0u8; 20] {
         ProviderReadStatus::Unconfigured
     } else {
+        let col_tok = if snap.neverland_collateral != [0u8; 20] {
+            let tok = snap
+                .tokens
+                .iter()
+                .find(|t| t.address == snap.neverland_collateral)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Neverland collateral {} is not in active PropAMM token registry",
+                        format_address(&snap.neverland_collateral)
+                    )
+                })?;
+            Some((tok.address, tok.decimals))
+        } else {
+            None
+        };
         let mut set: JoinSet<Result<([u8; 20], u8, u128)>> = JoinSet::new();
         for tok in &snap.tokens {
             let rpc_c = rpc.clone();
@@ -588,17 +603,10 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
                 Ok((asset, dec, raw))
             });
         }
-        let col_task = if snap.neverland_collateral != [0u8; 20]
-            && let Some(col_tok) = snap
-                .tokens
-                .iter()
-                .find(|t| t.address == snap.neverland_collateral)
-        {
+        let col_task = col_tok.map(|(col_asset, col_dec)| {
             let rpc_c = rpc.clone();
-            let col_asset = col_tok.address;
-            let col_dec = col_tok.decimals;
             let tag = block_tag.clone();
-            Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let pos = rpc_c
                     .read_neverland_reserve_position_at(prop_amm, col_asset, &tag)
                     .await?;
@@ -607,10 +615,8 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
                     col_dec,
                     pos.current_a_token_balance,
                 ))
-            }))
-        } else {
-            None
-        };
+            })
+        });
 
         while let Some(joined) = set.join_next().await {
             let (asset, dec, raw) = joined.context("Neverland debt task panicked")??;
@@ -663,10 +669,18 @@ pub async fn read_onchain_lending_exposures_with_coverage_rpc(
                 *debts.entry(bal.debt_asset).or_default() +=
                     (bal.debt_assets as f64) / 10f64.powi(i32::from(debt_tok.decimals));
             }
-            if bal.collateral_assets > 0
-                && seen_col.insert(bal.collateral_vault)
-                && let Some(col_tok) = snap.tokens.iter().find(|t| t.address == bal.collateral_asset)
-            {
+            if bal.collateral_assets > 0 && seen_col.insert(bal.collateral_vault) {
+                let col_tok = snap
+                    .tokens
+                    .iter()
+                    .find(|t| t.address == bal.collateral_asset)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Euler vault {} collateral asset {} not in registry",
+                            format_address(&vault),
+                            format_address(&bal.collateral_asset)
+                        )
+                    })?;
                 *collaterals.entry(bal.collateral_asset).or_default() +=
                     (bal.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
             }
@@ -1057,8 +1071,10 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let fail_rpc = Arc::new(AtomicBool::new(false));
+            let euler_unregistered_col = Arc::new(AtomicBool::new(false));
             let rpc_hits = Arc::new(AtomicUsize::new(0));
             let fail_c = Arc::clone(&fail_rpc);
+            let euler_unreg_c = Arc::clone(&euler_unregistered_col);
             let hits_c = Arc::clone(&rpc_hits);
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1069,6 +1085,7 @@ mod tests {
                         break;
                     };
                     let fail = Arc::clone(&fail_c);
+                    let euler_unreg = Arc::clone(&euler_unreg_c);
                     let hits = Arc::clone(&hits_c);
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
@@ -1093,14 +1110,35 @@ mod tests {
                             // 9 zero 32-byte words covers Neverland getUserReserveData (9 words),
                             // Neverland reserve position (5 words), and Euler getEulerVaults (offset 0x20, len 0).
                             let mut words = vec![0u8; 9 * 32];
-                            // If selector is getEulerVaults(), return empty dynamic array: offset=32, len=0.
                             let call_data = parsed["params"][0]["data"].as_str().unwrap_or("");
                             let euler_sel = format!(
                                 "0x{}",
                                 hex::encode(carlo_core::wire::function_selector("getEulerVaults()"))
                             );
+                            let euler_bal_sel = format!(
+                                "0x{}",
+                                hex::encode(carlo_core::wire::function_selector(
+                                    "getEulerVaultBalances(address)"
+                                ))
+                            );
                             if call_data.starts_with(&euler_sel) {
                                 words[31] = 32;
+                                if euler_unreg.load(Ordering::SeqCst) {
+                                    // 1 vault address: 0x55..55
+                                    words[63] = 1;
+                                    words[64 + 12..64 + 32].fill(0x55);
+                                }
+                            } else if call_data.starts_with(&euler_bal_sel)
+                                && euler_unreg.load(Ordering::SeqCst)
+                            {
+                                // word 0: collateral_vault = 0x66..66
+                                words[12..32].fill(0x66);
+                                // word 1: collateral_asset = 0x99..99 (unregistered!)
+                                words[32 + 12..32 + 32].fill(0x99);
+                                // word 2: debt_asset = 0x22..22 (registered tok_addr)
+                                words[64 + 12..64 + 32].fill(0x22);
+                                // word 3: collateral_assets = 1000 (> 0)
+                                words[96 + 30..96 + 32].copy_from_slice(&1000u16.to_be_bytes());
                             }
                             serde_json::json!({
                                 "jsonrpc": "2.0",
@@ -1220,7 +1258,7 @@ mod tests {
             workers.dispatch(Command::RefreshLendingExposures {
                 epoch: 9,
                 head: head.clone(),
-                snap: Arc::new(snap_euler_only),
+                snap: Arc::new(snap_euler_only.clone()),
             });
             let (rx2, ev) = tokio::task::spawn_blocking(move || {
                 let r = ev_rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -1254,7 +1292,43 @@ mod tests {
                 _ => panic!("expected LendingExposuresLoaded"),
             }
 
-            // 4. Failed read on an enabled & configured provider emits LendingExposuresFailed explicitly!
+            // 4. Configured Neverland collateral absent from token registry MUST fail explicitly
+            //    rather than silently skipping collateral and reporting Loaded.
+            let mut snap_unreg_nv_col = make_snap([0x33; 20], [0u8; 20]);
+            snap_unreg_nv_col.neverland_collateral = [0x88; 20];
+            let err_nv = read_onchain_lending_exposures_with_coverage_rpc(
+                &cfg,
+                &rpc,
+                &head,
+                &snap_unreg_nv_col,
+                prop_amm,
+            )
+            .await
+            .expect_err("unregistered Neverland collateral must fail instead of returning Loaded");
+            assert!(
+                err_nv.to_string().contains("Neverland collateral"),
+                "unexpected error: {err_nv}"
+            );
+
+            // 5. Positive Euler collateral absent from token registry MUST fail explicitly rather
+            //    than silently omitting collateral and reporting Loaded.
+            euler_unregistered_col.store(true, Ordering::SeqCst);
+            let err_euler = read_onchain_lending_exposures_with_coverage_rpc(
+                &cfg,
+                &rpc,
+                &head,
+                &snap_euler_only,
+                prop_amm,
+            )
+            .await
+            .expect_err("unregistered positive Euler collateral must fail instead of returning Loaded");
+            assert!(
+                err_euler.to_string().contains("collateral asset"),
+                "unexpected error: {err_euler}"
+            );
+            euler_unregistered_col.store(false, Ordering::SeqCst);
+
+            // 6. Failed read on an enabled & configured provider emits LendingExposuresFailed explicitly!
             fail_rpc.store(true, Ordering::SeqCst);
             workers.dispatch(Command::RefreshLendingExposures {
                 epoch: 10,
