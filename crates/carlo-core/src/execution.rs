@@ -126,6 +126,106 @@ pub enum ActionRejectReason {
     ShuttingDown,
 }
 
+/// Typed outcome returned by a raw transaction transport (`TxTransport`) or checked RPC submitter.
+///
+/// Explicitly separates definitive pre-send failures and definitive RPC rejections from ambiguous
+/// deliveries where the signed transaction bytes may already have reached a node without a
+/// trustworthy acknowledgment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxSubmitOutcome {
+    /// Transaction was never written to any remote transport (e.g. local queue saturation,
+    /// signing error, pre-connect failure, or epoch/cancel/claim abort).
+    NotSent { reason: String },
+    /// Remote node definitively rejected the transaction without accepting it into mempool.
+    Rejected { reason: String },
+    /// Remote node returned a validated acknowledgment matching the locally signed tx hash.
+    Accepted,
+    /// Remote node confirmed this exact signed transaction is already live in mempool.
+    AlreadyKnown { reason: String },
+    /// Signed bytes may have reached a remote node, but no trustworthy acknowledgment arrived
+    /// (e.g. connection dropped before reply, response timeout, malformed or mismatched reply,
+    /// or failover after an earlier uncertain endpoint). Callers MUST retain the local tx hash,
+    /// sender reservation, pending publication, and in-flight tracking until reconciliation.
+    DeliveryUnknown { reason: String },
+}
+
+impl TxSubmitOutcome {
+    #[inline]
+    pub fn not_sent(reason: impl Into<String>) -> Self {
+        Self::NotSent {
+            reason: reason.into(),
+        }
+    }
+
+    #[inline]
+    pub fn rejected(reason: impl Into<String>) -> Self {
+        Self::Rejected {
+            reason: reason.into(),
+        }
+    }
+
+    #[inline]
+    pub fn already_known(reason: impl Into<String>) -> Self {
+        Self::AlreadyKnown {
+            reason: reason.into(),
+        }
+    }
+
+    #[inline]
+    pub fn delivery_unknown(reason: impl Into<String>) -> Self {
+        Self::DeliveryUnknown {
+            reason: reason.into(),
+        }
+    }
+
+    #[inline]
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted)
+    }
+
+    #[inline]
+    pub fn is_delivery_unknown(&self) -> bool {
+        matches!(self, Self::DeliveryUnknown { .. })
+    }
+
+    #[inline]
+    pub fn failure_kind(&self) -> Option<TxFailureKind> {
+        match self {
+            Self::Accepted => None,
+            Self::NotSent { .. } => Some(TxFailureKind::NotSent),
+            Self::Rejected { .. } => Some(TxFailureKind::Rejected),
+            Self::AlreadyKnown { .. } => Some(TxFailureKind::AlreadyKnown),
+            Self::DeliveryUnknown { .. } => Some(TxFailureKind::DeliveryUnknown),
+        }
+    }
+
+    #[inline]
+    pub fn error_reason(&self) -> Option<&str> {
+        match self {
+            Self::Accepted => None,
+            Self::NotSent { reason }
+            | Self::Rejected { reason }
+            | Self::AlreadyKnown { reason }
+            | Self::DeliveryUnknown { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Compact `Copy` classification carried on `Event::TxBroadcastFailed` so Core reconciles
+/// pre-send failures, definitive RPC rejections, mempool duplicates, and uncertain deliveries
+/// without guessing from arbitrary error strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxFailureKind {
+    /// Transaction was definitely never written to a remote transport.
+    NotSent,
+    /// Remote node definitively rejected the transaction.
+    Rejected,
+    /// Remote node confirmed the exact transaction is already in mempool.
+    AlreadyKnown,
+    /// Transaction may have been accepted by a remote node without a validated acknowledgment.
+    DeliveryUnknown,
+}
+
 /// Priced Maker update route + EIP-1559 fee parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MakerExecutionPrice {

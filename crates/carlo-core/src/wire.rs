@@ -1677,6 +1677,15 @@ pub fn encode_moose_xstocks_abi_tail(xstocks: &[[u8; 20]]) -> Vec<u8> {
     out
 }
 
+/// Computes `keccak256(bytes)` into a fixed 32-byte array.
+#[inline]
+pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
+    let digest = Keccak256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 /// Computes `keccak256(abi.encode(dynamicArray))` directly from its pre-encoded ABI tail by
 /// prepending the canonical single-argument 32-byte head offset (`0x20`).
 pub fn keccak256_abi_dynamic_tail(tail: &[u8]) -> [u8; 32] {

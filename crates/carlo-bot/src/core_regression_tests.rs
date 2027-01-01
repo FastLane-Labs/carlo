@@ -10,7 +10,7 @@ use crate::protocol::{
     Action, ActionBuf, Command, Event, SignedTxEnvelope, TxDispatch,
 };
 use crate::replay::ReplayRunner;
-use crate::runtime::{TxBroadcaster, TxTransport, event_channel};
+use crate::runtime::{TxBroadcaster, TxFailureKind, TxSubmitOutcome, TxTransport, event_channel};
 use crate::signals::SignalDelta;
 use crate::strategy::{
     DefaultExecutionPricer, ExecutionPricer, RiskPolicy, StandardStrategy, Strategy,
@@ -946,6 +946,7 @@ fn unconfirmed_urgent_side_pull_retries_next_block_after_broadcast_failure() {
             sender: first_tx.assignment.address,
             nonce: first_tx.assignment.nonce,
             aborted_by_epoch: false,
+            failure_kind: TxFailureKind::NotSent,
             error: "transient rpc error".to_owned(),
             fee_cap: first_tx.assignment.effective_fee_cap,
             tip_cap: first_tx.assignment.effective_tip_cap,
@@ -1977,6 +1978,7 @@ fn already_known_broadcast_error_preserves_tracking_and_attaches_hash() {
             sender,
             nonce: 3,
             aborted_by_epoch: false,
+            failure_kind: TxFailureKind::AlreadyKnown,
             error: "RPC error: already known".to_owned(),
             fee_cap: d.assignment.effective_fee_cap,
             tip_cap: d.assignment.effective_tip_cap,
@@ -2122,13 +2124,13 @@ impl TxTransport for DelayedTransport {
     fn send_raw_tx<'a>(
         &'a self,
         _env: &'a SignedTxEnvelope,
-    ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+    ) -> crate::protocol::BoxFuture<'a, TxSubmitOutcome> {
         Box::pin(async move {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
             self.sent.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            TxSubmitOutcome::Accepted
         })
     }
 }
@@ -2448,15 +2450,15 @@ fn broadcaster_work_stealing_sync_fast_path_and_journal_sink() {
         fn send_raw_tx<'a>(
             &'a self,
             _env: &'a SignedTxEnvelope,
-        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+        ) -> crate::protocol::BoxFuture<'a, TxSubmitOutcome> {
             panic!("sync fast path must bypass async send_raw_tx");
         }
         fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool {
             true
         }
-        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<(), anyhow::Error> {
+        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> TxSubmitOutcome {
             self.sent.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            TxSubmitOutcome::Accepted
         }
     }
 
@@ -3124,7 +3126,7 @@ fn broadcaster_async_boundary_aborts_stale_epoch_cancel_shutdown_and_stamps_true
         fn send_raw_tx<'a>(
             &'a self,
             _env: &'a SignedTxEnvelope,
-        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+        ) -> crate::protocol::BoxFuture<'a, TxSubmitOutcome> {
             Box::pin(async move {
                 self.entered.fetch_add(1, Ordering::AcqRel);
                 {
@@ -3134,7 +3136,7 @@ fn broadcaster_async_boundary_aborts_stale_epoch_cancel_shutdown_and_stamps_true
                     }
                 }
                 self.release.notified().await;
-                Ok(())
+                TxSubmitOutcome::Accepted
             })
         }
     }
@@ -3792,6 +3794,7 @@ fn exclusive_pair_safety_caps_proportional_tip_early_receipt_and_cancel_selector
             sender: s0,
             nonce: 9,
             aborted_by_epoch: false,
+            failure_kind: TxFailureKind::NotSent,
             error: "tx broadcaster worker queue saturated".to_owned(),
             fee_cap: batch[1].assignment.effective_fee_cap,
             tip_cap: batch[1].assignment.effective_tip_cap,
@@ -4714,9 +4717,9 @@ fn tx_included_cancels_held_replacements_and_unhashed_pending_work() {
         fn send_raw_tx<'a>(
             &'a self,
             _env: &'a SignedTxEnvelope,
-        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+        ) -> crate::protocol::BoxFuture<'a, TxSubmitOutcome> {
             self.0.fetch_add(1, Ordering::AcqRel);
-            Box::pin(async { Ok(()) })
+            Box::pin(async { TxSubmitOutcome::Accepted })
         }
     }
     let transport = Arc::new(CountTransport(AtomicUsize::new(0)));
@@ -4836,14 +4839,14 @@ fn sync_transport_journals_first_send_before_completion_and_once_per_send() {
         fn supports_sync(&self, _env: &SignedTxEnvelope) -> bool {
             true
         }
-        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<(), anyhow::Error> {
+        fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> TxSubmitOutcome {
             self.returned.store(true, Ordering::Release);
-            Ok(())
+            TxSubmitOutcome::Accepted
         }
         fn send_raw_tx<'a>(
             &'a self,
             _env: &'a SignedTxEnvelope,
-        ) -> crate::protocol::BoxFuture<'a, Result<(), anyhow::Error>> {
+        ) -> crate::protocol::BoxFuture<'a, TxSubmitOutcome> {
             unreachable!("sync transport must not call async send_raw_tx")
         }
     }
@@ -10757,6 +10760,7 @@ fn taker_failures_and_fills_do_not_freeze_same_or_other_pairs() {
                 sender: tx1.assignment.address,
                 nonce: tx1.assignment.nonce,
                 aborted_by_epoch: false,
+                failure_kind: TxFailureKind::Rejected,
                 error: "transport error".to_owned(),
                 fee_cap: tx1.assignment.effective_fee_cap,
                 tip_cap: tx1.assignment.effective_tip_cap,
@@ -11486,6 +11490,7 @@ fn taker_remains_eligible_after_a_fill_and_reorg() {
             sender: tx2.assignment.address,
             nonce: tx2.assignment.nonce,
             aborted_by_epoch: true,
+            failure_kind: TxFailureKind::NotSent,
             error: "epoch bumped".to_owned(),
             fee_cap: tx2.assignment.effective_fee_cap,
             tip_cap: tx2.assignment.effective_tip_cap,
@@ -12702,4 +12707,648 @@ fn multiplier_receipts_reconcile_without_logs() {
         );
         assert!(core.world.pending_xstock_syncs().is_empty());
     }
+}
+
+// =============================================================================
+// Ambiguous delivery (DeliveryUnknown) preserves nonce & reconciles once
+// =============================================================================
+
+#[test]
+fn delivery_unknown_loopback_drop_retains_nonce_and_reconciles_once() {
+    use crate::planning::PricePlan;
+    use crate::protocol::MakerPriceAction;
+    use crate::rpc::RpcClient;
+    use crate::runtime::RpcTxTransport;
+    use carlo_core::execution::{ActionRejectReason, SenderTier, TxRouteIntent};
+    use tokio::io::AsyncReadExt;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Loopback server accepts the full eth_sendRawTransaction bytes, records the signed hash,
+    // and immediately drops the TCP connection without writing any HTTP response.
+    let (url, seen_raw_rx) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let req: serde_json::Value = loop {
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    && let Ok(v) = serde_json::from_slice(&buf[end + 4..])
+                {
+                    break v;
+                }
+            };
+            let raw_hex = req["params"][0].as_str().unwrap().trim_start_matches("0x");
+            let raw = hex::decode(raw_hex).unwrap();
+            let _ = tx.send(raw);
+            // Close immediately without replying!
+            drop(sock);
+        });
+        (format!("http://{addr}"), rx)
+    });
+
+    let cfg = base_config();
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let signer = LocalSigner::from_hex(
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    )
+    .unwrap();
+    let sender = signer.address();
+    let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+    pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+        address: sender,
+        latest_nonce: 7,
+        pending_nonce: 7,
+        balance_wei: 100_000_000_000_000_000_000,
+        block_number: 100,
+    });
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct ProbeStrategy {
+        next_action: Option<Action>,
+        rejected: Vec<(u64, ActionRejectReason)>,
+        included: Vec<[u8; 32]>,
+    }
+    impl Strategy for ProbeStrategy {
+        fn name(&self) -> &'static str {
+            "delivery-unknown-probe"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if matches!(event, Event::TimerTick)
+                && let Some(act) = self.next_action.take()
+            {
+                out.push(act);
+            }
+        }
+        fn on_action_rejected(&mut self, client_tag: u64, reason: ActionRejectReason) {
+            self.rejected.push((client_tag, reason));
+        }
+        fn on_tx_included(&mut self, inc: &ChainTxInclusion, _observed_at: Instant) {
+            self.included.push(inc.tx_hash);
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        ProbeStrategy {
+            next_action: None,
+            rejected: Vec::new(),
+            included: Vec::new(),
+        },
+    );
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x0f, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let mk_price_action = |tag: u64, target_block: u64| {
+        Action::PushPrices(MakerPriceAction {
+            fallback_for_bundle: None,
+            client_tag: tag,
+            plan: PricePlan {
+                sides_mask: 0x0f,
+                packed_prices: vec![
+                    encode_price_usd(1.0).unwrap(),
+                    encode_price_usd(2.0).unwrap(),
+                ],
+                prices_usd: vec![1.0, 2.0],
+                token_active: vec![true, true],
+                effective_spreads_bps: vec![10.0, 10.0],
+            },
+            lane_name: "regular",
+            reason_label: "test".to_owned(),
+            route: TxRouteIntent::DirectPga,
+            target_block,
+            valid_until_block: target_block + 5,
+            gas_limit: 200_000,
+            priority_fee_wei: 1_000_000_000,
+            max_fee_per_gas_wei: 100_000_000_000,
+            max_effective_tip_cap: None,
+            access_list: Vec::new(),
+            send_at: None,
+            sender_tier: SenderTier::Any,
+        })
+    };
+
+    core.strategy.next_action = Some(mk_price_action(101, 101));
+    let cmds = core.step(Event::TimerTick, t0, now_ns);
+    let dispatch = cmds
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .expect("must emit SubmitTx");
+    assert_eq!(dispatch.assignment.nonce, 7);
+    let dispatch_id = dispatch.dispatch_id;
+
+    let (ev_tx, mut ev_rx) = event_channel(32);
+    let rpc = RpcClient::new(vec![url]).unwrap();
+    let transport = Arc::new(RpcTxTransport::new(rpc));
+    let epoch = Arc::new(AtomicU64::new(dispatch.epoch));
+    let mut broadcaster =
+        TxBroadcaster::spawn(1, Duration::ZERO, epoch, transport, ev_tx, rt.handle().clone());
+    broadcaster.submit(dispatch);
+
+    let received_raw = rt.block_on(seen_raw_rx).expect("server must receive tx bytes");
+    let expected_hash = carlo_core::wire::keccak256(&received_raw);
+    let ev = ev_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("broadcaster must emit TxBroadcastFailed");
+    broadcaster.shutdown();
+
+    match &ev {
+        Event::TxBroadcastFailed {
+            dispatch_id: id,
+            aborted_by_epoch,
+            failure_kind,
+            tx_hash,
+            ..
+        } => {
+            assert_eq!(*id, dispatch_id);
+            assert!(!aborted_by_epoch);
+            assert_eq!(*failure_kind, TxFailureKind::DeliveryUnknown);
+            assert_eq!(*tx_hash, Some(expected_hash));
+        }
+        _ => panic!("expected TxBroadcastFailed(DeliveryUnknown)"),
+    }
+
+    // Feed DeliveryUnknown into Core: sender MUST stay reserved, hash & publication retained.
+    let _ = core.step(
+        ev,
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+    let status = &core.world.senders.as_ref().unwrap().statuses()[0];
+    assert!(status.in_use, "DeliveryUnknown must NOT release the EOA nonce");
+    assert_eq!(status.nonce, 7);
+    assert_eq!(status.last_tx_hash, Some(expected_hash));
+    assert_eq!(
+        core.world
+            .in_flight
+            .get_by_hash(expected_hash)
+            .map(|t| t.dispatch_id),
+        Some(dispatch_id)
+    );
+    assert_eq!(core.world.publications.pending_prices.len(), 1);
+    assert_eq!(
+        core.world.publications.pending_prices[0].tx_hash,
+        Some(expected_hash)
+    );
+
+    // Attempting to submit another tx on the same single-EOA pool MUST fail with SenderUnavailable,
+    // proving nonce 7 cannot be prematurely reused!
+    core.strategy.next_action = Some(mk_price_action(102, 101));
+    let blocked_cmds = core.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+    assert!(
+        !blocked_cmds
+            .iter()
+            .any(|c| matches!(c, Command::SubmitTx(_) | Command::SubmitBatch(_))),
+        "must not dispatch second tx reusing uncertain nonce 7"
+    );
+    assert_eq!(
+        core.strategy.rejected,
+        vec![(102, ActionRejectReason::SenderUnavailable)]
+    );
+
+    // Deliver the onchain inclusion for the original tx: reconciles EXACTLY ONCE.
+    let inc = ChainTxInclusion {
+        tx_hash: expected_hash,
+        sender,
+        nonce: 7,
+        status: true,
+        block_number: 101,
+        proposal_id: None,
+        tx_index: Some(0),
+        gas_used: 90_000,
+        effective_gas_price: 50_000_000_000,
+        logs: vec![carlo_core::chain_feed::ChainLog {
+            address: core.world.prop_amm,
+            topics: vec![
+                *carlo_core::wire::topics::MAKER_PAGE_UPDATED,
+                [0u8; 32],
+            ],
+            data: vec![],
+        }],
+        ..Default::default()
+    };
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(inc.clone()),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(200),
+        now_ns + 200_000_000,
+    );
+    let status = &core.world.senders.as_ref().unwrap().statuses()[0];
+    assert!(!status.in_use);
+    assert_eq!(status.nonce, 8);
+    assert!(core.world.in_flight.is_empty());
+    assert_eq!(core.strategy.included, vec![expected_hash]);
+
+    // Duplicate delivery of the same inclusion does not advance nonce again.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(inc),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(250),
+        now_ns + 250_000_000,
+    );
+    assert_eq!(core.world.senders.as_ref().unwrap().statuses()[0].nonce, 8);
+}
+
+#[test]
+fn delivery_unknown_timeout_replacement_and_delayed_old_receipt_keep_replacement_intact() {
+    use crate::protocol::RawTxAction;
+    use carlo_core::execution::{SenderTier, TxRouteIntent};
+
+    let mut cfg = base_config();
+    cfg.runtime.receipt_rpc_defer_ms = 50;
+    cfg.runtime.receipt_timeout_secs = 2;
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let signer = LocalSigner::from_hex(
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    )
+    .unwrap();
+    let sender = signer.address();
+    let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+    pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+        address: sender,
+        latest_nonce: 4,
+        pending_nonce: 4,
+        balance_wei: 100_000_000_000_000_000_000,
+        block_number: 100,
+    });
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct OneShot(Option<Action>);
+    impl Strategy for OneShot {
+        fn name(&self) -> &'static str {
+            "one-shot-rbf"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if matches!(event, Event::TimerTick)
+                && let Some(a) = self.0.take()
+            {
+                out.push(a);
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, OneShot(None));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x0f, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let mk_raw = |tag: u64, target_block: u64| {
+        Action::RawTx(RawTxAction {
+            client_tag: tag,
+            label: "test-raw",
+            to: [0x22; 20],
+            calldata: vec![0xaa, 0xbb],
+            value_wei: 0,
+            gas_limit: 100_000,
+            priority_fee_wei: 1_000_000_000,
+            max_fee_per_gas_wei: 100_000_000_000,
+            max_effective_tip_cap: None,
+            route: TxRouteIntent::DirectPga,
+            access_list: Vec::new(),
+            target_block,
+            send_at: None,
+            sender_tier: SenderTier::Any,
+            cancel: None,
+        })
+    };
+
+    // 1. Dispatch tx A and receive DeliveryUnknown.
+    core.strategy.0 = Some(mk_raw(1, 101));
+    let d_a = core
+        .step(Event::TimerTick, t0, now_ns)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    let hash_a = [0xaa; 32];
+    let _ = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: d_a.dispatch_id,
+            client_tag: 1,
+            sender,
+            nonce: 4,
+            aborted_by_epoch: false,
+            failure_kind: TxFailureKind::DeliveryUnknown,
+            error: "connection closed after write".to_owned(),
+            fee_cap: d_a.assignment.effective_fee_cap,
+            tip_cap: d_a.assignment.effective_tip_cap,
+            tx_hash: Some(hash_a),
+            sent_at: Some(t0 + Duration::from_millis(2)),
+            returned_at: Some(t0 + Duration::from_millis(5)),
+        },
+        t0 + Duration::from_millis(5),
+        now_ns + 5_000_000,
+    );
+
+    // 2. Maintenance sweeper emits CheckReceipt(hash_a, timed_out=false) after defer.
+    let sweep1 = core.step(
+        Event::TimerTick,
+        t0 + Duration::from_millis(100),
+        now_ns + 100_000_000,
+    );
+    assert!(sweep1.iter().any(|c| matches!(
+        c,
+        Command::CheckReceipt {
+            tx_hash,
+            timed_out: false,
+            ..
+        } if *tx_hash == hash_a
+    )));
+    // Receipt not found yet.
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash: hash_a,
+            sender,
+            nonce: 4,
+            inclusion: None,
+            timed_out: false,
+        },
+        t0 + Duration::from_millis(120),
+        now_ns + 120_000_000,
+    );
+
+    // 3. Replacement window elapses at block 106 (101 + 5): RPC reconciliation releases slot with
+    //    `was_last_mined = false` so replacement tx B bumps fees >= 15%.
+    let _ = core.step(
+        Event::SendersPolled {
+            snapshots: vec![(
+                SenderAccountSnapshot {
+                    address: sender,
+                    latest_nonce: 4,
+                    pending_nonce: 5,
+                    balance_wei: 100_000_000_000_000_000_000,
+                    block_number: 106,
+                },
+                Some(d_a.assignment.assignment_id),
+            )],
+        },
+        t0 + Duration::from_millis(500),
+        now_ns + 500_000_000,
+    );
+    core.strategy.0 = Some(mk_raw(2, 107));
+    let d_b = core
+        .step(
+            Event::TimerTick,
+            t0 + Duration::from_millis(510),
+            now_ns + 510_000_000,
+        )
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .expect("must emit RBF replacement tx B after reuse window");
+    assert_eq!(d_b.assignment.nonce, 4);
+    assert!(
+        d_b.assignment.effective_fee_cap > d_a.assignment.effective_fee_cap,
+        "replacement after DeliveryUnknown must enforce fee bump"
+    );
+    let hash_b = [0xbb; 32];
+    let _ = core.step(
+        Event::TxBroadcast {
+            dispatch_id: d_b.dispatch_id,
+            client_tag: 2,
+            sender,
+            nonce: 4,
+            tx_hash: hash_b,
+            sent_at: t0 + Duration::from_millis(515),
+            returned_at: t0 + Duration::from_millis(516),
+            effective_fee_cap: d_b.assignment.effective_fee_cap,
+            effective_tip_cap: d_b.assignment.effective_tip_cap,
+        },
+        t0 + Duration::from_millis(516),
+        now_ns + 516_000_000,
+    );
+
+    // 4. Tx A times out (hash_a) while replacement hash_b is active: only hash_a is retired!
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash: hash_a,
+            sender,
+            nonce: 4,
+            inclusion: None,
+            timed_out: true,
+        },
+        t0 + Duration::from_secs(3),
+        now_ns + 3_000_000_000,
+    );
+    assert!(core.world.in_flight.get_by_hash(hash_a).is_none());
+    assert!(
+        core.world.in_flight.get_by_hash(hash_b).is_some(),
+        "timeout for replaced hash_a must not remove replacement hash_b"
+    );
+
+    // 5. Delayed RPC receipt arriving for already-retired hash_a MUST be ignored without removing hash_b.
+    let _ = core.step(
+        Event::RpcReceiptResolved {
+            tx_hash: hash_a,
+            sender,
+            nonce: 4,
+            inclusion: Some(ChainTxInclusion {
+                tx_hash: hash_a,
+                sender,
+                nonce: 4,
+                status: true,
+                block_number: 106,
+                gas_used: 21_000,
+                effective_gas_price: 50_000_000_000,
+                ..Default::default()
+            }),
+            timed_out: false,
+        },
+        t0 + Duration::from_secs(3) + Duration::from_millis(50),
+        now_ns + 3_050_000_000,
+    );
+    assert!(
+        core.world.in_flight.get_by_hash(hash_b).is_some(),
+        "delayed RPC receipt for retired hash_a must not disturb active replacement hash_b"
+    );
+}
+
+#[test]
+fn not_sent_and_definitive_rejections_preserve_distinct_sender_pool_semantics() {
+    use crate::protocol::RawTxAction;
+    use carlo_core::execution::{SenderTier, TxRouteIntent};
+
+    let cfg = base_config();
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let signer = LocalSigner::from_hex(
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    )
+    .unwrap();
+    let sender = signer.address();
+    let mut pool = SenderPool::new(vec![signer], 5).unwrap();
+    pool.reconcile_rpc_snapshot(SenderAccountSnapshot {
+        address: sender,
+        latest_nonce: 10,
+        pending_nonce: 10,
+        balance_wei: 100_000_000_000_000_000_000,
+        block_number: 100,
+    });
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Off,
+        Some(pool),
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct OneShot(Option<Action>);
+    impl Strategy for OneShot {
+        fn name(&self) -> &'static str {
+            "not-sent-vs-rejected"
+        }
+        fn on_event(&mut self, _world: &WorldState, event: &Event, out: &mut ActionBuf) {
+            if matches!(event, Event::TimerTick)
+                && let Some(a) = self.0.take()
+            {
+                out.push(a);
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(world, OneShot(None));
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x0f, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let mk_raw = |tag: u64| {
+        Action::RawTx(RawTxAction {
+            client_tag: tag,
+            label: "test-raw",
+            to: [0x22; 20],
+            calldata: vec![0xaa],
+            value_wei: 0,
+            gas_limit: 100_000,
+            priority_fee_wei: 1_000_000_000,
+            max_fee_per_gas_wei: 100_000_000_000,
+            max_effective_tip_cap: None,
+            route: TxRouteIntent::DirectPga,
+            access_list: Vec::new(),
+            target_block: 101,
+            send_at: None,
+            sender_tier: SenderTier::Any,
+            cancel: None,
+        })
+    };
+
+    // 1. NotSent releases the EOA immediately without flagging needs_resync even if the local
+    //    error text mentions "nonce".
+    core.strategy.0 = Some(mk_raw(1));
+    let d1 = core
+        .step(Event::TimerTick, t0, now_ns)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    let cmds = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: d1.dispatch_id,
+            client_tag: 1,
+            sender,
+            nonce: 10,
+            aborted_by_epoch: false,
+            failure_kind: TxFailureKind::NotSent,
+            error: "local dial failed before write: nonce service unreachable".to_owned(),
+            fee_cap: d1.assignment.effective_fee_cap,
+            tip_cap: d1.assignment.effective_tip_cap,
+            tx_hash: Some([0x11; 32]),
+            sent_at: Some(t0),
+            returned_at: Some(t0),
+        },
+        t0 + Duration::from_millis(1),
+        now_ns + 1_000_000,
+    );
+    assert!(!cmds.iter().any(|c| matches!(c, Command::PollSenders { .. })));
+    let st = &core.world.senders.as_ref().unwrap().statuses()[0];
+    assert!(!st.in_use);
+    assert!(!st.needs_resync);
+    assert!(core.world.in_flight.is_empty());
+
+    // 2. Definitive Rejected ("nonce too low") flags needs_resync and emits PollSenders.
+    core.strategy.0 = Some(mk_raw(2));
+    let d2 = core
+        .step(Event::TimerTick, t0 + Duration::from_millis(2), now_ns + 2_000_000)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::SubmitTx(d) => Some(*d),
+            _ => None,
+        })
+        .unwrap();
+    let cmds = core.step(
+        Event::TxBroadcastFailed {
+            dispatch_id: d2.dispatch_id,
+            client_tag: 2,
+            sender,
+            nonce: 10,
+            aborted_by_epoch: false,
+            failure_kind: TxFailureKind::Rejected,
+            error: "rpc eth_sendRawTransaction: nonce too low".to_owned(),
+            fee_cap: d2.assignment.effective_fee_cap,
+            tip_cap: d2.assignment.effective_tip_cap,
+            tx_hash: Some([0x22; 32]),
+            sent_at: Some(t0 + Duration::from_millis(2)),
+            returned_at: Some(t0 + Duration::from_millis(3)),
+        },
+        t0 + Duration::from_millis(3),
+        now_ns + 3_000_000,
+    );
+    assert!(cmds.iter().any(|c| matches!(c, Command::PollSenders { .. })));
+    let st = &core.world.senders.as_ref().unwrap().statuses()[0];
+    assert!(!st.in_use);
+    assert!(st.needs_resync);
 }

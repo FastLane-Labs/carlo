@@ -7,7 +7,8 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::chain_feed::ChainLog;
-use carlo_core::sender_pool::SenderAccountSnapshot;
+use carlo_core::execution::TxSubmitOutcome;
+use carlo_core::sender_pool::{SenderAccountSnapshot, is_already_known_error_message};
 use carlo_core::signer::AccessListEntry;
 use carlo_core::snapshot::{DecodedPoolSnapshot, decode_pool_data_return};
 pub use carlo_venues::PoolStateDecoder;
@@ -70,6 +71,11 @@ fn encode_sel_addr2(sel: [u8; 4], a: [u8; 20], b: [u8; 20]) -> [u8; 68] {
 }
 
 const ZERO_MARKER_TOP_BYTE: u8 = 0x80;
+
+/// Hard upper bound (in bytes) on HTTP response bodies accepted from `eth_sendRawTransaction`.
+/// Enforced incrementally while streaming response chunks so oversized replies cannot cause
+/// unbounded memory allocation.
+pub const MAX_TX_SUBMIT_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct BlockHead {
@@ -990,23 +996,150 @@ impl RpcClient {
         parse_hex_u64(res.as_str().ok_or_else(|| anyhow!("bad estimateGas result"))?)
     }
 
-    pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<[u8; 32]> {
-        // Raw transaction broadcast ALWAYS bypasses quiet-window and read concurrency gates!
-        let res = self
-            .call_inner(
-                "eth_sendRawTransaction",
-                json!([format!("0x{}", hex::encode(raw_tx))]),
-                None,
-                true,
-            )
-            .await?;
-        let bytes = parse_hex_bytes(res.as_str().ok_or_else(|| anyhow!("bad tx hash"))?)?;
-        if bytes.len() != 32 {
-            bail!("unexpected tx hash length {}", bytes.len());
+    /// Submits a signed raw transaction via `eth_sendRawTransaction` with strict acknowledgment
+    /// validation against `expected_tx_hash` and typed delivery classification across endpoint
+    /// failover.
+    ///
+    /// Always bypasses quiet-window and read concurrency gates. Validates:
+    /// - HTTP 2xx success status for positive acknowledgments;
+    /// - bounded response body size ([`MAX_TX_SUBMIT_RESPONSE_BYTES`], enforced while reading);
+    /// - JSON-RPC `"2.0"` structure and exact request `id` correlation;
+    /// - mutually exclusive `result` vs `error` fields;
+    /// - strict 32-byte `0x`-prefixed hex hash equal to `expected_tx_hash`.
+    ///
+    /// Any transport failure after request write, timeout, truncated/oversized body, or
+    /// malformed/mismatched acknowledgment yields [`TxSubmitOutcome::DeliveryUnknown`]. Once any
+    /// earlier endpoint enters `DeliveryUnknown`, later endpoint rejections never downgrade that
+    /// uncertainty; only a validated matching [`TxSubmitOutcome::Accepted`] or correlated
+    /// [`TxSubmitOutcome::AlreadyKnown`] reply resolves it.
+    pub async fn send_raw_transaction_checked(
+        &self,
+        raw_tx: &[u8],
+        expected_tx_hash: [u8; 32],
+    ) -> TxSubmitOutcome {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "eth_sendRawTransaction",
+            "params": [format!("0x{}", hex::encode(raw_tx))],
+        });
+
+        let mut prior_delivery_unknown: Option<String> = None;
+        let mut last_rate_limited: Option<String> = None;
+        let mut last_not_sent: Option<String> = None;
+
+        for url in &self.urls {
+            let safe_url = redact_rpc_url(url);
+            let mut resp = match self.http.post(url).json(&body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let pre_send = is_pre_send_reqwest_error(&e);
+                    let msg = format!("{safe_url} transport error: {}", e.without_url());
+                    if pre_send {
+                        last_not_sent = Some(msg);
+                    } else {
+                        prior_delivery_unknown.get_or_insert(msg);
+                    }
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            if let Some(cl) = resp.content_length()
+                && cl > MAX_TX_SUBMIT_RESPONSE_BYTES as u64
+            {
+                prior_delivery_unknown.get_or_insert_with(|| {
+                    format!(
+                        "{safe_url} HTTP {status}: tx submit response Content-Length {cl} exceeds limit {MAX_TX_SUBMIT_RESPONSE_BYTES}"
+                    )
+                });
+                continue;
+            }
+
+            let mut buf = Vec::with_capacity(
+                resp.content_length()
+                    .map(|cl| (cl as usize).min(4096))
+                    .unwrap_or(256),
+            );
+            let mut body_err: Option<String> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if buf.len().saturating_add(chunk.len()) > MAX_TX_SUBMIT_RESPONSE_BYTES {
+                            body_err = Some(format!(
+                                "{safe_url} HTTP {status}: tx submit response body exceeded limit {MAX_TX_SUBMIT_RESPONSE_BYTES}"
+                            ));
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        body_err = Some(format!(
+                            "{safe_url} HTTP {status} body read error: {}",
+                            e.without_url()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = body_err {
+                prior_delivery_unknown.get_or_insert(reason);
+                continue;
+            }
+
+            match validate_tx_submit_response(status, &buf, id, expected_tx_hash, &safe_url) {
+                EndpointSubmitOutcome::Accepted => return TxSubmitOutcome::Accepted,
+                EndpointSubmitOutcome::AlreadyKnown(reason) => {
+                    return TxSubmitOutcome::AlreadyKnown { reason };
+                }
+                EndpointSubmitOutcome::DefinitiveRejected(reason) => {
+                    if prior_delivery_unknown.is_some() {
+                        // Preserve uncertainty from an earlier endpoint that may have accepted
+                        // the tx; continue checking any remaining endpoints for AlreadyKnown.
+                        continue;
+                    }
+                    return TxSubmitOutcome::Rejected { reason };
+                }
+                EndpointSubmitOutcome::RateLimited(reason) => {
+                    last_rate_limited = Some(reason);
+                    continue;
+                }
+                EndpointSubmitOutcome::DeliveryUnknown(reason) => {
+                    prior_delivery_unknown.get_or_insert(reason);
+                    continue;
+                }
+            }
         }
-        let mut h = [0u8; 32];
-        h.copy_from_slice(&bytes);
-        Ok(h)
+
+        if let Some(reason) = prior_delivery_unknown {
+            TxSubmitOutcome::DeliveryUnknown { reason }
+        } else if let Some(reason) = last_rate_limited {
+            TxSubmitOutcome::Rejected { reason }
+        } else {
+            TxSubmitOutcome::NotSent {
+                reason: last_not_sent.unwrap_or_else(|| {
+                    "all RPC endpoints failed before sending eth_sendRawTransaction".to_owned()
+                }),
+            }
+        }
+    }
+
+    pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<[u8; 32]> {
+        let expected_tx_hash = carlo_core::wire::keccak256(raw_tx);
+        match self
+            .send_raw_transaction_checked(raw_tx, expected_tx_hash)
+            .await
+        {
+            TxSubmitOutcome::Accepted => Ok(expected_tx_hash),
+            TxSubmitOutcome::NotSent { reason }
+            | TxSubmitOutcome::Rejected { reason }
+            | TxSubmitOutcome::AlreadyKnown { reason }
+            | TxSubmitOutcome::DeliveryUnknown { reason } => {
+                Err(anyhow!("rpc eth_sendRawTransaction: {reason}"))
+            }
+        }
     }
 
     pub async fn get_receipt(&self, tx_hash: [u8; 32]) -> Result<Option<TxReceipt>> {
@@ -1704,6 +1837,148 @@ impl RpcClient {
     }
 }
 
+enum EndpointSubmitOutcome {
+    Accepted,
+    AlreadyKnown(String),
+    DefinitiveRejected(String),
+    RateLimited(String),
+    DeliveryUnknown(String),
+}
+
+/// Returns `true` only when a `reqwest::Error` definitively occurred before any HTTP request bytes
+/// could be written to a remote socket (invalid request builder or TCP/TLS connect failure).
+fn is_pre_send_reqwest_error(err: &reqwest::Error) -> bool {
+    err.is_builder() || (err.is_connect() && !err.is_body())
+}
+
+fn is_rate_limit_rpc_error(status: reqwest::StatusCode, code: i64, msg: &str) -> bool {
+    if status.as_u16() == 429 || matches!(code, -32005 | 429) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("limit exceeded")
+        || lower.contains("compute units")
+        || lower.contains("quota")
+        || lower.contains("throttl")
+}
+
+fn parse_strict_tx_hash(s: &str) -> Option<[u8; 32]> {
+    let hex_str = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    if hex_str.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(hex_str, &mut out).ok()?;
+    Some(out)
+}
+
+fn validate_tx_submit_response(
+    status: reqwest::StatusCode,
+    body: &[u8],
+    expected_id: u64,
+    expected_tx_hash: [u8; 32],
+    safe_url: &str,
+) -> EndpointSubmitOutcome {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return EndpointSubmitOutcome::DeliveryUnknown(format!(
+                "{safe_url} HTTP {status} invalid JSON-RPC reply: {e}"
+            ));
+        }
+    };
+    let Some(obj) = parsed.as_object() else {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: JSON-RPC reply is not an object"
+        ));
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: missing or invalid jsonrpc version"
+        ));
+    }
+    if obj.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: mismatched JSON-RPC response id (expected {expected_id})"
+        ));
+    }
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    if has_result == has_error {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: JSON-RPC reply must contain exactly one of result or error"
+        ));
+    }
+
+    if has_error {
+        let Some(err_obj) = obj.get("error").and_then(Value::as_object) else {
+            return EndpointSubmitOutcome::DeliveryUnknown(format!(
+                "{safe_url} HTTP {status}: JSON-RPC error field is not an object"
+            ));
+        };
+        let Some(code) = err_obj.get("code").and_then(Value::as_i64) else {
+            return EndpointSubmitOutcome::DeliveryUnknown(format!(
+                "{safe_url} HTTP {status}: JSON-RPC error missing integer code"
+            ));
+        };
+        let Some(msg) = err_obj.get("message").and_then(Value::as_str) else {
+            return EndpointSubmitOutcome::DeliveryUnknown(format!(
+                "{safe_url} HTTP {status}: JSON-RPC error missing string message"
+            ));
+        };
+        if status.is_server_error() {
+            return EndpointSubmitOutcome::DeliveryUnknown(format!(
+                "{safe_url} rpc eth_sendRawTransaction (HTTP {status}, code={code}): {msg}"
+            ));
+        }
+        if is_already_known_error_message(msg) {
+            return EndpointSubmitOutcome::AlreadyKnown(format!(
+                "rpc eth_sendRawTransaction: {msg}"
+            ));
+        }
+        if is_rate_limit_rpc_error(status, code, msg) {
+            return EndpointSubmitOutcome::RateLimited(format!(
+                "{safe_url} rpc eth_sendRawTransaction (HTTP {status}, code={code}): {msg}"
+            ));
+        }
+        if is_failover_rpc_error(status, Some(code), msg) {
+            return EndpointSubmitOutcome::DeliveryUnknown(format!(
+                "{safe_url} rpc eth_sendRawTransaction (HTTP {status}, code={code}): {msg}"
+            ));
+        }
+        return EndpointSubmitOutcome::DefinitiveRejected(format!(
+            "rpc eth_sendRawTransaction: {msg}"
+        ));
+    }
+
+    // Positive acknowledgment (`result` present, `error` absent).
+    if !status.is_success() {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} non-success HTTP {status} with JSON-RPC result"
+        ));
+    }
+    let Some(hash_str) = obj.get("result").and_then(Value::as_str) else {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: JSON-RPC result is not a transaction hash string"
+        ));
+    };
+    let Some(returned_hash) = parse_strict_tx_hash(hash_str) else {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: JSON-RPC result is not a valid 32-byte hex hash"
+        ));
+    };
+    if returned_hash != expected_tx_hash {
+        return EndpointSubmitOutcome::DeliveryUnknown(format!(
+            "{safe_url} HTTP {status}: returned tx hash 0x{} does not match signed tx hash 0x{}",
+            hex::encode(returned_hash),
+            hex::encode(expected_tx_hash)
+        ));
+    }
+    EndpointSubmitOutcome::Accepted
+}
+
 /// Returns true if an HTTP/JSON-RPC error indicates rate-limiting, node overload, or a
 /// transient backend failure that should fail over to the next configured RPC endpoint
 /// rather than short-circuiting immediately.
@@ -2024,7 +2299,13 @@ mod tests {
                         let id = parsed.get("id").cloned().unwrap_or(json!(1));
                         let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
                         let result = if method == "eth_sendRawTransaction" {
-                            json!("0x1111111111111111111111111111111111111111111111111111111111111111")
+                            let raw_hex = parsed
+                                .get("params")
+                                .and_then(|p| p.get(0))
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x");
+                            let raw = parse_hex_bytes(raw_hex).unwrap_or_default();
+                            json!(format!("0x{}", hex::encode(carlo_core::wire::keccak256(&raw))))
                         } else {
                             json!("0x000000000000000000000000000000000000000000000000000000000000002a")
                         };
@@ -2079,7 +2360,7 @@ mod tests {
         let t_send = Instant::now();
         let tx_hash = client.send_raw_transaction(&[0x02, 0xc0]).await.unwrap();
         let send_elapsed = t_send.elapsed();
-        assert_eq!(tx_hash, [0x11; 32]);
+        assert_eq!(tx_hash, carlo_core::wire::keccak256(&[0x02, 0xc0]));
         assert!(
             send_elapsed < Duration::from_millis(50),
             "send_raw_transaction must bypass quiet_window immediately (took {send_elapsed:?})"
@@ -2544,5 +2825,380 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v, "0x10");
+    }
+
+    async fn read_http_json_request(sock: &mut tokio::net::TcpStream) -> Value {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        loop {
+            let n = sock.read_buf(&mut buf).await.unwrap();
+            assert!(n > 0, "client closed before sending full JSON-RPC request");
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body = &buf[end + 4..];
+                if body.len() >= content_len
+                    && let Ok(v) = serde_json::from_slice(&body[..content_len])
+                {
+                    return v;
+                }
+            }
+        }
+    }
+
+    async fn spawn_one_shot_raw_http<F, Fut>(handler: F) -> String
+    where
+        F: FnOnce(tokio::net::TcpStream, Value) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_json_request(&mut sock).await;
+            handler(sock, req).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn send_raw_transaction_checked_validates_acks_limits_and_failover() {
+        use tokio::io::AsyncWriteExt;
+
+        let raw_tx = b"\x02\xf8\x01\x02\x03\x04";
+        let expected_hash = carlo_core::wire::keccak256(raw_tx);
+        let expected_hex = format!("0x{}", hex::encode(expected_hash));
+        let other_hex = format!("0x{}", hex::encode([0x5a; 32]));
+
+        // 1. Valid JSON-RPC 2.0 acknowledgment matching id and signed hash -> Accepted.
+        let ok_hex = expected_hex.clone();
+        let url = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": ok_hex,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![url]).unwrap();
+        assert_eq!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash)
+                .await,
+            TxSubmitOutcome::Accepted
+        );
+
+        // 2. Fragmented chunked HTTP response assembling to valid matching reply -> Accepted.
+        let frag_hex = expected_hex.clone();
+        let url = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": frag_hex,
+            })
+            .to_string();
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            for piece in body.as_bytes().chunks(7) {
+                let header = format!("{:x}\r\n", piece.len());
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(piece).await;
+                let _ = sock.write_all(b"\r\n").await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![url]).unwrap();
+        assert_eq!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash)
+                .await,
+            TxSubmitOutcome::Accepted
+        );
+
+        // 3. Invalid / untrustworthy acknowledgment matrix -> DeliveryUnknown.
+        let bad_cases: Vec<(&str, String, &'static str)> = vec![
+            (
+                "different well-formed hash",
+                json!({"jsonrpc": "2.0", "id": 1, "result": other_hex}).to_string(),
+                "200 OK",
+            ),
+            (
+                "wrong request id",
+                json!({"jsonrpc": "2.0", "id": 9999, "result": expected_hex}).to_string(),
+                "200 OK",
+            ),
+            (
+                "wrong jsonrpc version",
+                json!({"jsonrpc": "1.0", "id": 1, "result": expected_hex}).to_string(),
+                "200 OK",
+            ),
+            (
+                "null result",
+                json!({"jsonrpc": "2.0", "id": 1, "result": null}).to_string(),
+                "200 OK",
+            ),
+            (
+                "invalid json",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x".to_owned(),
+                "200 OK",
+            ),
+            (
+                "contradictory result and error object",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": expected_hex,
+                    "error": {"code": -32000, "message": "nonce too low"}
+                })
+                .to_string(),
+                "200 OK",
+            ),
+            (
+                "contradictory result and null error",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": expected_hex,
+                    "error": null
+                })
+                .to_string(),
+                "200 OK",
+            ),
+            (
+                "non-success HTTP status with matching result",
+                json!({"jsonrpc": "2.0", "id": 1, "result": expected_hex}).to_string(),
+                "400 Bad Request",
+            ),
+            (
+                "wrong id on error reply",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9999,
+                    "error": {"code": -32000, "message": "nonce too low"}
+                })
+                .to_string(),
+                "200 OK",
+            ),
+            (
+                "500 server error with jsonrpc error",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": -32000, "message": "nonce too low"}
+                })
+                .to_string(),
+                "500 Internal Server Error",
+            ),
+        ];
+
+        for (label, template_body, status_line) in bad_cases {
+            let url = spawn_one_shot_raw_http(move |mut sock, req| async move {
+                let req_id = req["id"].as_u64().unwrap();
+                let body = if template_body.contains("\"id\":1") {
+                    template_body.replace("\"id\":1", &format!("\"id\":{req_id}"))
+                } else {
+                    template_body
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            })
+            .await;
+            let rpc = RpcClient::new(vec![url]).unwrap();
+            let out = rpc
+                .send_raw_transaction_checked(raw_tx, expected_hash)
+                .await;
+            assert!(
+                matches!(out, TxSubmitOutcome::DeliveryUnknown { .. }),
+                "case '{label}' must classify as DeliveryUnknown, got {out:?}"
+            );
+        }
+
+        // 4. Oversized chunked response (no Content-Length) enforced while streaming -> DeliveryUnknown.
+        let url = spawn_one_shot_raw_http(move |mut sock, _req| async move {
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 8192];
+            let chunk_hdr = format!("{:x}\r\n", chunk.len());
+            for _ in 0..16 {
+                if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || sock.write_all(&chunk).await.is_err()
+                    || sock.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![url]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::DeliveryUnknown { .. }
+        ));
+
+        // 5. Truncated response (Content-Length promises more bytes than written before EOF) -> DeliveryUnknown.
+        let url = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let partial = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":\"0x", req["id"]);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                partial.len() + 64,
+                partial
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            drop(sock);
+        })
+        .await;
+        let rpc = RpcClient::new(vec![url]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::DeliveryUnknown { .. }
+        ));
+
+        // 6. Connection dropped immediately after request bytes accepted -> DeliveryUnknown.
+        let drop_url = spawn_one_shot_raw_http(move |sock, _req| async move {
+            drop(sock);
+        })
+        .await;
+        let rpc = RpcClient::new(vec![drop_url]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::DeliveryUnknown { .. }
+        ));
+
+        // 7. Failover: endpoint 1 drops after receiving bytes, endpoint 2 rejects -> MUST remain DeliveryUnknown!
+        let ep1 = spawn_one_shot_raw_http(move |sock, _req| async move {
+            drop(sock);
+        })
+        .await;
+        let ep2 = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32000, "message": "replacement transaction underpriced"}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![ep1, ep2]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::DeliveryUnknown { .. }
+        ));
+
+        // 8. Failover: endpoint 1 drops after receiving bytes, endpoint 2 confirms AlreadyKnown -> AlreadyKnown!
+        let ep1 = spawn_one_shot_raw_http(move |sock, _req| async move {
+            drop(sock);
+        })
+        .await;
+        let ep2 = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32000, "message": "already known"}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![ep1, ep2]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::AlreadyKnown { .. }
+        ));
+
+        // 9. Failover: endpoint 1 drops after receiving bytes, endpoint 2 returns matching hash -> Accepted!
+        let ep1 = spawn_one_shot_raw_http(move |sock, _req| async move {
+            drop(sock);
+        })
+        .await;
+        let ok_hex2 = expected_hex.clone();
+        let ep2 = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": ok_hex2
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![ep1, ep2]).unwrap();
+        assert_eq!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::Accepted
+        );
+
+        // 10. Pre-connect failure (closed loopback port) -> NotSent; definitive JSON-RPC rejection -> Rejected.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let rpc = RpcClient::new(vec![format!("http://{closed_addr}")]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::NotSent { .. }
+        ));
+
+        let rej_url = spawn_one_shot_raw_http(move |mut sock, req| async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32000, "message": "nonce too low"}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+        let rpc = RpcClient::new(vec![format!("http://{closed_addr}"), rej_url]).unwrap();
+        assert!(matches!(
+            rpc.send_raw_transaction_checked(raw_tx, expected_hash).await,
+            TxSubmitOutcome::Rejected { .. }
+        ));
     }
 }

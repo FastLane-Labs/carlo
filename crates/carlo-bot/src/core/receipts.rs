@@ -1,7 +1,7 @@
 //! Transaction broadcast outcome handling, receipt reconciliation, and sender account updates.
 
 use super::EngineCore;
-use crate::protocol::Command;
+use crate::protocol::{Command, TxFailureKind};
 use crate::strategy::Strategy;
 use crate::tracker::{LANE_PRICES, LANE_RISK, LANE_WRAPPERS};
 use crate::world::{EarlyReceiptBooking, InclusionLookup};
@@ -75,6 +75,7 @@ impl<S: Strategy> EngineCore<S> {
         &mut self,
         dispatch_id: u64,
         aborted_by_epoch: bool,
+        failure_kind: TxFailureKind,
         error: &str,
         fee_cap: u128,
         tip_cap: u128,
@@ -84,6 +85,20 @@ impl<S: Strategy> EngineCore<S> {
     ) -> bool {
         self.scheduled_send_at.remove(&dispatch_id);
         self.pre_broadcast_timed_out.remove(&dispatch_id);
+
+        // If fast inclusion already landed onchain (either fully reconciled or awaiting full RPC
+        // receipt logs via `early_booking`), never revoke in-flight/publication state or mutate
+        // the sender's already-advanced nonce.
+        let Some(existing) = self.world.in_flight.get_by_id(dispatch_id) else {
+            self.active_assignments.remove(&dispatch_id);
+            return true;
+        };
+        if existing.early_booking.is_some() {
+            self.active_assignments.remove(&dispatch_id);
+            return true;
+        }
+        let target_block = existing.target_block;
+
         let assign = self.active_assignments.remove(&dispatch_id);
         if let Some(assign) = assign
             && let Some(pool) = self.world.senders.as_mut()
@@ -91,47 +106,96 @@ impl<S: Strategy> EngineCore<S> {
             // For exclusive same-nonce pairs, never cancel or release the shared EOA
             // assignment while a sibling alternative is still live under the same
             // `assignment_id` (both for epoch/claim aborts AND pre-send local rejections
-            // such as queue saturation or signing errors!).
+            // such as queue saturation, signing errors, or `NotSent`).
             let sibling_active = self
                 .active_assignments
                 .values()
                 .any(|a| a.assignment_id == assign.assignment_id);
-            if aborted_by_epoch {
-                if !sibling_active {
-                    pool.cancel_assignment(&assign);
-                }
-            } else if sibling_active && sent_at.is_none() {
-                // Local pre-send rejection on one leg while sibling still owns the EOA.
-            } else {
-                let action = pool.on_rpc_send_error(&assign, error, fee_cap, tip_cap);
-                match action {
-                    RpcErrorAction::AlreadyKnown => {
-                        let target_block = self
-                            .world
-                            .in_flight
-                            .get_by_id(dispatch_id)
-                            .map(|t| t.target_block)
-                            .unwrap_or(0);
-                        if let Some(h) = tx_hash {
-                            let ts = sent_at.unwrap_or(self.world.now);
-                            pool.mark_submitted(&assign, h, target_block, fee_cap, tip_cap);
-                            self.world.publications.attach_tx_hash(dispatch_id, h);
-                            let _ = self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
-                        }
-                        self.active_assignments.insert(dispatch_id, assign);
-                        return true;
+            match failure_kind {
+                TxFailureKind::NotSent => {
+                    if !sibling_active {
+                        pool.cancel_assignment(&assign);
                     }
-                    RpcErrorAction::NeedsNonceResync | RpcErrorAction::InsufficientFunds => {
+                }
+                TxFailureKind::AlreadyKnown => {
+                    if let Some(h) = tx_hash {
+                        let ts = sent_at.unwrap_or(self.world.now);
+                        pool.mark_submitted(&assign, h, target_block, fee_cap, tip_cap);
+                        self.world.publications.attach_tx_hash(dispatch_id, h);
+                        let _ = self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
+                    }
+                    self.active_assignments.insert(dispatch_id, assign);
+                    return true;
+                }
+                TxFailureKind::DeliveryUnknown => {
+                    if let Some(h) = tx_hash {
+                        let ts = sent_at.unwrap_or(self.world.now);
+                        pool.mark_delivery_unknown(&assign, h, target_block, fee_cap, tip_cap);
+                        self.world.publications.attach_tx_hash(dispatch_id, h);
+                        let _ = self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
+                    } else {
+                        // Defensive fallback when a caller synthesizes DeliveryUnknown without
+                        // a signed tx hash: quarantine sender via existing pre-broadcast timeout
+                        // reconciliation without releasing the nonce prematurely.
+                        self.pre_broadcast_timed_out.insert(dispatch_id);
+                        pool.mark_broadcast_timed_out(&assign, fee_cap, tip_cap);
                         if let Some(head) = self.world.head() {
                             cmds.push(Command::PollSenders {
-                                targets: vec![(assign.address, None)],
+                                targets: vec![(assign.address, Some(assign.assignment_id))],
                                 block_number: head.block_number,
                             });
                         }
                     }
-                    RpcErrorAction::NeedsHigherFee | RpcErrorAction::TransientRelease => {}
+                    self.active_assignments.insert(dispatch_id, assign);
+                    return true;
+                }
+                TxFailureKind::Rejected => {
+                    if aborted_by_epoch {
+                        if !sibling_active {
+                            pool.cancel_assignment(&assign);
+                        }
+                    } else if sibling_active && sent_at.is_none() {
+                        // Local pre-send rejection on one leg while sibling still owns the EOA.
+                    } else {
+                        let action = pool.on_rpc_send_error(&assign, error, fee_cap, tip_cap);
+                        match action {
+                            RpcErrorAction::AlreadyKnown => {
+                                if let Some(h) = tx_hash {
+                                    let ts = sent_at.unwrap_or(self.world.now);
+                                    pool.mark_submitted(&assign, h, target_block, fee_cap, tip_cap);
+                                    self.world.publications.attach_tx_hash(dispatch_id, h);
+                                    let _ =
+                                        self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
+                                }
+                                self.active_assignments.insert(dispatch_id, assign);
+                                return true;
+                            }
+                            RpcErrorAction::NeedsNonceResync
+                            | RpcErrorAction::InsufficientFunds => {
+                                if let Some(head) = self.world.head() {
+                                    cmds.push(Command::PollSenders {
+                                        targets: vec![(assign.address, None)],
+                                        block_number: head.block_number,
+                                    });
+                                }
+                            }
+                            RpcErrorAction::NeedsHigherFee | RpcErrorAction::TransientRelease => {}
+                        }
+                    }
                 }
             }
+        } else if matches!(
+            failure_kind,
+            TxFailureKind::AlreadyKnown | TxFailureKind::DeliveryUnknown
+        ) {
+            // Even without a SenderPool (e.g. unit harnesses), keep in-flight/publication state
+            // tracked by hash so subsequent inclusion or receipt timeout reconciles once.
+            if let Some(h) = tx_hash {
+                let ts = sent_at.unwrap_or(self.world.now);
+                self.world.publications.attach_tx_hash(dispatch_id, h);
+                let _ = self.world.in_flight.attach_broadcast(dispatch_id, h, ts);
+            }
+            return true;
         }
 
         let removed = self.world.in_flight.remove_by_id(dispatch_id);
@@ -170,7 +234,10 @@ impl<S: Strategy> EngineCore<S> {
             // Match strictly by exact `tx_hash` so a stale timeout for hash A can NEVER
             // remove a newer replacement tx with hash B on the same (sender, nonce)!
             if let Some(meta) = self.world.in_flight.take_by_hash(tx_hash) {
-                self.active_assignments.remove(&meta.dispatch_id);
+                let obs_assign_id = self
+                    .active_assignments
+                    .remove(&meta.dispatch_id)
+                    .map(|a| a.assignment_id);
                 self.scheduled_send_at.remove(&meta.dispatch_id);
                 self.pre_broadcast_timed_out.remove(&meta.dispatch_id);
                 self.world.publications.remove_dispatch(meta.dispatch_id);
@@ -185,7 +252,7 @@ impl<S: Strategy> EngineCore<S> {
                 }
                 if let Some(head) = self.world.head() {
                     cmds.push(Command::PollSenders {
-                        targets: vec![(sender, None)],
+                        targets: vec![(sender, obs_assign_id)],
                         block_number: head.block_number,
                     });
                 }

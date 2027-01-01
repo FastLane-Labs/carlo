@@ -6,6 +6,7 @@ pub mod broadcaster;
 pub mod workers;
 
 pub use broadcaster::{NoopJournalSink, RpcTxTransport, TxBroadcaster, TxJournalSink, TxTransport};
+pub use carlo_core::execution::{TxFailureKind, TxSubmitOutcome};
 pub use workers::{
     AsyncWorkers, CapitalCycleInput, CapitalCycleOutcome, CapitalManager,
     DefaultLendingCapitalManager, EffectHandler, NoopCapitalManager, NoopEffectHandler,

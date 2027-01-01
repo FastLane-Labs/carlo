@@ -1050,11 +1050,28 @@ impl SenderPool {
                 }
                 slot.last_tx_hash = Some(tx_hash);
                 slot.last_target_block = target_block;
-                slot.last_fee_cap = fee_cap;
-                slot.last_tip_cap = tip_cap;
+                slot.last_fee_cap = slot.last_fee_cap.max(fee_cap);
+                slot.last_tip_cap = slot.last_tip_cap.max(tip_cap);
                 slot.was_last_mined = false;
             }
         }
+    }
+
+    /// Record an ambiguous broadcast outcome where signed transaction bytes may have reached a
+    /// node without a validated acknowledgment.
+    ///
+    /// Keeps the sender reserved (`in_use = true`), preserves `tx_hash`, `target_block`, and
+    /// replacement fee floors, and leaves canonical reconciliation (receipts, inclusion events, or
+    /// replacement-window nonce polling) responsible for releasing or advancing the nonce.
+    pub fn mark_delivery_unknown(
+        &mut self,
+        assignment: &SenderAssignment,
+        tx_hash: [u8; 32],
+        target_block: u64,
+        fee_cap: u128,
+        tip_cap: u128,
+    ) {
+        self.mark_submitted(assignment, tx_hash, target_block, fee_cap, tip_cap);
     }
 
     /// Mark an EOA tx confirmed mined (e.g. from receipt poll), advancing nonce immediately.
@@ -1202,7 +1219,10 @@ impl SenderPool {
             if slot.assignment_id == assignment.assignment_id {
                 slot.in_use = false;
                 slot.broadcast_pending = false;
-                slot.broadcast_timed_out = false;
+                if slot.broadcast_timed_out {
+                    slot.broadcast_timed_out = false;
+                    slot.needs_resync = false;
+                }
             }
         }
     }
@@ -1227,12 +1247,7 @@ impl SenderPool {
         // Exact tx is already live in the mempool (do NOT release or treat as a nonce failure!).
         let was_timed_out = slot.broadcast_timed_out;
         slot.broadcast_timed_out = false;
-        if lower.contains("already known")
-            || lower.contains("known transaction")
-            || lower.contains("already imported")
-            || lower.contains("already have transaction")
-            || lower.contains("already in mempool")
-        {
+        if is_already_known_error_message(&lower) {
             slot.broadcast_pending = false;
             if was_timed_out {
                 slot.needs_resync = false;
@@ -1280,6 +1295,18 @@ impl SenderPool {
         }
         RpcErrorAction::TransientRelease
     }
+}
+
+/// Returns `true` if an RPC submission error message indicates the exact signed transaction is
+/// already present in the node's mempool.
+#[inline]
+pub fn is_already_known_error_message(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("already known")
+        || lower.contains("known transaction")
+        || lower.contains("already imported")
+        || lower.contains("already have transaction")
+        || lower.contains("already in mempool")
 }
 
 fn bump_by_pct(v: u128, pct: u128) -> u128 {

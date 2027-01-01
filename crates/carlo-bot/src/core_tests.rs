@@ -7,7 +7,7 @@ use crate::protocol::{
     Action, ActionBuf, BoxFuture, Command, Event, SignedTxEnvelope, TakerAction,
 };
 use crate::replay::ReplayRunner;
-use crate::runtime::{TxBroadcaster, TxTransport, event_channel};
+use crate::runtime::{TxBroadcaster, TxSubmitOutcome, TxTransport, event_channel};
 use crate::signals::SignalDelta;
 use crate::strategy::{DefaultRiskPolicy, RiskPolicy, StandardStrategy, Strategy};
 use crate::world::WorldState;
@@ -919,10 +919,10 @@ impl TxTransport for RecordingTransport {
     fn send_raw_tx<'a>(
         &'a self,
         _env: &'a SignedTxEnvelope,
-    ) -> BoxFuture<'a, Result<(), anyhow::Error>> {
+    ) -> BoxFuture<'a, TxSubmitOutcome> {
         Box::pin(async move {
             self.sent.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            TxSubmitOutcome::Accepted
         })
     }
 }

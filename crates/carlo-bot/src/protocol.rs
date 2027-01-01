@@ -7,6 +7,7 @@ use crate::planning::PricePlan;
 use crate::signals::SignalDelta;
 use carlo_core::chain_feed::{ChainBlockHead, ChainEvent, ChainTxInclusion};
 use carlo_core::execution::{SenderTier, TxFeeQuote, TxKind, TxRouteIntent};
+pub use carlo_core::execution::{TxFailureKind, TxSubmitOutcome};
 use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::sender_pool::{SenderAccountSnapshot, SenderAssignment};
 use carlo_core::signer::AccessListEntry;
@@ -105,11 +106,15 @@ pub enum Event {
         sender: [u8; 20],
         nonce: u64,
         aborted_by_epoch: bool,
+        /// Typed delivery classification separating pre-send failures (`NotSent`), definitive
+        /// node rejections (`Rejected`), mempool duplicates (`AlreadyKnown`), and uncertain
+        /// deliveries (`DeliveryUnknown`) where the tx may still land onchain.
+        failure_kind: TxFailureKind,
         error: String,
         fee_cap: u128,
         tip_cap: u128,
         /// Locally computed tx hash & send/return timestamps if signing succeeded before failure
-        /// (needed so `RpcErrorAction::AlreadyKnown` preserves hash & pending publication!).
+        /// (needed so `AlreadyKnown` and `DeliveryUnknown` preserve hash & pending publication!).
         tx_hash: Option<[u8; 32]>,
         sent_at: Option<Instant>,
         returned_at: Option<Instant>,

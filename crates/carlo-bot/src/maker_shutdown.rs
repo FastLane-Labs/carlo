@@ -12,7 +12,7 @@
 //!    `latest` and `finalized` (requiring `finalized >= confirm_from`, `finalized <= latest`, and
 //!    matching hashes at equal height) before allowing the runtime to exit.
 
-use crate::protocol::SignedTxEnvelope;
+use crate::protocol::{SignedTxEnvelope, TxSubmitOutcome};
 use crate::rpc::RpcClient;
 use crate::runtime::TxTransport;
 use anyhow::{Context, Result, bail};
@@ -421,10 +421,26 @@ impl MakerShutdownController {
                 effective_tip_cap: tip_wei,
                 is_fastlane: false,
             };
-            if self.transport.supports_sync(&env) {
-                self.transport.send_raw_tx_sync(&env)?;
+            let outcome = if self.transport.supports_sync(&env) {
+                self.transport.send_raw_tx_sync(&env)
             } else {
-                self.transport.send_raw_tx(&env).await?;
+                self.transport.send_raw_tx(&env).await
+            };
+            match outcome {
+                TxSubmitOutcome::Accepted | TxSubmitOutcome::AlreadyKnown { .. } => {}
+                TxSubmitOutcome::DeliveryUnknown { reason } => {
+                    warn!(
+                        phase,
+                        tx_hash = %format!("0x{}", hex::encode(signed.tx_hash)),
+                        sender = %carlo_core::wire::format_address(&sender),
+                        nonce,
+                        reason = %reason,
+                        "PropAMM maker disable delivery uncertain; recording fee floor and waiting for finalized confirmation"
+                    );
+                }
+                TxSubmitOutcome::NotSent { reason } | TxSubmitOutcome::Rejected { reason } => {
+                    bail!("{reason}");
+                }
             }
             progress.attempted_head = Some(head.block_hash);
             progress
@@ -768,7 +784,7 @@ mod tests {
             "mock-shutdown-transport"
         }
 
-        fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
+        fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, TxSubmitOutcome> {
             let env_c = env.clone();
             let state = Arc::clone(&self.state);
             let sent = Arc::clone(&self.sent);
@@ -780,7 +796,7 @@ mod tests {
                     f(&mut st, &env_c);
                 }
                 st.on_send_advance = cb;
-                Ok(())
+                TxSubmitOutcome::Accepted
             })
         }
     }
@@ -1106,16 +1122,23 @@ mod tests {
             fn name(&self) -> &'static str {
                 "mock-two-updaters"
             }
-            fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
+            fn send_raw_tx<'a>(
+                &'a self,
+                env: &'a SignedTxEnvelope,
+            ) -> BoxFuture<'a, TxSubmitOutcome> {
                 if self
                     .attempts
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     < self.stale_attempts
                 {
-                    return Box::pin(async { anyhow::bail!("execution reverted: stale sequence") });
+                    return Box::pin(async {
+                        TxSubmitOutcome::rejected("execution reverted: stale sequence")
+                    });
                 }
                 if env.sender == test_signer().address() {
-                    Box::pin(async { anyhow::bail!("insufficient funds for gas * price + value") })
+                    Box::pin(async {
+                        TxSubmitOutcome::rejected("insufficient funds for gas * price + value")
+                    })
                 } else {
                     self.inner.send_raw_tx(env)
                 }
