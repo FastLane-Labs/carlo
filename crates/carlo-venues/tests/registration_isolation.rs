@@ -1617,4 +1617,158 @@ fn mid_block_proposal_view_resolves_parent_before_first_write_and_invalidates_on
         Some(ProposalViewUnavailable::UnknownParent),
         "checked proposal_view must stay unavailable when required parent is unknown"
     );
+
+    // 7. Missing BlockStart anchor and no explicit parent_key MUST NOT silently fall back to
+    //    active_key in checked proposal_view() (even after a watched write arrives!).
+    let h110_unanchored = head(110, 10, Some(9));
+    let pk110 = ProposalKey::from_head(&h110_unanchored);
+    let ctx110 = BlockContext {
+        block_number: 110,
+        proposal_key: Some(pk110),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.proposal_view(pk110).err(),
+        Some(ProposalViewUnavailable::UnknownProposal)
+    );
+    s.apply_tx_logs(&ctx110, None, Some(0), &[v2_sync_log(ADDR, 1_000, 4_500)]);
+    assert_eq!(
+        s.proposal_view(pk110).err(),
+        Some(ProposalViewUnavailable::UnknownParent),
+        "checked proposal_view must reject an unanchored overlay with no explicit parent"
+    );
+}
+
+#[test]
+fn mid_block_eviction_never_resurrects_invalidated_or_partial_proposal() {
+    use carlo_venues::{ConcentratedLiquidityPool, ProposalViewUnavailable, U256, VenueStoreConfig};
+
+    let cfg = VenueStoreConfig {
+        max_buffered_proposals: 1,
+        ..VenueStoreConfig::default()
+    };
+    let mut s = VenueStore::new(cfg);
+    let h100 = head(100, 1, None);
+    let pk100 = ProposalKey::from_head(&h100);
+    s.seed_canonical(&h100);
+
+    let v3_addr = [0x66; 20];
+    let v3_key = PoolKey::Address(v3_addr);
+    let v3 = Box::new(
+        ConcentratedLiquidityPool::new_v3(
+            v3_addr,
+            "v3-evict",
+            TokenInfo::new(BASE, 6),
+            TokenInfo::new(QUOTE, 6),
+            3_000,
+            60,
+            UpdateMode::EventsOnly,
+        )
+        .with_state(U256::Q96, 0, 1_000_000, 100)
+        .with_ticks([(-60, 1_000_000), (60, -1_000_000)]),
+    );
+    s.register_and_hydrate_pool(v3, &context(&h100), 1_000).unwrap();
+
+    // Proposal A starts off 100, receives tx 3, then regresses to tx 1 -> invalidated.
+    let h101_a = head(101, 2, Some(1));
+    let pk101_a = ProposalKey::from_head(&h101_a);
+    let ctx_a = BlockContext {
+        block_number: 101,
+        proposal_key: Some(pk101_a),
+        ..Default::default()
+    };
+    s.begin_mid_block(&h101_a);
+    s.apply_tx_logs(&ctx_a, None, Some(3), &[v3_mint_log(v3_addr, -60, 60, 100_000)]);
+    assert!(s.proposal_view(pk101_a).is_ok());
+    s.apply_tx_logs(&ctx_a, None, Some(1), &[v3_mint_log(v3_addr, -60, 60, 50_000)]);
+    assert_eq!(
+        s.proposal_view(pk101_a).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
+
+    // Proposal B starts and writes -> evicts A from both mid_block_anchors and mid_block (cap=1).
+    let h101_b = head(101, 3, Some(1));
+    let pk101_b = ProposalKey::from_head(&h101_b);
+    let ctx_b = BlockContext {
+        block_number: 101,
+        proposal_key: Some(pk101_b),
+        ..Default::default()
+    };
+    s.begin_mid_block(&h101_b);
+    s.apply_tx_logs(&ctx_b, None, Some(0), &[v3_mint_log(v3_addr, -60, 60, 200_000)]);
+    assert!(s.proposal_view(pk101_b).is_ok());
+
+    // Proposal A now receives tx 5 (even with explicit parent_key = Some(pk100)):
+    // eviction MUST NOT resurrect A!
+    assert!(
+        s.apply_tx_logs(
+            &ctx_a,
+            Some(pk100),
+            Some(5),
+            &[v3_mint_log(v3_addr, -60, 60, 75_000)]
+        )
+        .updated_pools
+        .is_empty()
+    );
+    assert!(s.is_mid_block_invalidated(pk101_a));
+    assert!(s.mid_block_view(pk101_a).is_none());
+    assert_eq!(
+        s.proposal_view(pk101_a).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
+
+    // Authoritative BlockEnd for A reconciles and recovers cleanly.
+    s.apply_block(&h101_a, &[v3_mint_log(v3_addr, -60, 60, 225_000)]);
+    assert!(!s.is_mid_block_invalidated(pk101_a));
+    let recovered = s.proposal_view(pk101_a).unwrap();
+    assert_eq!(
+        recovered
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_225_000
+    );
+
+    // Also verify eviction of a non-invalidated overlay with writes (while anchor stays or is
+    // evicted): proposal C gets tx 0, then D evicts C -> tx 2 for C MUST NOT resurrect a partial
+    // view missing tx 0.
+    let h102_c = head(102, 4, Some(2));
+    let pk102_c = ProposalKey::from_head(&h102_c);
+    let ctx_c = BlockContext {
+        block_number: 102,
+        proposal_key: Some(pk102_c),
+        ..Default::default()
+    };
+    let h102_d = head(102, 5, Some(2));
+    let pk102_d = ProposalKey::from_head(&h102_d);
+    let ctx_d = BlockContext {
+        block_number: 102,
+        proposal_key: Some(pk102_d),
+        ..Default::default()
+    };
+    s.begin_mid_block(&h102_c);
+    s.apply_tx_logs(&ctx_c, None, Some(0), &[v3_mint_log(v3_addr, -60, 60, 10_000)]);
+    assert!(s.proposal_view(pk102_c).is_ok());
+    // Evict C's overlay by writing D (with explicit parent pk101_a while C's anchor is still in
+    // mid_block_anchors!).
+    s.apply_tx_logs(
+        &ctx_d,
+        Some(pk101_a),
+        Some(0),
+        &[v3_mint_log(v3_addr, -60, 60, 20_000)],
+    );
+    assert!(s.is_mid_block_invalidated(pk102_c));
+    assert_eq!(
+        s.proposal_view(pk102_c).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
+    assert!(
+        s.apply_tx_logs(&ctx_c, None, Some(2), &[v3_mint_log(v3_addr, -60, 60, 30_000)])
+            .updated_pools
+            .is_empty()
+    );
+    assert_eq!(
+        s.proposal_view(pk102_c).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
 }

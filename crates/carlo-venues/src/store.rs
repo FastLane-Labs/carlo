@@ -23,7 +23,7 @@ use anyhow::{Result, anyhow, bail};
 use carlo_core::chain_feed::{ChainBlockHead, ChainLog};
 use carlo_core::proposal_tree::ProposalKey;
 use carlo_core::taker::MooseLaneDepth;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -758,6 +758,49 @@ struct ProposalTxOverlay {
     seq: u64,
 }
 
+/// Bounded FIFO set of proposal keys whose speculative mid-block state was invalidated or evicted
+/// with partial writes. Empty on the normal hot path (single predictable `is_empty()` branch).
+#[derive(Default)]
+struct BoundedProposalSet {
+    keys: HashSet<ProposalKey>,
+    order: VecDeque<ProposalKey>,
+}
+
+impl BoundedProposalSet {
+    #[inline]
+    fn contains(&self, key: &ProposalKey) -> bool {
+        !self.keys.is_empty() && self.keys.contains(key)
+    }
+
+    fn insert(&mut self, key: ProposalKey, cap: usize) {
+        let limit = cap.max(32);
+        if self.keys.insert(key) {
+            self.order.push_back(key);
+            while self.order.len() > limit {
+                if let Some(old) = self.order.pop_front() {
+                    self.keys.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &ProposalKey) -> bool {
+        if self.keys.remove(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.order.clear();
+    }
+}
+
 /// Deterministic, single-owner, Copy-on-Write reorg-proof venue state store.
 ///
 /// Designed to live either inside `EngineCore`'s `WorldState` (zero locks on the hot thread) or
@@ -804,6 +847,7 @@ pub struct VenueStore {
     /// in-progress `ProposalKey`. Empty when unused (zero hot-path cost).
     mid_block_anchors: HashMap<ProposalKey, ProposalTxAnchor>,
     mid_block: HashMap<ProposalKey, ProposalTxOverlay>,
+    mid_block_invalidated: BoundedProposalSet,
     mid_block_seq: u64,
 
     overrides: Arc<OverridePipeline>,
@@ -842,6 +886,7 @@ impl VenueStore {
             buffered_storage: Default::default(),
             mid_block_anchors: HashMap::new(),
             mid_block: HashMap::new(),
+            mid_block_invalidated: BoundedProposalSet::default(),
             mid_block_seq: 0,
             overrides: Arc::new(OverridePipeline::new()),
             hooks: HookRegistry::default(),
@@ -1298,7 +1343,7 @@ impl VenueStore {
             });
         }
         if let Some(anchor) = self.mid_block_anchors.get(&proposal_key) {
-            if anchor.invalidated {
+            if anchor.invalidated || self.mid_block_invalidated.contains(&proposal_key) {
                 return Err(ProposalViewUnavailable::OutOfOrderTxIndex);
             }
             if anchor.gap_detected {
@@ -1332,6 +1377,9 @@ impl VenueStore {
                 pair_to_pools: &self.pair_to_pools,
                 overrides: &self.overrides,
             });
+        }
+        if self.mid_block_invalidated.contains(&proposal_key) {
+            return Err(ProposalViewUnavailable::OutOfOrderTxIndex);
         }
         Err(ProposalViewUnavailable::UnknownProposal)
     }
@@ -1383,9 +1431,11 @@ impl VenueStore {
     /// (e.g. due to an out-of-order `tx_index` regression) and is awaiting authoritative recovery.
     #[inline]
     pub fn is_mid_block_invalidated(&self, proposal_key: ProposalKey) -> bool {
-        self.mid_block
-            .get(&proposal_key)
-            .is_some_and(|o| o.invalidated)
+        self.mid_block_invalidated.contains(&proposal_key)
+            || self
+                .mid_block
+                .get(&proposal_key)
+                .is_some_and(|o| o.invalidated)
             || self
                 .mid_block_anchors
                 .get(&proposal_key)
@@ -1395,7 +1445,8 @@ impl VenueStore {
     pub fn clear_mid_block_overlay(&mut self, proposal_key: ProposalKey) -> bool {
         let removed_anchor = self.mid_block_anchors.remove(&proposal_key).is_some();
         let removed_overlay = self.mid_block.remove(&proposal_key).is_some();
-        removed_anchor || removed_overlay
+        let removed_inv = self.mid_block_invalidated.remove(&proposal_key);
+        removed_anchor || removed_overlay || removed_inv
     }
 
     #[inline]
@@ -1681,6 +1732,7 @@ impl VenueStore {
         self.buffered_storage.clear();
         self.mid_block_anchors.clear();
         self.mid_block.clear();
+        self.mid_block_invalidated.clear();
         if changed_head {
             Arc::make_mut(&mut self.active_stale).fill(true);
             for (i, ps) in self.poll_states.iter_mut().enumerate() {
@@ -1718,6 +1770,7 @@ impl VenueStore {
     pub fn invalidate_all_pools(&mut self) {
         self.mid_block_anchors.clear();
         self.mid_block.clear();
+        self.mid_block_invalidated.clear();
         Arc::make_mut(&mut self.active_stale).fill(true);
         if let Some(ak) = self.active_key
             && let Some(node) = self.nodes.get_mut(&ak)
@@ -2058,6 +2111,7 @@ impl VenueStore {
             if !self.mid_block_anchors.is_empty() {
                 self.mid_block_anchors.remove(&key);
             }
+            self.mid_block_invalidated.remove(&key);
         }
         if gap_detected && activate && parent_key.is_none() {
             // Re-rooting across a block gap disconnects all pre-gap cached nodes from the new
@@ -2066,6 +2120,7 @@ impl VenueStore {
             self.nodes.clear();
             self.mid_block.clear();
             self.mid_block_anchors.clear();
+            self.mid_block_invalidated.clear();
         }
         self.node_seq = self.node_seq.saturating_add(1);
         self.nodes.insert(
@@ -2170,6 +2225,7 @@ impl VenueStore {
         if self.rejected_keys.contains(&key)
             || self.nodes.get(&key).is_some_and(|n| n.logs_applied)
             || self.mid_block_anchors.contains_key(&key)
+            || self.mid_block_invalidated.contains(&key)
         {
             return;
         }
@@ -2181,8 +2237,11 @@ impl VenueStore {
                 .iter()
                 .min_by_key(|(_, a)| (a.block_number, a.seq))
                 .map(|(&k, _)| k)
+            && let Some(evicted) = self.mid_block_anchors.remove(&oldest)
+            && evicted.invalidated
         {
-            self.mid_block_anchors.remove(&oldest);
+            self.mid_block_invalidated
+                .insert(oldest, cap.saturating_mul(4));
         }
         self.mid_block_seq = self.mid_block_seq.saturating_add(1);
         self.mid_block_anchors.insert(
@@ -2265,6 +2324,8 @@ impl VenueStore {
                 if let Some(anchor) = self.mid_block_anchors.get_mut(&proposal_key) {
                     anchor.invalidated = true;
                 }
+                let inv_cap = self.cfg.max_buffered_proposals.max(1).saturating_mul(4);
+                self.mid_block_invalidated.insert(proposal_key, inv_cap);
                 return VenueBlockApplyOutcome::default();
             }
         }
@@ -2387,9 +2448,12 @@ impl VenueStore {
                     )
                 }
             } else {
+                // Neither an explicit parent_key nor a recorded BlockStart anchor exists for this
+                // proposal: preserve permissive fallback state for legacy `mid_block_view`, while
+                // marking the parent unresolved so checked `proposal_view()` fails closed.
                 (
                     self.active_key,
-                    self.active_key.is_none(),
+                    true,
                     self.active_block_number,
                     Arc::clone(&self.active_pools),
                     Arc::clone(&self.active_stale),
@@ -2407,6 +2471,13 @@ impl VenueStore {
                     .map(|(&k, _)| k)
             {
                 self.mid_block.remove(&oldest);
+                // Evicting an overlay drops either its invalidated status or its earlier watched
+                // writes; mark it invalidated so later transactions cannot resurrect a partial view.
+                if let Some(anchor) = self.mid_block_anchors.get_mut(&oldest) {
+                    anchor.invalidated = true;
+                }
+                self.mid_block_invalidated
+                    .insert(oldest, cap.saturating_mul(4));
             }
             self.mid_block_seq = self.mid_block_seq.saturating_add(1);
             let block_number = if block.block_number > 0 {
@@ -3142,6 +3213,7 @@ impl VenueStore {
         if !self.mid_block_anchors.is_empty() {
             self.mid_block_anchors.remove(&key);
         }
+        self.mid_block_invalidated.remove(&key);
 
         if !self.nodes.contains_key(&key) {
             return VenueRollbackOutcome::InactivePruned { pruned_count: 0 };
@@ -3175,6 +3247,7 @@ impl VenueStore {
                 .record_with_hash(k, hash, self.cfg.max_proposals);
             self.nodes.remove(&k);
             self.buffered_storage.remove(&k);
+            self.mid_block_invalidated.remove(&k);
         }
         if !self.mid_block.is_empty() {
             self.mid_block
