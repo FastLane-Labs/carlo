@@ -48,6 +48,12 @@ impl TxSubmitPermit {
         Self(PermitInner::None)
     }
 
+    /// Returns `true` if this is a zero-cost [`Self::none`] no-op permit.
+    #[inline]
+    pub const fn is_none(&self) -> bool {
+        matches!(self.0, PermitInner::None)
+    }
+
     /// Zero-allocation permit that decrements `counter` (`fetch_sub(1, Ordering::AcqRel)`) on drop.
     #[inline]
     pub fn from_atomic_slot(counter: Arc<AtomicUsize>) -> Self {
@@ -844,7 +850,8 @@ fn run_single_dispatch(
                 return;
             }
         };
-        if is_aborted_flags(job_epoch, active_epoch, cancel.as_deref(), shutdown) {
+        if !permit.is_none() && is_aborted_flags(job_epoch, active_epoch, cancel.as_deref(), shutdown)
+        {
             drop(permit);
             emit_abort(
                 event_tx,
@@ -999,7 +1006,7 @@ async fn execute_guarded_transport_async(
             return;
         }
     };
-    if is_aborted_flags(job_epoch, active_epoch, cancel, shutdown) {
+    if !permit.is_none() && is_aborted_flags(job_epoch, active_epoch, cancel, shutdown) {
         drop(permit);
         emit_abort(
             event_tx,
@@ -1061,6 +1068,38 @@ async fn execute_guarded_transport_async(
         journal.as_ref(),
         event_tx,
     );
+}
+
+/// Submits a signed transaction through `transport` honoring the full [`TxTransport`] contract:
+/// nonblocking capacity admission via [`TxTransport::try_reserve_submit`], split-phase
+/// [`TxTransport::begin_send_raw_tx`] (awaiting any asynchronous acknowledgment), synchronous
+/// [`TxTransport::send_raw_tx_sync`], or standard asynchronous [`TxTransport::send_raw_tx`].
+pub async fn send_signed_envelope(
+    transport: &dyn TxTransport,
+    env: &SignedTxEnvelope,
+) -> TxSubmitOutcome {
+    let permit = match transport.try_reserve_submit(env) {
+        Ok(p) => p,
+        Err(reason) => {
+            return TxSubmitOutcome::NotSent {
+                reason: format!("transport capacity exhausted: {reason}"),
+            };
+        }
+    };
+    if transport.supports_split_send(env) {
+        match transport.begin_send_raw_tx(env, permit) {
+            TxWriteStage::Completed { outcome, .. } => outcome,
+            TxWriteStage::PendingAck { ack, .. } => ack.await,
+        }
+    } else if transport.supports_sync(env) {
+        let out = transport.send_raw_tx_sync(env);
+        drop(permit);
+        out
+    } else {
+        let out = transport.send_raw_tx(env).await;
+        drop(permit);
+        out
+    }
 }
 
 fn emit_broadcast_outcome(
