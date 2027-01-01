@@ -7,7 +7,9 @@
 
 use crate::lending::run_lending_cycle;
 use crate::planning::{build_risk_input_from_slices, token_symbol_for_addr};
-use crate::protocol::{BoxFuture, Command, Event, VenueRpcUpdate};
+use crate::protocol::{
+    BoxFuture, Command, Event, LendingExposureCoverage, ProviderReadStatus, VenueRpcUpdate,
+};
 use crate::refill_worker::run_refill_cycle;
 use crate::rpc::{BlockHead, RpcClient, TxReceipt};
 use crate::runtime::{EventSender, RuntimeContext};
@@ -381,7 +383,7 @@ impl AsyncWorkers {
                         });
                         return;
                     }
-                    match read_onchain_lending_exposures_rpc(
+                    match read_onchain_lending_exposures_with_coverage_rpc(
                         &w.cfg,
                         &w.rpc,
                         &head,
@@ -390,13 +392,14 @@ impl AsyncWorkers {
                     )
                     .await
                     {
-                        Ok((debts, collaterals)) => {
+                        Ok(res) => {
                             let _ = w.event_tx.send(Event::LendingExposuresLoaded {
                                 epoch,
                                 registry_generation: snap.registry_generation,
                                 block_number: head.block_number,
-                                debts,
-                                collaterals,
+                                coverage: res.coverage,
+                                debts: res.debts,
+                                collaterals: res.collaterals,
                             });
                         }
                         Err(err) => {
@@ -535,24 +538,42 @@ impl AsyncWorkers {
     }
 }
 
+/// Pinned-block Neverland/Euler debt & collateral maps paired with explicit per-provider
+/// [`LendingExposureCoverage`].
+#[derive(Clone, Debug)]
+pub struct OnchainLendingExposures {
+    pub debts: HashMap<[u8; 20], f64>,
+    pub collaterals: HashMap<[u8; 20], f64>,
+    pub coverage: LendingExposureCoverage,
+}
+
 /// Concurrent pinned-block RPC helper reading Neverland variable debt/collateral and Euler vault
-/// balances for Lane 2 (`pushRiskParams`).
-pub async fn read_onchain_lending_exposures_rpc(
+/// balances for Lane 2 (`pushRiskParams`), returning explicit [`LendingExposureCoverage`]
+/// alongside the non-zero exposure maps.
+pub async fn read_onchain_lending_exposures_with_coverage_rpc(
     cfg: &BotConfig,
     rpc: &RpcClient,
     head: &ChainBlockHead,
     snap: &DecodedPoolSnapshot,
     prop_amm: [u8; 20],
-) -> Result<(HashMap<[u8; 20], f64>, HashMap<[u8; 20], f64>)> {
+) -> Result<OnchainLendingExposures> {
     let block_tag = head.block_tag();
     let mut debts: HashMap<[u8; 20], f64> = HashMap::new();
     let mut collaterals: HashMap<[u8; 20], f64> = HashMap::new();
 
     if !matches!(cfg.risk.borrows_mode, BorrowsMode::Onchain | BorrowsMode::Both) {
-        return Ok((debts, collaterals));
+        return Ok(OnchainLendingExposures {
+            debts,
+            collaterals,
+            coverage: LendingExposureCoverage::all_disabled(),
+        });
     }
 
-    if cfg.risk.neverland_enabled && snap.neverland_provider != [0u8; 20] {
+    let neverland_status = if !cfg.risk.neverland_enabled {
+        ProviderReadStatus::Disabled
+    } else if snap.neverland_provider == [0u8; 20] {
+        ProviderReadStatus::Unconfigured
+    } else {
         let mut set: JoinSet<Result<([u8; 20], u8, u128)>> = JoinSet::new();
         for tok in &snap.tokens {
             let rpc_c = rpc.clone();
@@ -604,9 +625,14 @@ pub async fn read_onchain_lending_exposures_rpc(
                     (raw as f64) / 10f64.powi(i32::from(dec));
             }
         }
-    }
+        ProviderReadStatus::Loaded
+    };
 
-    if cfg.risk.euler_enabled && snap.euler_evc != [0u8; 20] {
+    let euler_status = if !cfg.risk.euler_enabled {
+        ProviderReadStatus::Disabled
+    } else if snap.euler_evc == [0u8; 20] {
+        ProviderReadStatus::Unconfigured
+    } else {
         let vaults = rpc.read_euler_vaults_at(prop_amm, &block_tag).await?;
         let mut set: JoinSet<Result<([u8; 20], crate::rpc::EulerVaultBalances)>> = JoinSet::new();
         for vault in vaults {
@@ -645,9 +671,34 @@ pub async fn read_onchain_lending_exposures_rpc(
                     (bal.collateral_assets as f64) / 10f64.powi(i32::from(col_tok.decimals));
             }
         }
-    }
+        ProviderReadStatus::Loaded
+    };
 
-    Ok((debts, collaterals))
+    Ok(OnchainLendingExposures {
+        debts,
+        collaterals,
+        coverage: LendingExposureCoverage {
+            neverland: neverland_status,
+            euler: euler_status,
+        },
+    })
+}
+
+/// Concurrent pinned-block RPC helper reading Neverland variable debt/collateral and Euler vault
+/// balances for Lane 2 (`pushRiskParams`).
+///
+/// For explicit per-provider [`LendingExposureCoverage`], use
+/// [`read_onchain_lending_exposures_with_coverage_rpc`].
+pub async fn read_onchain_lending_exposures_rpc(
+    cfg: &BotConfig,
+    rpc: &RpcClient,
+    head: &ChainBlockHead,
+    snap: &DecodedPoolSnapshot,
+    prop_amm: [u8; 20],
+) -> Result<(HashMap<[u8; 20], f64>, HashMap<[u8; 20], f64>)> {
+    let res = read_onchain_lending_exposures_with_coverage_rpc(cfg, rpc, head, snap, prop_amm)
+        .await?;
+    Ok((res.debts, res.collaterals))
 }
 
 async fn run_onchain_shadow_probes(
@@ -990,6 +1041,236 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(ev.unwrap(), Event::VenuePollDone));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn lending_exposures_report_explicit_provider_coverage_and_propagate_failures() {
+        use carlo_core::snapshot::DecodedTokenRecord;
+        use std::sync::atomic::AtomicBool;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let fail_rpc = Arc::new(AtomicBool::new(false));
+            let rpc_hits = Arc::new(AtomicUsize::new(0));
+            let fail_c = Arc::clone(&fail_rpc);
+            let hits_c = Arc::clone(&rpc_hits);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let fail = Arc::clone(&fail_c);
+                    let hits = Arc::clone(&hits_c);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                        let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
+                        let resp_body = if fail.load(Ordering::SeqCst) {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32000, "message": "rpc read failed"}
+                            })
+                            .to_string()
+                        } else {
+                            // 9 zero 32-byte words covers Neverland getUserReserveData (9 words),
+                            // Neverland reserve position (5 words), and Euler getEulerVaults (offset 0x20, len 0).
+                            let mut words = vec![0u8; 9 * 32];
+                            // If selector is getEulerVaults(), return empty dynamic array: offset=32, len=0.
+                            let call_data = parsed["params"][0]["data"].as_str().unwrap_or("");
+                            let euler_sel = format!(
+                                "0x{}",
+                                hex::encode(carlo_core::wire::function_selector("getEulerVaults()"))
+                            );
+                            if call_data.starts_with(&euler_sel) {
+                                words[31] = 32;
+                            }
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": format!("0x{}", hex::encode(&words))
+                            })
+                            .to_string()
+                        };
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    });
+                }
+            });
+
+            let rpc = RpcClient::new(vec![format!("http://{addr}")]).unwrap();
+            let prop_amm = [0x11; 20];
+            let tok_addr = [0x22; 20];
+            let head = ChainBlockHead::new(105, [0xaa; 32], None, 1);
+
+            let make_snap = |neverland_provider: [u8; 20], euler_evc: [u8; 20]| {
+                let mut snap = DecodedPoolSnapshot::empty_placeholder(105);
+                snap.registry_generation = 7;
+                snap.neverland_provider = neverland_provider;
+                snap.neverland_collateral = [0u8; 20];
+                snap.euler_evc = euler_evc;
+                snap.token_count = 1;
+                snap.tokens = vec![DecodedTokenRecord {
+                    index: 0,
+                    address: tok_addr,
+                    decimals: 6,
+                    category: 0,
+                    is_rebasing: false,
+                    bid_spread_units: 10,
+                    ask_spread_units: 10,
+                    volume_rate_units: 0,
+                    wrapper_kind: 0,
+                    wrapper_refund_permille: 0,
+                    wrapper_coeff_wad: 0,
+                    enabled: true,
+                    risk_ready: true,
+                    wrapper_ready: true,
+                    packed_price: 0,
+                    price_usd: Some(1.0),
+                    accounted_units: 1_000_000,
+                    physical_balance: 1_000_000,
+                    stored_multiplier: 1_000_000_000_000_000_000,
+                }];
+                snap
+            };
+
+            let mut cfg = sample_cfg(format!("http://{addr}"), "http://127.0.0.1:1".to_owned());
+            cfg.risk.borrows_mode = BorrowsMode::Onchain;
+
+            // 1. Both providers enabled and configured returning zero balances -> empty maps + Loaded/Loaded!
+            cfg.risk.neverland_enabled = true;
+            cfg.risk.euler_enabled = true;
+            let snap_both = make_snap([0x33; 20], [0x44; 20]);
+            let loaded_zero = read_onchain_lending_exposures_with_coverage_rpc(
+                &cfg, &rpc, &head, &snap_both, prop_amm,
+            )
+            .await
+            .unwrap();
+            assert!(loaded_zero.debts.is_empty());
+            assert!(loaded_zero.collaterals.is_empty());
+            assert_eq!(
+                loaded_zero.coverage,
+                LendingExposureCoverage {
+                    neverland: ProviderReadStatus::Loaded,
+                    euler: ProviderReadStatus::Loaded,
+                }
+            );
+            assert!(rpc_hits.load(Ordering::SeqCst) >= 2);
+
+            // 2. Neverland disabled + Euler enabled with unset registry -> Disabled / Unconfigured, 0 RPC calls!
+            rpc_hits.store(0, Ordering::SeqCst);
+            cfg.risk.neverland_enabled = false;
+            cfg.risk.euler_enabled = true;
+            let snap_unset = make_snap([0x33; 20], [0u8; 20]);
+            let skipped = read_onchain_lending_exposures_with_coverage_rpc(
+                &cfg, &rpc, &head, &snap_unset, prop_amm,
+            )
+            .await
+            .unwrap();
+            assert!(skipped.debts.is_empty());
+            assert_eq!(
+                skipped.coverage,
+                LendingExposureCoverage {
+                    neverland: ProviderReadStatus::Disabled,
+                    euler: ProviderReadStatus::Unconfigured,
+                }
+            );
+            assert_eq!(rpc_hits.load(Ordering::SeqCst), 0);
+
+            // 3. Neverland enabled with unset registry + Euler enabled & configured -> Unconfigured / Loaded.
+            cfg.risk.neverland_enabled = true;
+            cfg.risk.euler_enabled = true;
+            let snap_euler_only = make_snap([0u8; 20], [0x44; 20]);
+            let (ev_tx, mut ev_rx) = event_channel(16);
+            let workers = AsyncWorkers {
+                cfg: Arc::new(cfg.clone()),
+                rpc: rpc.clone(),
+                prop_amm,
+                prop_amm_bootstrap: false,
+                wmon: [0u8; 20],
+                gas_refiller: None,
+                updater_addrs: vec![],
+                capital: Arc::new(NoopCapitalManager),
+                telemetry: Arc::new(NoopTelemetry),
+                custom_effects: Arc::new(NoopEffectHandler),
+                event_tx: ev_tx,
+                rt_handle: tokio::runtime::Handle::current(),
+            };
+            workers.dispatch(Command::RefreshLendingExposures {
+                epoch: 9,
+                head: head.clone(),
+                snap: Arc::new(snap_euler_only),
+            });
+            let (rx2, ev) = tokio::task::spawn_blocking(move || {
+                let r = ev_rx.recv_timeout(std::time::Duration::from_secs(2));
+                (ev_rx, r)
+            })
+            .await
+            .unwrap();
+            ev_rx = rx2;
+            match ev.unwrap() {
+                Event::LendingExposuresLoaded {
+                    epoch,
+                    registry_generation,
+                    block_number,
+                    coverage,
+                    debts,
+                    collaterals,
+                } => {
+                    assert_eq!(epoch, 9);
+                    assert_eq!(registry_generation, 7);
+                    assert_eq!(block_number, 105);
+                    assert!(debts.is_empty());
+                    assert!(collaterals.is_empty());
+                    assert_eq!(
+                        coverage,
+                        LendingExposureCoverage {
+                            neverland: ProviderReadStatus::Unconfigured,
+                            euler: ProviderReadStatus::Loaded,
+                        }
+                    );
+                }
+                _ => panic!("expected LendingExposuresLoaded"),
+            }
+
+            // 4. Failed read on an enabled & configured provider emits LendingExposuresFailed explicitly!
+            fail_rpc.store(true, Ordering::SeqCst);
+            workers.dispatch(Command::RefreshLendingExposures {
+                epoch: 10,
+                head,
+                snap: Arc::new(snap_both),
+            });
+            let (_, ev_fail) = tokio::task::spawn_blocking(move || {
+                let r = ev_rx.recv_timeout(std::time::Duration::from_secs(2));
+                (ev_rx, r)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                ev_fail.unwrap(),
+                Event::LendingExposuresFailed { epoch: 10, .. }
+            ));
 
             srv.abort();
         });
