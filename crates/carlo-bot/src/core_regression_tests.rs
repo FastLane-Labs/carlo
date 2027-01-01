@@ -14736,3 +14736,212 @@ fn transport_capacity_admission_preserves_exclusive_sibling_cancellation_and_spl
     assert_eq!(transport_b.in_flight.load(Ordering::Acquire), 0);
     b2.shutdown();
 }
+
+// =============================================================================
+// EngineCore mid-block tx_index ordering check & checked proposal_view
+// =============================================================================
+
+#[test]
+fn engine_core_mid_block_proposal_view_invalidates_on_out_of_order_tx_and_recovers_on_block_end() {
+    use carlo_core::proposal_tree::ProposalKey;
+    use carlo_venues::{
+        ConstantProductV2Pool, PoolKey, ProposalViewUnavailable, TokenInfo, UpdateMode, VenueStore,
+        VenueStoreConfig,
+    };
+
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let cfg = base_config();
+    let mut world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+    let pool_addr = [0x44; 20];
+    let tok_a = [0xaa; 20];
+    let tok_b = [0xbb; 20];
+    let mut store = VenueStore::new(VenueStoreConfig::default());
+    let v2 = ConstantProductV2Pool::uniswap_v2(
+        pool_addr,
+        "v2-mid",
+        TokenInfo::new(tok_a, 6),
+        TokenInfo::new(tok_b, 6),
+        UpdateMode::EventsOnly,
+    )
+    .with_reserves(1_000, 2_000, 100);
+    store.register_pool(Box::new(v2)).unwrap();
+    world.venues = Some(store);
+
+    type MidObs = Result<(u64, u64, Option<u32>, u128), ProposalViewUnavailable>;
+    struct MidObsStrategy {
+        seen: Vec<MidObs>,
+        pool_key: PoolKey,
+    }
+    impl Strategy for MidObsStrategy {
+        fn name(&self) -> &'static str {
+            "mid-obs"
+        }
+        fn on_event(&mut self, _world: &WorldState, _event: &Event, _out: &mut ActionBuf) {}
+        fn on_tx_observed_with_actions(
+            &mut self,
+            world: &WorldState,
+            inc: &ChainTxInclusion,
+            _observed_at: Instant,
+            _out: &mut ActionBuf,
+        ) {
+            let pk = ProposalKey(inc.proposal_id.unwrap());
+            let res = world.venues().unwrap().proposal_view(pk).map(|v| {
+                let (_, r1) = v
+                    .get_as::<ConstantProductV2Pool>(self.pool_key)
+                    .unwrap()
+                    .reserves();
+                (
+                    v.proposal_block_number().unwrap(),
+                    v.base_block_number(),
+                    v.last_tx_index(),
+                    r1,
+                )
+            });
+            self.seen.push(res);
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        MidObsStrategy {
+            seen: Vec::new(),
+            pool_key: PoolKey::Address(pool_addr),
+        },
+    )
+    .with_venue_mid_block_tx_logs(true);
+    core.seed_initial_state(
+        head_id(100, 0x10, 0x0f, t0),
+        Arc::new(two_token_snap(100, 1)),
+    )
+    .unwrap();
+
+    let h101 = head_id(101, 0x11, 0x10, t0 + Duration::from_millis(10));
+    let pid101 = h101.proposal_id;
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::BlockStart(h101.clone()),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(10),
+        now_ns + 10_000_000,
+    );
+
+    let mk_sync_log = |r0: u128, r1: u128| {
+        let mut data = vec![0u8; 64];
+        data[16..32].copy_from_slice(&r0.to_be_bytes());
+        data[48..64].copy_from_slice(&r1.to_be_bytes());
+        ChainLog {
+            address: pool_addr,
+            topics: vec![*carlo_venues::models::v2::TOPIC_V2_SYNC],
+            data,
+        }
+    };
+
+    // Tx #2 (log-free / unrelated): pre-write proposal_view resolves parent 100 with height 101.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x02; 32],
+                sender: [0x99; 20],
+                nonce: 0,
+                status: true,
+                block_number: 101,
+                proposal_id: pid101,
+                tx_index: Some(2),
+                logs: vec![],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(20),
+        now_ns + 20_000_000,
+    );
+
+    // Tx #4 (Sync -> r1 = 3_000): sparse ascending index updates mid-block overlay cleanly.
+    let sync4 = mk_sync_log(1_000, 3_000);
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x04; 32],
+                sender: [0x99; 20],
+                nonce: 1,
+                status: true,
+                block_number: 101,
+                proposal_id: pid101,
+                tx_index: Some(4),
+                logs: vec![sync4.clone()],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(25),
+        now_ns + 25_000_000,
+    );
+
+    // Tx #1 (out-of-order regression, even reverted/log-free): invalidates speculative preview!
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::TxIncluded(ChainTxInclusion {
+                tx_hash: [0x01; 32],
+                sender: [0x99; 20],
+                nonce: 2,
+                status: false,
+                block_number: 101,
+                proposal_id: pid101,
+                tx_index: Some(1),
+                logs: vec![],
+                ..Default::default()
+            }),
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(30),
+        now_ns + 30_000_000,
+    );
+
+    assert_eq!(
+        core.strategy.seen,
+        vec![
+            Ok((101, 100, Some(2), 2_000)),
+            Ok((101, 100, Some(4), 3_000)),
+            Err(ProposalViewUnavailable::OutOfOrderTxIndex),
+        ]
+    );
+
+    // Authoritative BlockEnd restores completed state at block 101.
+    let _ = core.step(
+        Event::Chain {
+            event: ChainEvent::Block {
+                head: h101,
+                logs: vec![sync4],
+                snapshot: None,
+            },
+            from_fallback: false,
+        },
+        t0 + Duration::from_millis(50),
+        now_ns + 50_000_000,
+    );
+    let view = core
+        .world
+        .venues()
+        .unwrap()
+        .proposal_view(ProposalKey(pid101.unwrap()))
+        .expect("BlockEnd must recover completed proposal view");
+    assert!(!view.is_mid_block());
+    assert_eq!(
+        view.get_as::<ConstantProductV2Pool>(PoolKey::Address(pool_addr))
+            .unwrap()
+            .reserves()
+            .1,
+        3_000
+    );
+}

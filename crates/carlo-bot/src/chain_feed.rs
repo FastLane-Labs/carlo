@@ -61,6 +61,15 @@ pub struct ChainFeedContext {
 /// [`carlo_venues::VenueStore::singleton_subscriptions`] during startup setup to build an owned
 /// pre-allocation log filter (while retaining unrelated streams such as `PropAMM` events, tracked
 /// receipts, and storage updates) before moving the store into the builder.
+///
+/// # Mid-block transaction ordering guarantee
+///
+/// When mid-block venue overlays (`with_venue_mid_block_tx_logs(true)`) are enabled, the feed or
+/// execution-event decoder owns assembling raw interleaved records and MUST emit
+/// [`ChainEvent::TxIncluded`] per `proposal_id` in non-decreasing `tx_index` order (sparse indices
+/// such as `1` then `3` are supported; exact duplicates are ignored idempotently). A backward
+/// `tx_index` regression invalidates that proposal's speculative mid-block preview fail-closed
+/// until authoritative `ChainEvent::Block` recovery.
 pub trait ChainFeed: Send + 'static {
     /// Human-readable backend name for startup telemetry.
     fn name(&self) -> &'static str;

@@ -341,18 +341,52 @@ impl VenueBranchSnapshot {
     }
 }
 
-/// Zero-allocation borrowed query view over either [`VenueStore`]'s active completed-block branch
-/// or an in-progress mid-block transaction-log overlay ([`VenueStore::mid_block_view`]).
+/// Reason a checked proposal-scoped venue view ([`VenueStore::proposal_view`]) is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalViewUnavailable {
+    /// Proposal was explicitly rejected.
+    Rejected,
+    /// Mid-block transaction stream for this proposal regressed to an older `tx_index`;
+    /// speculative preview is invalidated fail-closed until authoritative `BlockEnd` recovery.
+    OutOfOrderTxIndex,
+    /// Proposal has neither a completed block node nor an active mid-block anchor/overlay.
+    UnknownProposal,
+    /// Proposal's required parent could not be resolved safely (block gap or evicted parent).
+    UnknownParent,
+}
+
+impl std::fmt::Display for ProposalViewUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected => f.write_str("proposal was rejected"),
+            Self::OutOfOrderTxIndex => {
+                f.write_str("mid-block venue view invalidated by out-of-order tx_index regression")
+            }
+            Self::UnknownProposal => f.write_str("unknown proposal"),
+            Self::UnknownParent => f.write_str("proposal parent cannot be resolved safely"),
+        }
+    }
+}
+
+impl std::error::Error for ProposalViewUnavailable {}
+
+/// Zero-allocation borrowed query view over [`VenueStore`]'s active completed-block branch, a
+/// specific cached proposal, or an in-progress mid-block proposal ([`VenueStore::mid_block_view`] /
+/// [`VenueStore::proposal_view`]).
 ///
 /// Shares the exact same quoting, curve, capacity, and Moose-lane evaluation path as
 /// [`VenueStore`] and [`VenueBranchSnapshot`] without cloning any `Arc` handles.
 #[derive(Clone, Copy)]
 pub struct VenueQueryView<'a> {
     proposal_key: Option<ProposalKey>,
+    parent_proposal_key: Option<ProposalKey>,
     block_number: u64,
+    proposal_block_number: Option<u64>,
+    base_block_number: u64,
     block_timestamp: u64,
     last_tx_index: Option<u32>,
     is_mid_block: bool,
+    has_mid_block_writes: bool,
     pools: &'a [Arc<dyn VenuePool>],
     stale_flags: &'a [bool],
     retired: &'a [bool],
@@ -367,9 +401,30 @@ impl<'a> VenueQueryView<'a> {
         self.proposal_key
     }
 
+    /// Parent proposal key from which this proposal's state descends, when known.
+    #[inline]
+    pub fn parent_proposal_key(&self) -> Option<ProposalKey> {
+        self.parent_proposal_key
+    }
+
     #[inline]
     pub fn block_number(&self) -> u64 {
         self.block_number
+    }
+
+    /// Block height of the viewed proposal itself, independent of any individual pool's
+    /// [`VenuePool::last_updated_block`] and independent of [`Self::base_block_number`].
+    #[inline]
+    pub fn proposal_block_number(&self) -> Option<u64> {
+        self.proposal_block_number
+    }
+
+    /// Completed-block height of the underlying base branch state (for an in-progress proposal
+    /// before its first watched write, this is the recorded parent's completed block height while
+    /// [`Self::proposal_block_number`] reports the in-progress proposal height).
+    #[inline]
+    pub fn base_block_number(&self) -> u64 {
+        self.base_block_number
     }
 
     #[inline]
@@ -377,17 +432,26 @@ impl<'a> VenueQueryView<'a> {
         self.block_timestamp
     }
 
-    /// Highest transaction index applied to this mid-block overlay (`None` for completed-block
-    /// views or when logs were applied without an explicit `tx_index`).
+    /// Highest transaction index observed for this mid-block proposal (`None` for completed-block
+    /// views or when no indexed transactions have arrived yet).
     #[inline]
     pub fn last_tx_index(&self) -> Option<u32> {
         self.last_tx_index
     }
 
-    /// Returns `true` when this view reflects a speculative mid-block `apply_tx_logs` overlay.
+    /// Returns `true` when this view represents an in-progress speculative proposal (either a
+    /// materialized mid-block overlay or its resolved parent before the first watched write).
     #[inline]
     pub fn is_mid_block(&self) -> bool {
         self.is_mid_block
+    }
+
+    /// Returns `true` iff this view is backed by a materialized mid-block CoW overlay that has
+    /// applied at least one matching pool log; `false` when borrowing a completed node or a
+    /// proposal's recorded parent before the first watched write.
+    #[inline]
+    pub fn has_mid_block_writes(&self) -> bool {
+        self.has_mid_block_writes
     }
 
     #[inline]
@@ -674,16 +738,21 @@ struct ProposalTxAnchor {
     gap_detected: bool,
     block_timestamp: u64,
     base_fee_wei: u128,
+    last_tx_index: Option<u32>,
+    invalidated: bool,
     seq: u64,
 }
 
 #[derive(Clone)]
 struct ProposalTxOverlay {
     parent: Option<ProposalKey>,
+    parent_unresolved: bool,
+    base_block_number: u64,
     block_number: u64,
     block_timestamp: u64,
     base_fee_wei: u128,
     last_tx_index: Option<u32>,
+    invalidated: bool,
     pools: Arc<Vec<Arc<dyn VenuePool>>>,
     stale_flags: Arc<Vec<bool>>,
     seq: u64,
@@ -1108,12 +1177,20 @@ impl VenueStore {
     /// Returns a zero-allocation borrowed [`VenueQueryView`] over the active completed-block branch.
     #[inline]
     pub fn active_view(&self) -> VenueQueryView<'_> {
+        let parent_proposal_key = self
+            .active_key
+            .and_then(|k| self.nodes.get(&k))
+            .and_then(|n| n.parent);
         VenueQueryView {
             proposal_key: self.active_key,
+            parent_proposal_key,
             block_number: self.active_block_number,
+            proposal_block_number: self.active_key.map(|_| self.active_block_number),
+            base_block_number: self.active_block_number,
             block_timestamp: self.active_timestamp,
             last_tx_index: None,
             is_mid_block: false,
+            has_mid_block_writes: false,
             pools: &self.active_pools,
             stale_flags: &self.active_stale,
             retired: &self.retired,
@@ -1124,16 +1201,28 @@ impl VenueStore {
     }
 
     /// Returns a zero-allocation borrowed [`VenueQueryView`] over the speculative mid-block
-    /// transaction-log overlay for `proposal_key`, if one exists.
+    /// transaction-log overlay for `proposal_key`, if a valid materialized overlay exists.
+    ///
+    /// Returns `None` if no watched write has materialized an overlay yet OR if the proposal's
+    /// speculative view was invalidated by an out-of-order `tx_index` regression. For a checked,
+    /// parent-resolving view that also works before the first watched write, use
+    /// [`Self::proposal_view`].
     #[inline]
     pub fn mid_block_view(&self, proposal_key: ProposalKey) -> Option<VenueQueryView<'_>> {
         let overlay = self.mid_block.get(&proposal_key)?;
+        if overlay.invalidated {
+            return None;
+        }
         Some(VenueQueryView {
             proposal_key: Some(proposal_key),
+            parent_proposal_key: overlay.parent,
             block_number: overlay.block_number,
+            proposal_block_number: Some(overlay.block_number),
+            base_block_number: overlay.base_block_number,
             block_timestamp: overlay.block_timestamp,
             last_tx_index: overlay.last_tx_index,
             is_mid_block: true,
+            has_mid_block_writes: true,
             pools: &overlay.pools,
             stale_flags: &overlay.stale_flags,
             retired: &self.retired,
@@ -1143,19 +1232,132 @@ impl VenueStore {
         })
     }
 
-    /// Returns the speculative mid-block [`VenueQueryView`] for `proposal_key` if an overlay
-    /// exists, falling back to [`Self::active_view`] (zero allocations in both cases).
+    /// Returns a checked, zero-allocation borrowed [`VenueQueryView`] for `proposal_key`.
+    ///
+    /// Resolution order:
+    /// 1. Rejected proposals fail closed with [`ProposalViewUnavailable::Rejected`].
+    /// 2. Materialized mid-block overlays return the overlay (or fail closed with
+    ///    [`ProposalViewUnavailable::OutOfOrderTxIndex`] / [`ProposalViewUnavailable::UnknownParent`]
+    ///    if invalidated or anchored across an unresolved parent gap).
+    /// 3. Completed proposal nodes in the DAG return the proposal's own completed state.
+    /// 4. Unmaterialized `BlockStart` anchors (before the first watched pool write) resolve the
+    ///    recorded parent proposal directly with zero overlay allocation, exposing the in-progress
+    ///    proposal height via [`VenueQueryView::proposal_block_number`] separately from the parent's
+    ///    [`VenueQueryView::base_block_number`] and each pool's `last_updated_block()`. Fails
+    ///    closed with [`ProposalViewUnavailable::UnknownParent`] if the recorded parent cannot be
+    ///    resolved safely.
+    pub fn proposal_view(
+        &self,
+        proposal_key: ProposalKey,
+    ) -> std::result::Result<VenueQueryView<'_>, ProposalViewUnavailable> {
+        if self.rejected_keys.contains(&proposal_key) {
+            return Err(ProposalViewUnavailable::Rejected);
+        }
+        if let Some(overlay) = self.mid_block.get(&proposal_key) {
+            if overlay.invalidated {
+                return Err(ProposalViewUnavailable::OutOfOrderTxIndex);
+            }
+            if overlay.parent_unresolved {
+                return Err(ProposalViewUnavailable::UnknownParent);
+            }
+            return Ok(VenueQueryView {
+                proposal_key: Some(proposal_key),
+                parent_proposal_key: overlay.parent,
+                block_number: overlay.block_number,
+                proposal_block_number: Some(overlay.block_number),
+                base_block_number: overlay.base_block_number,
+                block_timestamp: overlay.block_timestamp,
+                last_tx_index: overlay.last_tx_index,
+                is_mid_block: true,
+                has_mid_block_writes: true,
+                pools: &overlay.pools,
+                stale_flags: &overlay.stale_flags,
+                retired: &self.retired,
+                key_to_idx: &self.key_to_idx,
+                pair_to_pools: &self.pair_to_pools,
+                overrides: &self.overrides,
+            });
+        }
+        if let Some(node) = self.nodes.get(&proposal_key) {
+            return Ok(VenueQueryView {
+                proposal_key: Some(proposal_key),
+                parent_proposal_key: node.parent,
+                block_number: node.block_number,
+                proposal_block_number: Some(node.block_number),
+                base_block_number: node.block_number,
+                block_timestamp: node.block_timestamp,
+                last_tx_index: None,
+                is_mid_block: false,
+                has_mid_block_writes: false,
+                pools: &node.pools,
+                stale_flags: &node.stale_flags,
+                retired: &self.retired,
+                key_to_idx: &self.key_to_idx,
+                pair_to_pools: &self.pair_to_pools,
+                overrides: &self.overrides,
+            });
+        }
+        if let Some(anchor) = self.mid_block_anchors.get(&proposal_key) {
+            if anchor.invalidated {
+                return Err(ProposalViewUnavailable::OutOfOrderTxIndex);
+            }
+            if anchor.gap_detected {
+                return Err(ProposalViewUnavailable::UnknownParent);
+            }
+            let Some(parent_key) = anchor.parent_key else {
+                return Err(ProposalViewUnavailable::UnknownParent);
+            };
+            let Some(parent_node) = self.nodes.get(&parent_key) else {
+                return Err(ProposalViewUnavailable::UnknownParent);
+            };
+            let block_timestamp = if anchor.block_timestamp > 0 {
+                anchor.block_timestamp
+            } else {
+                parent_node.block_timestamp
+            };
+            return Ok(VenueQueryView {
+                proposal_key: Some(proposal_key),
+                parent_proposal_key: Some(parent_key),
+                block_number: anchor.block_number,
+                proposal_block_number: Some(anchor.block_number),
+                base_block_number: parent_node.block_number,
+                block_timestamp,
+                last_tx_index: anchor.last_tx_index,
+                is_mid_block: true,
+                has_mid_block_writes: false,
+                pools: &parent_node.pools,
+                stale_flags: &parent_node.stale_flags,
+                retired: &self.retired,
+                key_to_idx: &self.key_to_idx,
+                pair_to_pools: &self.pair_to_pools,
+                overrides: &self.overrides,
+            });
+        }
+        Err(ProposalViewUnavailable::UnknownProposal)
+    }
+
+    /// Returns the speculative mid-block [`VenueQueryView`] for `proposal_key` if a valid
+    /// materialized overlay exists, otherwise falling back to [`Self::active_view`] (zero
+    /// allocations in both cases).
+    ///
+    /// Note: Because this method is infallible, it falls back to `active_view()` even before the
+    /// first watched write on a competing sibling parent, when the parent is unknown, or when the
+    /// overlay was invalidated by an out-of-order `tx_index`. Prefer [`Self::proposal_view`] for
+    /// fork-safe, fail-closed mid-block reads.
     #[inline]
     pub fn mid_block_view_or_active(&self, proposal_key: ProposalKey) -> VenueQueryView<'_> {
         self.mid_block_view(proposal_key)
             .unwrap_or_else(|| self.active_view())
     }
 
-    /// Builds an owned, immutable [`VenueBranchSnapshot`] from an active mid-block overlay (O(1)
-    /// `Arc` clones), returning `None` if no overlay exists for `proposal_key`.
+    /// Builds an owned, immutable [`VenueBranchSnapshot`] from an active valid mid-block overlay
+    /// (O(1) `Arc` clones), returning `None` if no valid overlay exists for `proposal_key`.
     #[inline]
     pub fn mid_block_snapshot(&self, proposal_key: ProposalKey) -> Option<VenueBranchSnapshot> {
         let overlay = self.mid_block.get(&proposal_key)?;
+        if overlay.invalidated {
+            return None;
+        }
         Some(VenueBranchSnapshot {
             proposal_key: Some(proposal_key),
             block_number: overlay.block_number,
@@ -1172,7 +1374,22 @@ impl VenueStore {
 
     #[inline]
     pub fn has_mid_block_overlay(&self, proposal_key: ProposalKey) -> bool {
-        self.mid_block.contains_key(&proposal_key)
+        self.mid_block
+            .get(&proposal_key)
+            .is_some_and(|o| !o.invalidated)
+    }
+
+    /// Returns `true` if the speculative mid-block preview for `proposal_key` was invalidated
+    /// (e.g. due to an out-of-order `tx_index` regression) and is awaiting authoritative recovery.
+    #[inline]
+    pub fn is_mid_block_invalidated(&self, proposal_key: ProposalKey) -> bool {
+        self.mid_block
+            .get(&proposal_key)
+            .is_some_and(|o| o.invalidated)
+            || self
+                .mid_block_anchors
+                .get(&proposal_key)
+                .is_some_and(|a| a.invalidated)
     }
 
     pub fn clear_mid_block_overlay(&mut self, proposal_key: ProposalKey) -> bool {
@@ -1945,19 +2162,20 @@ impl VenueStore {
     }
 
     /// Records the parent-proposal anchor and header metadata for an in-progress proposal
-    /// (`ChainEvent::BlockStart`) so subsequent [`Self::apply_tx_logs`] calls branch from the exact
-    /// parent proposal even across concurrent forks, without mutating completed-block state.
+    /// (`ChainEvent::BlockStart`) so subsequent [`Self::apply_tx_logs`] calls and
+    /// [`Self::proposal_view`] queries resolve the exact parent proposal even across concurrent
+    /// forks before the first watched pool write arrives, without mutating completed-block state.
     pub fn begin_mid_block(&mut self, head: &ChainBlockHead) {
         let key = ProposalKey::from_head(head);
         if self.rejected_keys.contains(&key)
             || self.nodes.get(&key).is_some_and(|n| n.logs_applied)
+            || self.mid_block_anchors.contains_key(&key)
         {
             return;
         }
         let (parent_key, gap_detected) = self.resolve_contiguous_parent_key(head);
         let cap = self.cfg.max_buffered_proposals.max(1);
         if self.mid_block_anchors.len() >= cap
-            && !self.mid_block_anchors.contains_key(&key)
             && let Some(oldest) = self
                 .mid_block_anchors
                 .iter()
@@ -1975,6 +2193,8 @@ impl VenueStore {
                 gap_detected,
                 block_timestamp: head.timestamp.unwrap_or(0),
                 base_fee_wei: head.base_fee_wei,
+                last_tx_index: None,
+                invalidated: false,
                 seq: self.mid_block_seq,
             },
         );
@@ -1985,16 +2205,24 @@ impl VenueStore {
     ///
     /// Does **not** mutate completed-block `active_pools`, `ProposalTree`-aligned `nodes`, poll
     /// state, `generation`, or `VenueSnapshotReader`. Callers query the resulting preview with zero
-    /// allocations via [`Self::mid_block_view`] or [`Self::mid_block_view_or_active`].
+    /// allocations via [`Self::proposal_view`] (recommended, checked and parent-resolving even
+    /// before the first watched write) or [`Self::mid_block_view`].
+    ///
+    /// # Feed ordering contract
+    ///
+    /// Feeds enabling mid-block overlays must deliver per-proposal transactions in non-decreasing
+    /// `tx_index` order (sparse indices such as `1` then `3` are valid; raw interleaved record
+    /// assembly belongs in the feed/decoder):
+    /// - **Exact duplicate** (`tx_index == last_tx_index`): ignored idempotently; the speculative
+    ///   view remains valid.
+    /// - **Backward regression** (`tx_index < last_tx_index`): marks the proposal's speculative
+    ///   mid-block view **invalidated** fail-closed until authoritative recovery (`apply_block`,
+    ///   `reject_proposal`, `finalize_proposal`, `seed_canonical`, or `clear_mid_block_overlay`).
     ///
     /// When the completed block arrives via [`Self::apply_block`] /
-    /// [`Self::apply_block_with_activation`], the mid-block overlay is evicted automatically and
-    /// `BlockEnd`'s full logs are applied authoritatively from the parent proposal so incremental
-    /// reducers never double-apply.
-    ///
-    /// - Returns an empty outcome with zero allocations when `logs` touch no registered pool,
-    ///   `block.proposal_key` is `None`, the proposal was already rejected or completed, or
-    ///   `tx_index` is not strictly greater than the overlay's last applied `tx_index`.
+    /// [`Self::apply_block_with_activation`], the mid-block overlay and anchor are evicted
+    /// automatically and `BlockEnd`'s full logs are applied authoritatively from the parent proposal
+    /// so incremental reducers never double-apply.
     pub fn apply_tx_logs(
         &mut self,
         block: &BlockContext,
@@ -2005,19 +2233,50 @@ impl VenueStore {
         let Some(proposal_key) = block.proposal_key else {
             return VenueBlockApplyOutcome::default();
         };
-        if logs.is_empty()
-            || self.rejected_keys.contains(&proposal_key)
+        if self.rejected_keys.contains(&proposal_key)
             || self
                 .nodes
                 .get(&proposal_key)
                 .is_some_and(|n| n.logs_applied)
+            || self.is_mid_block_invalidated(proposal_key)
         {
             return VenueBlockApplyOutcome::default();
         }
-        if let Some(ti) = tx_index
-            && let Some(existing) = self.mid_block.get(&proposal_key)
-            && existing.last_tx_index.is_some_and(|prev| ti <= prev)
-        {
+        let prev_tx_index = self
+            .mid_block
+            .get(&proposal_key)
+            .and_then(|o| o.last_tx_index)
+            .or_else(|| {
+                self.mid_block_anchors
+                    .get(&proposal_key)
+                    .and_then(|a| a.last_tx_index)
+            });
+        if let (Some(ti), Some(prev)) = (tx_index, prev_tx_index) {
+            if ti == prev {
+                // Exact duplicate of the last applied transaction index: ignore idempotently.
+                return VenueBlockApplyOutcome::default();
+            }
+            if ti < prev {
+                // Backward index regression: speculative view may have missed earlier mutations.
+                // Mark invalidated fail-closed until authoritative BlockEnd / reset recovery.
+                if let Some(overlay) = self.mid_block.get_mut(&proposal_key) {
+                    overlay.invalidated = true;
+                }
+                if let Some(anchor) = self.mid_block_anchors.get_mut(&proposal_key) {
+                    anchor.invalidated = true;
+                }
+                return VenueBlockApplyOutcome::default();
+            }
+        }
+        if logs.is_empty() {
+            if let Some(ti) = tx_index {
+                if let Some(overlay) = self.mid_block.get_mut(&proposal_key) {
+                    overlay.last_tx_index = Some(ti);
+                }
+                if let Some(anchor) = self.mid_block_anchors.get_mut(&proposal_key) {
+                    anchor.last_tx_index = Some(ti);
+                }
+            }
             return VenueBlockApplyOutcome::default();
         }
 
@@ -2035,10 +2294,13 @@ impl VenueStore {
             }
         }
         if !any_match {
-            if let Some(ti) = tx_index
-                && let Some(existing) = self.mid_block.get_mut(&proposal_key)
-            {
-                existing.last_tx_index = Some(ti);
+            if let Some(ti) = tx_index {
+                if let Some(overlay) = self.mid_block.get_mut(&proposal_key) {
+                    overlay.last_tx_index = Some(ti);
+                }
+                if let Some(anchor) = self.mid_block_anchors.get_mut(&proposal_key) {
+                    anchor.last_tx_index = Some(ti);
+                }
             }
             return VenueBlockApplyOutcome::default();
         }
@@ -2046,70 +2308,96 @@ impl VenueStore {
         // Materialize or fetch the proposal's mid-block CoW overlay.
         if !self.mid_block.contains_key(&proposal_key) {
             let anchor = self.mid_block_anchors.get(&proposal_key).copied();
-            let (resolved_parent, gap_detected, base_pools, base_stale, anchor_ts, anchor_base_fee) =
-                if let Some(existing_node) = self.nodes.get(&proposal_key) {
+            let (
+                resolved_parent,
+                parent_unresolved,
+                base_block_number,
+                base_pools,
+                base_stale,
+                anchor_ts,
+                anchor_base_fee,
+            ) = if let Some(existing_node) = self.nodes.get(&proposal_key) {
+                (
+                    existing_node.parent,
+                    false,
+                    existing_node.block_number,
+                    Arc::clone(&existing_node.pools),
+                    Arc::clone(&existing_node.stale_flags),
+                    existing_node.block_timestamp,
+                    0u128,
+                )
+            } else if let Some(pk) = parent_key {
+                if let Some(node) = self.nodes.get(&pk) {
                     (
-                        existing_node.parent,
+                        Some(pk),
                         false,
-                        Arc::clone(&existing_node.pools),
-                        Arc::clone(&existing_node.stale_flags),
-                        existing_node.block_timestamp,
-                        0u128,
+                        node.block_number,
+                        Arc::clone(&node.pools),
+                        Arc::clone(&node.stale_flags),
+                        anchor.map_or(node.block_timestamp, |a| a.block_timestamp),
+                        anchor.map_or(0, |a| a.base_fee_wei),
                     )
-                } else if let Some(pk) = parent_key {
-                    if let Some(node) = self.nodes.get(&pk) {
-                        (
-                            Some(pk),
-                            false,
-                            Arc::clone(&node.pools),
-                            Arc::clone(&node.stale_flags),
-                            anchor.map_or(node.block_timestamp, |a| a.block_timestamp),
-                            anchor.map_or(0, |a| a.base_fee_wei),
-                        )
-                    } else {
-                        (
-                            Some(pk),
-                            true,
-                            Arc::clone(&self.active_pools),
-                            Arc::new(vec![true; self.metas.len()]),
-                            anchor.map_or(self.active_timestamp, |a| a.block_timestamp),
-                            anchor.map_or(0, |a| a.base_fee_wei),
-                        )
-                    }
-                } else if let Some(a) = anchor {
-                    let (bp, bs) = if a.gap_detected {
-                        (
-                            Arc::clone(&self.active_pools),
-                            Arc::new(vec![true; self.metas.len()]),
-                        )
-                    } else {
-                        a.parent_key
-                            .and_then(|p| self.nodes.get(&p))
-                            .map(|n| (Arc::clone(&n.pools), Arc::clone(&n.stale_flags)))
-                            .unwrap_or_else(|| {
-                                (Arc::clone(&self.active_pools), Arc::clone(&self.active_stale))
-                            })
-                    };
+                } else {
+                    (
+                        Some(pk),
+                        true,
+                        self.active_block_number,
+                        Arc::clone(&self.active_pools),
+                        Arc::new(vec![true; self.metas.len()]),
+                        anchor.map_or(self.active_timestamp, |a| a.block_timestamp),
+                        anchor.map_or(0, |a| a.base_fee_wei),
+                    )
+                }
+            } else if let Some(a) = anchor {
+                if a.gap_detected {
                     (
                         a.parent_key,
-                        a.gap_detected,
-                        bp,
-                        bs,
+                        true,
+                        self.active_block_number,
+                        Arc::clone(&self.active_pools),
+                        Arc::new(vec![true; self.metas.len()]),
                         a.block_timestamp,
+                        a.base_fee_wei,
+                    )
+                } else if let Some(p) = a.parent_key
+                    && let Some(node) = self.nodes.get(&p)
+                {
+                    (
+                        Some(p),
+                        false,
+                        node.block_number,
+                        Arc::clone(&node.pools),
+                        Arc::clone(&node.stale_flags),
+                        if a.block_timestamp > 0 {
+                            a.block_timestamp
+                        } else {
+                            node.block_timestamp
+                        },
                         a.base_fee_wei,
                     )
                 } else {
                     (
-                        self.active_key,
-                        false,
+                        a.parent_key,
+                        true,
+                        self.active_block_number,
                         Arc::clone(&self.active_pools),
-                        Arc::clone(&self.active_stale),
-                        self.active_timestamp,
-                        0u128,
+                        Arc::new(vec![true; self.metas.len()]),
+                        a.block_timestamp,
+                        a.base_fee_wei,
                     )
-                };
+                }
+            } else {
+                (
+                    self.active_key,
+                    self.active_key.is_none(),
+                    self.active_block_number,
+                    Arc::clone(&self.active_pools),
+                    Arc::clone(&self.active_stale),
+                    self.active_timestamp,
+                    0u128,
+                )
+            };
 
-            let _ = gap_detected;
             let cap = self.cfg.max_buffered_proposals.max(1);
             if self.mid_block.len() >= cap
                 && let Some(oldest) = self
@@ -2140,10 +2428,13 @@ impl VenueStore {
                 proposal_key,
                 ProposalTxOverlay {
                     parent: resolved_parent,
+                    parent_unresolved,
+                    base_block_number,
                     block_number,
                     block_timestamp,
                     base_fee_wei,
                     last_tx_index: None,
+                    invalidated: false,
                     pools: base_pools,
                     stale_flags: base_stale,
                     seq: self.mid_block_seq,
@@ -2246,6 +2537,11 @@ impl VenueStore {
                 overlay_mut.last_tx_index = Some(ti);
             }
         }
+        if let Some(ti) = tx_index
+            && let Some(anchor_mut) = self.mid_block_anchors.get_mut(&proposal_key)
+        {
+            anchor_mut.last_tx_index = Some(ti);
+        }
         outcome
     }
 
@@ -2300,6 +2596,7 @@ impl VenueStore {
                     buf.push((block_number, update));
                 }
                 if let Some(overlay) = self.mid_block.get_mut(&pk)
+                    && !overlay.invalidated
                     && let Some(candidates) = self.addr_to_pools.get(&update.address)
                 {
                     let block_ctx = BlockContext {
@@ -2782,6 +3079,9 @@ impl VenueStore {
                 .mid_block
                 .iter()
                 .filter_map(|(&ok, overlay)| {
+                    if overlay.invalidated {
+                        return None;
+                    }
                     let parent_matches = match (overlay.parent, stop_at) {
                         (Some(op), Some(sa)) => self.is_contiguous_descendant(op, sa),
                         (None, None) => true,

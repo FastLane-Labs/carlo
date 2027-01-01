@@ -1407,3 +1407,214 @@ fn explicit_unknown_proposal_id_does_not_reject_sibling_and_gap_blocks_prevent_f
         "late finality for pre-gap block must not rewind VenueStore active tip"
     );
 }
+
+#[test]
+fn mid_block_proposal_view_resolves_parent_before_first_write_and_invalidates_on_tx_regression() {
+    use carlo_venues::{ConcentratedLiquidityPool, ProposalViewUnavailable, U256, VenuePool};
+
+    let v3_addr = [0x66; 20];
+    let v3_key = PoolKey::Address(v3_addr);
+    let mut s = VenueStore::default();
+    let v3 = ConcentratedLiquidityPool::new_v3(
+        v3_addr,
+        "v3-checked-mid",
+        TokenInfo::new(BASE, 6),
+        TokenInfo::new(QUOTE, 6),
+        3_000,
+        60,
+        UpdateMode::EventsOnly,
+    )
+    .with_state(U256::Q96, 0, 1_000_000, 100)
+    .with_ticks([(-60, 1_000_000), (60, -1_000_000)]);
+    s.register_pool(Box::new(v3)).unwrap();
+    s.register_pool(funded(100, 2_000)).unwrap();
+    s.seed_canonical(&head(100, 1, None));
+
+    // Competing proposals at 101: active sibling A (+100k) and inactive sibling B (+500k).
+    let h101_a = head(101, 2, Some(1));
+    let h101_b = head(101, 3, Some(1));
+    let pk101_b = ProposalKey::from_head(&h101_b);
+    s.apply_block(&h101_a, &[v3_mint_log(v3_addr, -60, 60, 100_000)]);
+    s.apply_block_with_activation(&h101_b, &[v3_mint_log(v3_addr, -60, 60, 500_000)], false);
+
+    // 1. BlockStart for 102 descending from INACTIVE sibling B (`parent_hash = [3; 32]`).
+    let mut h102_b = head(102, 4, Some(3));
+    h102_b.timestamp = Some(102_500);
+    let pk102_b = ProposalKey::from_head(&h102_b);
+    let ctx102_b = BlockContext {
+        block_number: 102,
+        proposal_key: Some(pk102_b),
+        timestamp: 102_500,
+        base_fee_wei: 1,
+    };
+    s.begin_mid_block(&h102_b);
+
+    // Before ANY watched write (even after unrelated tx #0), lazy overlay is NOT allocated,
+    // yet `proposal_view` resolves sibling B's state and exposes proposal height 102 separately
+    // from base height 101 and pool.last_updated_block() == 101!
+    let unrelated = carlo_core::chain_feed::ChainLog {
+        address: [0x99; 20],
+        topics: vec![[0xaa; 32]],
+        data: vec![],
+    };
+    let out0 = s.apply_tx_logs(&ctx102_b, None, Some(0), std::slice::from_ref(&unrelated));
+    assert!(out0.updated_pools.is_empty());
+    assert!(!s.has_mid_block_overlay(pk102_b));
+
+    let pre_write = s.proposal_view(pk102_b).expect("recorded parent B must resolve");
+    assert!(pre_write.is_mid_block());
+    assert!(!pre_write.has_mid_block_writes());
+    assert_eq!(pre_write.proposal_key(), Some(pk102_b));
+    assert_eq!(pre_write.parent_proposal_key(), Some(pk101_b));
+    assert_eq!(pre_write.block_number(), 102);
+    assert_eq!(pre_write.proposal_block_number(), Some(102));
+    assert_eq!(pre_write.base_block_number(), 101);
+    assert_eq!(pre_write.block_timestamp(), 102_500);
+    assert_eq!(pre_write.last_tx_index(), Some(0));
+    let pre_pool = pre_write.get_as::<ConcentratedLiquidityPool>(v3_key).unwrap();
+    assert_eq!(
+        pre_pool.liquidity(),
+        1_500_000,
+        "pre-write proposal_view must read recorded parent B, NOT active branch A"
+    );
+    assert_eq!(pre_pool.last_updated_block(), 101);
+
+    // 2. Sparse ascending tx indices (1 then 3) + exact duplicate (1 then 1, 3 then 3) work cleanly.
+    let mint1 = v3_mint_log(v3_addr, -60, 60, 100_000);
+    let mint3 = v3_mint_log(v3_addr, -60, 60, 200_000);
+    assert_eq!(
+        s.apply_tx_logs(&ctx102_b, None, Some(1), std::slice::from_ref(&mint1))
+            .updated_pools
+            .len(),
+        1
+    );
+    assert_eq!(
+        s.apply_tx_logs(&ctx102_b, None, Some(1), std::slice::from_ref(&mint1))
+            .updated_pools
+            .len(),
+        0,
+        "exact duplicate tx_index=1 must be ignored idempotently"
+    );
+    assert_eq!(
+        s.proposal_view(pk102_b)
+            .unwrap()
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_600_000
+    );
+    assert_eq!(
+        s.apply_tx_logs(&ctx102_b, None, Some(3), std::slice::from_ref(&mint3))
+            .updated_pools
+            .len(),
+        1
+    );
+    let after3 = s.proposal_view(pk102_b).unwrap();
+    assert!(after3.has_mid_block_writes());
+    assert_eq!(after3.last_tx_index(), Some(3));
+    assert_eq!(
+        after3
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_800_000
+    );
+
+    // Exact duplicate of latest index (3 again) keeps overlay valid.
+    assert!(
+        s.apply_tx_logs(&ctx102_b, None, Some(3), std::slice::from_ref(&mint3))
+            .updated_pools
+            .is_empty()
+    );
+    assert!(s.proposal_view(pk102_b).is_ok());
+
+    // 3. Backward tx_index regression (3 -> 1) MUST invalidate the speculative preview fail-closed!
+    let mint_late = v3_mint_log(v3_addr, -60, 60, 50_000);
+    assert!(
+        s.apply_tx_logs(&ctx102_b, None, Some(1), std::slice::from_ref(&mint_late))
+            .updated_pools
+            .is_empty()
+    );
+    assert!(s.is_mid_block_invalidated(pk102_b));
+    assert!(!s.has_mid_block_overlay(pk102_b));
+    assert!(s.mid_block_view(pk102_b).is_none());
+    assert!(s.mid_block_snapshot(pk102_b).is_none());
+    assert_eq!(
+        s.proposal_view(pk102_b).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
+    // Subsequent higher tx_index=5 MUST NOT recreate a partial overlay once invalidated!
+    let mint5 = v3_mint_log(v3_addr, -60, 60, 75_000);
+    assert!(
+        s.apply_tx_logs(&ctx102_b, None, Some(5), std::slice::from_ref(&mint5))
+            .updated_pools
+            .is_empty()
+    );
+    assert_eq!(
+        s.proposal_view(pk102_b).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
+
+    // 4. Authoritative completed BlockEnd reconciles all logs ONCE from parent B and recovers!
+    s.apply_block(&h102_b, &[mint1, mint_late, mint3, mint5]);
+    assert!(!s.is_mid_block_invalidated(pk102_b));
+    let completed = s.proposal_view(pk102_b).expect("completed block must recover");
+    assert!(!completed.is_mid_block());
+    assert_eq!(completed.block_number(), 102);
+    assert_eq!(completed.base_block_number(), 102);
+    assert_eq!(
+        completed
+            .get_as::<ConcentratedLiquidityPool>(v3_key)
+            .unwrap()
+            .liquidity(),
+        1_500_000 + 100_000 + 50_000 + 200_000 + 75_000
+    );
+
+    // 5. Regression on unrelated pre-write txs (3 unrelated -> 1 watched) also invalidates!
+    let h103 = head(103, 5, Some(4));
+    let pk103 = ProposalKey::from_head(&h103);
+    let ctx103 = BlockContext {
+        block_number: 103,
+        proposal_key: Some(pk103),
+        ..Default::default()
+    };
+    s.begin_mid_block(&h103);
+    s.apply_tx_logs(&ctx103, None, Some(3), std::slice::from_ref(&unrelated));
+    assert!(!s.has_mid_block_overlay(pk103));
+    assert!(s.proposal_view(pk103).is_ok());
+    s.apply_tx_logs(&ctx103, None, Some(1), &[v3_mint_log(v3_addr, -60, 60, 10_000)]);
+    assert_eq!(
+        s.proposal_view(pk103).err(),
+        Some(ProposalViewUnavailable::OutOfOrderTxIndex)
+    );
+    s.reject_proposal(pk103);
+    assert_eq!(
+        s.proposal_view(pk103).err(),
+        Some(ProposalViewUnavailable::Rejected)
+    );
+
+    // 6. Unknown parent (gap) fails closed with UnknownParent both before and after a write;
+    //    unseen proposal fails closed with UnknownProposal.
+    let h108_gap = head(108, 9, Some(8));
+    let pk108_gap = ProposalKey::from_head(&h108_gap);
+    let ctx108 = BlockContext {
+        block_number: 108,
+        proposal_key: Some(pk108_gap),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.proposal_view(pk108_gap).err(),
+        Some(ProposalViewUnavailable::UnknownProposal)
+    );
+    s.begin_mid_block(&h108_gap);
+    assert_eq!(
+        s.proposal_view(pk108_gap).err(),
+        Some(ProposalViewUnavailable::UnknownParent)
+    );
+    s.apply_tx_logs(&ctx108, None, Some(0), &[v2_sync_log(ADDR, 1_000, 4_000)]);
+    assert_eq!(
+        s.proposal_view(pk108_gap).err(),
+        Some(ProposalViewUnavailable::UnknownParent),
+        "checked proposal_view must stay unavailable when required parent is unknown"
+    );
+}
