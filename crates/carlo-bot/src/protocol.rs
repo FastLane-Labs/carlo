@@ -55,6 +55,37 @@ pub struct VenueRpcUpdate {
     pub responses: Vec<(u32, Vec<u8>)>,
 }
 
+/// Whether an onchain lending exposure provider was disabled in configuration, enabled without an
+/// onchain registry address on the queried snapshot, or queried onchain successfully.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderReadStatus {
+    /// Provider (or onchain borrows mode) is disabled in configuration.
+    Disabled,
+    /// Provider is enabled in configuration, but its onchain registry address is unset (`0x0`) on
+    /// the queried pool snapshot.
+    Unconfigured,
+    /// Provider was queried onchain at `block_number` and succeeded (zero balances are omitted
+    /// from the returned `debts` / `collaterals` maps).
+    Loaded,
+}
+
+/// Compact per-provider coverage summary accompanying [`Event::LendingExposuresLoaded`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LendingExposureCoverage {
+    pub neverland: ProviderReadStatus,
+    pub euler: ProviderReadStatus,
+}
+
+impl LendingExposureCoverage {
+    #[inline]
+    pub const fn all_disabled() -> Self {
+        Self {
+            neverland: ProviderReadStatus::Disabled,
+            euler: ProviderReadStatus::Disabled,
+        }
+    }
+}
+
 /// Inputs fed into [`crate::core::EngineCore::step`] from chain feeds, market-data / signal
 /// producers, the parallel `TxBroadcaster` pool, background async workers, timers, or custom
 /// downstream adapters.
@@ -149,14 +180,16 @@ pub enum Event {
     },
     /// Pinned Neverland/Euler lending exposures loaded off-loop for custom risk encoders.
     ///
-    /// Note: The default RPC reader skips disabled or unconfigured providers (`neverland_enabled` /
-    /// `euler_enabled` / unset onchain registries), so empty maps reflect only the providers
-    /// enabled and configured on the active snapshot. Strategies requiring specific provider
-    /// coverage should enforce that check directly.
+    /// Zero balances are omitted from `debts` and `collaterals`; inspect `coverage` alongside
+    /// `epoch`, `registry_generation`, and `block_number` to distinguish successfully queried zero
+    /// balances ([`ProviderReadStatus::Loaded`]) from disabled ([`ProviderReadStatus::Disabled`])
+    /// or unconfigured ([`ProviderReadStatus::Unconfigured`]) providers. Failed RPC reads are
+    /// reported explicitly via [`Event::LendingExposuresFailed`].
     LendingExposuresLoaded {
         epoch: u64,
         registry_generation: u32,
         block_number: u64,
+        coverage: LendingExposureCoverage,
         debts: HashMap<[u8; 20], f64>,
         collaterals: HashMap<[u8; 20], f64>,
     },

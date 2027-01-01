@@ -15239,3 +15239,152 @@ fn fresh_executable_moose_depth_enforces_age_deadline_lag_hash_direction_and_fee
             .is_none()
     );
 }
+
+// =============================================================================
+// Lending exposure coverage distinguishes loaded zero balances & obsolete epochs/regs
+// =============================================================================
+
+#[test]
+fn lending_exposure_strategy_checks_coverage_epoch_and_registry_generation() {
+    use crate::protocol::{LendingExposureCoverage, ProviderReadStatus};
+    use std::collections::HashMap;
+
+    let t0 = Instant::now();
+    let now_ns = 1_700_000_000_000_000_000u64;
+    let cfg = base_config();
+    let world = WorldState::new(
+        Arc::new(cfg),
+        ShadowMode::Local,
+        None,
+        ChainFeedCapabilities::full_exec_events(),
+        None,
+        t0,
+        now_ns,
+    )
+    .unwrap();
+
+    struct CoverageCheckingStrategy {
+        accepted_blocks: Vec<(u64, LendingExposureCoverage)>,
+        rejected_count: usize,
+    }
+    impl Strategy for CoverageCheckingStrategy {
+        fn name(&self) -> &'static str {
+            "coverage-checker"
+        }
+        fn on_event(&mut self, world: &WorldState, event: &Event, _out: &mut ActionBuf) {
+            if let Event::LendingExposuresLoaded {
+                epoch,
+                registry_generation,
+                block_number,
+                coverage,
+                ..
+            } = event
+            {
+                let cur_epoch = world.chain.chain_epoch();
+                let cur_reg = world.pool().map(|p| p.registry_generation);
+                if *epoch == cur_epoch
+                    && cur_reg == Some(*registry_generation)
+                    && coverage.neverland == ProviderReadStatus::Loaded
+                    && coverage.euler == ProviderReadStatus::Loaded
+                {
+                    self.accepted_blocks.push((*block_number, *coverage));
+                } else {
+                    self.rejected_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut core = EngineCore::new(
+        world,
+        CoverageCheckingStrategy {
+            accepted_blocks: Vec::new(),
+            rejected_count: 0,
+        },
+    );
+    let mut snap = two_token_snap(100, 1);
+    snap.registry_generation = 4;
+    core.seed_initial_state(head_id(100, 0x10, 0x0f, t0), Arc::new(snap))
+        .unwrap();
+    let cur_epoch = core.world.chain.chain_epoch();
+
+    // 1. Stale epoch result with Loaded/Loaded MUST be rejected.
+    let _ = core.step(
+        Event::LendingExposuresLoaded {
+            epoch: cur_epoch.saturating_sub(1),
+            registry_generation: 4,
+            block_number: 100,
+            coverage: LendingExposureCoverage {
+                neverland: ProviderReadStatus::Loaded,
+                euler: ProviderReadStatus::Loaded,
+            },
+            debts: HashMap::new(),
+            collaterals: HashMap::new(),
+        },
+        t0,
+        now_ns,
+    );
+
+    // 2. Stale registry_generation result MUST be rejected.
+    let _ = core.step(
+        Event::LendingExposuresLoaded {
+            epoch: cur_epoch,
+            registry_generation: 3,
+            block_number: 100,
+            coverage: LendingExposureCoverage {
+                neverland: ProviderReadStatus::Loaded,
+                euler: ProviderReadStatus::Loaded,
+            },
+            debts: HashMap::new(),
+            collaterals: HashMap::new(),
+        },
+        t0,
+        now_ns,
+    );
+
+    // 3. Partial coverage (Unconfigured / Disabled) MUST NOT be mistaken for Loaded zero debt.
+    let _ = core.step(
+        Event::LendingExposuresLoaded {
+            epoch: cur_epoch,
+            registry_generation: 4,
+            block_number: 100,
+            coverage: LendingExposureCoverage {
+                neverland: ProviderReadStatus::Loaded,
+                euler: ProviderReadStatus::Unconfigured,
+            },
+            debts: HashMap::new(),
+            collaterals: HashMap::new(),
+        },
+        t0,
+        now_ns,
+    );
+
+    // 4. Current epoch + current registry_generation + Loaded/Loaded empty maps -> accepted!
+    let _ = core.step(
+        Event::LendingExposuresLoaded {
+            epoch: cur_epoch,
+            registry_generation: 4,
+            block_number: 100,
+            coverage: LendingExposureCoverage {
+                neverland: ProviderReadStatus::Loaded,
+                euler: ProviderReadStatus::Loaded,
+            },
+            debts: HashMap::new(),
+            collaterals: HashMap::new(),
+        },
+        t0,
+        now_ns,
+    );
+
+    assert_eq!(core.strategy.rejected_count, 3);
+    assert_eq!(
+        core.strategy.accepted_blocks,
+        vec![(
+            100,
+            LendingExposureCoverage {
+                neverland: ProviderReadStatus::Loaded,
+                euler: ProviderReadStatus::Loaded,
+            }
+        )]
+    );
+}

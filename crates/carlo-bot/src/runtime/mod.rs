@@ -5,6 +5,7 @@
 pub mod broadcaster;
 pub mod workers;
 
+pub use crate::protocol::{LendingExposureCoverage, ProviderReadStatus};
 pub use broadcaster::{
     NoopJournalSink, RpcTxTransport, TxBroadcastTimings, TxBroadcaster, TxJournalSink,
     TxSubmitPermit, TxTransport, TxWriteStage,
@@ -13,7 +14,8 @@ pub use carlo_core::execution::{TxFailureKind, TxSubmitOutcome};
 pub use workers::{
     AsyncWorkers, CapitalCycleInput, CapitalCycleOutcome, CapitalManager,
     DefaultLendingCapitalManager, EffectHandler, NoopCapitalManager, NoopEffectHandler,
-    read_onchain_lending_exposures_rpc, rpc_receipt_to_inclusion,
+    OnchainLendingExposures, read_onchain_lending_exposures_rpc,
+    read_onchain_lending_exposures_with_coverage_rpc, rpc_receipt_to_inclusion,
 };
 
 use crate::chain_feed::{

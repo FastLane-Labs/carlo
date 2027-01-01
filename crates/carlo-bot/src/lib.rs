@@ -62,16 +62,17 @@ pub use moose_stream::{
     parse_depth_stream_line, spawn_moose_depth_stream, spawn_moose_depth_stream_into_mailbox,
 };
 pub use protocol::{
-    Action, ActionBuf, CancelSelector, Command, Event, MooseDepthAnchorUpdate, SignedTxEnvelope,
-    TxDispatch, VenueRpcUpdate,
+    Action, ActionBuf, CancelSelector, Command, Event, LendingExposureCoverage,
+    MooseDepthAnchorUpdate, ProviderReadStatus, SignedTxEnvelope, TxDispatch, VenueRpcUpdate,
 };
 pub use replay::ReplayRunner;
 pub use rpc::{RpcBatchRequest, RpcClient, RpcClientConfig};
 pub use runtime::{
     CapitalCycleInput, CapitalCycleOutcome, CapitalManager, CustomSendError,
     DefaultLendingCapitalManager, DirectPollResult, EffectHandler, EventSender,
-    InlineEventProcessor, NoopCapitalManager, NoopEffectHandler, NoopJournalSink, RpcTxTransport,
-    RuntimeBuilder, RuntimeContext, TxJournalSink, TxTransport,
+    InlineEventProcessor, NoopCapitalManager, NoopEffectHandler, NoopJournalSink,
+    OnchainLendingExposures, RpcTxTransport, RuntimeBuilder, RuntimeContext, TxJournalSink,
+    TxTransport,
 };
 pub use signals::{AuxSlot, RateSlot, SIDE_ASK, SIDE_BID, SIDES_BOTH, SignalDelta, SignalState, ValSlot, scoped_key};
 pub use strategy::{
