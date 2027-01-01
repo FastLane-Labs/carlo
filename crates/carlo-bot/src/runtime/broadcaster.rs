@@ -2,10 +2,9 @@
 //! RLP signing scratch buffers, non-blocking async or synchronous [`TxTransport`], per-dispatch
 //! cancellation & mutual-exclusion claim tokens, and an optional post-send [`TxJournalSink`].
 
-use crate::protocol::{BoxFuture, Event, SignedTxEnvelope, TxDispatch};
+use crate::protocol::{BoxFuture, Event, SignedTxEnvelope, TxDispatch, TxFailureKind, TxSubmitOutcome};
 use crate::rpc::RpcClient;
 use crate::runtime::{EventSender, pin_current_thread};
-use anyhow::Result;
 use carlo_core::execution::{TxRouteIntent, wait_until_send_at_cancellable};
 use carlo_core::signer::Eip1559Tx;
 use carlo_core::wire::encode_fastlane_flash_bid_with_flags;
@@ -26,7 +25,7 @@ use tracing::{debug, warn};
 pub trait TxTransport: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
-    fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>>;
+    fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, TxSubmitOutcome>;
 
     /// Pure mode selector checked BEFORE any dispatch side effects (`exclusive_claim`, `sent_at`,
     /// and [`TxJournalSink::on_tx_dispatched`]). Override to return `true` when implementing
@@ -37,8 +36,10 @@ pub trait TxTransport: Send + Sync + 'static {
 
     /// Synchronous fast path executed directly on the broadcaster OS thread (or inline on a
     /// scheduled-send task) when [`Self::supports_sync`] returns `true`.
-    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> Result<()> {
-        anyhow::bail!("TxTransport::supports_sync returned true without overriding send_raw_tx_sync")
+    fn send_raw_tx_sync(&self, _env: &SignedTxEnvelope) -> TxSubmitOutcome {
+        TxSubmitOutcome::not_sent(
+            "TxTransport::supports_sync returned true without overriding send_raw_tx_sync",
+        )
     }
 }
 
@@ -84,10 +85,11 @@ impl TxTransport for RpcTxTransport {
         "rpc-tx-transport"
     }
 
-    fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
+    fn send_raw_tx<'a>(&'a self, env: &'a SignedTxEnvelope) -> BoxFuture<'a, TxSubmitOutcome> {
         Box::pin(async move {
-            let _ = self.rpc.send_raw_transaction(&env.raw_tx).await?;
-            Ok(())
+            self.rpc
+                .send_raw_transaction_checked(&env.raw_tx, env.tx_hash)
+                .await
         })
     }
 }
@@ -227,6 +229,7 @@ impl TxBroadcaster {
             sender: rejected.assignment.address,
             nonce: rejected.assignment.nonce,
             aborted_by_epoch: false,
+            failure_kind: TxFailureKind::NotSent,
             error: "tx broadcaster worker queue saturated".to_owned(),
             fee_cap: rejected.assignment.effective_fee_cap,
             tip_cap: rejected.assignment.effective_tip_cap,
@@ -295,6 +298,7 @@ fn emit_abort(
         sender,
         nonce,
         aborted_by_epoch: true,
+        failure_kind: TxFailureKind::NotSent,
         error: msg.to_owned(),
         fee_cap,
         tip_cap,
@@ -392,6 +396,7 @@ fn run_single_dispatch(
                 sender,
                 nonce,
                 aborted_by_epoch: false,
+                failure_kind: TxFailureKind::NotSent,
                 error: format!("signing failed: {err}"),
                 fee_cap: eff_fee,
                 tip_cap: eff_tip,
@@ -674,15 +679,15 @@ async fn execute_guarded_transport_async(
 }
 
 fn emit_broadcast_outcome(
-    res: Result<()>,
+    outcome: TxSubmitOutcome,
     env: &SignedTxEnvelope,
     sent_at: Instant,
     returned_at: Instant,
     journal: &dyn TxJournalSink,
     event_tx: &EventSender,
 ) {
-    match res {
-        Ok(()) => {
+    match outcome {
+        TxSubmitOutcome::Accepted => {
             journal.on_tx_result(env, sent_at, returned_at, None);
             debug!(
                 dispatch_id = env.dispatch_id,
@@ -702,8 +707,17 @@ fn emit_broadcast_outcome(
                 effective_tip_cap: env.effective_tip_cap,
             });
         }
-        Err(err) => {
-            let err_str = err.to_string();
+        other => {
+            let failure_kind = other
+                .failure_kind()
+                .expect("non-Accepted TxSubmitOutcome always has a failure kind");
+            let err_str = match other {
+                TxSubmitOutcome::NotSent { reason }
+                | TxSubmitOutcome::Rejected { reason }
+                | TxSubmitOutcome::AlreadyKnown { reason }
+                | TxSubmitOutcome::DeliveryUnknown { reason } => reason,
+                TxSubmitOutcome::Accepted => unreachable!(),
+            };
             journal.on_tx_result(env, sent_at, returned_at, Some(&err_str));
             event_tx.send_outcome(Event::TxBroadcastFailed {
                 dispatch_id: env.dispatch_id,
@@ -711,6 +725,7 @@ fn emit_broadcast_outcome(
                 sender: env.sender,
                 nonce: env.nonce,
                 aborted_by_epoch: false,
+                failure_kind,
                 error: err_str,
                 fee_cap: env.effective_fee_cap,
                 tip_cap: env.effective_tip_cap,

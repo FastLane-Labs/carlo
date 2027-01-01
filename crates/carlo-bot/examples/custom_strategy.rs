@@ -19,7 +19,7 @@ use carlo_bot::core::EngineCore;
 use carlo_bot::planning::PricePlan;
 use carlo_bot::protocol::{Action, ActionBuf, BoxFuture, Event, RawTxAction, SignedTxEnvelope};
 use carlo_bot::replay::ReplayRunner;
-use carlo_bot::runtime::TxTransport;
+use carlo_bot::runtime::{TxSubmitOutcome, TxTransport};
 use carlo_bot::signals::unix_now_ns;
 use carlo_bot::strategy::{
     DefaultExecutionPricer, DefaultRiskPolicy, DefaultSendScheduler, ExecutionPricer,
@@ -260,8 +260,8 @@ impl TxTransport for DryRunRelayTransport {
         "dry-run-relay"
     }
 
-    fn send_raw_tx<'a>(&'a self, _env: &'a SignedTxEnvelope) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move { Ok(()) })
+    fn send_raw_tx<'a>(&'a self, _env: &'a SignedTxEnvelope) -> BoxFuture<'a, TxSubmitOutcome> {
+        Box::pin(async move { TxSubmitOutcome::Accepted })
     }
 }
 

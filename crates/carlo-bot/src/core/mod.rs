@@ -351,6 +351,7 @@ impl<S: Strategy> EngineCore<S> {
             Event::TxBroadcastFailed {
                 dispatch_id,
                 aborted_by_epoch,
+                failure_kind,
                 error,
                 fee_cap,
                 tip_cap,
@@ -360,6 +361,7 @@ impl<S: Strategy> EngineCore<S> {
             } => self.handle_tx_broadcast_failed(
                 *dispatch_id,
                 *aborted_by_epoch,
+                *failure_kind,
                 error,
                 *fee_cap,
                 *tip_cap,

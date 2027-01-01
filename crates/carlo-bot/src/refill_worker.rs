@@ -3,9 +3,9 @@
 //! Runs off the hot Core thread on Tokio so slow refill receipt waits never stall trading.
 
 use crate::rpc::{BlockHead, RpcClient};
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use carlo_core::config::BotConfig;
-use carlo_core::execution::{compute_fee_cap, compute_priority_fee};
+use carlo_core::execution::{TxSubmitOutcome, compute_fee_cap, compute_priority_fee};
 use carlo_core::refill::{
     PendingRefillTx, RefillInputs, RefillPlan, build_refill_plan, mon_to_wei,
 };
@@ -33,11 +33,6 @@ fn abandon_refill_plan(plan: &mut RefillPlan, state_path: &Path, reason: &str) -
     );
     plan.completed = true;
     plan.save(state_path)
-}
-
-fn is_already_known_error(err: &anyhow::Error) -> bool {
-    let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("already known") || lower.contains("known transaction")
 }
 
 /// Runs one write-ahead durable `gasRefiller` EOA refill & native-reserve maintenance cycle.
@@ -233,19 +228,37 @@ async fn broadcast_refill(
     state_path: &Path,
     signed: SignedTx,
 ) -> Result<()> {
-    if let Err(err) = rpc.send_raw_transaction(&signed.raw_tx).await
-        && !is_already_known_error(&err)
+    match rpc
+        .send_raw_transaction_checked(&signed.raw_tx, signed.tx_hash)
+        .await
     {
-        // If a prior mid-send crash actually placed a tx into mempool at this nonce, mark it
-        // accepted so the next cycle bumps replacement fees once.
-        let msg = err.to_string().to_ascii_lowercase();
-        if (msg.contains("replacement transaction underpriced") || msg.contains("underpriced"))
-            && let Some(p) = plan.pending_tx.as_mut()
-        {
-            p.broadcast_accepted = true;
-            let _ = plan.save(state_path);
+        TxSubmitOutcome::Accepted | TxSubmitOutcome::AlreadyKnown { .. } => {}
+        TxSubmitOutcome::Rejected { reason } => {
+            // If a prior mid-send crash actually placed a tx into mempool at this nonce, mark it
+            // accepted so the next cycle bumps replacement fees once.
+            let msg = reason.to_ascii_lowercase();
+            if (msg.contains("replacement transaction underpriced") || msg.contains("underpriced"))
+                && let Some(p) = plan.pending_tx.as_mut()
+            {
+                p.broadcast_accepted = true;
+                let _ = plan.save(state_path);
+            }
+            return Err(anyhow!(reason));
         }
-        return Err(err);
+        TxSubmitOutcome::NotSent { reason } => {
+            return Err(anyhow!(reason));
+        }
+        TxSubmitOutcome::DeliveryUnknown { reason } => {
+            // Leave `broadcast_accepted = false` on disk so the next cycle checks receipt/nonce
+            // first and replays the exact signed bytes if still unmined.
+            warn!(
+                attempt = %plan.attempt_id,
+                tx = %format!("0x{}", hex::encode(signed.tx_hash)),
+                reason = %reason,
+                "refillUpdaters delivery uncertain; preserving pending plan for next cycle"
+            );
+            return Err(anyhow!(reason));
+        }
     }
 
     if let Some(p) = plan.pending_tx.as_mut() {
@@ -314,7 +327,22 @@ async fn maybe_maintain_native_reserve(
         data: calldata,
         access_list: Vec::new(),
     })?;
-    let _ = rpc.send_raw_transaction(&signed.raw_tx).await?;
+    match rpc
+        .send_raw_transaction_checked(&signed.raw_tx, signed.tx_hash)
+        .await
+    {
+        TxSubmitOutcome::Accepted | TxSubmitOutcome::AlreadyKnown { .. } => {}
+        TxSubmitOutcome::DeliveryUnknown { reason } => {
+            warn!(
+                tx = %format!("0x{}", hex::encode(signed.tx_hash)),
+                reason = %reason,
+                "maintainNativeReserve delivery uncertain; waiting for receipt confirmation"
+            );
+        }
+        TxSubmitOutcome::NotSent { reason } | TxSubmitOutcome::Rejected { reason } => {
+            return Err(anyhow!(reason));
+        }
+    }
     let _ = wait_for_refill_receipt(
         rpc,
         signed.tx_hash,
@@ -449,8 +477,14 @@ mod tests {
                     }
                     "eth_sendRawTransaction" => {
                         attempts.push(req["params"][0].clone());
-                        if attempts.len()==1 { json!({"error":{"code":3,"message":"ack lost"}}) }
-                        else { json!({"result":format!("0x{}","01".repeat(32))}) }
+                        if attempts.len() == 1 {
+                            json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": 3, "message": "ack lost"}})
+                        } else {
+                            let raw_hex = req["params"][0].as_str().unwrap().trim_start_matches("0x");
+                            let raw = hex::decode(raw_hex).unwrap();
+                            let hash = carlo_core::wire::keccak256(&raw);
+                            json!({"jsonrpc": "2.0", "id": req["id"], "result": format!("0x{}", hex::encode(hash))})
+                        }
                     }
                     "eth_getTransactionReceipt" if attempts.len() == 1 => json!({"result":null}),
                     "eth_getTransactionReceipt" => {

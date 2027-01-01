@@ -14,7 +14,7 @@
 use crate::rpc::{BlockHead, RpcClient};
 use anyhow::{Context, Result, anyhow, bail};
 use carlo_core::config::BotConfig;
-use carlo_core::execution::compute_priority_fee;
+use carlo_core::execution::{TxSubmitOutcome, compute_priority_fee};
 use carlo_core::lending::{
     EulerVaultState, LendingAction, LendingSnapshot, NeverlandCollateralState,
     NeverlandReserveState, NeverlandState, WAD_18, plan_lending_protective_step, plan_lending_step,
@@ -566,7 +566,27 @@ async fn execute_lending_action(
         access_list: Vec::new(),
     })?;
 
-    let tx_hash = rpc.send_raw_transaction(&signed.raw_tx).await?;
+    let tx_hash = signed.tx_hash;
+    let delivery_unknown = match rpc
+        .send_raw_transaction_checked(&signed.raw_tx, tx_hash)
+        .await
+    {
+        TxSubmitOutcome::Accepted | TxSubmitOutcome::AlreadyKnown { .. } => None,
+        TxSubmitOutcome::DeliveryUnknown { reason } => {
+            warn!(
+                reason,
+                nonce,
+                gas_limit,
+                tx = %format!("0x{}", hex::encode(tx_hash)),
+                error = %reason,
+                "PropAMM lending maintenance tx delivery uncertain; polling signed tx receipt"
+            );
+            Some(reason)
+        }
+        TxSubmitOutcome::NotSent { reason } | TxSubmitOutcome::Rejected { reason } => {
+            bail!("lending maintenance tx submission failed ({reason})");
+        }
+    };
     info!(
         reason,
         nonce,
@@ -595,6 +615,12 @@ async fn execute_lending_action(
             );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if let Some(err) = delivery_unknown {
+        bail!(
+            "lending maintenance tx delivery uncertain ({err}) and timed out waiting for receipt (reason={reason}, tx=0x{})",
+            hex::encode(tx_hash)
+        );
     }
     bail!(
         "lending maintenance tx timed out waiting for receipt (reason={reason}, tx=0x{})",
