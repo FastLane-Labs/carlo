@@ -49,9 +49,9 @@ pub use overrides::{
     QuoteOverrideRule,
 };
 pub use store::{
-    PoolPollRequest, RankedVenueQuote, VenueBlockApplyOutcome, VenueBranchSnapshot,
-    VenueFinalizationOutcome, VenueQueryView, VenueRollbackOutcome, VenueSnapshotReader,
-    VenueStore, VenueStoreConfig,
+    PoolPollRequest, ProposalViewUnavailable, RankedVenueQuote, VenueBlockApplyOutcome,
+    VenueBranchSnapshot, VenueFinalizationOutcome, VenueQueryView, VenueRollbackOutcome,
+    VenueSnapshotReader, VenueStore, VenueStoreConfig,
 };
 pub use types::{
     BlockContext, ExecutionRoute, PoolCapacity, PoolCurve, PoolEventTag, PoolIdx, PoolKey,

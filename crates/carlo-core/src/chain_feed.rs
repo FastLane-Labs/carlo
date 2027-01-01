@@ -264,6 +264,11 @@ pub enum ChainEvent {
         proposal_id: Option<[u8; 32]>,
     },
     /// A transaction from one of our tracked EOAs (or a submitted tx hash) executed onchain.
+    ///
+    /// When mid-block venue overlays are enabled, feeds must deliver transactions for a given
+    /// `proposal_id` in non-decreasing `tx_index` order (sparse indices permitted; exact
+    /// duplicates ignored; backward regressions invalidate the speculative preview until
+    /// `ChainEvent::Block`).
     TxIncluded(ChainTxInclusion),
     /// Direct nonce/balance snapshot for a tracked EOA (optionally scoped to a speculative
     /// `proposal_id` so pre-finality updates stay isolated per proposal branch).

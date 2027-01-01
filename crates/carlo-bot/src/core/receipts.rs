@@ -340,13 +340,13 @@ impl<S: Strategy> EngineCore<S> {
         }
 
         // Opt-in mid-block venue tx-log overlay: apply succeeded `TxnEnd` logs scoped to
-        // `proposal_id` before firing `on_tx_observed` so strategies can read up-to-the-tx venue
-        // quotes via `world.venues().mid_block_view(pkey)` without mutating completed-block state.
+        // `proposal_id` (and enforce monotonic `tx_index` ordering even across reverted or
+        // log-free transactions) before firing `on_tx_observed` so strategies can read
+        // checked, parent-aware venue quotes via `world.venues().proposal_view(pkey)` without
+        // mutating completed-block state.
         if self.venue_mid_block_tx_logs
             && !from_rpc_receipt
             && !replayed_from_buffer
-            && inc.status
-            && !inc.logs.is_empty()
             && let Some(pkey) = non_zero_proposal
             && let Some(venues) = self.world.venues.as_mut()
         {
@@ -356,7 +356,8 @@ impl<S: Strategy> EngineCore<S> {
                 timestamp: 0,
                 base_fee_wei: 0,
             };
-            venues.apply_tx_logs(&block_ctx, None, inc.tx_index, &inc.logs);
+            let logs = if inc.status { inc.logs.as_slice() } else { &[] };
+            venues.apply_tx_logs(&block_ctx, None, inc.tx_index, logs);
         }
 
         // Fire speculative feed-order observation once for every non-rejected execution-event tx

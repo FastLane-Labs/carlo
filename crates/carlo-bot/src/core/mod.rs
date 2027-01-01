@@ -176,10 +176,12 @@ impl<S: Strategy> EngineCore<S> {
 
     /// Opts into mid-block `TxnEnd` log overlays inside `WorldState.venues` (default: `false`).
     ///
-    /// When enabled, `ChainEvent::BlockStart` anchors the proposal and successful
-    /// `ChainEvent::TxIncluded` logs update `venues.mid_block_view(proposal_key)` right before
-    /// `Strategy::on_tx_observed` without mutating completed-block state or double-applying logs
-    /// on `BlockEnd`.
+    /// When enabled, `ChainEvent::BlockStart` anchors the proposal and `ChainEvent::TxIncluded`
+    /// feeds per-proposal ordered `tx_index` + succeeded logs into `venues.apply_tx_logs` right
+    /// before `Strategy::on_tx_observed` without mutating completed-block state or double-applying
+    /// logs on `BlockEnd`. Strategies should read via `venues.proposal_view(proposal_key)` so
+    /// parent resolution, proposal height, and backward `tx_index` regression invalidation are
+    /// enforced fail-closed.
     pub fn with_venue_mid_block_tx_logs(mut self, enabled: bool) -> Self {
         self.venue_mid_block_tx_logs = enabled;
         self
