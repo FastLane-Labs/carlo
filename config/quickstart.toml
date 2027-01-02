@@ -28,8 +28,8 @@ head_poll_ms = 100
 # Leave as 0x000...000 for `--shadow-mode local`; paste your deployed PropAMM proxy
 # address here before running `plan-setup`, `doctor`, `--shadow-mode onchain`, or live mode.
 prop_amm_address = "0x0000000000000000000000000000000000000000"
-# Optional: paste the deployed PropAMMFactory address for `inspect`, `doctor`, & `plan-upgrade`.
-factory_address = "0x0000000000000000000000000000000000000000"
+# PropAMMFactory proxy on Monad mainnet (chain ID 143).
+factory_address = "0x988B2AEd8E321cD04Bb34585F9edc05B054429c4"
 wmon_address = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A"
 fastlane_auction_address = "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58"
 

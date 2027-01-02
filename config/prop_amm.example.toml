@@ -134,12 +134,12 @@ fallback_timeout_ms = 3000
 #   where your updater key is approved, or cause refills/lending calls to target the wrong pool.
 prop_amm_address = "0x0000000000000000000000000000000000000000"
 
-# factory_address — Optional address of the singleton PropAMMFactory (informational / tooling).
-#   Depends on: the deployed PropAMMFactory on your target network.
+# factory_address — Optional PropAMMFactory proxy address for deployment and diagnostics.
+#   This example uses Monad mainnet (chain ID 143). For another network, change or omit this field.
 #   Depended on by: reference/deployment tooling only (not called on hot trading loop).
 #   Default: omitted (None).
 #   Range: optional valid 20-byte hex EVM address.
-factory_address = "0x0000000000000000000000000000000000000000"
+factory_address = "0x988B2AEd8E321cD04Bb34585F9edc05B054429c4"
 
 # wmon_address — Canonical Wrapped MON (WMON) ERC-20 address on Monad.
 #   Depends on: target chain's canonical WMON contract; must match PropAMM.wmon().

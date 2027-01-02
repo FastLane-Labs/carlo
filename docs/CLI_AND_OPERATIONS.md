@@ -109,7 +109,7 @@ cargo run --release -p carlo-inprocess -- \
 
 > **Unaudited warning:** Do not execute these commands with mainnet funds until the contracts and bot have been audited.
 
-Assuming `PropAMMFactory` is already deployed on Monad (you do **not** need `foundryup-monad` to deploy a pool or `PropAMMMooseTaker` from an existing factory):
+The example configs use the [`PropAMMFactory` proxy on Monad mainnet](../README.md#monad-mainnet-factory) (chain ID `143`). Standard Foundry is sufficient for the pool and optional taker deployments below.
 
 ### Step 1 — Generate Least-Privilege Hot Keys
 
@@ -125,27 +125,32 @@ Creates `.env` (`chmod 0600`) with `PROP_AMM_UPDATER_KEYS` and `PROP_AMM_GAS_REF
 
 ```sh
 cp config/quickstart.toml config/my_pool.toml
-# Edit config/my_pool.toml: set contract.factory_address and monte.monte_strategy_json.
+# Set monte.monte_strategy_json in config/my_pool.toml to your Monte configuration.
+export FACTORY_ADDRESS=0x988B2AEd8E321cD04Bb34585F9edc05B054429c4
 ```
 
-Deploy your self-owned `PropAMM`:
+Set `MONAD_RPC_URL` to a Monad mainnet endpoint and `ADMIN_ADDRESS` to your pool's cold admin address. If you use a different factory, update both `FACTORY_ADDRESS` and `contract.factory_address`. Choose one deployment method below.
+
+**Option A · Deploy a pool with Cast**
 
 ```sh
-# Option A: Pure cast send (no Solidity compilation needed)
 cast send "$FACTORY_ADDRESS" \
   "deployPropAMM(address,string)" "$ADMIN_ADDRESS" "My PropAMM" \
   --rpc-url "$MONAD_RPC_URL" --private-key "$ADMIN_KEY"
+```
 
-# Option B: Foundry script deploying PropAMM + dedicated PropAMMMooseTaker together
+**Option B · Deploy a pool and a dedicated `PropAMMMooseTaker` with Forge**
+
+```sh
 (
   cd contracts
-  FACTORY_ADDRESS=0x... PROP_AMM_NAME="My PropAMM" PROP_AMM_ADMIN=0xYOUR_ADMIN DEPLOY_MOOSE_TAKER=true \
+  PROP_AMM_NAME="My PropAMM" PROP_AMM_ADMIN="$ADMIN_ADDRESS" DEPLOY_MOOSE_TAKER=true \
     forge script script/DeployPropAMM.s.sol \
     --rpc-url "$MONAD_RPC_URL" --private-key "$DEPLOYER_PRIVATE_KEY" --broadcast
 )
 ```
 
-Paste the emitted `propAMM` address into `contract.prop_amm_address` in `config/my_pool.toml`.
+Copy the `propAMM` address from the factory's `PropAMMDeployed` event into `contract.prop_amm_address` in `config/my_pool.toml`. Leave `contract.factory_address` set to the factory proxy.
 
 > **Before attaching `takerContract`:** Read **[`TAKER_SECURITY.md`](./TAKER_SECURITY.md)**. Only attach a dedicated `PropAMMMooseTaker` (or your own audited taker contract) that you exclusively control.
 
