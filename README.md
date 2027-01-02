@@ -39,6 +39,12 @@ Follow these steps in order if you are new to Monte and Carlo:
 
 ---
 
+## Monad mainnet factory
+
+The `PropAMMFactory` proxy on Monad mainnet (chain ID `143`) is `0x988B2AEd8E321cD04Bb34585F9edc05B054429c4`. View it on [Monadscan](https://monadscan.com/address/0x988B2AEd8E321cD04Bb34585F9edc05B054429c4#code) or [MonadVision](https://monadvision.com/address/0x988B2AEd8E321cD04Bb34585F9edc05B054429c4).
+
+The example configs already set `contract.factory_address` to this proxy. After you [deploy a pool](docs/CLI_AND_OPERATIONS.md#2-advanced-reference--pool-deployment--onboarding), set `contract.prop_amm_address` to the pool proxy emitted in `PropAMMDeployed`.
+
 ## Reference Index
 
 Every guide in [`docs/`](docs/README.md) answers one focused question:
